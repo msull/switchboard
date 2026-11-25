@@ -95,6 +95,30 @@ final class EditsTests: XCTestCase {
         XCTAssertFalse(SlotChoices.matches("zzz", "notes.md"))
     }
 
+    func testATappedLinkIsAFileAPageOrTheSystems() throws {
+        let host = ServerID("host")
+        let own = try XCTUnwrap(URL(string: try XCTUnwrap(FileLinks.url(path: "src/a.rs", line: 12))))
+        let file = try XCTUnwrap(AskedLink.asked(own, serverID: host, project: "mine"))
+        let ref = FileRef(serverID: host, projectID: "mine", path: "src/a.rs")
+        XCTAssertEqual(file, .file(ref, line: 12))
+        XCTAssertEqual(file.title, "a.rs, line 12")
+        XCTAssertEqual(file.pane, .document(ref))
+
+        // A file in another project is read there, whatever the card's own.
+        let far = try XCTUnwrap(URL(string: try XCTUnwrap(FileLinks.url(path: "notes.md", line: nil, project: "other"))))
+        let other = FileRef(serverID: host, projectID: "other", path: "notes.md")
+        XCTAssertEqual(AskedLink.asked(far, serverID: host, project: "mine"), .file(other, line: nil))
+        XCTAssertEqual(AskedLink.asked(far, serverID: host, project: nil), .file(other, line: nil))
+        XCTAssertEqual(AskedLink.asked(far, serverID: host, project: nil)?.title, "notes.md")
+        // With no project to read it in, a file link is not one to ask about.
+        XCTAssertNil(AskedLink.asked(own, serverID: host, project: nil))
+
+        let page = try XCTUnwrap(URL(string: "http://mini.local:8000/report"))
+        XCTAssertEqual(AskedLink.asked(page, serverID: host, project: "mine"), .web(page))
+        XCTAssertEqual(AskedLink.asked(page, serverID: host, project: "mine")?.pane, .web(page))
+        XCTAssertNil(AskedLink.asked(try XCTUnwrap(URL(string: "mailto:a@example.com")), serverID: host, project: "mine"))
+    }
+
     func testAFileInAnotherProjectDecodesLinksAndIsOfferedThere() throws {
         let json = """
             {"base":null,"files":[

@@ -1,0 +1,1 @@
+Changed: on the headset, a file link tapped in a card asks where to open it, as a web link does: the left pane, the right pane, or a window of its own. A link that names a line scrolls to it in a pane too.
