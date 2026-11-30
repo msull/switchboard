@@ -154,6 +154,16 @@ impl DataDir {
         self.root.join("repos").join(project)
     }
 
+    /// The job directory of the clone that makes `repo_dir` (a
+    /// [`Self::repo_dir`] or [`Self::lane_repo_dir`]): one per directory,
+    /// so tickets of one project share it. A status directory, not a
+    /// record.
+    #[must_use]
+    pub fn clone_job_dir(&self, repo_dir: &Path) -> PathBuf {
+        let name = repo_dir.file_name().unwrap_or_default();
+        self.root.join(crate::clone::CLONES_DIR).join(name)
+    }
+
     /// Dispatch's own clone of a lane's repository, for a lane with a
     /// repository of its own.
     #[must_use]

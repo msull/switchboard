@@ -26309,3 +26309,246 @@ fn a_keyless_manual_take_is_known_by_its_own_id_in_its_branch() {
     let names = dispatch::branch::names(&p, &t.source).unwrap();
     assert_eq!(names[0].1, format!("dispatch/manual-{}", t.id));
 }
+
+// --- a first clone off the pass
+
+/// The back half's clone directories: the tree's, then each lane's.
+fn orchard_clones(env: &Env) -> [PathBuf; 3] {
+    [
+        env.data.repo_dir("Orchard"),
+        env.data.lane_repo_dir("Orchard", "backend"),
+        env.data.lane_repo_dir("Orchard", "frontend"),
+    ]
+}
+
+fn hold_clone(env: &Env, dir: &std::path::Path) {
+    env.repo
+        .lock()
+        .unwrap()
+        .hold_clones
+        .insert(dir.to_path_buf());
+}
+
+fn release_clone(env: &Env, dir: &std::path::Path) {
+    env.repo.lock().unwrap().hold_clones.remove(dir);
+}
+
+fn clone_asks(env: &Env, dir: &std::path::Path) -> usize {
+    env.repo
+        .lock()
+        .unwrap()
+        .clone_asks
+        .iter()
+        .filter(|d| *d == dir)
+        .count()
+}
+
+fn waiting_for(env: &Env, id: &str) -> Option<String> {
+    dispatch::serve::status(&env.runner)
+        .unwrap()
+        .tickets
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap()
+        .waiting_for
+}
+
+/// The Orchard pipeline file with `slots` set, as the owner edits it.
+fn orchard_slots(env: &Env, slots: u32) {
+    let path = env.data.pipeline("Orchard");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("slots = ") {
+                format!("slots = {slots}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    std::fs::write(&path, lines.join("\n")).unwrap();
+}
+
+fn parked_reason(t: &Ticket) -> Option<&str> {
+    match &t.state {
+        TicketState::Parked { reason } | TicketState::Parking { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_lane_clone_in_progress_holds_only_its_ticket_and_fetches_nothing() {
+    let (mut env, id) = back_half_env(BOTH);
+    let [tree, backend, frontend] = orchard_clones(&env);
+    hold_clone(&env, &backend);
+    let other = env.take(5).id;
+    for _ in 0..4 {
+        env.step();
+    }
+    let t = env.ticket(&id);
+    assert_eq!(t.state, TicketState::Active);
+    assert!(t.attempts.is_empty(), "{:#?}", t.attempts);
+    assert!(t.decisions.is_empty(), "{:#?}", t.decisions);
+    assert!(t.tree.is_none());
+    assert!(clone_asks(&env, &tree) > 0, "the tree's clone comes first");
+    assert!(clone_asks(&env, &backend) >= 4, "polled every pass");
+    assert_eq!(clone_asks(&env, &frontend), 0, "one clone at a time");
+    {
+        let repo = env.repo.lock().unwrap();
+        assert!(
+            !repo
+                .fetched
+                .iter()
+                .any(|(d, _)| [&tree, &backend, &frontend].contains(&d)),
+            "nothing fetched while a clone runs: {:?}",
+            repo.fetched
+        );
+    }
+    assert!(
+        !env.ticket(&other).attempts.is_empty(),
+        "another project's ticket goes on"
+    );
+    assert_eq!(
+        waiting_for(&env, &id).as_deref(),
+        Some("the clone of lane backend")
+    );
+    release_clone(&env, &backend);
+    env.steps_until(&id, "the cut and the first stage", |t, _| {
+        t.lanes.len() == 2 && !t.attempts.is_empty()
+    });
+    assert_eq!(waiting_for(&env, &id), None);
+    assert!(!env.data.clone_job_dir(&backend).exists());
+}
+
+#[test]
+fn the_trees_clone_in_progress_is_named_on_the_card() {
+    let (mut env, id) = back_half_env(BOTH);
+    let [tree, ..] = orchard_clones(&env);
+    hold_clone(&env, &tree);
+    env.step();
+    assert_eq!(
+        waiting_for(&env, &id).as_deref(),
+        Some("the clone of the tree")
+    );
+    release_clone(&env, &tree);
+    env.steps_until(&id, "the tree cut", |t, _| t.tree.is_some());
+}
+
+/// Ticket B cut and holding a slot, then ticket A admitted with its
+/// lane clones held and its first clone started; the live pipeline then
+/// down to one slot, so A takes no more steps. The first stage is an
+/// agent's: a gate-only one (or one skipped) is stepped whatever the
+/// slots.
+fn a_behind_a_full_slot() -> (Env, String, String) {
+    let mut env = Env::new();
+    let text = BACK_HALF
+        .replace("{worktrees}", &env.worktrees.display().to_string())
+        .replace(
+            "[[stages]]\nname = \"lanes\"\ngate = { kind = \"human\", decision = \"lanes\" }\n",
+            "[[stages]]\nname = \"look\"\noperator = \"implementer\"\ncontext = \"root\"\nwrites = [\"notes\"]\nprompt = \"Look; notes to {notes}.\"\n",
+        );
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let b = take_orchard(&mut env, 42, BOTH);
+    env.steps_until(&b, "B holds a slot", |t, _| {
+        dispatch::scheduler::ticket_costs_slot(t)
+    });
+    let [_, backend, frontend] = orchard_clones(&env);
+    hold_clone(&env, &backend);
+    hold_clone(&env, &frontend);
+    let a = take_orchard(&mut env, 43, BOTH);
+    env.step();
+    assert!(env.data.clone_job_dir(&backend).exists(), "A was admitted");
+    orchard_slots(&env, 1);
+    (env, a, b)
+}
+
+#[test]
+fn a_ticket_behind_a_full_slot_keeps_its_clones_moving_but_cuts_nothing() {
+    let (mut env, a, _b) = a_behind_a_full_slot();
+    let [_, backend, frontend] = orchard_clones(&env);
+    let fetched = env.repo.lock().unwrap().fetched.len();
+    release_clone(&env, &backend);
+    env.step();
+    env.step();
+    assert!(clone_asks(&env, &frontend) > 0, "the next clone is started");
+    assert!(env.data.clone_job_dir(&frontend).exists());
+    release_clone(&env, &frontend);
+    env.step();
+    env.step();
+    assert!(!env.data.clone_job_dir(&frontend).exists(), "taken up");
+    let t = env.ticket(&a);
+    assert_eq!(t.state, TicketState::Active);
+    assert!(t.tree.is_none() && t.lanes.is_empty() && t.attempts.is_empty());
+    assert_eq!(
+        env.repo.lock().unwrap().fetched.len(),
+        fetched,
+        "nothing fetched for A"
+    );
+    orchard_slots(&env, 2);
+    env.steps_until(&a, "A cut and started", |t, _| {
+        t.lanes.len() == 2 && !t.attempts.is_empty()
+    });
+}
+
+#[test]
+fn a_clone_failing_behind_a_full_slot_parks_its_ticket() {
+    let (mut env, a, _b) = a_behind_a_full_slot();
+    env.repo.lock().unwrap().fail_clone = Some("no route to host".into());
+    env.step();
+    let t = env.ticket(&a);
+    let reason = parked_reason(&t).unwrap_or_else(|| panic!("{:?}", t.state));
+    assert!(reason.contains("could not clone"), "{reason}");
+    assert!(reason.contains("no route to host"), "{reason}");
+}
+
+#[test]
+fn a_restarted_runner_polls_a_held_clone_from_its_job() {
+    let (mut env, a, _b) = a_behind_a_full_slot();
+    let [_, backend, frontend] = orchard_clones(&env);
+    env.restart();
+    release_clone(&env, &backend);
+    env.step();
+    env.step();
+    assert!(
+        clone_asks(&env, &frontend) > 0,
+        "{a}: the next clone is started"
+    );
+}
+
+#[test]
+fn a_failed_clone_parks_and_a_resume_tries_again() {
+    let (mut env, id) = back_half_env(BOTH);
+    env.repo.lock().unwrap().fail_clone = Some("Permission denied (publickey)".into());
+    env.step();
+    let t = env.ticket(&id);
+    let reason = parked_reason(&t).unwrap_or_else(|| panic!("{:?}", t.state));
+    assert!(reason.contains("the tree: could not clone"), "{reason}");
+    assert!(reason.contains("Permission denied"), "{reason}");
+    env.steps_until(&id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the cut", |t, _| t.lanes.len() == 2);
+}
+
+#[test]
+fn two_tickets_of_one_project_share_one_clone() {
+    let (mut env, a) = back_half_env(BOTH);
+    let [_, backend, _] = orchard_clones(&env);
+    hold_clone(&env, &backend);
+    let b = take_orchard(&mut env, 43, BOTH);
+    env.step();
+    env.step();
+    for id in [&a, &b] {
+        assert!(env.ticket(id).tree.is_none());
+        assert_eq!(
+            waiting_for(&env, id).as_deref(),
+            Some("the clone of lane backend")
+        );
+    }
+    release_clone(&env, &backend);
+    env.steps_until(&a, "A cut", |t, _| t.lanes.len() == 2);
+    env.steps_until(&b, "B cut", |t, _| t.lanes.len() == 2);
+}

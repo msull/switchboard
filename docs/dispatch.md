@@ -813,6 +813,22 @@ checks). Asking launches nothing, so it does not wait for a slot.
 all of them. The `resumed` event names the reruns and comes before
 their decision events.
 
+A repository's first clone (the project's or a lane's) runs off the
+runner's pass, so other tickets are stepped meanwhile. A ticket's clones
+are made one at a time, and nothing is fetched or cut until all of them
+are complete. The ticket stays active, and its card and `dispatch
+status` read `waiting for the clone of the tree` or `waiting for the
+clone of lane <name>`. The clone itself holds no slot, and a ticket that
+cannot take a step (no slot, the decision limit, a disk hold) still has
+its running clone taken up and the next one started, while the cut and
+the first stage wait as before. A clone that fails parks the ticket with
+git's reason, and `resume` tries again. A restarted runner waits for a
+clone still running and finishes or cleans up one that ended. A clone
+cannot prompt, so ssh needs an agent or a keychain and https a
+credential helper or an askpass program. `dispatch health` prints a line
+for each clone in progress. See "A first clone off the runner's pass" in
+the [design](design.md).
+
 A ticket that takes an issue again after a close finds the closed
 ticket's branches in Dispatch's clones under its own name, since a close
 keeps them. Before anything is cut, every clone is fetched and looked

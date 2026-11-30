@@ -1,0 +1,80 @@
+== A/same: tmux kill-session mid-clone
+-- before
+71460 71457 71460 Ss+  $W/parent same git clone --quiet -u $W/slow.sh file://$W/src $W/k-same
+71466 71460 71460 S+   /Applications/Xcode.app/Contents/Developer/usr/bin/git clone --quiet -u $W/slow.sh file://$W/src $W/k-same
+71467 71466 71460 S+   /bin/sh $W/slow.sh $W/src
+71469 71467 71460 S+   git-upload-pack $W/src
+k-same exists: .git 
+.git: config description HEAD hooks info objects refs ; packs: tmp_pack_DNawER 
+-- 2 s after
+k-same gone
+== A/group: tmux kill-session mid-clone
+-- before
+71574 71457 71574 Ss+  $W/parent group git clone --quiet -u $W/slow.sh file://$W/src $W/k-group
+71580 71574 71580 S    /Applications/Xcode.app/Contents/Developer/usr/bin/git clone --quiet -u $W/slow.sh file://$W/src $W/k-group
+71581 71580 71580 S    /bin/sh $W/slow.sh $W/src
+71583 71581 71580 S    git-upload-pack $W/src
+k-group exists: .git 
+.git: config description HEAD hooks info objects refs ; packs: tmp_pack_xpTbTw 
+-- 2 s after
+71580     1 71580 S    /Applications/Xcode.app/Contents/Developer/usr/bin/git clone --quiet -u $W/slow.sh file://$W/src $W/k-group
+71581 71580 71580 S    /bin/sh $W/slow.sh $W/src
+71583 71581 71580 S    git-upload-pack $W/src
+k-group exists: .git 
+.git: config description HEAD hooks info objects refs ; packs: tmp_pack_xpTbTw 
+== B: fetch into the orphan's unfinished clone (a second runner's ensure_clone sees .git)
+From file://$W/src
+ * [new branch]      main       -> origin/main
+fetch exit 0
+file://$W/src
+-- orphan 15 s later
+k-group exists: .git blob 
+.git: config description FETCH_HEAD HEAD hooks index info logs objects packed-refs refs ; packs: pack-af47cbf744555aaf7a365c268b6839d8a0b4f0fe.idx pack-af47cbf744555aaf7a365c268b6839d8a0b4f0fe.pack pack-af47cbf744555aaf7a365c268b6839d8a0b4f0fe.rev 
+1ad0c81 blob
+== C: SIGKILL to the parent alone
+c gone
+== C2: SIGTERM to the parent alone when a shell, not the parent, leads the pane (as under a terminal)
+-- before
+71858 71457 71858 Ss+  sh -c $W/parent same git clone --quiet -u $W/slow.sh file://$W/src $W/c2; sleep 60
+71860 71858 71858 S+   $W/parent same git clone --quiet -u $W/slow.sh file://$W/src $W/c2
+71865 71860 71858 S+   /Applications/Xcode.app/Contents/Developer/usr/bin/git clone --quiet -u $W/slow.sh file://$W/src $W/c2
+71866 71865 71858 S+   /bin/sh $W/slow.sh $W/src
+71867 71866 71858 S+   git-upload-pack $W/src
+-- 2 s after
+71858 71457 71858 Ss+  sh -c $W/parent same git clone --quiet -u $W/slow.sh file://$W/src $W/c2; sleep 60
+71865     1 71858 S+   /Applications/Xcode.app/Contents/Developer/usr/bin/git clone --quiet -u $W/slow.sh file://$W/src $W/c2
+71866 71865 71858 S+   /bin/sh $W/slow.sh $W/src
+71867 71866 71858 S+   git-upload-pack $W/src
+c2 exists: .git 
+.git: config description HEAD hooks info objects refs ; packs: tmp_pack_TFaMK1 
+== D: SIGTERM to the clone's whole group
+71960 71457 71960 Ss+  $W/parent group git clone --quiet -u $W/slow.sh file://$W/src $W/d-TERM
+d-TERM gone
+== D: SIGHUP to the clone's whole group
+72050 71457 72050 Ss+  $W/parent group git clone --quiet -u $W/slow.sh file://$W/src $W/d-HUP
+d-HUP gone
+== D: SIGKILL to the clone's whole group
+72109 71457 72109 Ss+  $W/parent group git clone --quiet -u $W/slow.sh file://$W/src $W/d-KILL
+d-KILL exists: .git 
+.git: config description HEAD hooks info objects refs ; packs: tmp_pack_ZC8j25 
+-- clone again into the leftover
+fatal: destination path 'd-KILL' already exists and is not an empty directory.
+exit 128
+-- fetch into the leftover
+From file://$W/src
+ * [new branch]      main       -> origin/main
+exit 0
+remote url: file://$W/src
+origin/HEAD: refs/remotes/origin/main
+HEAD commit: none
+work tree: (empty means never checked out)
+d-KILL exists: .git 
+.git: config description FETCH_HEAD HEAD hooks info logs objects refs ; packs: tmp_pack_ZC8j25 
+== E: an OpenSSH passphrase prompt, stdin /dev/null, in a pane
+-- same
+72217 71457 72217 Ss+  $W/parent same sh -c exec ssh-keygen -y -f $W/key </dev/null
+72224 72217 72217 S+   ssh-keygen -y -f $W/key
+Enter passphrase for "$W/key":
+-- group
+72272 71457 72272 Ss+  $W/parent group sh -c exec ssh-keygen -y -f $W/key </dev/null
+72280 72272 72280 T    ssh-keygen -y -f $W/key
