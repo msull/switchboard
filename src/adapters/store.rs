@@ -346,7 +346,7 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing schema_version".to_string())?;
     match version {
-        // v2 to v18 added optional fields and variants only (v8: the
+        // v2 to v19 added optional fields and variants only (v8: the
         // project's space; v9: the control port's operation id, the
         // outside waiting reason, the pending-launch mark and the last
         // stop time; v10: a session's launcher environment; v11: when a
@@ -355,10 +355,11 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         // hash; v13: whether a round is the owner's objection; v14: a
         // session's own ask; v15: an ask's kind and pending answer; v16:
         // a session's pending work at its last stop; v17: when a prompt
-        // last began a session's turn; v18: a session's standing state),
+        // last began a session's turn; v18: a session's standing state;
+        // v19: the conversations a launch replaced),
         // so an older document reads with
         // their defaults; it is written back at the current version.
-        1..=18 => serde_json::from_value(value)
+        1..=19 => serde_json::from_value(value)
             .map(|mut w: Workspace| {
                 w.schema_version = SCHEMA_VERSION;
                 w
@@ -512,6 +513,7 @@ mod tests {
             env_sets: Vec::new(),
             token_hash: None,
             standing: None,
+            replaced: Vec::new(),
             asking: None,
         };
         let mut agent = session(
@@ -1089,6 +1091,25 @@ mod tests {
             handoff_at: Some(w.sessions[0].created + Duration::from_mins(2)),
             brief_pending: true,
         });
+        let loaded = migrate(serde_json::to_value(&w).unwrap()).unwrap();
+        assert_eq!(loaded, w);
+    }
+
+    #[test]
+    fn v18_records_read_with_nothing_replaced_and_a_replaced_id_round_trips() {
+        let mut w = workspace("v18");
+        w.schema_version = 18;
+        let mut value = serde_json::to_value(&w).unwrap();
+        assert!(!value["sessions"].as_array().unwrap().is_empty());
+        for s in value["sessions"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("replaced");
+        }
+        let loaded = migrate(value).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert!(loaded.sessions.iter().all(|s| s.replaced.is_empty()));
+
+        let mut w = workspace("replaced");
+        w.sessions[0].replaced = vec![uuid::Uuid::new_v4()];
         let loaded = migrate(serde_json::to_value(&w).unwrap()).unwrap();
         assert_eq!(loaded, w);
     }

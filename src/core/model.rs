@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump when the on-disk shape changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 /// How the UI picks its colours: follow the system, or force one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1061,6 +1061,14 @@ impl ResumeHandle {
     }
 }
 
+/// The Claude Code session id of a handle, if it is one.
+fn claude_id(handle: Option<&ResumeHandle>) -> Option<Uuid> {
+    match handle {
+        Some(ResumeHandle::ClaudeCode { session_id, .. }) => Some(*session_id),
+        _ => None,
+    }
+}
+
 /// Where a card sits on the board.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardLayout {
@@ -1203,6 +1211,14 @@ pub struct SessionRecord {
     /// fresh session rather than resuming.
     #[serde(default)]
     pub standing: Option<Standing>,
+    /// The Claude Code session ids a launch, a discard or an Undo
+    /// discard took this record off, oldest first, the last
+    /// `REPLACED_KEPT` of them. A killed pane's process reports its end
+    /// after the replacement was spawned, so its late events are
+    /// recognized by id and ignored. Saved, because a late line written
+    /// before a quit is applied after the relaunch.
+    #[serde(default)]
+    pub replaced: Vec<Uuid>,
 }
 
 /// A standing agent's state. The memory is the files in its directory;
@@ -1369,6 +1385,9 @@ pub const ASK_CHOICES_MAX: usize = 6;
 /// The longest option a choice ask keeps, in characters, before the "…".
 pub const ASK_CHOICE_MAX_CHARS: usize = 60;
 
+/// How many replaced Claude Code session ids a record keeps.
+pub const REPLACED_KEPT: usize = 8;
+
 /// How many runs a record keeps; the logs of older ones are deleted
 /// with them.
 pub const RUNS_KEPT: usize = 20;
@@ -1437,6 +1456,28 @@ pub enum Approval {
 }
 
 impl SessionRecord {
+    /// Move the record to `next`, remembering the outgoing Claude Code
+    /// session id in `replaced` unless `next` is that same id, and taking
+    /// the incoming one off the list. A Codex handle never enters it.
+    pub fn replace_resume(&mut self, next: Option<ResumeHandle>) {
+        let outgoing = claude_id(self.resume.as_ref());
+        let incoming = claude_id(next.as_ref());
+        if let Some(old) = outgoing
+            && incoming != Some(old)
+            && !self.replaced.contains(&old)
+        {
+            self.replaced.push(old);
+            if self.replaced.len() > REPLACED_KEPT {
+                let excess = self.replaced.len() - REPLACED_KEPT;
+                self.replaced.drain(..excess);
+            }
+        }
+        if let Some(new) = incoming {
+            self.replaced.retain(|id| *id != new);
+        }
+        self.resume = next;
+    }
+
     /// The most recent run, if the record ever ran.
     #[must_use]
     pub fn last_run(&self) -> Option<&Run> {

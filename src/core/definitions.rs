@@ -259,6 +259,7 @@ fn upsert(
         env_sets: Vec::new(),
         token_hash: None,
         standing: None,
+        replaced: Vec::new(),
         asking: None,
     });
     id

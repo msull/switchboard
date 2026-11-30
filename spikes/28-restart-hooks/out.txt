@@ -1,0 +1,27 @@
+2.1.332 (Claude Code)
+tmux 3.8
+== trial 1: old=8692d955 new=7faa6642
+1796054408954 kill-session issued
+1796054408994 kill-session returned
+1796054409033 replacement spawned
+1796054404731 old SessionStart session=8692d955 reason=- source=startup
+1796054409069 old SessionEnd session=8692d955 reason=other source=-
+1796054409214 new SessionStart session=7faa6642 reason=- source=startup
+== trial 2: old=f8420cb8 new=54afc057
+1796054420565 kill-session issued
+1796054420604 kill-session returned
+1796054420643 replacement spawned
+1796054416509 old SessionStart session=f8420cb8 reason=- source=startup
+1796054420678 old SessionEnd session=f8420cb8 reason=other source=-
+1796054420832 new SessionStart session=54afc057 reason=- source=startup
+== trial 3: old=6dbfc27e new=24a9e1c9
+1796054432164 kill-session issued
+1796054432204 kill-session returned
+1796054432243 replacement spawned
+1796054428106 old SessionStart session=6dbfc27e reason=- source=startup
+1796054432278 old SessionEnd session=6dbfc27e reason=other source=-
+1796054432426 new SessionStart session=24a9e1c9 reason=- source=startup
+== /clear in the replacement pane
+1796054437551 new SessionEnd session=24a9e1c9 reason=clear source=-
+1796054437626 new SessionStart session=9fadd774 reason=- source=clear
+(file order above)

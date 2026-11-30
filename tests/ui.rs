@@ -107,6 +107,7 @@ fn record(project: ProjectId, name: &str, kind: SessionKind, order: u32) -> Sess
         env_sets: Vec::new(),
         token_hash: None,
         standing: None,
+        replaced: Vec::new(),
         asking: None,
     }
 }
@@ -2633,6 +2634,7 @@ fn a_delivery_leaves_the_message_box_draft() {
     harness
         .state_mut()
         .dispatch(AppAction::Events(vec![SessionEvent {
+            source: None,
             at: SystemTime::now(),
             seq: 0,
             record_id: Some(id),

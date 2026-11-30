@@ -105,7 +105,8 @@ the
 `tmux.conf`, `claude-hooks.json` (passed to Claude Code
 with `--settings`), `events.log` (the hook event log; a
 `UserPromptSubmit` line carries `injected`, never the prompt; a `Stop`
-line carries `tasks` and `crons`, kinds and schedules only),
+line carries `tasks` and `crons`, kinds and schedules only; a
+`SessionStart` line carries `source`, what began it),
 `crons/` (one file per Claude Code session: a hash of each cron prompt
 the last `Stop` listed, never the text; removed when the session starts
 or ends, and swept after a day),
@@ -414,7 +415,7 @@ src/core/
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
   env.rs                 environment resolution for a new session: global variables, opted-in .env files, the project's own; secrets by account name
   file_refs.rs           file paths in an agent's prose as links: finder, rewrite given which name a file, per-message cache; the files a conversation's tool calls wrote (`written_files`)
-  events.rs              hook events -> record activity (matched by record id, ordered by time)
+  events.rs              hook events -> record activity (matched by record id, ordered by time; a replaced conversation's late events ignored)
   workflow.rs            plan review runs: reviewer and planner rounds as a state machine over records
   control.rs             the control port's commands run quietly under an operation id; read models in the wire's shapes; `ready_for_prompt`, the one verdict `session.prompt` and a view's `prompt_refusal` share
   remote.rs              the remote port's state: the host's identity and paired devices as loaded, the pairing window with its code, scope, agent mark and failure counts per source address (three lock an address out until the window is reopened), a device's scope and revocation; `invite_url`, the page's URL with the code, key and id in its fragment that the QR carries
