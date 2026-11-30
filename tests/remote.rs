@@ -241,6 +241,7 @@ fn new_command(port: &mut Port, project: &str, name: &str) -> String {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -462,6 +463,7 @@ fn seed(port: &mut Port, notes: &str) -> (String, String, String) {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -488,6 +490,7 @@ fn add_session(port: &mut Port, project: &str, name: &str, kind: SessionKind) ->
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -2634,6 +2637,7 @@ fn session_under_op(port: &mut Port, op: &str, project: &str, name: &str) -> Str
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -3295,6 +3299,7 @@ fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up(
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             })
             .unwrap(),
         });
@@ -3411,6 +3416,7 @@ fn the_fingerprint_pass_over_three_hundred_sessions_is_measured() {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             })
             .unwrap(),
         });
@@ -3616,6 +3622,7 @@ fn the_watch_set_is_capped_and_a_read_of_an_evicted_key_puts_it_back() {
                     env: std::collections::BTreeMap::new(),
                     env_sets: Vec::new(),
                     replaces: None,
+                    dispatch_role: None,
                 },
             ),
         );
@@ -4141,6 +4148,7 @@ fn a_conversation_pages_by_turn_and_its_last_response_shares_the_revision() {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -5233,6 +5241,7 @@ fn port_with_ticket_text(checks: String, body: String) -> (Port, String) {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );

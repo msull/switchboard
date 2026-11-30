@@ -276,6 +276,7 @@ impl Rig {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ));
         let id = made(&reply, RecordKind::Session);

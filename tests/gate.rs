@@ -377,6 +377,7 @@ fn record(project: ProjectId, name: &str, kind: SessionKind, cwd: &Path) -> Sess
         token_hash: None,
         standing: None,
         replaced: Vec::new(),
+        dispatch_role: None,
         asking: None,
     }
 }

@@ -4639,6 +4639,8 @@ impl SwitchboardApp {
             env: std::collections::BTreeMap::new(),
             env_sets: Vec::new(),
             replaces: None,
+            // A device cannot mark a session as Dispatch's.
+            dispatch_role: None,
         };
         let reply = self.serve(&wire::Request::new(op, body));
         if let wire::Reply::Failed { reason } = &reply
@@ -6049,6 +6051,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
@@ -6132,6 +6135,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         });
         let second = app
@@ -6209,6 +6213,7 @@ mod tests {
                 ]),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
@@ -6262,6 +6267,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;

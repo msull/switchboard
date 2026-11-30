@@ -479,6 +479,7 @@ impl Runner {
                 env: BTreeMap::new(),
                 env_sets: env_sets(Some(&op), None),
                 replaces: None,
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -1329,6 +1330,7 @@ impl Runner {
                 env: BTreeMap::new(),
                 env_sets: sets,
                 replaces: None,
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -2547,6 +2549,7 @@ impl Runner {
                 env: BTreeMap::new(),
                 env_sets: sets,
                 replaces: None,
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;

@@ -272,6 +272,11 @@ fn a_fresh_supervisor_is_set_up_seeded_and_recorded_before_it_is_sent() {
     let s = sb.session(&current.session);
     assert_started_name(&s.name);
     assert_eq!(s.cwd, env.workspace());
+    assert_eq!(
+        sb.roles[&current.session],
+        Some(switchboard_control::DispatchRole::Attended),
+        "the owner works with the supervisor"
+    );
     let seed = env.data.supervisor_dir(ORCHARD).join("seed.md");
     let text = std::fs::read_to_string(&seed).unwrap();
     assert!(text.contains("Keep Orchard's queue moving."), "{text}");

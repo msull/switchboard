@@ -130,6 +130,7 @@ fn session_new(project: &str, prompt: Option<&str>) -> Body {
         env: std::collections::BTreeMap::new(),
         env_sets: Vec::new(),
         replaces: None,
+        dispatch_role: None,
     }
 }
 
@@ -1120,6 +1121,7 @@ fn granted_session(env: &mut EnvPort) -> (String, String) {
                 env: std::collections::BTreeMap::new(),
                 env_sets: vec!["dev".into()],
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );

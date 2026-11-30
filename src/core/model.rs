@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump when the on-disk shape changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// How the UI picks its colours: follow the system, or force one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -383,6 +383,10 @@ pub struct WorkflowRun {
     /// reply; never shown as an id, only as a "Dispatch" mark.
     #[serde(default)]
     pub op: Option<String>,
+    /// The mark the request that started the run carried, given to the
+    /// planner too, which is made after the request has returned.
+    #[serde(default)]
+    pub dispatch_role: Option<DispatchRole>,
 }
 
 impl WorkflowRun {
@@ -629,8 +633,10 @@ pub struct WindowFrame {
 /// rules and dismissals; a v5 file reads as hand sets. v7 added a rule
 /// set's running-only toggle and card scale; a v6 file reads with the
 /// toggle off and the scale at 100. The bump keeps an older build from
-/// dropping them on its next save.
-pub const VIEWS_SCHEMA_VERSION: u32 = 7;
+/// dropping them on its next save. v8 added a rule set's filters
+/// (`show_unattended` and `hidden`); a v7 set reads hiding Dispatch's
+/// unattended sessions with every kind shown.
+pub const VIEWS_SCHEMA_VERSION: u32 = 8;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -828,12 +834,116 @@ pub enum SetRule {
         /// How far back the set looks, in hours; the core keeps it in
         /// `RULE_HOURS`.
         hours: u32,
+        /// Also list the sessions Dispatch marked unattended, and its
+        /// runner. Off, the default, hides them.
+        #[serde(default)]
+        show_unattended: bool,
+        /// The kinds of session the set leaves out.
+        #[serde(default)]
+        hidden: HiddenKinds,
     },
 }
 
 impl SetRule {
     /// The rule a new set starts with: the last day.
-    pub const DEFAULT: SetRule = SetRule::Recent { hours: 24 };
+    pub const DEFAULT: SetRule = SetRule::recent(24);
+
+    /// A rule looking back `hours`, with the default filters.
+    #[must_use]
+    pub const fn recent(hours: u32) -> SetRule {
+        SetRule::Recent {
+            hours,
+            show_unattended: false,
+            hidden: HiddenKinds::NONE,
+        }
+    }
+}
+
+/// The groups of session kind a rule set can hide. Every agent,
+/// standing agents included, is [`KindGroup::Agents`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindGroup {
+    Agents,
+    Shells,
+    Services,
+    Commands,
+}
+
+impl KindGroup {
+    /// Every group, in the order the pills are drawn.
+    pub const ALL: [KindGroup; 4] = [
+        KindGroup::Agents,
+        KindGroup::Shells,
+        KindGroup::Services,
+        KindGroup::Commands,
+    ];
+
+    /// The group `kind` belongs to.
+    #[must_use]
+    pub fn of(kind: SessionKind) -> Self {
+        match kind {
+            SessionKind::Agent(_) => KindGroup::Agents,
+            SessionKind::Shell => KindGroup::Shells,
+            SessionKind::Service => KindGroup::Services,
+            SessionKind::Command => KindGroup::Commands,
+        }
+    }
+}
+
+/// Which kinds a rule set leaves out. Nothing, by default; a key
+/// missing from the file reads as shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // four independent toggles
+pub struct HiddenKinds {
+    pub agents: bool,
+    pub shells: bool,
+    pub services: bool,
+    pub commands: bool,
+}
+
+impl HiddenKinds {
+    /// Every kind shown.
+    pub const NONE: HiddenKinds = HiddenKinds {
+        agents: false,
+        shells: false,
+        services: false,
+        commands: false,
+    };
+
+    /// Whether `group` is left out.
+    #[must_use]
+    pub fn hides(self, group: KindGroup) -> bool {
+        match group {
+            KindGroup::Agents => self.agents,
+            KindGroup::Shells => self.shells,
+            KindGroup::Services => self.services,
+            KindGroup::Commands => self.commands,
+        }
+    }
+
+    /// Leave `group` out, or show it again.
+    pub fn set(&mut self, group: KindGroup, hidden: bool) {
+        match group {
+            KindGroup::Agents => self.agents = hidden,
+            KindGroup::Shells => self.shells = hidden,
+            KindGroup::Services => self.services = hidden,
+            KindGroup::Commands => self.commands = hidden,
+        }
+    }
+}
+
+/// What Dispatch said a session it made is for. Set once when the
+/// record is made and never cleared; `None` on a record is "not
+/// Dispatch's".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchRole {
+    /// Runs without the owner: stage agents, reviewers, fixers, lane
+    /// services. Rule sets hide these by default.
+    Unattended,
+    /// Waits on the owner: a held stage or a supervisor.
+    Attended,
 }
 
 /// A session taken off a rule set by hand.
@@ -1219,6 +1329,11 @@ pub struct SessionRecord {
     /// before a quit is applied after the relaunch.
     #[serde(default)]
     pub replaced: Vec<Uuid>,
+    /// What Dispatch said this session is for, when Dispatch made it.
+    /// Set at creation and kept through a kill, resume or move; rule
+    /// sets read it, nothing else.
+    #[serde(default)]
+    pub dispatch_role: Option<DispatchRole>,
 }
 
 /// A standing agent's state. The memory is the files in its directory;

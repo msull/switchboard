@@ -190,6 +190,12 @@ pub enum Body {
         /// `None`, so an older app reads the same request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaces: Option<String>,
+        /// What Dispatch says the session is for, so a Recent sessions
+        /// set can hide its unattended ones. Not written when `None`,
+        /// so an older app reads the same request; an older app ignores
+        /// the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_role: Option<DispatchRole>,
     },
     /// A new Claude Code session whose conversation is a copy of
     /// `source`'s whole transcript, in the source's project and cwd,
@@ -206,6 +212,12 @@ pub enum Body {
         /// a clone may be a different operator.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env_sets: Vec<String>,
+        /// What Dispatch says the session is for, so a Recent sessions
+        /// set can hide its unattended ones. Not written when `None`,
+        /// so an older app reads the same request; an older app ignores
+        /// the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_role: Option<DispatchRole>,
     },
     /// A standing agent: a session whose identity is the directory
     /// `<data dir>/standing/<name>/`, which holds its instructions and
@@ -250,6 +262,9 @@ pub enum Body {
         /// reviewer starts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_round: Option<String>,
+        /// The mark for the reviewer and the planner the run makes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_role: Option<DispatchRole>,
     },
 
     // --- commands: idempotent state
@@ -572,6 +587,17 @@ pub struct EnvSetView {
     pub vars: Vec<EnvVarView>,
     #[serde(default)]
     pub aws: Option<AwsMethod>,
+}
+
+/// What Dispatch says a session it asks for is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchRole {
+    /// Runs without the owner: a stage agent, reviewer, fixer or lane
+    /// service.
+    Unattended,
+    /// Waits on the owner: a held stage or a supervisor.
+    Attended,
 }
 
 /// What a session runs as.
@@ -1077,6 +1103,7 @@ mod tests {
                 env: BTreeMap::from([("DISPATCH_INPUT_PLAN".into(), "/plan.md".into())]),
                 env_sets: vec!["aws-dev".into()],
                 replaces: Some("s0".into()),
+                dispatch_role: Some(DispatchRole::Unattended),
             },
             Body::SessionClone {
                 source: "s1".into(),
@@ -1084,6 +1111,7 @@ mod tests {
                 prompt: "rebase".into(),
                 notes: "ticket".into(),
                 env_sets: vec!["aws-dev".into()],
+                dispatch_role: Some(DispatchRole::Unattended),
             },
             Body::SessionNew {
                 project: "p".into(),
@@ -1099,6 +1127,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
             Body::SpaceNew { name: "D".into() },
             Body::SetNew {
@@ -1112,6 +1141,7 @@ mod tests {
                 reviewer_cwd: Some("/att".into()),
                 reviewer_args: vec!["--model".into(), "haiku".into()],
                 owner_round: None,
+                dispatch_role: Some(DispatchRole::Attended),
             },
             Body::WorkflowStart {
                 source: "s".into(),
@@ -1120,6 +1150,7 @@ mod tests {
                 reviewer_cwd: None,
                 reviewer_args: Vec::new(),
                 owner_round: Some("objection".into()),
+                dispatch_role: None,
             },
             Body::ProjectRemove {
                 project: "p".into(),
@@ -1496,6 +1527,48 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatch_role_rides_each_creation_line_and_none_writes_no_key() {
+        let lines = [
+            r#"{"op":"a","kind":"session.new","project":"p","name":"n","session_kind":"shell","cwd":"/r","launch":"shell"}"#,
+            r#"{"op":"a","kind":"session.clone","source":"s","name":"n","prompt":"p"}"#,
+            r#"{"op":"a","kind":"workflow.start","source":"s","plan":"/p.md","definition":"d"}"#,
+        ];
+        for line in lines {
+            // An older Dispatch's line, with no role, reads as `None`
+            // and writes back without the key.
+            let req = Request::parse(line).unwrap();
+            assert_eq!(dispatch_role(&req.body), None, "{line}");
+            assert!(!req.to_line().contains("dispatch_role"), "{line}");
+            for role in [DispatchRole::Unattended, DispatchRole::Attended] {
+                let marked = line.replace(
+                    r#""op":"a","#,
+                    &format!(
+                        r#""op":"a","dispatch_role":{},"#,
+                        serde_json::to_string(&role).unwrap()
+                    ),
+                );
+                let req = Request::parse(&marked).unwrap();
+                assert_eq!(dispatch_role(&req.body), Some(role), "{marked}");
+                let again = Request::parse(&req.to_line()).unwrap();
+                assert_eq!(again, req);
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&DispatchRole::Unattended).unwrap(),
+            r#""unattended""#
+        );
+    }
+
+    fn dispatch_role(body: &Body) -> Option<DispatchRole> {
+        match body {
+            Body::SessionNew { dispatch_role, .. }
+            | Body::SessionClone { dispatch_role, .. }
+            | Body::WorkflowStart { dispatch_role, .. } => *dispatch_role,
+            _ => None,
+        }
+    }
+
+    #[test]
     fn a_session_new_without_replaces_writes_no_replaces_key() {
         let line = Request::new(
             "a",
@@ -1510,6 +1583,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         )
         .to_line();

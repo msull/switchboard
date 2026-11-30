@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use crate::core::action::{AppCore, Clock, Effect, Flight, FlightKind, Out, View};
 use crate::core::model::{
-    Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, Launch, ProjectId,
-    RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
+    Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, DispatchRole, Launch,
+    ProjectId, RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
 };
 use crate::core::reconcile::env_with_record_id;
 use crate::ports::agent::AgentLaunch;
@@ -92,6 +92,7 @@ impl AppCore {
             standing: None,
             replaced: Vec::new(),
             asking: None,
+            dispatch_role: None,
         });
         out.touch(project);
         Some(id)
@@ -735,6 +736,9 @@ impl AppCore {
             // The copy's own launches fill it; the source's are no
             // conversation this record was ever on.
             replaced: Vec::new(),
+            // The owner's copy is not Dispatch's, whatever made the
+            // source.
+            dispatch_role: None,
             // `env_sets` comes from the source on purpose: the owner asked
             // for this copy of the same conversation, which keeps the
             // source's `env` the same way.
@@ -757,6 +761,7 @@ impl AppCore {
         prompt: String,
         notes: String,
         env_sets: Vec<String>,
+        dispatch_role: Option<DispatchRole>,
         now: Clock,
         out: &mut Out,
     ) -> Option<RecordId> {
@@ -803,6 +808,8 @@ impl AppCore {
             standing: None,
             asking: None,
             replaced: Vec::new(),
+            // What the asker says this copy is for, never the source's.
+            dispatch_role,
             ..record
         });
         out.touch(record.project);

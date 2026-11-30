@@ -260,6 +260,7 @@ fn upsert(
         token_hash: None,
         standing: None,
         replaced: Vec::new(),
+        dispatch_role: None,
         asking: None,
     });
     id

@@ -28,7 +28,7 @@ mod tests;
 pub use action::{
     AppAction, AppCore, Clock, Composer, ENV_SETUP_LOCKED, ENV_SETUP_WINDOW, Effect, Notice,
     PAIRING_ATTEMPTS, PAIRING_FAILURES_MAX, PAIRING_SOURCES_MAX, PAIRING_WINDOW, PairingSource,
-    PairingWindow, RULE_SCALE, View, clamp_scale,
+    PairingWindow, RULE_SCALE, RuleTally, View, clamp_scale,
 };
 pub use control::{ControlAction, ControlOutcome, GrantTarget, aws_view};
 pub use controller::{MenuKind, RadialMenu, UiRequest};

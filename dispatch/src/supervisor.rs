@@ -915,6 +915,7 @@ impl Runner {
                     env: BTreeMap::new(),
                     env_sets: Vec::new(),
                     replaces: replaces.clone(),
+                    dispatch_role: Some(wire::DispatchRole::Attended),
                 },
                 now_ms,
             )?;
