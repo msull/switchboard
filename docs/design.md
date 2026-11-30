@@ -4903,6 +4903,44 @@ check (`tests/live.rs`, `owner_message_live`) reads a headed message
 back from a one-turn haiku session's transcript; the typing between
 turns in a real pane is checked only against the fake.
 
+Dialing (2026-11-30, #402): `http::connect` resolves each stored
+address in turn and dials its results IPv4 first, since the host listens
+on IPv4 only, then IPv6, each family in the resolver's order. An IPv6
+link-local address without a scope id is dropped (it names no interface
+and fails at once anyway); a scoped one names an interface, so it can be
+dialed and stays as a fallback. Each TCP
+connect gets `CONNECT_TIMEOUT` (3 s); reads and writes, the TLS
+handshake's included, keep the 20 s `TIMEOUT`. Spike 30 measured a
+silent address lasting exactly as long as the caller's connect timeout
+(3, 20 and 45 s) and a healthy LAN host answering in under 15 ms. A
+tool exchange that gets any reply from a stored address other than the
+first moves that string to the front of the host's `addresses`, in
+memory for the rest of the call and in `hosts.json` through
+`config::prefer_address` (under the lock, only while the token is the
+same; the usual case writes nothing). Pairing and the event
+subscription dial the same way but store nothing. The stored strings
+are reordered; no resolved IP is saved, so the client never adds an
+address that can go stale or that the owner did not type.
+
+Known gaps in dialing:
+- A host that accepts TCP and then stalls still costs the 20 s read
+  timeout per address, since the handshake has no limit of its own.
+- A name lookup runs outside the connect timeout: an absent `.local`
+  name takes 5 s to fail (spike 30).
+- Each exchange opens a new connection; one per tool call is a
+  follow-up.
+- 3 s is untested on lossy Wi-Fi or against a sleeping Mac behind a
+  sleep proxy; only one idle LAN peer was timed.
+- The reorder can move an owner-typed literal ahead of a name. If
+  another Switchboard later holds that IP, its `Pin` failure marks the
+  host `needs_pairing` before the name is tried. To recover, edit
+  `hosts.json` to put the name back first and set `needs_pairing` to
+  `false` (this works while the real host's key and the token are still
+  good), or pair again, which replaces the entry with the one address
+  given (`mcp/src/pair.rs`), so any fallback has to be added back by
+  hand. A follow-up that remembers resolved IPs has to settle first how
+  to treat a `Pin` failure from a promoted address.
+
 ## Bonjour through mDNSResponder (2026-11-10)
 
 Built: the host's `_switchboard._tcp` record is registered with the

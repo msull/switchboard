@@ -3,8 +3,14 @@
 //! the reply read by its `Content-Length`, then the connection dropped.
 //! std and rustls only; a general HTTP client cannot take the pinned
 //! verifier.
+//!
+//! Each stored address is resolved and its results dialed IPv4 first,
+//! each connect given `CONNECT_TIMEOUT`. IPv4 goes first because the
+//! host listens on IPv4 only. Nothing but the caller's connect timeout
+//! ends a connect to a silent address (spike 30), so a connect has a
+//! short one of its own.
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +23,12 @@ use crate::pin::{PIN_MISMATCH, pinned_client};
 /// The most a reply body may be; the port caps its own at 1 MiB.
 const REPLY_CAP: usize = 2 * 1024 * 1024;
 
-/// How long one exchange may take, connect to last byte.
+/// How long one read or write may wait, the TLS handshake's included.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long one TCP connect may wait before the next address is
+/// tried. Nothing else ends a connect to a silent address; a healthy LAN host answers in well under 100 ms (spike 30).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A TLS stream to a host, handshaken.
 pub type Tls = StreamOwned<ClientConnection, TcpStream>;
@@ -47,6 +57,8 @@ impl std::fmt::Display for Failure {
 pub struct Reply {
     pub status: u16,
     pub json: serde_json::Value,
+    /// The stored address, as given, that answered.
+    pub address: String,
 }
 
 impl Reply {
@@ -81,22 +93,69 @@ fn io(e: impl std::fmt::Display) -> Failure {
     }
 }
 
+/// The resolved addresses of one stored string in the order to dial
+/// them: IPv4 first, then IPv6, each family in the resolver's order.
+/// An IPv6 link-local address without a scope id is dropped, since it
+/// names no interface and cannot be dialed; a scoped one is kept, scope
+/// and all, as a fallback.
+fn dial_order(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| !matches!(a, SocketAddr::V6(v) if v.ip().is_unicast_link_local() && v.scope_id() == 0))
+        .collect();
+    // A stable sort, so each family keeps its order; `false` (IPv4)
+    // sorts before `true`.
+    out.sort_by_key(SocketAddr::is_ipv6);
+    out
+}
+
+/// How a TCP connection is made: `TcpStream::connect_timeout` outside
+/// the tests. A trait object, so a test can pass a closure that records
+/// what it was asked to dial instead of touching the network.
+type Dial<'a> = &'a dyn Fn(&SocketAddr, Duration) -> io::Result<TcpStream>;
+
 /// A TLS connection to the first of `addresses` that answers, pinned
-/// to `spki_sha256`, with `timeout` on every read and write.
-pub fn connect(addresses: &[String], spki_sha256: &str, timeout: Duration) -> Result<Tls, Failure> {
+/// to `spki_sha256`, with `timeout` on every read and write and
+/// `CONNECT_TIMEOUT` on each connect; and the stored address that
+/// answered.
+pub fn connect(
+    addresses: &[String],
+    spki_sha256: &str,
+    timeout: Duration,
+) -> Result<(Tls, String), Failure> {
     let config: Arc<ClientConfig> = pinned_client(spki_sha256).map_err(Failure::Io)?;
+    connect_with(addresses, &config, timeout, &TcpStream::connect_timeout)
+}
+
+fn connect_with(
+    addresses: &[String],
+    config: &Arc<ClientConfig>,
+    timeout: Duration,
+    dial: Dial<'_>,
+) -> Result<(Tls, String), Failure> {
     let mut last = Failure::Io("no address".into());
     for address in addresses {
-        let addrs: Vec<SocketAddr> = match address.to_socket_addrs() {
-            Ok(a) => a.collect(),
+        let addrs = match address.to_socket_addrs() {
+            Ok(a) => dial_order(a.collect()),
             Err(e) => {
                 last = Failure::Io(format!("{address}: {e}"));
                 continue;
             }
         };
+        if addrs.is_empty() {
+            last = Failure::Io(format!("{address}: no address that can be dialed"));
+            continue;
+        }
         for addr in addrs {
-            match handshake(addr, &config, timeout) {
-                Ok(tls) => return Ok(tls),
+            let tcp = match dial(&addr, CONNECT_TIMEOUT) {
+                Ok(tcp) => tcp,
+                Err(e) => {
+                    last = io(e);
+                    continue;
+                }
+            };
+            match handshake(tcp, config, timeout) {
+                Ok(tls) => return Ok((tls, address.clone())),
                 Err(Failure::Pin) => return Err(Failure::Pin),
                 Err(e) => last = e,
             }
@@ -106,11 +165,10 @@ pub fn connect(addresses: &[String], spki_sha256: &str, timeout: Duration) -> Re
 }
 
 fn handshake(
-    addr: SocketAddr,
+    tcp: TcpStream,
     config: &Arc<ClientConfig>,
     timeout: Duration,
 ) -> Result<Tls, Failure> {
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(io)?;
     tcp.set_read_timeout(Some(timeout)).map_err(io)?;
     tcp.set_write_timeout(Some(timeout)).map_err(io)?;
     // The pin is the identity; the name is never checked.
@@ -132,7 +190,7 @@ pub fn request(
     bearer: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<Reply, Failure> {
-    let mut s = connect(addresses, spki_sha256, TIMEOUT)?;
+    let (mut s, address) = connect(addresses, spki_sha256, TIMEOUT)?;
     let text = body.map(serde_json::Value::to_string).unwrap_or_default();
     let auth = bearer
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
@@ -183,5 +241,79 @@ pub fn request(
         }
     }
     let json = serde_json::from_slice(&out).unwrap_or(serde_json::Value::Null);
-    Ok(Reply { status, json })
+    Ok(Reply {
+        status,
+        json,
+        address,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
+
+    fn v6(ip: &str, scope: u32) -> SocketAddr {
+        SocketAddr::V6(SocketAddrV6::new(
+            ip.parse::<Ipv6Addr>().unwrap(),
+            1,
+            0,
+            scope,
+        ))
+    }
+
+    fn v4(last: u8) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::new(192, 0, 2, last).into(), 1)
+    }
+
+    #[test]
+    fn dial_order_puts_ipv4_first_and_drops_unscoped_link_local() {
+        let out = dial_order(vec![
+            v6("fe80::1", 0),
+            v6("fe80::2", 7),
+            v4(1),
+            v6("::1", 0),
+            v4(2),
+        ]);
+        assert_eq!(out, [v4(1), v4(2), v6("fe80::2", 7), v6("::1", 0)]);
+        let SocketAddr::V6(scoped) = out[2] else {
+            unreachable!()
+        };
+        assert_eq!(scoped.scope_id(), 7, "the scope survives");
+        assert_eq!(
+            dial_order(vec![v6("fe80::1", 0), v6("fe80::2", 0)]),
+            Vec::<SocketAddr>::new()
+        );
+    }
+
+    #[test]
+    fn each_connect_gets_the_connect_timeout_in_stored_order() {
+        let config = pinned_client(&"ab".repeat(32)).unwrap();
+        let dialed = RefCell::new(Vec::new());
+        let dial = |a: &SocketAddr, t: Duration| -> io::Result<TcpStream> {
+            dialed.borrow_mut().push((*a, t));
+            Err(io::ErrorKind::TimedOut.into())
+        };
+        let addresses: Vec<String> = ["192.0.2.1:1", "[fe80::1]:1", "127.0.0.1:2"]
+            .map(String::from)
+            .into();
+        let err = connect_with(&addresses, &config, TIMEOUT, &dial).unwrap_err();
+        assert!(matches!(err, Failure::Io(_)));
+        assert_eq!(
+            *dialed.borrow(),
+            [
+                ("192.0.2.1:1".parse().unwrap(), CONNECT_TIMEOUT),
+                ("127.0.0.1:2".parse().unwrap(), CONNECT_TIMEOUT),
+            ]
+        );
+
+        dialed.borrow_mut().clear();
+        let err = connect_with(&["[fe80::1]:1".into()], &config, TIMEOUT, &dial).unwrap_err();
+        assert_eq!(
+            err,
+            Failure::Io("[fe80::1]:1: no address that can be dialed".into())
+        );
+        assert_eq!(*dialed.borrow(), Vec::new());
+    }
 }

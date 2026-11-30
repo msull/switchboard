@@ -192,6 +192,39 @@ pub fn mark_needs_pairing(dir: &Path, name: &str, token: &str) -> Result<(), Str
     })
 }
 
+/// Move `address` to the front of `name`'s addresses, so the one that
+/// last answered is tried first. The others keep their order and no
+/// string is added, removed or edited. Nothing is written when the host
+/// is gone, its token is no longer `token` (it was paired again during
+/// the call), the address is no longer listed, or it is already first.
+pub fn prefer_address(dir: &Path, name: &str, token: &str, address: &str) -> Result<(), String> {
+    locked_update(dir, |hosts| {
+        let Some(h) = hosts
+            .hosts
+            .iter_mut()
+            .find(|h| h.name == name && h.token == token)
+        else {
+            return false;
+        };
+        move_to_front(&mut h.addresses, address)
+    })
+}
+
+/// Move `address` to the front of `addresses`, the others keeping their
+/// order; whether anything moved. Nothing does when it is already first
+/// or not listed.
+pub(crate) fn move_to_front(addresses: &mut [String], address: &str) -> bool {
+    match addresses.iter().position(|a| a == address) {
+        Some(i) if i > 0 => {
+            // `rotate_right` on the first `i + 1` moves the one at `i`
+            // to the front and shifts the ones before it back.
+            addresses[..=i].rotate_right(1);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Drop `name`; whether it was there.
 pub fn forget(dir: &Path, name: &str) -> Result<bool, String> {
     let mut gone = false;
@@ -246,6 +279,31 @@ mod tests {
             2,
             "the hosts and the lock, no temp file"
         );
+    }
+
+    #[test]
+    fn prefer_address_moves_only_a_listed_address_of_the_same_pairing() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("mcp");
+        let mut h = host("box");
+        h.addresses = vec!["a:1".into(), "b:1".into(), "c:1".into()];
+        upsert(&dir, h).unwrap();
+        let addresses = || load(&dir).unwrap().get("box").unwrap().addresses.clone();
+        let inode = || fs::metadata(dir.join(HOSTS_FILE)).unwrap().ino();
+
+        prefer_address(&dir, "box", "old", "c:1").unwrap();
+        prefer_address(&dir, "box", "tok", "d:1").unwrap();
+        prefer_address(&dir, "gone", "tok", "c:1").unwrap();
+        assert_eq!(addresses(), ["a:1", "b:1", "c:1"], "nothing moved");
+
+        prefer_address(&dir, "box", "tok", "c:1").unwrap();
+        assert_eq!(addresses(), ["c:1", "a:1", "b:1"]);
+
+        let before = inode();
+        prefer_address(&dir, "box", "tok", "c:1").unwrap();
+        assert_eq!(addresses(), ["c:1", "a:1", "b:1"]);
+        assert_eq!(inode(), before, "an address already first writes nothing");
     }
 
     #[test]

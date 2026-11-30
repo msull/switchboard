@@ -4,6 +4,7 @@
 //! into another agent goes through the owner channel, headed as its
 //! own, and what it may run is what the owner made or approved.
 
+use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -250,7 +251,11 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
         return hosts(call);
     }
     let host = pick_host(call, arg(args, "host"))?;
-    let c = Conn { call, host };
+    let c = Conn {
+        call,
+        addresses: RefCell::new(host.addresses.clone()),
+        host,
+    };
     match name {
         "projects" => c.get(if args["all"].as_bool() == Some(true) {
             "/api/v1/projects?scope=all"
@@ -438,18 +443,29 @@ fn repair(name: &str) -> String {
 struct Conn<'a> {
     call: &'a Call<'a>,
     host: Host,
+    /// The host's addresses in the order to try them, the one that
+    /// last answered first. Dial from this: `host.addresses` keeps the
+    /// order the call started with. A `RefCell` lets the `&self` methods
+    /// reorder it; the borrow rules are checked at run time instead of
+    /// by the compiler.
+    addresses: RefCell<Vec<String>>,
 }
 
 impl Conn<'_> {
     fn exchange(&self, method: &str, path: &str, body: Option<&Value>) -> Outcome {
+        // A clone, so no borrow is held across the network call.
+        let addresses = self.addresses.borrow().clone();
         let reply = http::request(
-            &self.host.addresses,
+            &addresses,
             &self.host.spki_sha256,
             method,
             path,
             Some(&self.host.token),
             body,
         );
+        if let Ok(r) = &reply {
+            self.prefer(&r.address);
+        }
         match reply {
             Err(http::Failure::Pin) => Err(self.needs_pairing()),
             Err(http::Failure::Io(e)) => Err(format!("host {}: {e}", self.host.name)),
@@ -459,6 +475,22 @@ impl Conn<'_> {
                 let (code, message) = r.error();
                 Err(format!("{code} ({}): {message}", r.status))
             }
+        }
+    }
+
+    /// Try `address` first from now on, in this call and in later ones,
+    /// when it answered from behind an address that did not.
+    fn prefer(&self, address: &str) {
+        if !config::move_to_front(&mut self.addresses.borrow_mut(), address) {
+            return;
+        }
+        if let Err(e) = config::prefer_address(
+            &self.call.server.dir,
+            &self.host.name,
+            &self.host.token,
+            address,
+        ) {
+            eprintln!("switchboard-mcp: {e}");
         }
     }
 
@@ -555,7 +587,11 @@ impl Conn<'_> {
     }
 
     fn feed(&self) -> Result<std::sync::Arc<events::Feed>, String> {
-        match self.call.server.hub.feed(&self.host) {
+        let host = Host {
+            addresses: self.addresses.borrow().clone(),
+            ..self.host.clone()
+        };
+        match self.call.server.hub.feed(&host) {
             Ok(feed) => Ok(feed),
             Err(http::Failure::Pin) => Err(self.needs_pairing()),
             Err(http::Failure::Io(e)) if e == "unauthorized" => Err(self.needs_pairing()),
