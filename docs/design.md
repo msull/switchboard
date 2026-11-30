@@ -2081,15 +2081,18 @@ of one workspace is reached by switching to it.
 
 A rule set is a working set whose cards a rule chooses instead of the
 user. One rule exists: every session of the set's workspace active in
-the last N hours (default 24, 1 to 720), newest first, laid out by the
-core left to right at one card size (`grid::flow`, 10 by 8). The rule
-is the record (`WorkingSet.rule`, `SetRule::Recent { hours }`, on disk
-`{"kind": "recent", "hours": 24}`); membership is a cache
-(`AppCore::rule_members`) worked out again after every action, so nothing
-is written per card and a tick never saves. Everything that draws or
-walks a set reads `AppCore::set_cards`: a hand set's pins, or a rule
-set's members laid out. views.json is v7, so an older build leaves a
-file with rules alone; a v5 file reads as hand sets.
+the last N hours (default 24, 1 to 720) that its filters (below) let
+through, newest first, laid out by the core left to right at one card
+size (`grid::flow`, 10 by 8). The rule is the record
+(`WorkingSet.rule`,
+`SetRule::Recent { hours, show_unattended, hidden }`, on disk
+`{"kind": "recent", "hours": 24, "show_unattended": false, "hidden": {...}}`,
+`hidden` one bool per kind group); membership is a cache
+(`AppCore::rule_members`) worked out again after every action, so
+nothing is written per card and a tick never saves. Everything that
+draws or walks a set reads `AppCore::set_cards`: a hand set's pins, or
+a rule set's members laid out. views.json is v8, so an older build
+leaves a file with rules alone; a v5 file reads as hand sets.
 
 Two settings sit beside the rule. `WorkingSet.running_only` leaves out
 members whose pane is not running (`AppCore::is_running`). It is applied
@@ -2105,6 +2108,75 @@ growing 1.4 times as fast as the height (90 is 9 by 7, 100 is 10 by 8,
 added in views v7; a v6 file reads with the toggle off and the scale
 at 100. Clone and Move to carry them. The header shows them as a
 "Running only" checkbox and a "Card size" slider after the hours.
+
+### Filters: Dispatch's unattended sessions and session kinds (2026-11-30)
+
+The rule carries two filters (views v8): `show_unattended` and
+`hidden: HiddenKinds` (one bool per `KindGroup`: agents, standing
+agents included, shells, services, commands). Both default to the plain
+`false`, so a v7 set, and every new one, reads hiding Dispatch's
+unattended sessions with every kind shown. Only the kind filters'
+defaults reproduce the old membership: a set that listed Dispatch's
+workers before the upgrade stops listing the marked ones and the runner
+once it loads. `new_rule_set` clamps the hours and keeps the filters it
+is given; Clone and Move to copy the whole rule.
+
+Who is Dispatch's is a mark on the record, never a guess from a name,
+a space, notes or an `op`: `SessionRecord::dispatch_role`
+(`DispatchRole::Unattended` or `Attended`, schema v21), set once when
+the record is made and never cleared, so a kill, resume, restart or
+move keeps it and an answered held stage stays attended. It arrives as
+an optional `dispatch_role` on `session.new`, `session.clone` and
+`workflow.start`; the last saves it on the run
+(`WorkflowRun::dispatch_role`) because the planner is made after the
+request has returned. A clone, the window's or the port's, and a
+workflow's planner take the mark the request names, never the
+source's: an owner's clone or run of a Dispatch session is unmarked.
+Dispatch marks a held stage's launch and relaunch and the supervisor
+`attended`; every other stage agent, the conflict rebaser and PR fixer
+(fresh or cloned), reviewers, the round implementer, the message
+rewriter, lane services and its `workflow.start` `unattended`. The
+runner is matched by `Settings.dispatch_runner`, so it is hidden even
+if made before the mark; the console, standing agents, definitions,
+the owner's window, CLI, MCP and a paired device (whose
+`remote_new_session` builds its own body) are unmarked. The control
+socket does not identify its callers, so any local process allowed on
+the 0600 socket can send the mark; all it changes is what a rule set
+lists.
+
+`members_at` applies them after the window, dismissals, space and
+running-only: unless `show_unattended`, it drops a session marked
+unattended or whose id is the runner's and counts it; it tallies the
+rest by `KindGroup`; then drops the hidden kinds. The tally
+(`AppCore::rule_tally`, a `RuleTally`) is cached beside `rule_members`
+and never saved, so a kind's count is what the set shows with that pill
+lit given every other filter. Dismissals are unchanged: a filtered
+session keeps its dismissal. Sets have no waiting badge; the rail's
+space and project waiting counts still count a hidden session.
+
+Sets do not read `switchboard_control::is_dispatch_worker_op`, the
+remote port's worker scope. `Scheduler::send` gives every ticket
+request the same `<ticket>-<nonce>` op, a held stage's included, so it
+would hide sessions the owner works in, and for older records it is
+the guess the mark replaces. The remote scope stays as it was, so a
+device's `sessions` listing and a set's `items` can differ.
+
+The header draws a wrapping row of pills under the hours: "Hide
+Dispatch's unattended", lit while it hides, then "Agents N", "Shells
+N", "Services N", "Commands N", lit when shown, each drawn while its
+count is above zero or its kind is hidden. An empty set that a filter
+emptied says "The filters hide every session active in the last N h".
+Script lines: `show-unattended <set> on|off` (`on` unlights the Hide
+pill) and `show-kind <set> agents|shells|services|commands on|off`.
+
+Known gaps: the headset and the web page draw no pills (the web page
+lists no sets). The wire's `rule` carries only `hours`, so a CLI or
+MCP reader of a `set` reply can see `items` leave out sessions active
+inside that window with nothing in the reply to say why. Sessions from
+before the mark read as not Dispatch's and leave a set only once quiet
+for its window; one whose pane keeps printing, such as an old lane
+service, stays as long as it does. A runner on an old image marks
+nothing until it is restarted.
 
 Activity (`AppCore::last_active`) is the latest of `last_seen` (the
 launch, and every hook event), `last_event_at`, `last_stop_at`, and the
@@ -2136,7 +2208,8 @@ active covers every workspace with no code of its own. Clone and Move
 to carry the rule and the dismissals. The control port's `set` replies
 carry `rule`, with `items` the members laid out at 24 columns. Script
 lines: `new-recent-set`, `set-hours`, `running-only <set> on|off`,
-`card-scale <set> <percent>`, `dismiss-from-set`; all but the first
+`card-scale <set> <percent>`, `dismiss-from-set`, `show-unattended`,
+`show-kind`; all but the first
 take a multi-word set name (every word but the last). Hours from any
 sender are clamped to 1 to 720. The rail lists rule sets before hand
 sets, each in record order (`AppCore::working_sets_in_rail_order`); the
@@ -3856,7 +3929,9 @@ Built so far:
   ticket view; tickets and a ticket's worker session (read by id) are
   not gated on `scope`, which filters only the projects, sessions and
   waiting lists. Removing dead sessions
-  from a device. The Recent sessions set counts worker sessions. The
+  from a device. A Recent sessions set is not scope-filtered: by
+  default it leaves out sessions marked unattended, and it still holds
+  attended and unmarked older workers (see "Rule sets"). The
   screen and run-output modes follow the end without the
   conversation's end marker. The draft path makes the editor on the
   frame (`prompt_box::ensure_editor` reads the voice key there), so an

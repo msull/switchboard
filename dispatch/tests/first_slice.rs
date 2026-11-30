@@ -27,7 +27,7 @@ use dispatch::ticket::{
     ServiceState, SourceSnapshot, Ticket, TicketState,
 };
 use support::{FakeSwitchboard, SharedPort, events_of};
-use switchboard_control::{Body, Liveness, RunState, SessionKind};
+use switchboard_control::{Body, DispatchRole, Liveness, RunState, SessionKind};
 
 const PROJECT: &str = "Switchboard";
 
@@ -660,6 +660,11 @@ fn an_issue_becomes_one_project_four_sessions_one_run_and_a_finalize_decision() 
     assert_eq!(sb.sessions.len(), 5);
     let implementer = &sb.sessions_named("implementer")[0];
     assert_eq!(implementer.cwd, t.lanes[0].worktree);
+    assert_eq!(
+        sb.roles[&implementer.id],
+        Some(DispatchRole::Unattended),
+        "a stage that is not held runs unattended"
+    );
     let prompt = sb
         .calls
         .iter()
@@ -1422,6 +1427,7 @@ fn a_conflicting_pr_is_rebased_by_a_clone_of_the_implementer() {
         vec![(implementer.clone(), rebaser.clone())],
         "cloned from the implementer"
     );
+    assert_eq!(env.sb().roles[&rebaser], Some(DispatchRole::Unattended));
     let prompt = env
         .sb()
         .calls
@@ -1643,6 +1649,7 @@ fn red_checks_are_fixed_by_a_clone_of_the_implementer() {
     );
     let fixer = fix.session.clone().unwrap();
     assert_eq!(env.sb().cloned, vec![(implementer, fixer.clone())]);
+    assert_eq!(env.sb().roles[&fixer], Some(DispatchRole::Unattended));
     let prompt = env
         .sb()
         .calls
@@ -3365,6 +3372,12 @@ fn a_claude_reviewer_runs_in_the_tree_with_its_flags_and_an_allow_rule_for_the_a
         ]
     );
     let run = &sb.runs[0];
+    assert_eq!(sb.roles[&run.reviewer], Some(DispatchRole::Unattended));
+    assert_eq!(
+        sb.roles[run.planner.as_ref().unwrap()],
+        Some(DispatchRole::Unattended),
+        "the workflow.start carried the mark"
+    );
     let reviewer = sb.sessions.iter().find(|s| s.id == run.reviewer).unwrap();
     assert_eq!(reviewer.kind, SessionKind::Claude);
     assert_eq!(reviewer.cwd, start.0);
@@ -5887,6 +5900,7 @@ fn prompts_for(env: &Env, name: &str) -> Vec<String> {
 fn a_held_build_asks_at_its_first_stop_and_never_ends_on_its_own() {
     let mut env = Env::new();
     let (id, session, note) = at_build(&mut env);
+    assert_eq!(env.sb().roles[&session], Some(DispatchRole::Attended));
     let prompt = &prompts_for(&env, "builder")[0];
     assert!(prompt.contains("held open for the owner"), "{prompt}");
     assert!(prompt.contains(&note.display().to_string()), "{prompt}");
@@ -6352,6 +6366,11 @@ fn relaunch_replaces_the_session_on_the_same_attempt_and_note() {
     assert!(a.is_open(), "{a:?}");
     let fresh = a.session.clone().unwrap();
     assert_ne!(fresh, session);
+    assert_eq!(
+        env.sb().roles[&fresh],
+        Some(DispatchRole::Attended),
+        "a held stage's relaunch stays attended"
+    );
     assert!(env.sb().killed.contains(&session));
     assert_eq!(a.stop_at_ms, None);
     assert_eq!(a.polls_since_stop, 0);
@@ -8913,6 +8932,7 @@ fn a_reviewer_held_by_its_stop_writes_later_and_completes_the_round() {
     let mut env = Env::new();
     let id = at_review(&mut env);
     let style = reviewer(&env.ticket(&id), 1, "style").session.unwrap();
+    assert_eq!(env.sb().roles[&style], Some(DispatchRole::Unattended));
     let now = env.now;
     env.sb().stop(&style, now);
     env.sb().held(
@@ -8997,6 +9017,7 @@ fn an_implementer_held_by_its_stop_keeps_its_round() {
     let t = env.ticket(&id);
     let round = &review_attempt(&t).rounds[0];
     let fixer = round.implementer.clone().unwrap();
+    assert_eq!(env.sb().roles[&fixer], Some(DispatchRole::Unattended));
     let response = round.response.clone().unwrap();
     let now = env.now;
     env.sb().stop(&fixer, now);
@@ -10514,6 +10535,7 @@ fn a_conflicting_refresh_is_rebased_by_a_clone_of_the_lanes_last_agent() {
         vec![(planner, rebaser.clone())],
         "cloned from the planner, the lane's last finished agent"
     );
+    assert_eq!(env.sb().roles[&rebaser], Some(DispatchRole::Unattended));
     let prompt = env
         .sb()
         .calls
@@ -15958,6 +15980,7 @@ fn a_folded_message_whose_names_all_exist_completes() {
 fn rewrite_rewords_the_folded_commit_and_keeps_the_tree() {
     let mut env = Env::new();
     let (id, tree, session, out) = a_rewriter_running(&mut env);
+    assert_eq!(env.sb().roles[&session], Some(DispatchRole::Unattended));
     let t = env.ticket(&id);
     let dir = out.parent().unwrap().to_path_buf();
     assert!(dir.ends_with("message"), "{}", dir.display());
@@ -18692,6 +18715,18 @@ fn serving(env: &mut Env, id: &str, n: u32) {
     env.steps_until(id, "the service launched", |t, _| {
         t.services.iter().any(|s| s.n == n && s.session.is_some())
     });
+    let session = env
+        .ticket(id)
+        .services
+        .iter()
+        .find(|s| s.n == n)
+        .and_then(|s| s.session.clone())
+        .unwrap();
+    assert_eq!(
+        env.sb().roles[&session],
+        Some(DispatchRole::Unattended),
+        "a lane service runs unattended"
+    );
     let port = env
         .ticket(id)
         .services

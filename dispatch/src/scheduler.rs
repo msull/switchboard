@@ -2085,6 +2085,7 @@ impl Runner {
             env: BTreeMap::new(),
             env_sets: env_sets(p.operators.get(operator), None),
             evidence: None,
+            role: wire::DispatchRole::Unattended,
         };
         self.launch_agent(t, ps, p, REFRESH, &name, &cwd, n, spec, now_ms)
     }
@@ -6791,6 +6792,11 @@ impl Runner {
             env,
             env_sets,
             evidence,
+            role: if stage.held() {
+                wire::DispatchRole::Attended
+            } else {
+                wire::DispatchRole::Unattended
+            },
         };
         self.launch_agent(t, ps, p, &stage.name, ctx, cwd, n, spec, now_ms)
     }
@@ -6941,6 +6947,7 @@ impl Runner {
                 prompt,
                 notes,
                 env_sets: spec.env_sets,
+                dispatch_role: Some(spec.role),
             }
         } else {
             let text = SessionText {
@@ -6949,6 +6956,7 @@ impl Runner {
                 notes,
                 env: spec.env,
                 env_sets: spec.env_sets,
+                role: spec.role,
             };
             fresh_session(operator, project, cwd, &dir, text)
         };
@@ -7169,6 +7177,7 @@ impl Runner {
             env: BTreeMap::new(),
             env_sets,
             evidence: None,
+            role: wire::DispatchRole::Unattended,
         };
         let (stage_name, ctx) = (a.stage.clone(), a.context.clone());
         self.launch_agent(t, ps, p, &stage_name, &ctx, cwd, n, spec, now_ms)
@@ -7761,6 +7770,8 @@ impl Runner {
             notes: session_notes(t, &a.stage, a.n, ", relaunched"),
             env,
             env_sets,
+            // Only a held stage relaunches.
+            role: wire::DispatchRole::Attended,
         };
         Ok(Ok(fresh_session(operator, project, cwd, &dir, text)))
     }
@@ -8559,6 +8570,7 @@ impl Runner {
                 reviewer_cwd: Some(reviewer_cwd),
                 reviewer_args,
                 owner_round: source.owner.as_ref().map(|o| o.text.clone()),
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -10809,6 +10821,9 @@ struct AgentSpec {
     env_sets: Vec<String>,
     /// The stage's evidence directory, already made.
     evidence: Option<Evidence>,
+    /// Whether the owner works in the session (a held stage) or it runs
+    /// without them; Switchboard's Recent sessions sets hide the latter.
+    role: wire::DispatchRole,
 }
 
 /// One context's poll of a PR-reading stage.
@@ -11459,6 +11474,8 @@ struct SessionText {
     notes: String,
     env: BTreeMap<String, String>,
     env_sets: Vec<String>,
+    /// The caller's call: `fresh_session` serves held and unheld stages.
+    role: wire::DispatchRole,
 }
 
 /// The `session.new` for an agent started fresh in `cwd`: the artifacts
@@ -11490,6 +11507,7 @@ fn fresh_session(
         env: text.env,
         env_sets: text.env_sets,
         replaces: None,
+        dispatch_role: Some(text.role),
     }
 }
 

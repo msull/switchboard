@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use crate::core::action::{AppAction, AppCore, Clock, Effect, Out, View};
 use crate::core::model::{
-    Activity, AgentKind, CardLayout, DISPATCH_WORKFLOW_PREFIX, HandoffMode, Launch, RecordId,
-    ResumeHandle, Round, RunState, SessionKind, SessionRecord, Settings, Verdict,
+    Activity, AgentKind, CardLayout, DISPATCH_WORKFLOW_PREFIX, DispatchRole, HandoffMode, Launch,
+    RecordId, ResumeHandle, Round, RunState, SessionKind, SessionRecord, Settings, Verdict,
     WorkflowDefinition, WorkflowId, WorkflowRun,
 };
 use crate::core::sessions::next_order;
@@ -184,7 +184,17 @@ impl AppCore {
                 source,
                 plan,
                 definition,
-            } => self.start_workflow(source, &plan, &definition, None, Vec::new(), None, now, out),
+            } => self.start_workflow(
+                source,
+                &plan,
+                &definition,
+                None,
+                Vec::new(),
+                None,
+                None,
+                now,
+                out,
+            ),
             AppAction::ShowWorkflow(id) => {
                 if self.workflow(id).is_some() {
                     self.show(View::Workflow(id), now, out);
@@ -323,6 +333,7 @@ impl AppCore {
         reviewer_cwd: Option<PathBuf>,
         reviewer_args: Vec<String>,
         owner_round: Option<String>,
+        dispatch_role: Option<DispatchRole>,
         now: Clock,
         out: &mut Out,
     ) {
@@ -369,6 +380,7 @@ impl AppCore {
         ) else {
             return;
         };
+        self.edit_session(reviewer, out, |s| s.dispatch_role = dispatch_role);
         let cap = def.cap.unwrap_or(self.settings.workflow_round_cap).max(1);
         let owner_round = owner_round
             .map(|text| text.trim().to_owned())
@@ -401,6 +413,7 @@ impl AppCore {
             created: now.wall,
             updated: now.wall,
             op: self.quiet_op.clone(),
+            dispatch_role,
         };
         if let Some(w) = self
             .workspaces
@@ -485,6 +498,9 @@ impl AppCore {
             standing: None,
             asking: None,
             replaced: Vec::new(),
+            // The run's mark, never the source's: an owner's run makes
+            // an unmarked planner even from a Dispatch session.
+            dispatch_role: run.dispatch_role,
             ..source
         });
         // A run that opens with the owner's round waits on the planner's

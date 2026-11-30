@@ -2858,13 +2858,15 @@ Commands:
 - `project.add {space, name, root}` → `project`; `project.remove`;
   `project.rename {project, name}`; `project.root {project, root}` (the
   tree moved)
-- `session.new {project, kind, cwd, launch, prompt?, notes}` →
+- `session.new {project, kind, cwd, launch, prompt?, notes,
+  dispatch_role?}` →
   `session`; `session.send {session, text}`; `session.kill`;
   `session.remove`; `session.notes {session, text}`;
   `session.waiting {session, on: bool, reason}`;
   `session.trust {session}` (Claude Code's folder trust question,
   reported on the session view as `trust_question`, answered yes);
-  `session.clone {source, name, prompt, notes}` → `session`: a Claude
+  `session.clone {source, name, prompt, notes, dispatch_role?}` →
+  `session`: a Claude
   Code session whose conversation is a copy of `source`'s whole
   transcript, in its project and cwd, launched with `prompt`; the
   record exists (with the op) before the copy does, and a source with
@@ -2872,6 +2874,15 @@ Commands:
   conversation resumed from its handle with no terminal opened, a
   running pane left alone, and a session with no handle or one marked
   not resumable refused rather than launched fresh
+- `dispatch_role` (`unattended` or `attended`) on those three marks the
+  session made, or the run's planner, for Switchboard's Recent sessions
+  filters (design.md, "Rule sets"); a clone takes the request's mark,
+  never its source's. Dispatch sends one on every such request: a held
+  stage's launch and relaunch and the supervisor are `attended`; every
+  other stage agent, the conflict rebaser and PR fixer (fresh or
+  cloned), reviewers, the round implementer, the message rewriter, lane
+  services and its `workflow.start` are `unattended`. A new launch path
+  chooses by whether the owner is meant to work in the session
 - `standing.new {name, agent?, instructions?, launch_flags?}` →
   `session`: a standing agent in `<Switchboard data dir>/standing/<name>/`
   (`agent` is `claude`, the default, or `codex`), in the "Standing
@@ -2901,7 +2912,8 @@ Commands:
   set's workspace fails the whole request without changing anything.
   Idempotent, so it is also how the queue view is redrawn.
 - `workflow.definitions.install [definition]`;
-  `workflow.start {source, plan, definition, owner_round?}` → `run`
+  `workflow.start {source, plan, definition, owner_round?,
+  dispatch_role?}` → `run`
   with its reviewer session, and the planner clone once made; with
   `owner_round`, round 1 is that owner's objection, which the planner
   answers before the reviewer is first asked;

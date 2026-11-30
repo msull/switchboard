@@ -346,7 +346,7 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing schema_version".to_string())?;
     match version {
-        // v2 to v20 added optional fields and variants only (v8: the
+        // v2 to v21 added optional fields and variants only (v8: the
         // project's space; v9: the control port's operation id, the
         // outside waiting reason, the pending-launch mark and the last
         // stop time; v10: a session's launcher environment; v11: when a
@@ -357,10 +357,11 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         // a session's pending work at its last stop; v17: when a prompt
         // last began a session's turn; v18: a session's standing state;
         // v19: the conversations a launch replaced; v20: a standing
-        // agent's run of silent replies and when it last replied),
-        // so an older document reads with
-        // their defaults; it is written back at the current version.
-        1..=20 => serde_json::from_value(value)
+        // agent's run of silent replies and when it last replied; v21:
+        // what Dispatch said a session or a run is for), so an older
+        // document reads with their defaults; it is written back at the
+        // current version.
+        1..=21 => serde_json::from_value(value)
             .map(|mut w: Workspace| {
                 w.schema_version = SCHEMA_VERSION;
                 w
@@ -515,6 +516,7 @@ mod tests {
             token_hash: None,
             standing: None,
             replaced: Vec::new(),
+            dispatch_role: None,
             asking: None,
         };
         let mut agent = session(
@@ -684,7 +686,7 @@ mod tests {
         let mut views = Views::default();
         let mut set = set_in(SpaceId::DEFAULT);
         set.items.clear();
-        set.rule = Some(SetRule::Recent { hours: 24 });
+        set.rule = Some(SetRule::recent(24));
         set.dismissed.push(Dismissal {
             record: RecordId::new(),
             at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
@@ -696,7 +698,12 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join("views.json")).unwrap()).unwrap();
         assert_eq!(
             written["sets"][0]["rule"],
-            serde_json::json!({"kind": "recent", "hours": 24})
+            serde_json::json!({
+                "kind": "recent",
+                "hours": 24,
+                "show_unattended": false,
+                "hidden": {"agents": false, "shells": false, "services": false, "commands": false},
+            })
         );
         std::fs::write(
             dir.path().join("views.json"),
@@ -716,7 +723,7 @@ mod tests {
         let mut views = Views::default();
         let mut set = set_in(SpaceId::DEFAULT);
         set.items.clear();
-        set.rule = Some(SetRule::Recent { hours: 24 });
+        set.rule = Some(SetRule::recent(24));
         set.running_only = true;
         set.card_scale = 150;
         views.sets.push(set);
@@ -736,6 +743,65 @@ mod tests {
         assert_eq!(
             written["schema_version"],
             serde_json::json!(crate::core::VIEWS_SCHEMA_VERSION)
+        );
+    }
+
+    #[test]
+    fn a_v7_rule_set_reads_with_the_default_filters_and_saves_as_current() {
+        use crate::core::SetRule;
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        std::fs::write(
+            dir.path().join("views.json"),
+            r#"{"schema_version": 7, "sets": [{"name": "R", "rule": {"kind": "recent", "hours": 24}}]}"#,
+        )
+        .unwrap();
+        let old = store.load_all().unwrap().views;
+        assert_eq!(old.sets[0].rule, Some(SetRule::DEFAULT));
+        assert_eq!(old.schema_version, VIEWS_SCHEMA_VERSION);
+        store.save_views(&old).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("views.json")).unwrap()).unwrap();
+        assert_eq!(written["schema_version"], serde_json::json!(8));
+    }
+
+    #[test]
+    fn a_rule_sets_filters_round_trip_and_a_partial_hidden_reads_the_rest_as_shown() {
+        use crate::core::{HiddenKinds, KindGroup, SetRule};
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        let mut views = Views::default();
+        let mut set = set_in(SpaceId::DEFAULT);
+        set.items.clear();
+        let mut hidden = HiddenKinds::default();
+        hidden.set(KindGroup::Shells, true);
+        hidden.set(KindGroup::Commands, true);
+        set.rule = Some(SetRule::Recent {
+            hours: 48,
+            show_unattended: true,
+            hidden,
+        });
+        views.sets.push(set);
+        store.save_views(&views).unwrap();
+        assert_eq!(store.load_all().unwrap().views, views);
+        std::fs::write(
+            dir.path().join("views.json"),
+            r#"{"schema_version": 8, "sets": [{"name": "R", "rule": {"kind": "recent", "hours": 24, "hidden": {"services": true}}}]}"#,
+        )
+        .unwrap();
+        let read = store.load_all().unwrap().views;
+        let Some(SetRule::Recent {
+            show_unattended,
+            hidden,
+            ..
+        }) = read.sets[0].rule
+        else {
+            panic!("{:?}", read.sets[0].rule);
+        };
+        assert!(!show_unattended);
+        assert_eq!(
+            KindGroup::ALL.map(|g| hidden.hides(g)),
+            [false, false, true, false]
         );
     }
 
@@ -1117,6 +1183,48 @@ mod tests {
     }
 
     #[test]
+    fn v20_records_and_runs_read_unmarked_and_both_marks_round_trip() {
+        use crate::core::DispatchRole;
+        let mut w = workspace("v20");
+        w.schema_version = 20;
+        w.workflows.push(crate::core::WorkflowRun {
+            id: crate::core::WorkflowId::new(),
+            project: w.project.id,
+            definition: crate::core::BUILTIN_WORKFLOW.into(),
+            source: w.sessions[0].id,
+            plan: PathBuf::from("/tmp/proj/plan.md"),
+            planner: None,
+            reviewer: w.sessions[0].id,
+            rounds: Vec::new(),
+            state: crate::core::RunState::AwaitingFeedback,
+            cap: 4,
+            cleaned: false,
+            created: w.project.created,
+            updated: w.project.created,
+            op: None,
+            dispatch_role: None,
+        });
+        let mut value = serde_json::to_value(&w).unwrap();
+        for s in value["sessions"].as_array_mut().unwrap() {
+            assert!(s.as_object_mut().unwrap().remove("dispatch_role").is_some());
+        }
+        let run = value["workflows"][0].as_object_mut().unwrap();
+        assert!(run.remove("dispatch_role").is_some());
+        let loaded = migrate(value).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert!(loaded.sessions.iter().all(|s| s.dispatch_role.is_none()));
+        assert_eq!(loaded.workflows[0].dispatch_role, None);
+
+        let mut w = loaded;
+        w.sessions[0].dispatch_role = Some(DispatchRole::Unattended);
+        w.sessions[1].dispatch_role = Some(DispatchRole::Attended);
+        w.workflows[0].dispatch_role = Some(DispatchRole::Unattended);
+        let value = serde_json::to_value(&w).unwrap();
+        assert_eq!(value["sessions"][0]["dispatch_role"], "unattended");
+        assert_eq!(migrate(value).unwrap(), w);
+    }
+
+    #[test]
     fn v8_records_read_with_no_operation_and_nothing_waiting() {
         let mut w = workspace("v8");
         w.schema_version = 8;
@@ -1184,6 +1292,7 @@ mod tests {
             created: w.project.created,
             updated: w.project.created,
             op: None,
+            dispatch_role: None,
         });
         let mut value = serde_json::to_value(&w).unwrap();
         for r in value["workflows"][0]["rounds"].as_array_mut().unwrap() {
@@ -1228,6 +1337,7 @@ mod tests {
             created: w.project.created,
             updated: w.project.created,
             op: None,
+            dispatch_role: None,
         });
         let mut value = serde_json::to_value(&w).unwrap();
         let round = value["workflows"][0]["rounds"][0].as_object_mut().unwrap();
@@ -1336,7 +1446,7 @@ mod tests {
             });
         }
         let value = serde_json::to_value(&w).unwrap();
-        assert_eq!(value["schema_version"], serde_json::json!(20));
+        assert_eq!(value["schema_version"], serde_json::json!(SCHEMA_VERSION));
         let loaded = migrate(value).unwrap();
         assert!(!loaded.sessions.is_empty());
         for s in &loaded.sessions {

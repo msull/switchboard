@@ -17,6 +17,7 @@ use super::model::{
     SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, Views, WindowFrame, Workspace,
 };
 use super::model::{BACKGROUND_HOLD, StopPending, WAKEUP_HOLD, Wakeup};
+use super::model::{DispatchRole, HiddenKinds, KindGroup};
 use super::reconcile::RECORD_ID_ENV;
 use crate::ports::agent::AgentLaunch;
 use crate::ports::changes::{DiffBody, DiffLine, FileDiff, FileStatus, LineKind};
@@ -91,6 +92,7 @@ fn record(project: ProjectId, kind: SessionKind, order: u32) -> SessionRecord {
         token_hash: None,
         standing: None,
         replaced: Vec::new(),
+        dispatch_role: None,
         asking: None,
     }
 }
@@ -6350,6 +6352,7 @@ mod workflow {
                     reviewer_cwd: None,
                     reviewer_args: Vec::new(),
                     owner_round: Some("  Step 3 deletes data.  ".into()),
+                    dispatch_role: None,
                 },
             },
             Clock::at(100),
@@ -7160,7 +7163,7 @@ fn recent_set(core: &mut AppCore, hours: u32, at: u64) -> SetId {
     core.dispatch(
         AppAction::NewRuleSet {
             name: None,
-            rule: SetRule::Recent { hours },
+            rule: SetRule::recent(hours),
         },
         Clock::at(at),
     );
@@ -7327,11 +7330,11 @@ fn a_new_rule_sets_hours_are_clamped() {
     let high = recent_set(&mut core, 10_000, 1_000);
     assert_eq!(
         core.working_set(low).unwrap().rule,
-        Some(SetRule::Recent { hours: 1 })
+        Some(SetRule::recent(1))
     );
     assert_eq!(
         core.working_set(high).unwrap().rule,
-        Some(SetRule::Recent { hours: 720 })
+        Some(SetRule::recent(720))
     );
 }
 
@@ -7367,7 +7370,7 @@ fn widening_the_hours_brings_back_quiet_sessions() {
             AppAction::SetRuleHours { set, hours: asked },
             Clock::at(2 * HOUR_MS),
         );
-        assert_eq!(hours(&core), Some(SetRule::Recent { hours: kept }));
+        assert_eq!(hours(&core), Some(SetRule::recent(kept)));
     }
     // A hand set has no hours to change.
     let hand = new_set(&mut core, 3);
@@ -7605,6 +7608,293 @@ fn undo_restores_a_dismissal() {
     assert!(members(&core, set).is_empty());
 }
 
+// --- rule set filters: Dispatch's unattended sessions and kinds
+
+fn sorted(mut ids: Vec<RecordId>) -> Vec<RecordId> {
+    ids.sort();
+    ids
+}
+
+fn mark(core: &mut AppCore, id: RecordId, role: Option<DispatchRole>) {
+    core.edit_session(id, &mut crate::core::action::Out::default(), |s| {
+        s.dispatch_role = role;
+    });
+}
+
+fn rule_of(core: &AppCore, set: SetId) -> SetRule {
+    core.working_set(set).unwrap().rule.unwrap()
+}
+
+/// Seven sessions in one window: an unattended stage agent, an
+/// unattended lane service, the runner (named only in settings), an
+/// attended held stage, an attended supervisor, the console and one
+/// made by hand. The held stage and the hand-made one carry a worker's
+/// op, which membership never reads.
+#[test]
+fn a_recent_set_hides_dispatchs_unattended_sessions_until_shown() {
+    let kinds = [
+        agent(),
+        SessionKind::Service,
+        SessionKind::Shell,
+        agent(),
+        agent(),
+        SessionKind::Shell,
+        SessionKind::Shell,
+    ];
+    let (mut core, _, ids) = with_records(&kinds, |_| None);
+    let [stage, service, runner, held, supervisor, console, by_hand] = ids[..] else {
+        unreachable!()
+    };
+    mark(&mut core, stage, Some(DispatchRole::Unattended));
+    mark(&mut core, service, Some(DispatchRole::Unattended));
+    mark(&mut core, held, Some(DispatchRole::Attended));
+    mark(&mut core, supervisor, Some(DispatchRole::Attended));
+    for id in [held, by_hand] {
+        core.edit_session(id, &mut crate::core::action::Out::default(), |s| {
+            s.op = Some("ab12cd34-0123456789".into());
+        });
+    }
+    core.settings.dispatch_runner = Some(runner);
+    core.settings.dispatch_console = Some(console);
+    let set = recent_set(&mut core, 24, 1_000);
+    assert_eq!(rule_of(&core, set), SetRule::DEFAULT);
+    tick(&mut core, 2_000);
+    assert_eq!(
+        sorted(members(&core, set)),
+        sorted(vec![held, supervisor, console, by_hand])
+    );
+    let tally = core.rule_tally(set);
+    assert_eq!(tally.unattended_hidden, 3);
+    assert_eq!((tally.agents, tally.shells, tally.services), (2, 2, 0));
+    let effects = core.dispatch(
+        AppAction::SetRuleShowUnattended { set, show: true },
+        Clock::at(3_000),
+    );
+    assert!(effects.iter().any(|e| matches!(e, Effect::SaveViews(_))));
+    assert_eq!(sorted(members(&core, set)), sorted(ids.clone()));
+    let tally = core.rule_tally(set);
+    assert_eq!(tally.unattended_hidden, 0);
+    assert_eq!(
+        (tally.agents, tally.shells, tally.services, tally.commands),
+        (3, 3, 1, 0)
+    );
+    core.dispatch(
+        AppAction::SetRuleShowUnattended { set, show: false },
+        Clock::at(4_000),
+    );
+    assert_eq!(members(&core, set).len(), 4);
+}
+
+#[test]
+fn each_kind_toggle_leaves_out_only_its_kind_and_brings_it_back() {
+    let kinds = [
+        agent(),
+        SessionKind::Shell,
+        SessionKind::Service,
+        SessionKind::Command,
+        SessionKind::Agent(AgentKind::Codex),
+    ];
+    let (mut core, _, ids) = with_records(&kinds, |_| None);
+    let set = recent_set(&mut core, 24, 1_000);
+    tick(&mut core, 2_000);
+    for (at, group) in (3_000..).step_by(1_000).zip(KindGroup::ALL) {
+        let effects = core.dispatch(
+            AppAction::SetRuleKindShown {
+                set,
+                kind: group,
+                show: false,
+            },
+            Clock::at(at),
+        );
+        assert!(effects.iter().any(|e| matches!(e, Effect::SaveViews(_))));
+        let SetRule::Recent { hidden, .. } = rule_of(&core, set);
+        assert!(hidden.hides(group));
+        let expected: Vec<RecordId> = ids
+            .iter()
+            .zip(kinds)
+            .filter(|(_, k)| KindGroup::of(*k) != group)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(sorted(members(&core, set)), sorted(expected), "{group:?}");
+        // The tally still counts the hidden kind, so its pill can say
+        // what lighting it would show.
+        let tally = core.rule_tally(set);
+        let want = if group == KindGroup::Agents { 2 } else { 1 };
+        assert_eq!(tally.count(group), want, "{group:?}");
+        core.dispatch(
+            AppAction::SetRuleKindShown {
+                set,
+                kind: group,
+                show: true,
+            },
+            Clock::at(at + 500),
+        );
+        assert_eq!(members(&core, set).len(), kinds.len(), "{group:?}");
+    }
+    // A kind's count follows the Dispatch filter.
+    mark(&mut core, ids[0], Some(DispatchRole::Unattended));
+    tick(&mut core, 10_000);
+    let tally = core.rule_tally(set);
+    assert_eq!((tally.agents, tally.unattended_hidden), (1, 1));
+    core.dispatch(
+        AppAction::SetRuleShowUnattended { set, show: true },
+        Clock::at(11_000),
+    );
+    assert_eq!(core.rule_tally(set).agents, 2);
+}
+
+#[test]
+fn the_filters_survive_a_new_set_the_hours_and_a_clone_and_a_hand_set_ignores_them() {
+    let (mut core, _, _) = with_records(&[SessionKind::Shell], |_| None);
+    let mut hidden = HiddenKinds::default();
+    hidden.set(KindGroup::Shells, true);
+    let asked = SetRule::Recent {
+        hours: 10_000,
+        show_unattended: true,
+        hidden,
+    };
+    core.dispatch(
+        AppAction::NewRuleSet {
+            name: None,
+            rule: asked,
+        },
+        Clock::at(1_000),
+    );
+    let set = core.working_sets().last().unwrap().id;
+    let SetRule::Recent {
+        hours,
+        show_unattended,
+        hidden: kept,
+    } = rule_of(&core, set);
+    assert!(hours < 10_000, "the hours are clamped");
+    assert!(show_unattended);
+    assert_eq!(kept, hidden);
+    core.dispatch(AppAction::SetRuleHours { set, hours: 2 }, Clock::at(2_000));
+    assert_eq!(
+        rule_of(&core, set),
+        SetRule::Recent {
+            hours: 2,
+            show_unattended: true,
+            hidden,
+        }
+    );
+    core.dispatch(
+        AppAction::NewWorkingSet {
+            name: None,
+            clone_of: Some(set),
+            with: None,
+            columns: 24,
+        },
+        Clock::at(3_000),
+    );
+    let clone = core.working_sets().last().unwrap().id;
+    assert_eq!(rule_of(&core, clone), rule_of(&core, set));
+    let hand = new_set(&mut core, 4_000);
+    let before = core.working_set(hand).unwrap().clone();
+    let a = core.dispatch(
+        AppAction::SetRuleShowUnattended {
+            set: hand,
+            show: true,
+        },
+        Clock::at(5_000),
+    );
+    let b = core.dispatch(
+        AppAction::SetRuleKindShown {
+            set: hand,
+            kind: KindGroup::Agents,
+            show: false,
+        },
+        Clock::at(6_000),
+    );
+    assert_eq!(core.working_set(hand).unwrap(), &before);
+    assert!(
+        !a.iter()
+            .chain(&b)
+            .any(|e| matches!(e, Effect::SaveViews(_)))
+    );
+}
+
+#[test]
+fn a_dismissal_outlives_a_kind_filter_and_new_activity_ends_it() {
+    let (mut core, _, ids) = with_records(&[agent()], |r| Some(running(r.id)));
+    let id = ids[0];
+    let set = recent_set(&mut core, 24, 1_000);
+    tick(&mut core, 2_000);
+    dismiss(&mut core, set, id, 3_000);
+    let shown = |show| AppAction::SetRuleKindShown {
+        set,
+        kind: KindGroup::Agents,
+        show,
+    };
+    core.dispatch(shown(false), Clock::at(4_000));
+    core.dispatch(shown(true), Clock::at(5_000));
+    assert!(members(&core, set).is_empty(), "still dismissed");
+    assert_eq!(core.working_set(set).unwrap().dismissed.len(), 1);
+    core.dispatch(
+        hook(id, EventKind::PromptSubmitted, 6_000),
+        Clock::at(6_000),
+    );
+    tick(&mut core, 7_000);
+    assert_eq!(members(&core, set), vec![id]);
+}
+
+#[test]
+fn a_filtered_out_waiting_session_leaves_the_set_but_not_the_waiting_count() {
+    let (mut core, _, ids) = with_records(&[agent(), SessionKind::Shell], |r| Some(running(r.id)));
+    let (worker, shell) = (ids[0], ids[1]);
+    mark(&mut core, worker, Some(DispatchRole::Unattended));
+    core.dispatch(
+        hook(
+            worker,
+            EventKind::PermissionRequested {
+                tool: Some("Bash".into()),
+            },
+            1_500,
+        ),
+        Clock::at(1_500),
+    );
+    assert!(core.counts_as_waiting(worker));
+    let set = recent_set(&mut core, 24, 2_000);
+    tick(&mut core, 3_000);
+    let ws = core.working_set(set).unwrap();
+    assert_eq!(core.set_card_count(ws), 1);
+    let cards = core.set_cards(ws, 24);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].target, PinTarget::Session(shell));
+    assert_eq!(core.waiting_count_in(SpaceId::DEFAULT), 1);
+}
+
+#[test]
+fn an_owners_clone_of_a_marked_session_is_unmarked() {
+    let (mut core, id) = resumable_agent();
+    mark(&mut core, id, Some(DispatchRole::Unattended));
+    core.dispatch(
+        AppAction::CloneSession {
+            id,
+            before: 1,
+            prompt: "p".into(),
+        },
+        Clock::at(1),
+    );
+    core.dispatch(
+        AppAction::TranscriptCloned {
+            source: id,
+            prompt: "p".into(),
+            result: Ok(claude_handle()),
+        },
+        Clock::at(2),
+    );
+    let project = core.session(id).unwrap().project;
+    let clone = core
+        .workspace(project)
+        .unwrap()
+        .sessions
+        .iter()
+        .find(|s| s.id != id)
+        .unwrap();
+    assert_eq!(clone.dispatch_role, None);
+}
+
 /// Six shells that printed at distinct times, on a rule set laid out
 /// at 30 columns: newest first, `ids[5]` is card 0.
 fn six_on_a_grid() -> (AppCore, SetId, Vec<RecordId>) {
@@ -7809,7 +8099,127 @@ mod control {
             env: BTreeMap::new(),
             env_sets: Vec::new(),
             replaces: None,
+            dispatch_role: None,
         }
+    }
+
+    fn role(core: &AppCore, id: RecordId) -> Option<DispatchRole> {
+        core.session(id).unwrap().dispatch_role
+    }
+
+    fn made_session(core: &mut AppCore, op: &str) -> RecordId {
+        let outcome = core.take_control_outcome(op).unwrap();
+        assert_eq!(outcome.error, None);
+        let made = outcome
+            .made
+            .iter()
+            .find(|m| m.kind == RecordKind::Session)
+            .unwrap();
+        RecordId(made.id.parse().unwrap())
+    }
+
+    #[test]
+    fn a_session_new_and_a_clone_keep_the_mark_they_were_sent() {
+        let (mut core, source) = resumable_agent();
+        let project = core.session(source).unwrap().project;
+        mark(&mut core, source, Some(DispatchRole::Unattended));
+        for (op, mark) in [
+            ("a", Some(DispatchRole::Unattended)),
+            ("b", Some(DispatchRole::Attended)),
+            ("c", None),
+        ] {
+            let mut action = new_session_op(project, None);
+            if let ControlAction::NewSession { dispatch_role, .. } = &mut action {
+                *dispatch_role = mark;
+            }
+            control(&mut core, op, action, 1);
+            let id = made_session(&mut core, op);
+            assert_eq!(role(&core, id), mark, "{op}");
+        }
+        for (op, mark) in [
+            ("d", Some(DispatchRole::Attended)),
+            // No mark asked: the source's is not copied.
+            ("e", None),
+        ] {
+            control(
+                &mut core,
+                op,
+                ControlAction::CloneSession {
+                    source,
+                    name: "fixer".into(),
+                    prompt: "Fix.".into(),
+                    notes: String::new(),
+                    env_sets: Vec::new(),
+                    dispatch_role: mark,
+                },
+                2,
+            );
+            let id = made_session(&mut core, op);
+            assert_eq!(role(&core, id), mark, "{op}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_start_marks_its_reviewer_run_and_later_planner() {
+        let (mut core, source) = resumable_agent();
+        let def = WorkflowDefinition {
+            name: "Dispatch: reviewer@abc".into(),
+            ..WorkflowDefinition::default()
+        };
+        control(&mut core, "def", ControlAction::InstallDefinition(def), 1);
+        control(
+            &mut core,
+            "run",
+            ControlAction::StartWorkflow {
+                source,
+                plan: "/dispatch/t1/review/1/repo/plan.md".into(),
+                definition: "Dispatch: reviewer@abc".into(),
+                reviewer_cwd: None,
+                reviewer_args: Vec::new(),
+                owner_round: None,
+                dispatch_role: Some(DispatchRole::Unattended),
+            },
+            2,
+        );
+        let run = core.workflows().next().unwrap().clone();
+        assert_eq!(run.dispatch_role, Some(DispatchRole::Unattended));
+        assert_eq!(role(&core, run.reviewer), Some(DispatchRole::Unattended));
+        assert_eq!(role(&core, source), None, "the source is left alone");
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run: run.id,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(3),
+        );
+        let planner = core.workflow(run.id).unwrap().planner.unwrap();
+        assert_eq!(role(&core, planner), Some(DispatchRole::Unattended));
+    }
+
+    #[test]
+    fn an_owners_workflow_from_a_marked_source_makes_unmarked_sessions() {
+        let (mut core, source) = resumable_agent();
+        mark(&mut core, source, Some(DispatchRole::Unattended));
+        core.dispatch(
+            AppAction::StartWorkflow {
+                source,
+                plan: "/tmp/proj/docs/plan.md".into(),
+                definition: crate::core::model::BUILTIN_WORKFLOW.into(),
+            },
+            Clock::at(1),
+        );
+        let run = core.workflows().next().unwrap().clone();
+        assert_eq!(run.dispatch_role, None);
+        assert_eq!(role(&core, run.reviewer), None);
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run: run.id,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(2),
+        );
+        let planner = core.workflow(run.id).unwrap().planner.unwrap();
+        assert_eq!(role(&core, planner), None, "never the source's mark");
     }
 
     fn at(x: u32) -> GridRect {
@@ -7850,7 +8260,7 @@ mod control {
         let [old, x] = [ids[0], ids[1]];
         let a = hand_set(SpaceId::DEFAULT, &[(old, at(0)), (x, at(10))]);
         let rule = WorkingSet {
-            rule: Some(SetRule::Recent { hours: 24 }),
+            rule: Some(SetRule::recent(24)),
             dismissed: vec![crate::core::Dismissal {
                 record: old,
                 at: SystemTime::UNIX_EPOCH,
@@ -7996,6 +8406,7 @@ mod control {
                 prompt: "Rebase.".into(),
                 notes: String::new(),
                 env_sets: Vec::new(),
+                dispatch_role: None,
             },
             12,
         );
@@ -8132,6 +8543,7 @@ mod control {
                 prompt: "Rebase onto main.".into(),
                 notes: "Dispatch ticket 1, rebase".into(),
                 env_sets: Vec::new(),
+                dispatch_role: None,
             },
             10,
         );
@@ -8186,6 +8598,7 @@ mod control {
                 prompt: "again".into(),
                 notes: String::new(),
                 env_sets: Vec::new(),
+                dispatch_role: None,
             },
             12,
         );
@@ -8468,6 +8881,7 @@ mod control {
             created: t,
             updated: t,
             op: None,
+            dispatch_role: None,
         });
     }
 
@@ -8627,6 +9041,7 @@ mod control {
                 reviewer_cwd: Some("/dispatch/t1/review/1/repo".into()),
                 reviewer_args: vec!["--allowedTools".into(), "Edit(//dispatch/**)".into()],
                 owner_round: None,
+                dispatch_role: None,
             },
             4,
         );
@@ -8678,6 +9093,7 @@ mod control {
                 reviewer_cwd: None,
                 reviewer_args: Vec::new(),
                 owner_round: None,
+                dispatch_role: None,
             },
             7,
         );
@@ -11765,6 +12181,7 @@ mod env_sets {
                 env: BTreeMap::new(),
                 env_sets: vec!["aws-dev".into()],
                 replaces: None,
+                dispatch_role: None,
             },
             10,
         );
@@ -11791,6 +12208,7 @@ mod env_sets {
                     prompt: "go".into(),
                     notes: String::new(),
                     env_sets: sets.clone(),
+                    dispatch_role: None,
                 },
                 11,
             );

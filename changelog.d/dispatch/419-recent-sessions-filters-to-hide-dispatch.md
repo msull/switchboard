@@ -1,0 +1,1 @@
+Added: Recent sessions sets have pills to choose which kinds of session they show and to hide Dispatch's unattended sessions; hiding is on by default, so sets you already have change on upgrade (the runner leaves at once, while other sessions Dispatch made earlier stay until they go quiet for the set's window; restart the Dispatch runner so that new ones are marked).

@@ -26,11 +26,11 @@ use crate::core::control::{ControlAction, ControlOutcome};
 use crate::core::env::SecretScope;
 use crate::core::grid;
 use crate::core::model::{
-    Activity, AgentKind, CardState, Dismissal, EnvVar, FileRoot, GridRect, HandoffMode, Launch,
-    MonitorZoom, PinTarget, PinnedItem, Popout, Project, ProjectEnv, ProjectId, RecordId,
-    ResumeHandle, SavedView, SessionKind, SessionRecord, SetId, SetRule, Settings, SideTab, Space,
-    SpaceId, ThemeMode, VOICE_KEY_ACCOUNT, Views, VoiceSettings, WindowFrame, WorkflowDefinition,
-    WorkflowId, WorkingSet, Workspace,
+    Activity, AgentKind, CardState, Dismissal, DispatchRole, EnvVar, FileRoot, GridRect,
+    HandoffMode, KindGroup, Launch, MonitorZoom, PinTarget, PinnedItem, Popout, Project,
+    ProjectEnv, ProjectId, RecordId, ResumeHandle, SavedView, SessionKind, SessionRecord, SetId,
+    SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, VOICE_KEY_ACCOUNT, Views, VoiceSettings,
+    WindowFrame, WorkflowDefinition, WorkflowId, WorkingSet, Workspace,
 };
 use crate::ports::agent::AgentLaunch;
 use crate::ports::controller::{ControllerEvent, Direction};
@@ -233,6 +233,19 @@ pub enum AppAction {
     SetRuleCardScale {
         set: SetId,
         scale: u32,
+    },
+    /// List the sessions Dispatch marked unattended, and its runner, in
+    /// a rule set, or hide them again. A hand set changes nothing.
+    SetRuleShowUnattended {
+        set: SetId,
+        show: bool,
+    },
+    /// Show one group of session kinds in a rule set, or leave it out.
+    /// A hand set changes nothing.
+    SetRuleKindShown {
+        set: SetId,
+        kind: KindGroup,
+        show: bool,
     },
     /// Take a session off a rule set until it is active again.
     DismissFromSet {
@@ -1172,6 +1185,47 @@ pub struct ConfigStatus {
     pub error: Option<String>,
 }
 
+/// What a rule set's filters saw: how many sessions of each kind group
+/// passed every other filter (so a kind's count is what the set shows
+/// with that kind lit), and how many the Dispatch filter took out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleTally {
+    pub agents: usize,
+    pub shells: usize,
+    pub services: usize,
+    pub commands: usize,
+    pub unattended_hidden: usize,
+}
+
+impl RuleTally {
+    /// How many of `group` passed the other filters.
+    #[must_use]
+    pub fn count(self, group: KindGroup) -> usize {
+        match group {
+            KindGroup::Agents => self.agents,
+            KindGroup::Shells => self.shells,
+            KindGroup::Services => self.services,
+            KindGroup::Commands => self.commands,
+        }
+    }
+
+    /// Whether any session got as far as the filters. In a set with no
+    /// members, that means they took out every one that did.
+    #[must_use]
+    pub fn any_reached_filters(self) -> bool {
+        self != RuleTally::default()
+    }
+
+    fn add(&mut self, group: KindGroup) {
+        match group {
+            KindGroup::Agents => self.agents += 1,
+            KindGroup::Shells => self.shells += 1,
+            KindGroup::Services => self.services += 1,
+            KindGroup::Commands => self.commands += 1,
+        }
+    }
+}
+
 /// Top-level state. Plain data and pure methods only.
 ///
 /// Fields are `pub(super)` so the sibling transition modules can reach
@@ -1276,6 +1330,9 @@ pub struct AppCore {
     /// set, a dismissal, a move to another space, a load, the clock on a
     /// `Tick`) shows in the same frame.
     pub(super) rule_members: HashMap<SetId, Vec<RecordId>>,
+    /// What each rule set's filters saw, worked out with `rule_members`
+    /// and, like it, never saved.
+    pub(super) rule_tallies: HashMap<SetId, RuleTally>,
     /// How many grid units the working-set view last said it fits
     /// across; `None` until the first frame. Transient.
     pub(super) view_columns: Option<u32>,
@@ -1352,6 +1409,8 @@ impl AppCore {
             | AppAction::SetRuleHours { .. }
             | AppAction::SetRuleRunningOnly { .. }
             | AppAction::SetRuleCardScale { .. }
+            | AppAction::SetRuleShowUnattended { .. }
+            | AppAction::SetRuleKindShown { .. }
             | AppAction::DismissFromSet { .. }
             | AppAction::KillAndDismiss { .. } => self.working_set_action(action, now, &mut out),
             AppAction::ShowBoard(id) => self.show(View::Board(id), now, &mut out),
@@ -1701,8 +1760,25 @@ impl AppCore {
             AppAction::SetRuleHours { set, hours } => {
                 let hours = clamp_hours(hours);
                 self.update_set(out, set, |s| {
-                    if let Some(SetRule::Recent { hours: h }) = &mut s.rule {
+                    if let Some(SetRule::Recent { hours: h, .. }) = &mut s.rule {
                         *h = hours;
+                    }
+                });
+            }
+            AppAction::SetRuleShowUnattended { set, show } => {
+                self.update_set(out, set, |s| {
+                    if let Some(SetRule::Recent {
+                        show_unattended, ..
+                    }) = &mut s.rule
+                    {
+                        *show_unattended = show;
+                    }
+                });
+            }
+            AppAction::SetRuleKindShown { set, kind, show } => {
+                self.update_set(out, set, |s| {
+                    if let Some(SetRule::Recent { hidden, .. }) = &mut s.rule {
+                        hidden.set(kind, !show);
                     }
                 });
             }
@@ -1845,7 +1921,7 @@ impl AppCore {
         self.show(View::WorkingSet(id), now, out);
     }
 
-    fn new_rule_set(&mut self, name: Option<String>, rule: SetRule, now: Clock, out: &mut Out) {
+    fn new_rule_set(&mut self, name: Option<String>, mut rule: SetRule, now: Clock, out: &mut Out) {
         let name = name
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
@@ -1859,12 +1935,12 @@ impl AppCore {
                     n => format!("Recent sessions {}", n + 1),
                 }
             });
-        let SetRule::Recent { hours } = rule;
+        // Only the hours are clamped; the filters come as asked.
+        let SetRule::Recent { hours, .. } = &mut rule;
+        *hours = clamp_hours(*hours);
         let mut set = WorkingSet::named(name);
         set.space = self.settings.space;
-        set.rule = Some(SetRule::Recent {
-            hours: clamp_hours(hours),
-        });
+        set.rule = Some(rule);
         let id = set.id;
         self.update_views(out, |v| v.sets.push(set));
         self.show(View::WorkingSet(id), now, out);
@@ -1909,36 +1985,74 @@ impl AppCore {
 
     /// Work out every rule set's members again as of `now`.
     pub(super) fn refresh_rule_members(&mut self, now: SystemTime) {
-        let members = self
-            .views
-            .sets
-            .iter()
-            .filter_map(|set| Some((set.id, self.members_at(set, set.rule?, now))))
-            .collect();
+        let mut members = HashMap::new();
+        let mut tallies = HashMap::new();
+        for set in &self.views.sets {
+            let Some(rule) = set.rule else { continue };
+            let (ids, tally) = self.members_at(set, rule, now);
+            members.insert(set.id, ids);
+            tallies.insert(set.id, tally);
+        }
         self.rule_members = members;
+        self.rule_tallies = tallies;
     }
 
     /// The sessions `rule` chooses for `set` at `now`, newest first,
-    /// ties by id so the order holds from tick to tick.
-    fn members_at(&self, set: &WorkingSet, rule: SetRule, now: SystemTime) -> Vec<RecordId> {
-        let SetRule::Recent { hours } = rule;
+    /// ties by id so the order holds from tick to tick, and what its
+    /// filters saw on the way.
+    fn members_at(
+        &self,
+        set: &WorkingSet,
+        rule: SetRule,
+        now: SystemTime,
+    ) -> (Vec<RecordId>, RuleTally) {
+        let SetRule::Recent {
+            hours,
+            show_unattended,
+            hidden,
+        } = rule;
         let since = now
             .checked_sub(Duration::from_secs(u64::from(hours) * 3600))
             .unwrap_or(UNIX_EPOCH);
+        let mut tally = RuleTally::default();
         let mut members: Vec<(SystemTime, RecordId)> = self
             .workspaces
             .iter()
             .flat_map(|w| &w.sessions)
-            .filter_map(|s| Some((self.last_active(s.id)?, s.id)))
-            .filter(|(at, id)| {
+            .filter_map(|s| Some((self.last_active(s.id)?, s)))
+            .filter(|(at, s)| {
                 *at > since
-                    && !set.dismissed.iter().any(|d| d.record == *id && *at <= d.at)
-                    && self.target_in(&PinTarget::Session(*id), set.space)
-                    && (!set.running_only || self.is_running(*id))
+                    && !set
+                        .dismissed
+                        .iter()
+                        .any(|d| d.record == s.id && *at <= d.at)
+                    && self.target_in(&PinTarget::Session(s.id), set.space)
+                    && (!set.running_only || self.is_running(s.id))
             })
+            .filter(|(_, s)| {
+                // The runner's record predates the mark; its stored id
+                // names it without guessing.
+                let unattended = s.dispatch_role == Some(DispatchRole::Unattended)
+                    || self.settings.dispatch_runner == Some(s.id);
+                if unattended && !show_unattended {
+                    tally.unattended_hidden += 1;
+                    return false;
+                }
+                let group = KindGroup::of(s.kind);
+                tally.add(group);
+                !hidden.hides(group)
+            })
+            .map(|(at, s)| (at, s.id))
             .collect();
         members.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        members.into_iter().map(|(_, id)| id).collect()
+        (members.into_iter().map(|(_, id)| id).collect(), tally)
+    }
+
+    /// What `set`'s filters saw as of the last action; all zero for a
+    /// hand set.
+    #[must_use]
+    pub fn rule_tally(&self, set: SetId) -> RuleTally {
+        self.rule_tallies.get(&set).copied().unwrap_or_default()
     }
 
     /// How many cards `set` shows: its pins, or its rule's members.

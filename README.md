@@ -94,13 +94,15 @@ windows of their own and where each window sits, where the main
 window sits, the zoom of each display, the workflow round cap and the
 user's workflow definitions, and the environment sets: each set's
 variables, which of them are secret, and its AWS method),
-`views.json` (schema v7: the workspaces, and the working sets: each
+`views.json` (schema v8: the workspaces, and the working sets: each
 one's name, workspace, which sessions and files are on it, and where
 each card sits on its grid, with a `.bak`; a set made in the global
 workspace, "Everywhere", is in no real workspace and may hold cards
 from all of them; a rule set stores its rule, such as "active in the
-last 24 hours", the sessions dismissed from it, whether it shows
-only running sessions, and its card size instead of cards),
+last 24 hours", with its filters (whether it hides Dispatch's
+unattended sessions, and which session kinds it hides), the sessions
+dismissed from it, whether it shows only running sessions, and its
+card size instead of cards),
 the
 `tmux.conf`, `claude-hooks.json` (passed to Claude Code
 with `--settings`), `events.log` (the hook event log; a
@@ -378,7 +380,8 @@ Dev aids, all environment variables:
   `send`, `interrupt`, `return`, `kill`, `remove`, `approve`, `revoke`, `side`,
   `switchboard`, `working-set`, `new-working-set`, `clone-working-set`,
   `rename-working-set`, `delete-working-set`, `new-recent-set`,
-  `set-hours`, `running-only`, `card-scale`, `dismiss-from-set`, `add-to-working-set`,
+  `set-hours`, `running-only`, `card-scale`, `dismiss-from-set`, `show-unattended`,
+  `show-kind`, `add-to-working-set`,
   `add-file-to-working-set`, `arrange`, `show-message`, `clone-session`,
   `discard-to`, `undo-discard`, `review-plan`, `show-review`,
   `show-dispatch`, `dispatch-runner-start`, `dispatch-runner-stop`, `dispatch-runner-restart`,
@@ -499,7 +502,7 @@ src/ui/
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header, embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
-  working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field and dismiss controls
+  working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs
 web/                     the remote port's web page, no build step and no dependency: `index.html`, `app.css`, `app.js` (pair from the invite URL's fragment into a cookie, list sessions live by default and waiting first, narrowed by state, kind, project and a name search and sorted four ways, the choices kept in `localStorage`, a Claude Code session's conversation by turn with earlier turns on request, a command's or service's runs with the chosen run's output and its files by name, or any other session's screen, a reply under `control`, polling hastened by the events socket; its routes in one table the host test reads), and `app.test.js` (its pure parts under `node --test`, run by `adapters::web`'s tests: without node they fail on CI and print `SKIPPED:` elsewhere)

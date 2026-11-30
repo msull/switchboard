@@ -108,6 +108,7 @@ fn record(project: ProjectId, name: &str, kind: SessionKind, order: u32) -> Sess
         token_hash: None,
         standing: None,
         replaced: Vec::new(),
+        dispatch_role: None,
         asking: None,
     }
 }
@@ -3958,7 +3959,7 @@ fn recent_set_of_one(
     core.dispatch(
         AppAction::NewRuleSet {
             name: None,
-            rule: switchboard::core::SetRule::Recent { hours: 24 },
+            rule: switchboard::core::SetRule::recent(24),
         },
         switchboard::core::Clock::at(1),
     );
@@ -3983,6 +3984,73 @@ fn a_rule_set_card_is_dismissed_from_its_corner() {
     );
     assert!(harness.state().core().rule_members(set).is_empty());
     harness.get_by_label("No session active in the last 24 h");
+}
+
+/// A kind's pill hides that kind; the set then says the filters hid
+/// everything, and the pill stays to bring it back.
+#[test]
+fn a_rule_sets_kind_pill_hides_its_kind_and_stays_to_bring_it_back() {
+    use switchboard::core::{KindGroup, SetRule};
+    let (mut harness, ids) = harness();
+    let (set, id) = recent_set_of_one(&mut harness, &ids);
+    harness.get_by_label("Agents 1").click();
+    harness.run_steps(2);
+    assert_eq!(
+        actions(&harness),
+        vec![AppAction::SetRuleKindShown {
+            set,
+            kind: KindGroup::Agents,
+            show: false,
+        }]
+    );
+    assert!(harness.state().core().rule_members(set).is_empty());
+    let Some(SetRule::Recent { hidden, .. }) =
+        harness.state().core().working_set(set).unwrap().rule
+    else {
+        panic!("a rule set");
+    };
+    assert!(hidden.hides(KindGroup::Agents));
+    harness.get_by_label("The filters hide every session active in the last 24 h");
+    harness.get_by_label("Agents 1").click();
+    harness.run_steps(2);
+    assert_eq!(
+        actions(&harness).last(),
+        Some(&AppAction::SetRuleKindShown {
+            set,
+            kind: KindGroup::Agents,
+            show: true,
+        })
+    );
+    assert_eq!(harness.state().core().rule_members(set), &[id]);
+}
+
+/// A session Dispatch marked unattended is hidden until the Hide pill
+/// is turned off.
+#[test]
+fn the_hide_pill_lets_dispatchs_unattended_sessions_back_in() {
+    let (mut harness, ids) = harness();
+    let (set, id) = recent_set_of_one(&mut harness, &ids);
+    let core = harness.state_mut().core_mut_for_seeding();
+    let mut workspaces = core.workspaces().to_vec();
+    for s in workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        if s.id == id {
+            s.dispatch_role = Some(switchboard::core::DispatchRole::Unattended);
+        }
+    }
+    let host = core.host_status(id).cloned().into_iter().collect();
+    core.seed(workspaces, host);
+    core.dispatch(AppAction::Tick, switchboard::core::Clock::at(2));
+    harness.run_steps(2);
+    assert!(harness.state().core().rule_members(set).is_empty());
+    harness.get_by_label("The filters hide every session active in the last 24 h");
+    harness.get_by_label("Hide Dispatch's unattended").click();
+    harness.run_steps(2);
+    assert_eq!(
+        actions(&harness),
+        vec![AppAction::SetRuleShowUnattended { set, show: true }]
+    );
+    assert_eq!(harness.state().core().rule_members(set), &[id]);
+    harness.get_by_label("claude-agent");
 }
 
 /// A set card blocked at a permission prompt still shows the question.
@@ -4049,7 +4117,7 @@ fn a_rule_sets_hours_are_typed_in_its_header_and_it_cannot_be_arranged() {
     );
     assert_eq!(
         harness.state().core().working_set(set).unwrap().rule,
-        Some(switchboard::core::SetRule::Recent { hours: 48 })
+        Some(switchboard::core::SetRule::recent(48))
     );
 }
 
@@ -4090,7 +4158,7 @@ fn a_rule_sets_running_only_and_card_size_are_set_in_its_header() {
 fn an_off_grid_card_size_is_not_saved_by_showing_its_set() {
     // A hand-edited `views.json` can hold a scale the slider would snap.
     let ws = switchboard::core::WorkingSet {
-        rule: Some(switchboard::core::SetRule::Recent { hours: 24 }),
+        rule: Some(switchboard::core::SetRule::recent(24)),
         card_scale: 95,
         ..switchboard::core::WorkingSet::named("Recent")
     };
@@ -4136,10 +4204,7 @@ fn the_rail_makes_a_recent_sessions_set() {
     let set = first_set(&harness);
     let made = harness.state().core().working_set(set).unwrap().clone();
     assert_eq!(made.name, "Recent sessions");
-    assert_eq!(
-        made.rule,
-        Some(switchboard::core::SetRule::Recent { hours: 24 })
-    );
+    assert_eq!(made.rule, Some(switchboard::core::SetRule::recent(24)));
     assert_eq!(harness.state().core().view(), View::WorkingSet(set));
 }
 
@@ -5053,6 +5118,7 @@ fn seed_review(
         created: at(200),
         updated: at(200),
         op: None,
+        dispatch_role: None,
     };
     let id = run.id;
     let core = harness.state_mut().core_mut_for_seeding();
