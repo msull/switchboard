@@ -17,8 +17,11 @@ rehydrated?" before "what does the pane look like?"
   environment variables, and the data directory contents. Keep all three
   current.
 - `spikes/*/README.md` hold verified commands and measured numbers. Copy
-  from them rather than re-deriving; add a new spike directory for any
-  new risky mechanism before building on it.
+  from them rather than re-deriving (`scripts/spikes.sh` lists them).
+  Before building on any new risky mechanism, add a spike directory,
+  `spikes/<YYYYMMDD-HHMM>-<slug>/` (UTC start time), whose README starts
+  with a `Question:` line and an `Answer:` line; add no index row
+  (`spikes/README.md`).
 - `docs/lessons.md` explains why the architecture is shaped this way.
 - `docs/live-app.md` is the guide to working on the running app and the
   headset: the rules that bind an agent there, how a build reaches the
