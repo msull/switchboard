@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump when the on-disk shape changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// How the UI picks its colours: follow the system, or force one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1241,6 +1241,26 @@ pub struct Standing {
     /// of the app between the spawn and the send does not lose it.
     #[serde(default)]
     pub brief_pending: bool,
+    /// Silent replies (`core::standing::SILENT_REPLY` to a wake no person
+    /// opened) since the last reply that was shown. `None` once a reply
+    /// is shown, a person types, or the session starts over.
+    #[serde(default)]
+    pub silent: Option<SilentRun>,
+    /// When the agent last finished a turn that was not silent: the time
+    /// lists order and age the row by while a wake runs or after a
+    /// silent one, so a no-news wake does not move it.
+    #[serde(default)]
+    pub replied_at: Option<SystemTime>,
+}
+
+/// A run of silent replies: how many, and when the last one came.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentRun {
+    /// Silent replies in the run.
+    pub count: u32,
+    /// When the latest one finished, if known.
+    #[serde(default)]
+    pub last: Option<SystemTime>,
 }
 
 /// How long background work may hold a stopped agent: a dev server or a

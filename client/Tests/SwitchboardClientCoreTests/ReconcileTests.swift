@@ -239,6 +239,23 @@ final class ReconcileTests: XCTestCase {
         XCTAssertEqual(sorted.filter(filters.admits).map(\.ref.recordID), ["c"])
     }
 
+    func testTheUnifiedOrderUsesAHeldListedTime() {
+        func item(_ id: String, stop: UInt64, listed: UInt64?) -> UnifiedSession {
+            UnifiedSession(
+                ref: SessionRef(serverID: a, recordID: id),
+                session: SessionView(
+                    id: id, project: "p", name: id, card: "idle", lastStopAtMs: stop, listedMs: listed),
+                serverName: a.short, stale: false)
+        }
+        // "quiet" stopped last, after a silent wake, but is held at its
+        // last reply, older than "busy"'s.
+        let sorted = UnifiedOrder.sort([
+            item("quiet", stop: 90, listed: 10),
+            item("busy", stop: 50, listed: nil),
+        ])
+        XCTAssertEqual(sorted.map(\.ref.recordID), ["busy", "quiet"])
+    }
+
     /// The filter menu's choices are the hosts by name and the card
     /// words present, and a poll that moves only the fetch time or the
     /// order of sessions leaves them equal, so the open menu stands.

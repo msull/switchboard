@@ -941,9 +941,14 @@ impl AppCore {
                     s.pending_at_stop = None;
                     s.last_exit = None;
                     s.pending_launch = false;
+                    // Nor stayed silent: a run belongs to one session.
+                    if let Some(standing) = &mut s.standing {
+                        standing.silent = None;
+                    }
                 });
                 // Nor been sent anything for an ask it no longer has.
                 self.relayed.retain(|r| *r != id);
+                self.turns.retain(|(r, _)| *r != id);
                 self.spawned_at.retain(|(r, _)| *r != id);
                 self.spawned_at.push((id, now.wall));
                 // Until the next host poll, treat the session as running so

@@ -1221,7 +1221,30 @@ fn turn_block(
             menus.without_clone(),
         );
     }
+    silent_note(ui, turn);
     ui.add_space(6.0);
+}
+
+/// One small muted line under the answer for a run of silent replies.
+fn silent_note(ui: &mut Ui, turn: &Turn) {
+    if let Some(run) = &turn.silent {
+        let muted = theme::palette(ui).n600;
+        ui.label(RichText::new(silent_line(run)).small().color(muted));
+    }
+}
+
+/// The line under an answer a standing agent's silent wakes left in
+/// place: `no update ×4, last 17:56`, the time local.
+#[must_use]
+fn silent_line(run: &crate::core::SilentRun) -> String {
+    match run.last {
+        Some(t) => format!(
+            "no update ×{}, last {}",
+            run.count,
+            chrono::DateTime::<chrono::Local>::from(t).format("%H:%M")
+        ),
+        None => format!("no update ×{}", run.count),
+    }
 }
 
 /// One folded list of activity rows. The first group of a turn shows

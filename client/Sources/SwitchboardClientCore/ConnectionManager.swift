@@ -271,8 +271,10 @@ public enum UnifiedOrder {
             let ra = CardRank.rank(of: a.session.card)
             let rb = CardRank.rank(of: b.session.card)
             if ra != rb { return ra < rb }
-            let ta = a.session.lastStopAtMs ?? 0
-            let tb = b.session.lastStopAtMs ?? 0
+            // A standing agent's held reply time, when the host sends
+            // one, so a wake with nothing to say does not move it.
+            let ta = a.session.listedMs ?? a.session.lastStopAtMs ?? 0
+            let tb = b.session.listedMs ?? b.session.lastStopAtMs ?? 0
             if ta != tb { return ta > tb }
             return a.ref.recordID < b.ref.recordID
         }

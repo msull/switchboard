@@ -166,6 +166,8 @@ input[type="search"], select {
 
 .turn details { margin: 6px 0; }
 
+.turn .silent { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+
 .turn summary { color: var(--muted); font-size: 14px; cursor: pointer; }
 
 .turn details ol {

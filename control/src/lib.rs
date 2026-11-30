@@ -737,6 +737,25 @@ pub struct SessionView {
     /// process group. An older app omits it.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// A standing agent's run of silent replies to wakes since its last
+    /// shown reply. Omitted when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<SilentView>,
+    /// When set, lists order and age the row by this instead of its
+    /// other times, in milliseconds since the epoch: a standing agent's
+    /// last shown reply, held while a wake runs or after a silent one.
+    /// Omitted when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_ms: Option<u64>,
+}
+
+/// A run of silent replies: how many, and when the last came, in
+/// milliseconds since the epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct SilentView {
+    pub count: u32,
+    #[serde(default)]
+    pub last_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -846,6 +865,10 @@ pub enum OpStatus {
 }
 
 /// One reply line.
+// A reply is built once per request and written out as one line, so a
+// large `Session` variant costs nothing worth a box at every site that
+// makes or matches one.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "reply")]
 pub enum Reply {
@@ -1010,6 +1033,8 @@ mod tests {
             held_until_ms: Some(3),
             transcript: Some("/t/uuid.jsonl".into()),
             pid: None,
+            silent: None,
+            listed_ms: None,
         }
     }
 

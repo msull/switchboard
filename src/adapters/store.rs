@@ -346,7 +346,7 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing schema_version".to_string())?;
     match version {
-        // v2 to v19 added optional fields and variants only (v8: the
+        // v2 to v20 added optional fields and variants only (v8: the
         // project's space; v9: the control port's operation id, the
         // outside waiting reason, the pending-launch mark and the last
         // stop time; v10: a session's launcher environment; v11: when a
@@ -356,10 +356,11 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         // session's own ask; v15: an ask's kind and pending answer; v16:
         // a session's pending work at its last stop; v17: when a prompt
         // last began a session's turn; v18: a session's standing state;
-        // v19: the conversations a launch replaced),
+        // v19: the conversations a launch replaced; v20: a standing
+        // agent's run of silent replies and when it last replied),
         // so an older document reads with
         // their defaults; it is written back at the current version.
-        1..=19 => serde_json::from_value(value)
+        1..=20 => serde_json::from_value(value)
             .map(|mut w: Workspace| {
                 w.schema_version = SCHEMA_VERSION;
                 w
@@ -1090,6 +1091,7 @@ mod tests {
             restart_count: 3,
             handoff_at: Some(w.sessions[0].created + Duration::from_mins(2)),
             brief_pending: true,
+            ..Default::default()
         });
         let loaded = migrate(serde_json::to_value(&w).unwrap()).unwrap();
         assert_eq!(loaded, w);
@@ -1293,6 +1295,54 @@ mod tests {
             assert_eq!(ask.message, "which?");
             assert_eq!(ask.kind, AskKind::Note);
             assert_eq!(ask.answer, None);
+        }
+    }
+
+    #[test]
+    fn v18_standing_reads_with_no_silent_run() {
+        let mut w = workspace("v18");
+        w.schema_version = 18;
+        for s in &mut w.sessions {
+            s.standing = Some(crate::core::model::Standing::default());
+        }
+        let mut value = serde_json::to_value(&w).unwrap();
+        for s in value["sessions"].as_array_mut().unwrap() {
+            let standing = s["standing"].as_object_mut().unwrap();
+            assert!(standing.remove("silent").is_some());
+            assert!(standing.remove("replied_at").is_some());
+        }
+        let loaded = migrate(value).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert!(!loaded.sessions.is_empty());
+        for s in &loaded.sessions {
+            let standing = s.standing.as_ref().unwrap();
+            assert_eq!(standing.silent, None);
+            assert_eq!(standing.replied_at, None);
+        }
+    }
+
+    #[test]
+    fn v20_silent_run_round_trips() {
+        let mut w = workspace("v20");
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7);
+        for s in &mut w.sessions {
+            s.standing = Some(crate::core::model::Standing {
+                silent: Some(crate::core::model::SilentRun {
+                    count: 3,
+                    last: Some(at),
+                }),
+                replied_at: Some(at),
+                ..Default::default()
+            });
+        }
+        let value = serde_json::to_value(&w).unwrap();
+        assert_eq!(value["schema_version"], serde_json::json!(20));
+        let loaded = migrate(value).unwrap();
+        assert!(!loaded.sessions.is_empty());
+        for s in &loaded.sessions {
+            let standing = s.standing.as_ref().unwrap();
+            assert_eq!(standing.silent.as_ref().unwrap().count, 3);
+            assert_eq!(standing.replied_at, Some(at));
         }
     }
 }

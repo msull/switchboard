@@ -817,6 +817,9 @@ struct Gate {
 #[derive(Debug, Default)]
 pub struct FakeTranscriptState {
     pub conversation: Option<Conversation>,
+    /// What `read_standing` serves when set, so a test can tell which
+    /// read a caller asked for; otherwise it serves `conversation`.
+    pub folded: Option<Conversation>,
     /// Bumped by every `set`, so a version names each conversation.
     pub version: u64,
 }
@@ -833,6 +836,13 @@ impl FakeTranscripts {
     pub fn set(&self, conversation: Option<Conversation>) {
         let mut state = self.state.lock().expect("fake transcripts");
         state.conversation = conversation;
+        state.version += 1;
+    }
+
+    /// Replace what a standing agent's read serves; the version moves.
+    pub fn set_folded(&self, conversation: Option<Conversation>) {
+        let mut state = self.state.lock().expect("fake transcripts");
+        state.folded = conversation;
         state.version += 1;
     }
 
@@ -864,6 +874,20 @@ impl TranscriptReader for FakeTranscripts {
             .conversation
             .clone()
             .ok_or_else(|| "no transcript".to_owned())
+    }
+    fn read_standing(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
+        let folded = self.state.lock().expect("fake transcripts").folded.clone();
+        match folded {
+            Some(c) => Ok(c),
+            None => self.read(handle),
+        }
+    }
+    fn read_standing_masked(
+        &self,
+        handle: &ResumeHandle,
+        mask: &dyn Fn(&str) -> String,
+    ) -> Result<Conversation, String> {
+        self.read_standing(handle).map(|c| c.masked(mask))
     }
     fn modified(&self, handle: &ResumeHandle) -> Option<SystemTime> {
         self.version(handle)?.modified
@@ -989,6 +1013,20 @@ impl crate::ports::standing::StandingFiles for FakeStanding {
             .expect("fake standing")
             .push((dir.to_path_buf(), text.to_owned()));
         Ok(Self::hash(text))
+    }
+    fn refresh_base(
+        &self,
+        dir: &Path,
+        _agent: crate::core::AgentKind,
+    ) -> Result<Option<String>, String> {
+        // The fake keeps only the owner's text, so there is no base to
+        // change: the file stands as it was.
+        Ok(self
+            .files
+            .lock()
+            .expect("fake standing")
+            .get(dir)
+            .map(|t| Self::hash(t)))
     }
 }
 
