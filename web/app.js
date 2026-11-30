@@ -131,10 +131,25 @@ function isLive(s) {
 /**
  * When the session last did anything, in milliseconds: the latest of
  * the pane printing, the record being seen, and the agent stopping. An
- * ended session has only the last two.
+ * ended session has only the last two. A standing agent's `listed_ms`,
+ * when the host sends it, replaces them all: a wake with nothing to say
+ * does not move the row.
  */
 function recencyMs(s) {
+  if (s.listed_ms != null) return s.listed_ms;
   return Math.max(s.last_activity_ms || 0, s.last_seen_ms || 0, s.last_stop_at_ms || 0);
+}
+
+/**
+ * The line under an answer a standing agent's silent wakes left in
+ * place: `no update ×4, last 17:56`, the time local; no time, no `last`.
+ */
+function silentLine(silent) {
+  const count = `no update ×${silent.count}`;
+  if (silent.last_ms == null) return count;
+  const at = new Date(silent.last_ms);
+  const two = (n) => String(n).padStart(2, '0');
+  return `${count}, last ${two(at.getHours())}:${two(at.getMinutes())}`;
 }
 
 function passesState(s, state) {
@@ -377,6 +392,7 @@ if (typeof module !== 'undefined' && module.exports) {
     readView,
     isLive,
     recencyMs,
+    silentLine,
     arrangeSessions,
     emptyText,
     changedCount,
@@ -1065,6 +1081,12 @@ if (typeof document !== 'undefined') {
         answer.className = 'answer';
         answer.textContent = turn.final_text;
         article.append(answer);
+      }
+      if (turn.silent) {
+        const silent = document.createElement('p');
+        silent.className = 'silent';
+        silent.textContent = silentLine(turn.silent);
+        article.append(silent);
       }
       list.append(article);
     }

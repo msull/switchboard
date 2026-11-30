@@ -860,6 +860,15 @@ impl AppCore {
                 Some(Liveness::Running { pid, .. }) => Some(*pid),
                 _ => None,
             },
+            silent: s
+                .standing
+                .as_ref()
+                .and_then(|st| st.silent.as_ref())
+                .map(|run| wire::SilentView {
+                    count: run.count,
+                    last_ms: run.last.and_then(epoch_ms),
+                }),
+            listed_ms: self.listed_at(id).and_then(epoch_ms),
         })
     }
 

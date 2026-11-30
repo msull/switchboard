@@ -171,6 +171,31 @@ impl StandingFiles for StandingDirs {
         }
         write_file(dir, agent, text)
     }
+
+    fn refresh_base(&self, dir: &Path, agent: AgentKind) -> Result<Option<String>, String> {
+        self.checked(dir)?;
+        let path = dir.join(agent.instructions_file());
+        refuse_symlink(&path)?;
+        let old = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let marker = INSTRUCTIONS_MARKER.as_bytes();
+        let Some(at) = old.windows(marker.len()).position(|w| w == marker) else {
+            return Ok(None);
+        };
+        // Only the base is replaced: the owner's bytes are carried over
+        // as they are, not run through `compose`, which trims, and the
+        // size limit is for text the owner sends, not text already here.
+        let mut bytes = base_instructions(agent).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&old[at..]);
+        if bytes != old {
+            JsonStore::write_atomic(dir, &path, &bytes, true).map_err(|e| e.to_string())?;
+        }
+        Ok(Some(hash_hex(&bytes)))
+    }
 }
 
 #[cfg(test)]
@@ -301,5 +326,78 @@ mod tests {
                 .handoff_at
                 .is_some()
         );
+    }
+
+    #[test]
+    fn refresh_base_rewrites_only_the_base() {
+        let (_tmp, dirs) = dirs();
+        let p = dirs
+            .prepare("ops", AgentKind::ClaudeCode, None)
+            .expect("prepared");
+        let file = p.dir.join("CLAUDE.md");
+        // An older base, and the owner's text with trailing space a
+        // compose would trim.
+        let owner = format!("{INSTRUCTIONS_MARKER}\n\nMine.  \n\n\n");
+        let old = format!("# Old base\n\n{owner}");
+        std::fs::write(&file, &old).expect("old");
+        let hash = dirs
+            .refresh_base(&p.dir, AgentKind::ClaudeCode)
+            .expect("refreshed")
+            .expect("hash");
+        let now = std::fs::read_to_string(&file).expect("file");
+        assert_eq!(
+            now,
+            format!("{}\n{owner}", base_instructions(AgentKind::ClaudeCode))
+        );
+        assert_eq!(hash, hash_hex(now.as_bytes()));
+        assert_eq!(
+            std::fs::read_to_string(p.dir.join("CLAUDE.md.bak")).expect("bak"),
+            old
+        );
+        // Unchanged: no write, so the backup still holds the old file.
+        let again = dirs
+            .refresh_base(&p.dir, AgentKind::ClaudeCode)
+            .expect("again");
+        assert_eq!(again, Some(hash));
+        assert_eq!(
+            std::fs::read_to_string(p.dir.join("CLAUDE.md.bak")).expect("bak"),
+            old
+        );
+    }
+
+    #[test]
+    fn refresh_base_leaves_a_missing_or_unmarked_file_alone() {
+        let (tmp, dirs) = dirs();
+        let p = dirs
+            .prepare("ops", AgentKind::ClaudeCode, None)
+            .expect("prepared");
+        let file = p.dir.join("CLAUDE.md");
+        std::fs::write(&file, "the owner's own file").expect("unmarked");
+        assert_eq!(dirs.refresh_base(&p.dir, AgentKind::ClaudeCode), Ok(None));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("file"),
+            "the owner's own file"
+        );
+        std::fs::remove_file(&file).expect("rm");
+        assert_eq!(dirs.refresh_base(&p.dir, AgentKind::ClaudeCode), Ok(None));
+        assert!(!file.exists());
+        let outside = tmp.path().join("ops");
+        std::fs::create_dir_all(&outside).expect("outside");
+        assert!(dirs.refresh_base(&outside, AgentKind::ClaudeCode).is_err());
+        let elsewhere = tmp.path().join("elsewhere.md");
+        std::fs::write(&elsewhere, format!("x\n{INSTRUCTIONS_MARKER}\n")).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, &file).expect("symlink");
+        assert!(dirs.refresh_base(&p.dir, AgentKind::ClaudeCode).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).expect("elsewhere"),
+            format!("x\n{INSTRUCTIONS_MARKER}\n")
+        );
+    }
+
+    #[test]
+    fn the_base_text_teaches_the_silent_reply_to_claude_code_only() {
+        use crate::core::standing::SILENT_REPLY;
+        assert!(base_instructions(AgentKind::ClaudeCode).contains(SILENT_REPLY));
+        assert!(!base_instructions(AgentKind::Codex).contains(SILENT_REPLY));
     }
 }

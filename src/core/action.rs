@@ -649,6 +649,13 @@ pub enum AppAction {
     },
     /// Kill a standing agent and remove its record; its directory stays.
     RemoveStanding(RecordId),
+    /// The base text of a standing agent's instructions file was brought
+    /// up to date before a Restart: `Ok(Some(hash))` is the file's hash,
+    /// `Ok(None)` a file that was left alone.
+    StandingBaseRefreshed {
+        id: RecordId,
+        result: Result<Option<String>, String>,
+    },
     Tick,
     /// One command from the control port, run quietly under its
     /// operation id; the outcome is taken with `take_control_outcome`.
@@ -947,6 +954,14 @@ pub enum Effect {
         dir: PathBuf,
         text: String,
     },
+    /// Rewrite the base text above the marker in a standing agent's
+    /// instructions file in `dir`, keeping the owner's part (reports
+    /// `StandingBaseRefreshed`).
+    RefreshStandingBase {
+        id: RecordId,
+        agent: AgentKind,
+        dir: PathBuf,
+    },
     /// Read `<root>/.switchboard/project.json`; answered with
     /// `ProjectConfigRead`.
     ReadProjectConfig {
@@ -1235,6 +1250,10 @@ pub struct AppCore {
     /// Text to submit as the first prompt of a record's next launch,
     /// on its command line. Consumed by `launch_prepared`.
     pub(super) first_prompts: Vec<(RecordId, String)>,
+    /// Where each Claude Code standing agent is in its turn, as its hook
+    /// events say: whether a reply may be silent. Transient; after a
+    /// restart a record has none until its next event.
+    pub(super) turns: Vec<(RecordId, crate::core::standing::TurnState)>,
     /// How long each waiting run's file has looked the same.
     pub(super) probes: Vec<crate::core::workflow::Probe>,
     /// Waiting runs whose agent's pane has printed nothing for
@@ -1391,6 +1410,7 @@ impl AppCore {
             | AppAction::StandingSeen { .. }
             | AppAction::SaveStandingInstructions { .. }
             | AppAction::StandingInstructionsWritten { .. }
+            | AppAction::StandingBaseRefreshed { .. }
             | AppAction::RemoveStanding(_) => self.standing_action(action, now, &mut out),
             AppAction::Tick => self.tick(now, &mut out),
             AppAction::SetEnvSetup { open } => {
@@ -2457,6 +2477,7 @@ impl AppCore {
         self.spawned_at.retain(|(r, _)| !gone(*r));
         self.typed.retain(|(r, ..)| !gone(*r));
         self.standing_hashes.retain(|(r, _)| !gone(*r));
+        self.turns.retain(|(r, _)| !gone(*r));
         if self.codex_pending.is_some_and(gone) {
             self.codex_pending = None;
         }

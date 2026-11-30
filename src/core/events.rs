@@ -170,6 +170,7 @@ impl AppCore {
         // that after it would be a second, stale reply.
         let dropped = pending.filter(|_| answers);
         let stopped = matches!(event.kind, EventKind::Stopped { .. });
+        self.track_silence(id, &event, turn_open, out);
         self.edit_session(id, out, |s| {
             s.last_event_at = Some(event.at);
             s.last_seen = s.last_seen.max(event.at);

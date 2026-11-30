@@ -64,4 +64,14 @@ pub trait StandingFiles: Send + Sync {
         agent: AgentKind,
         text: &str,
     ) -> Result<String, String>;
+    /// Rewrite the base text above the marker to this build's, keeping
+    /// the marker and everything after it byte for byte, and keeping the
+    /// old file as `.bak`; nothing is written when the bytes would not
+    /// change. Returns the file's hash as it now stands, or `Ok(None)`
+    /// for a missing file or one with no marker, which is left alone.
+    ///
+    /// # Errors
+    /// `dir` is not a direct child of the standing root, a symlink is in
+    /// the way, or the read or write failed.
+    fn refresh_base(&self, dir: &Path, agent: AgentKind) -> Result<Option<String>, String>;
 }

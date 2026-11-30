@@ -258,6 +258,8 @@ impl FakeSwitchboard {
             held_until_ms: None,
             transcript,
             pid: Some(5000 + u32::try_from(self.sessions.len()).unwrap()),
+            silent: None,
+            listed_ms: None,
         });
         self.resumable.push(id.clone());
         id

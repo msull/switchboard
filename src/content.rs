@@ -384,6 +384,10 @@ pub enum Source {
         root: PathBuf,
         cwd: PathBuf,
         others: Vec<(ProjectId, PathBuf)>,
+        /// A standing agent's: its silent wakes are folded
+        /// (`TranscriptReader::read_standing`). A record never changes
+        /// between the two, so the cache needs no key for it.
+        standing: bool,
     },
     Log(PathBuf),
     /// A pinned file: the project root and the path under it.
@@ -896,6 +900,7 @@ impl Cache {
         handle: &ResumeHandle,
         roots: Roots<'_>,
         policy: &Policy,
+        standing: bool,
     ) -> Result<(u64, &Conversation, &Links), ContentError> {
         let version = transcripts
             .version(handle)
@@ -904,9 +909,13 @@ impl Cache {
             &e.handle == handle && e.version == version && e.policy == policy.fingerprint
         });
         if !current {
-            let conversation = transcripts
-                .read_masked(handle, &|s| policy.mask(s))
-                .map_err(ContentError::Failed)?;
+            let mask = |s: &str| policy.mask(s);
+            let conversation = if standing {
+                transcripts.read_standing_masked(handle, &mask)
+            } else {
+                transcripts.read_masked(handle, &mask)
+            }
+            .map_err(ContentError::Failed)?;
             let previous = self.transcripts.remove(&record).map(|e| e.links);
             let links = link_map(&conversation, roots, &previous.unwrap_or_default());
             self.transcripts.insert(
@@ -940,8 +949,10 @@ impl Cache {
         handle: &ResumeHandle,
         roots: Roots<'_>,
         policy: &Policy,
+        standing: bool,
     ) -> Result<(u64, serde_json::Value), ContentError> {
-        let (version, _, _) = self.conversation(transcripts, record, handle, roots, policy)?;
+        let (version, _, _) =
+            self.conversation(transcripts, record, handle, roots, policy, standing)?;
         let Some(entry) = self.transcripts.get(&record) else {
             return Err(ContentError::Failed(
                 "the transcript was not kept".to_owned(),
@@ -1161,6 +1172,7 @@ fn observe(
                 root,
                 cwd,
                 others,
+                standing,
             },
             view,
         ) => observe_transcript(
@@ -1171,6 +1183,7 @@ fn observe(
             Roots { root, cwd, others },
             view,
             &policy,
+            *standing,
         ),
         (
             Source::Find {
@@ -1219,6 +1232,7 @@ fn observe(
 
 /// A transcript read on the worker: the files its tool calls wrote, or
 /// the conversation cut to `view`.
+#[allow(clippy::too_many_arguments)] // the job's parts, taken apart once
 fn observe_transcript(
     transcripts: &dyn TranscriptReader,
     cache: &mut Cache,
@@ -1227,12 +1241,13 @@ fn observe_transcript(
     roots: Roots<'_>,
     view: ContentView,
     policy: &Policy,
+    standing: bool,
 ) -> Result<(u64, serde_json::Value), ContentError> {
     if view == ContentView::Files {
-        return cache.edited_files(transcripts, record, handle, roots, policy);
+        return cache.edited_files(transcripts, record, handle, roots, policy, standing);
     }
     cache
-        .conversation(transcripts, record, handle, roots, policy)
+        .conversation(transcripts, record, handle, roots, policy, standing)
         .map(|(source, conversation, links)| {
             let resume_id = handle.provider_id();
             let body = match view {
@@ -1674,7 +1689,7 @@ fn turn_value(
             v
         })
         .collect();
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "n": turn.n,
         "at_ms": ms(turn.at),
         "end_ms": ms(turn.end),
@@ -1688,7 +1703,15 @@ fn turn_value(
         "errors": turn.errors,
         "permission_mode": turn.permission_mode,
         "truncated": truncated,
-    })
+    });
+    // Only when set, so a turn of an ordinary session reads as before.
+    if let Some(run) = &turn.silent {
+        value["silent"] = serde_json::json!({
+            "count": run.count,
+            "last_ms": ms(run.last),
+        });
+    }
+    value
 }
 
 /// The first `cap` bytes of `text` on a character boundary, and
@@ -2274,6 +2297,49 @@ mod tests {
         assert_eq!(last["n"], 3);
         assert_eq!(last["text"], "answer 3");
         assert_eq!(last["total"], 3);
+    }
+
+    /// A standing agent's transcript, read folded: the asked turn's
+    /// answer stays through a silent wake, for the last response and for
+    /// the ask's reply, and the turn carries the run.
+    #[test]
+    fn a_silent_wake_leaves_the_answer_and_the_ask_reply_in_place() {
+        use crate::ports::transcript::TranscriptReader as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let ask = format!("Owner message ask-{:012x} (from web): which?", 7);
+        let lines = [
+            serde_json::json!({"type":"user","timestamp":"2026-11-30T10:00:00Z","turnOrigin":"human",
+                "message":{"role":"user","content":ask}}),
+            serde_json::json!({"type":"assistant","timestamp":"2026-11-30T10:00:05Z",
+                "message":{"model":"m","content":[{"type":"text","text":"The blue one."}]}}),
+            serde_json::json!({"type":"user","timestamp":"2026-11-30T10:01:00Z","turnOrigin":"task_notification",
+                "message":{"role":"user","content":"<task-notification>done</task-notification>"}}),
+            serde_json::json!({"type":"assistant","timestamp":"2026-11-30T10:01:05Z",
+                "message":{"model":"m","content":[{"type":"text","text":crate::core::standing::SILENT_REPLY}]}}),
+        ];
+        let text: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+        std::fs::write(&path, text).unwrap();
+        let handle = ResumeHandle::ClaudeCode {
+            session_id: uuid::Uuid::nil(),
+            transcript: Some(path),
+        };
+        let reader = crate::adapters::transcript::ClaudeTranscripts;
+        let folded = reader.read_standing(&handle).unwrap();
+        let last = last_response(&folded, &Links::new(), "r");
+        assert_eq!(last["text"], "The blue one.");
+        assert_eq!(ask_reply(&folded, 7)["reply"], "The blue one.");
+        let turn = turn_body(&folded, &Links::new(), "r", 1);
+        assert_eq!(turn["turn"]["silent"]["count"], 1, "{turn}");
+        assert!(turn["turn"]["silent"]["last_ms"].is_u64());
+
+        let plain = reader.read(&handle).unwrap();
+        assert_eq!(
+            ask_reply(&plain, 7)["reply"],
+            crate::core::standing::SILENT_REPLY
+        );
+        let turn = turn_body(&plain, &Links::new(), "r", 1);
+        assert!(turn["turn"].get("silent").is_none(), "{turn}");
     }
 
     #[test]

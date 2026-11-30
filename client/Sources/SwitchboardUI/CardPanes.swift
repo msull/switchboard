@@ -344,7 +344,8 @@ enum SlotChoices {
     }
 
     private static func lastActive(_ session: SessionView) -> UInt64 {
-        max(session.lastActivityMs ?? 0, session.lastStopAtMs ?? 0)
+        if let listed = session.listedMs { return listed }
+        return max(session.lastActivityMs ?? 0, session.lastStopAtMs ?? 0)
     }
 }
 

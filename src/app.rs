@@ -907,6 +907,12 @@ impl SwitchboardApp {
                 id,
                 result: s.standing.write_instructions(&dir, agent, &text),
             }),
+            Effect::RefreshStandingBase { id, agent, dir } => {
+                Some(AppAction::StandingBaseRefreshed {
+                    id,
+                    result: s.standing.refresh_base(&dir, agent),
+                })
+            }
             Effect::Kill(host) => {
                 self.host_gen += 1;
                 failed(self.services.host.kill(&host), || {
@@ -1266,9 +1272,9 @@ impl SwitchboardApp {
     /// takes longer than a frame to parse, and `drain_conversations`
     /// takes the answer.
     fn refresh_conversation(&mut self, id: RecordId) {
-        let Some(handle) = self.core.session(id).and_then(|s| {
+        let Some((handle, standing)) = self.core.session(id).and_then(|s| {
             matches!(s.kind, SessionKind::Agent(_))
-                .then(|| s.resume.clone())
+                .then(|| s.resume.clone().map(|h| (h, s.standing.is_some())))
                 .flatten()
         }) else {
             return;
@@ -1289,9 +1295,16 @@ impl SwitchboardApp {
             // read for the life of the app and never be read again.
             // `AssertUnwindSafe` says the borrowed handle is fine to use
             // after a panic: the closure only reads it.
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.read(&handle)))
-                    .unwrap_or_else(|_| Err("the transcript read panicked".to_owned()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // A standing agent's silent wakes fold into the turn
+                // before them.
+                if standing {
+                    reader.read_standing(&handle)
+                } else {
+                    reader.read(&handle)
+                }
+            }))
+            .unwrap_or_else(|_| Err("the transcript read panicked".to_owned()));
             let _ = tx.send(ConversationDone {
                 id,
                 handle,
@@ -2369,6 +2382,7 @@ impl SwitchboardApp {
                             .filter(|w| w.project.id != record.project)
                             .map(|w| (w.project.id, w.project.root.clone()))
                             .collect(),
+                        standing: record.standing.is_some(),
                     },
                     _ => {
                         return Err((

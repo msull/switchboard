@@ -2120,6 +2120,26 @@ fn session_meta_names_each_model_when_there_are_several() {
 }
 
 #[test]
+fn a_turn_shows_its_run_of_silent_replies_under_the_answer() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(id, two_turns());
+    showing(&mut harness, View::Session(id));
+    assert!(harness.query_by_label_contains("no update").is_none());
+
+    let last = at(600);
+    let mut conversation = two_turns();
+    conversation.turns[1].silent = Some(switchboard::core::SilentRun {
+        count: 4,
+        last: Some(last),
+    });
+    harness.state_mut().conversations.seed(id, conversation);
+    harness.run_steps(2);
+    let time = chrono::DateTime::<chrono::Local>::from(last).format("%H:%M");
+    harness.get_by_label(&format!("no update ×4, last {time}"));
+}
+
+#[test]
 fn claude_session_shows_the_conversation_and_message_box() {
     let (mut harness, ids) = harness();
     plain_message_box(&mut harness);
@@ -8311,6 +8331,7 @@ fn standing_harness(
         restart_count: 2,
         handoff_at: None,
         brief_pending: false,
+        ..Default::default()
     });
     let id = r.id;
     let mut ws = Workspace::new(p);

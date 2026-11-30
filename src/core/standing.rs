@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::action::{AppAction, AppCore, Clock, Effect, Out};
-use super::model::{AgentKind, Launch, RecordId, SessionKind, SessionRecord, Standing};
+use super::model::{Activity, AgentKind, Launch, RecordId, SessionKind, SessionRecord, Standing};
 use crate::ports::events::{EventKind, SessionEvent};
 use crate::ports::standing::PreparedStanding;
 
@@ -36,11 +36,25 @@ pub const INSTRUCTIONS_MARKER: &str =
 /// prompt is typed into the pane and a newline would submit it early.
 const CONVENTION: &str = "This directory is your memory, and nothing else carries over between sessions: append a dated line to ledger.md as each piece of work goes, keep notes.md current with what you know and are working on, and rewrite handoff.md when a piece of work ends, saying where things stand and what comes next.";
 
+/// The whole reply a Claude Code standing agent gives to a wake that has
+/// nothing for the owner. Matched exactly, after trimming, and only on a
+/// turn an injected prompt opened, so the word in prose is never hidden.
+pub const SILENT_REPLY: &str = "NO_UPDATE";
+
 /// What Switchboard writes above the marker in the instructions file.
 #[must_use]
 pub fn base_instructions(agent: AgentKind) -> String {
+    // Codex has no known sign of a turn it opened itself, so the reply
+    // could never be hidden there and would only show as the bare token.
+    let silent = if agent == AgentKind::ClaudeCode {
+        format!(
+            "\nWhen a turn was opened by something other than a person's message (a background task's or monitor's notification, a scheduled wake, a subagent's report) and there is nothing the owner needs to know, reply with exactly {SILENT_REPLY} and nothing else. Never reply that way to a person's message, or when something changed, failed or needs a decision. Switchboard hides such a reply, so put nothing the owner needs earlier in that turn.\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "# Standing agent\n\nYou are a standing agent run by Switchboard ({}). You are restarted into fresh sessions in this directory and never resumed.\n\n{CONVENTION}\n\nAt the start of a session read notes.md, handoff.md and the last 40 lines of ledger.md. If any is missing, say which and wait for the owner.\n",
+        "# Standing agent\n\nYou are a standing agent run by Switchboard ({}). You are restarted into fresh sessions in this directory and never resumed.\n\n{CONVENTION}\n\nAt the start of a session read notes.md, handoff.md and the last 40 lines of ledger.md. If any is missing, say which and wait for the owner.\n{silent}",
         agent.label()
     )
 }
@@ -52,6 +66,30 @@ pub fn launch_prompt(agent: AgentKind) -> String {
         "You are a standing agent and this directory is yours. Read {} here if it is not already in your context, then notes.md, handoff.md and the last 40 lines of ledger.md in this directory. If any of them is missing, say which and wait for the owner. {CONVENTION}",
         agent.instructions_file()
     )
+}
+
+/// Where a Claude Code standing agent is in its turn, as far as its hook
+/// events say. Only a turn an injected prompt opened, and no person
+/// joined, may end in a silent reply (`spikes/29-silent-turn`): eligibility
+/// is set by an injected prompt and never inferred from the absence of a
+/// typed one, since a queued message can run with no hook of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnState {
+    /// No turn is open.
+    Between,
+    /// An injected prompt opened the turn, and nobody has typed since.
+    Wake,
+    /// A person's prompt opened the turn.
+    Person,
+    /// A person typed into a turn already open; the message may still
+    /// be queued and run as the next turn with no hook.
+    Joined,
+}
+
+/// Whether a stop's last message is the silent reply.
+#[must_use]
+pub fn is_silent_reply(text: &str) -> bool {
+    text.trim() == SILENT_REPLY
 }
 
 /// Whether `name` can be a standing agent's directory: one path
@@ -117,6 +155,27 @@ impl AppCore {
                     Err(e) => self.error_about(id, format!("{name}: instructions not saved: {e}")),
                 }
             }
+            AppAction::StandingBaseRefreshed { id, result } => match result {
+                Ok(Some(hash)) => {
+                    // The launch that follows uses this file, so it is
+                    // both the seen and the launched one.
+                    let seed = hash.clone();
+                    self.set_standing_seen(id, Some(hash));
+                    self.edit_session(id, out, |s| {
+                        if let Some(standing) = &mut s.standing {
+                            standing.seed_hash = Some(seed);
+                        }
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let name = self.session_name(id);
+                    self.error_about(
+                        id,
+                        format!("{name}: instructions not brought up to date: {e}"),
+                    );
+                }
+            },
             AppAction::RemoveStanding(id) => self.remove_standing(id, now, out),
             _ => unreachable!("not a standing action"),
         }
@@ -313,11 +372,24 @@ impl AppCore {
         self.edit_session(id, out, |s| {
             if let Some(standing) = &mut s.standing {
                 standing.seed_hash = seen;
+                standing.silent = None;
                 if restart {
                     standing.restart_count += 1;
                 }
             }
         });
+        // A restarted agent gets this build's base text; its result is
+        // dispatched before the launch below runs, so the new session
+        // reads the new file. Only a Restart refreshes: a first launch
+        // takes the file as `prepare` made or found it, so a kept one
+        // learns of a newer base text at its next Restart.
+        if restart && let Some(record) = self.session(id) {
+            out.push(Effect::RefreshStandingBase {
+                id,
+                agent,
+                dir: record.cwd.clone(),
+            });
+        }
         // A pane killed before its release leaves this set, which is
         // harmless: only the next launch's session can take it, and a
         // return by resume clears it.
@@ -463,7 +535,7 @@ impl AppCore {
         }
     }
 
-    fn standing_seen_hash(&self, id: RecordId) -> Option<&str> {
+    pub(super) fn standing_seen_hash(&self, id: RecordId) -> Option<&str> {
         self.standing_hashes
             .iter()
             .find(|(r, _)| *r == id)
@@ -485,6 +557,7 @@ impl AppCore {
         self.kill_and_forget(id, out);
         self.standing_hashes.retain(|(r, _)| *r != id);
         self.first_prompts.retain(|(r, _)| *r != id);
+        self.turns.retain(|(r, _)| *r != id);
         self.trash_session(id, now);
     }
 
@@ -539,5 +612,136 @@ impl AppCore {
             }
             _ => false,
         }
+    }
+
+    /// Move a Claude Code standing agent's turn state on a hook event and
+    /// say whether a `Stop` was silent: the turn was a wake nobody joined
+    /// and its last message is exactly the silent reply. `activity` is
+    /// the record's before the event, read when there is no state (after
+    /// a restart): only an idle record can be between turns.
+    fn advance_turn(
+        &mut self,
+        id: RecordId,
+        kind: &EventKind,
+        turn_open: bool,
+        activity: Activity,
+    ) -> bool {
+        let tracked = self.session(id).is_some_and(|s| {
+            s.standing.is_some() && s.kind == SessionKind::Agent(AgentKind::ClaudeCode)
+        });
+        if !tracked {
+            return false;
+        }
+        let state = self.turn_state(id);
+        let (next, silent) = match kind {
+            // A notification delivered inside an open turn carries that
+            // turn's prompt, so it never makes a person's turn a wake.
+            EventKind::PromptInjected => match state {
+                Some(TurnState::Between) => (Some(TurnState::Wake), false),
+                None if activity == Activity::Idle => (Some(TurnState::Wake), false),
+                other => (other, false),
+            },
+            EventKind::PromptSubmitted => match state {
+                Some(TurnState::Wake | TurnState::Person | TurnState::Joined) => {
+                    (Some(TurnState::Joined), false)
+                }
+                Some(TurnState::Between) | None => (Some(TurnState::Person), false),
+            },
+            EventKind::Stopped { last_message, .. } => {
+                let silent = state == Some(TurnState::Wake)
+                    && last_message.as_deref().is_some_and(is_silent_reply);
+                // A person's message typed into the turn may still be
+                // queued and run next with no hook: that run is theirs.
+                let next = if state == Some(TurnState::Joined) {
+                    TurnState::Person
+                } else {
+                    TurnState::Between
+                };
+                (Some(next), silent)
+            }
+            EventKind::StopFailed { .. } => (Some(TurnState::Between), false),
+            EventKind::Notification { kind } if kind == "idle_prompt" => {
+                (Some(TurnState::Between), false)
+            }
+            EventKind::SessionStart if !turn_open => (Some(TurnState::Between), false),
+            EventKind::SessionEnded { .. } => (None, false),
+            _ => (state, false),
+        };
+        self.turns.retain(|(r, _)| *r != id);
+        if let Some(next) = next {
+            self.turns.push((id, next));
+        }
+        silent
+    }
+
+    /// A hook event's part in a standing agent's run of silent replies:
+    /// the turn state moves, a silent `Stop` adds to the run, a shown one
+    /// ends it and becomes the reply time, and a person's prompt or a new
+    /// session ends it too. Runs before the event's own edit, so the last
+    /// stop and the activity are still the previous ones.
+    pub(super) fn track_silence(
+        &mut self,
+        id: RecordId,
+        event: &SessionEvent,
+        turn_open: bool,
+        out: &mut Out,
+    ) {
+        let Some(before) = self
+            .session(id)
+            .filter(|s| s.standing.is_some())
+            .map(|s| s.activity)
+        else {
+            return;
+        };
+        let was_wake = self.turn_state(id) == Some(TurnState::Wake);
+        let silent = self.advance_turn(id, &event.kind, turn_open, before);
+        let opened = !was_wake && self.turn_state(id) == Some(TurnState::Wake);
+        let at = event.at;
+        self.edit_session(id, out, |s| {
+            let last_stop = s.last_stop_at;
+            let Some(standing) = &mut s.standing else {
+                return;
+            };
+            match &event.kind {
+                EventKind::Stopped { .. } if silent => {
+                    let run = standing.silent.get_or_insert_default();
+                    run.count += 1;
+                    run.last = Some(at);
+                }
+                EventKind::Stopped { .. } => {
+                    standing.silent = None;
+                    standing.replied_at = Some(at);
+                }
+                EventKind::PromptSubmitted | EventKind::StopFailed { .. } => {
+                    standing.silent = None;
+                }
+                EventKind::SessionStart if !turn_open => standing.silent = None,
+                // The first wake after an upgrade has no reply time to
+                // hold the row at; the last stop is that reply.
+                EventKind::PromptInjected if opened && standing.replied_at.is_none() => {
+                    standing.replied_at = last_stop;
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub(super) fn turn_state(&self, id: RecordId) -> Option<TurnState> {
+        self.turns.iter().find(|(r, _)| *r == id).map(|(_, t)| *t)
+    }
+
+    /// The time lists order and age a standing agent's row by in place
+    /// of its other times, while a wake runs or after a silent reply, so
+    /// a wake with nothing to say does not move it: when it last replied.
+    /// `None` when its own times apply, and always while its card waits
+    /// on the owner.
+    #[must_use]
+    pub fn listed_at(&self, id: RecordId) -> Option<SystemTime> {
+        let standing = self.session(id)?.standing.as_ref()?;
+        if self.card_state(id) == super::CardState::WaitingOnYou {
+            return None;
+        }
+        let held = self.turn_state(id) == Some(TurnState::Wake) || standing.silent.is_some();
+        if held { standing.replied_at } else { None }
     }
 }

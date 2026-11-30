@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ops::AddAssign;
 use std::time::SystemTime;
 
-use crate::core::ResumeHandle;
+use crate::core::{ResumeHandle, SilentRun};
 
 /// A whole conversation, in the order it happened.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,6 +108,9 @@ pub struct Turn {
     pub thinking: usize,
     pub errors: usize,
     pub permission_mode: Option<String>,
+    /// A standing agent's silent replies to wakes since this turn's
+    /// answer, folded away so the answer stays (`read_standing`).
+    pub silent: Option<SilentRun>,
 }
 
 /// One line in a turn's activity list.
@@ -202,6 +205,21 @@ pub trait TranscriptReader: Send + Sync {
         mask: &dyn Fn(&str) -> String,
     ) -> Result<Conversation, String> {
         self.read(handle).map(|c| c.masked(mask))
+    }
+    /// Parse a standing agent's transcript: as `read`, with each wake
+    /// that ended in the silent reply folded into the turn it attaches
+    /// to, so that turn keeps its answer and counts the run. The default
+    /// does not fold.
+    fn read_standing(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
+        self.read(handle)
+    }
+    /// `read_standing` with `mask`, as `read_masked`.
+    fn read_standing_masked(
+        &self,
+        handle: &ResumeHandle,
+        mask: &dyn Fn(&str) -> String,
+    ) -> Result<Conversation, String> {
+        self.read_masked(handle, mask)
     }
     /// Copy the conversation up to (not including) the `before`th human
     /// prompt into a new provider session, beside the original, and

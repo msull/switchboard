@@ -4789,6 +4789,82 @@ Known gaps:
   fires relative to the dialog, and whether the input box takes typed
   text that early, are not measured.
 
+### Silent turns
+
+A Claude Code standing agent woken by something other than a person (a
+background task's or monitor's notification, a fired wakeup or cron, a
+subagent's report) may answer with exactly `NO_UPDATE`
+(`core::standing::SILENT_REPLY`) when nothing changed. The base text above
+the marker teaches it, for Claude Code only. Such a reply leaves the last
+shown answer in place and adds no waiting state, notice or notification;
+the card reads working during the wake and idle after.
+`spikes/29-silent-turn` measured what each source says.
+
+- **Eligibility** is positive and lives in the core, transient
+  (`AppCore::turns`, a `TurnState` per Claude Code standing record). An
+  injected `UserPromptSubmit` (including a fired cron) between turns
+  opens a wake; a typed prompt inside it makes it the person's
+  (`Joined`, which stays the person's through the next `Stop`, because a
+  queued message may run as its own turn with no hook). A notification
+  inside a typed turn never makes it a wake. A `Stop` is silent only
+  from a wake, with `last_assistant_message` trimmed equal to the token.
+  With no state after a restart, only a record saved idle can wake.
+  The absence of a typed prompt never makes a turn eligible.
+- **The record** (schema v20) adds `Standing::silent`, the run since the
+  last shown reply (count and last time), and `Standing::replied_at`,
+  the last `Stop` that was not silent. A shown reply, a typed prompt,
+  `StopFailure`, a `SessionStart` outside a turn, a launch and a spawn
+  end the run. No reply text is stored.
+- **The parser fold** (`TranscriptReader::read_standing`, used for a
+  standing record by the session view and the content worker) reads each
+  `user` record's `turnOrigin` before the `isMeta` rejection. A wake
+  record (`task_notification`, `scheduled` or `peer`, and `isMeta` or a
+  systemish prompt) opens a segment on the turn before it; a human
+  `queued_command` attachment marks the segment joined. At the next
+  boundary a segment that nobody joined and that ended in the token puts
+  back the turn's answer and end time, drops the token and the wake's
+  System row, keeps its tools and notes, and adds one to `Turn::silent`.
+  A turn opens for exactly the records plain `read` opens one for, so
+  turn numbers and `fork`'s prompt count agree. The duplicate removal now
+  drops the row the answer came from rather than the last text row.
+- **Lists**: `AppCore::listed_at` is `replied_at` while a wake runs or a
+  run is set, unless the card waits on the owner. The wire's
+  `SessionView` carries it as `listed_ms`, with the run as `silent`; the
+  web page orders and ages a row by `listed_ms` when it is present; the
+  headset only orders by it, and its "Last stop" time is still the last
+  stop's. A turn's JSON carries `silent` when set, and the Mac and the
+  web page draw `no update ×4, last 17:56` under the answer. The headset
+  has no such line.
+- **Restart** rewrites the base text above the marker before the launch
+  (`StandingFiles::refresh_base`, through the atomic path with a `.bak`,
+  only when the bytes change), keeping the owner's bytes after the marker
+  as they are; a file without the marker is left alone. Its hash becomes
+  both the seen and the launched one. Running agents are never
+  rewritten, so an agent learns the token at its next Restart.
+
+Known gaps:
+
+- Codex standing agents are never silent and are not taught the token:
+  no injected signal is known for Codex.
+- Other Claude Code transcript versions: the fold rests on `turnOrigin`
+  as 2.1.332 writes it. With no recognised origin nothing is folded and
+  the token shows as written.
+- Not measured: a notification enqueued during a turn with no tool call,
+  an Esc interrupt, messages from another interactive session, `/loop`.
+- The core and the parser can disagree: the core may count a run the
+  transcript does not show (no recognised origin), and the parser folds a
+  wake that a queued message outlasted with no tool call, which the core,
+  having seen the typed hook, does not count. Neither infers eligibility
+  to match the other.
+- While a wake is still running, text it wrote before the token can show
+  as the turn's answer until the token arrives.
+- Recency rule sets and card dismissals on the Mac still see a wake as
+  activity, so a wake can bring a dismissed card back.
+- The headset orders by `listed_ms` but draws no "no update" line; an
+  installed headset build keeps the old order until it is updated.
+- Whether agents use the token is not settled: in the spike, notification
+  turns complied and scheduled turns replied in prose.
+
 ## Switchboard MCP status (2026-11-09)
 
 Built: `switchboard-mcp` (`mcp/`, in the bundle), an MCP server an

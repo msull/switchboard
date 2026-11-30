@@ -3955,6 +3955,76 @@ fn a_page_carries_the_head_of_a_tool_result_and_the_turn_alone_carries_it_whole(
     assert_eq!(status, 400);
 }
 
+/// A standing agent's conversation is read folded and an ordinary one
+/// is not; the turn carries its run of silent replies only when it has
+/// one, and the session view carries the run and the held list time.
+#[test]
+fn a_standing_agents_conversation_is_folded_and_its_view_holds_its_time() {
+    let mut port = port();
+    port.transcripts.set(Some(conversation(2)));
+    let mut folded = conversation(2);
+    folded.turns[1].final_text = "the answer before the wakes".into();
+    folded.turns[1].silent = Some(switchboard::core::SilentRun {
+        count: 4,
+        last: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_060)),
+    });
+    port.transcripts.set_folded(Some(folded));
+    let (_, project, standing) = seed(&mut port, "");
+    let ordinary = add_session(&mut port, &project, "plain", SessionKind::Claude);
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    let id = launched(&mut port, &standing);
+    launched(&mut port, &ordinary);
+    let replied = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut workspaces = port.app.core().workspaces().to_vec();
+    for s in workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        if s.id == id {
+            s.standing = Some(switchboard::core::Standing {
+                silent: Some(switchboard::core::SilentRun {
+                    count: 4,
+                    last: Some(replied + Duration::from_secs(60)),
+                }),
+                replied_at: Some(replied),
+                ..Default::default()
+            });
+        }
+    }
+    port.app.core_mut_for_seeding().seed(workspaces, Vec::new());
+    port.app.poll_now();
+
+    let (_, page) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{standing}/conversation?from=1"),
+        t,
+    );
+    let last = &page["body"]["turns"][1];
+    assert_eq!(last["final_text"], "the answer before the wakes", "{page}");
+    assert_eq!(last["silent"]["count"], 4);
+    assert_eq!(last["silent"]["last_ms"], 1_700_000_060_000_u64);
+    assert!(page["body"]["turns"][0].get("silent").is_none());
+    let (_, page) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{ordinary}/conversation?from=1"),
+        t,
+    );
+    assert_eq!(
+        page["body"]["turns"][1]["final_text"],
+        conversation(2).turns[1].final_text,
+        "{page}"
+    );
+    assert!(page["body"]["turns"][1].get("silent").is_none(), "{page}");
+
+    let (_, view) = get(&mut port, &format!("/api/v1/sessions/{standing}"), t);
+    let session = &view["body"]["session"];
+    assert_eq!(session["silent"]["count"], 4, "{view}");
+    assert_eq!(session["listed_ms"], 1_700_000_000_000_u64);
+    let (_, view) = get(&mut port, &format!("/api/v1/sessions/{ordinary}"), t);
+    let session = &view["body"]["session"];
+    assert_eq!(session["id"], ordinary, "{view}");
+    assert!(session.get("silent").is_none(), "{view}");
+    assert!(session.get("listed_ms").is_none());
+}
+
 #[test]
 fn a_conversation_page_anchored_before_a_held_turn_ends_there() {
     let mut port = port();
