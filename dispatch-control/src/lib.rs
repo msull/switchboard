@@ -724,8 +724,9 @@ pub struct TicketView {
     pub current_session: Option<String>,
     /// The resources the ticket holds.
     pub holds: Vec<String>,
-    /// What the ticket waits for, and who holds it:
-    /// `my-dev, held by baea8dbe (#56)`.
+    /// What the ticket waits for: a repository's first clone, as `the
+    /// clone of the tree` or `the clone of lane <name>`, or a resource
+    /// and who holds it, as `my-dev, held by baea8dbe (#56)`.
     pub waiting_for: Option<String>,
     /// The lanes served for its stages that are not stopped.
     pub services: Vec<ServiceView>,

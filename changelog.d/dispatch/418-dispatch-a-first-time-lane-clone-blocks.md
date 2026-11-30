@@ -1,0 +1,1 @@
+Fixed: A repository's first clone no longer stops Dispatch: other tickets keep moving, the waiting ticket and dispatch health say what is being cloned, and a restarted runner waits for or cleans up an earlier clone instead of starting a second one (a clone that would need a terminal prompt now fails with its reason).

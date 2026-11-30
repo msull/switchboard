@@ -14,6 +14,7 @@ use switchboard_control::{self as wire, Body, Reply, Request, RunState};
 
 use crate::UsageError;
 use crate::bitbucket::{Bitbucket, bitbucket_repo};
+use crate::clone::CloneState;
 use crate::git::{Adopted, Confine, Network, Push, Repo, is_clean_beside, yyyymmdd};
 use crate::github::{Checks, Gh, PullRequests, github_repo};
 use crate::health::Health;
@@ -495,6 +496,15 @@ struct LaneCut {
     index: usize,
     pr: Option<PullRequestSource>,
     branch: String,
+}
+
+/// What `to_cut` finds.
+struct ToCut {
+    /// The ticket's tree, cut or not.
+    tree: PathBuf,
+    lanes: Vec<LaneCut>,
+    /// The contexts still to make.
+    todo: Vec<Uncut>,
 }
 
 /// A context the cut has yet to make: the ticket's tree or a lane with
@@ -1143,11 +1153,11 @@ impl Runner {
         // Dispatch's clone on the ticket's branch, cut from what the
         // remote has now, and every lane inside it. The user's checkout
         // is never involved.
-        if p.cuts_worktrees() && (t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p)) {
+        if trees_uncut(t, p) {
             self.cut_trees(t, ps, p, now_ms)?;
             // A cut held by a question leaves the ticket active with its
             // trees not all there; no stage runs until they are.
-            if !t.active() || t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p) {
+            if !t.active() || trees_uncut(t, p) {
                 return Ok(());
             }
         }
@@ -3743,23 +3753,15 @@ impl Runner {
         p: &Pipeline,
         now_ms: u64,
     ) -> Result<()> {
-        let Some(url) = p.project.repo.clone() else {
+        let Some(ToCut { tree, lanes, todo }) = self.to_cut(t, p)? else {
             return Ok(());
         };
-        // A question pending holds the cut whole, so a waiting ticket
-        // does not fetch every clone on every pass.
-        if t.decisions
-            .iter()
-            .any(|d| d.pending() && d.stage == CUT && d.name == "branch")
-        {
+        // Every clone is made before anything is fetched: were the clones
+        // made in `survey`, every context before the one cloning would be
+        // fetched each pass, under the lock, for the whole clone.
+        if !self.clone_uncut(t, ps, &todo, now_ms)? {
             return Ok(());
         }
-        let tree = t
-            .tree
-            .clone()
-            .unwrap_or_else(|| self.worktree_root(p).join(&t.id));
-        let lanes = lanes_to_cut(t, p)?;
-        let todo = self.uncut(t, p, &url, &tree, &lanes)?;
         let Some(moved) = self.survey(t, ps, &todo, now_ms)? else {
             return Ok(());
         };
@@ -3823,9 +3825,86 @@ impl Runner {
         Ok(())
     }
 
-    /// The contexts `cut_trees` has yet to make, in pipeline order: the
-    /// tree if it is not cut, then each of `lanes` with a repository of
-    /// its own.
+    /// The ticket's tree, its lanes to cut and the contexts `cut_trees`
+    /// has yet to make; `None` when its project has no repository or a
+    /// pending `branch` question holds the cut whole, so a waiting
+    /// ticket does not fetch every clone on every pass.
+    fn to_cut(&self, t: &Ticket, p: &Pipeline) -> Result<Option<ToCut>> {
+        let Some(url) = p.project.repo.clone() else {
+            return Ok(None);
+        };
+        if t.decisions
+            .iter()
+            .any(|d| d.pending() && d.stage == CUT && d.name == "branch")
+        {
+            return Ok(None);
+        }
+        let tree = t
+            .tree
+            .clone()
+            .unwrap_or_else(|| self.worktree_root(p).join(&t.id));
+        let lanes = lanes_to_cut(t, p)?;
+        let todo = self.uncut(t, p, &url, &tree, &lanes)?;
+        Ok(Some(ToCut { tree, lanes, todo }))
+    }
+
+    /// Each context's clone asked for in order, one at a time: true once
+    /// all are complete. A clone still running ends the call, and is
+    /// asked about again next pass; a clone that failed parks the
+    /// ticket (false, the ticket no longer active).
+    fn clone_uncut(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        todo: &[Uncut],
+        now_ms: u64,
+    ) -> Result<bool> {
+        for u in todo {
+            let job = self.data.clone_job_dir(&u.clone);
+            match self.git.ensure_clone(&u.url, &u.clone, &job) {
+                Ok(CloneState::Ready) => {}
+                Ok(CloneState::Waiting) => return Ok(false),
+                Err(e) => {
+                    self.park(
+                        t,
+                        ps,
+                        &format!("{}: could not clone {}: {e:#}", u.what, u.url),
+                        now_ms,
+                    )?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// A ticket with trees still to cut that cannot take a step keeps
+    /// its clones moving: one whose job directory is there is taken up,
+    /// the next context's clone started, a failure parked. Nothing is
+    /// fetched, surveyed or cut; the cut keeps today's limits.
+    fn poll_clones(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        now_ms: u64,
+    ) -> Result<()> {
+        if !trees_uncut(t, p) {
+            return Ok(());
+        }
+        let Some(ToCut { todo, .. }) = self.to_cut(t, p)? else {
+            return Ok(());
+        };
+        if todo
+            .iter()
+            .any(|u| self.data.clone_job_dir(&u.clone).exists())
+        {
+            self.clone_uncut(t, ps, &todo, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// What each of `cut_contexts` needs to be made, in its order.
     fn uncut(
         &self,
         t: &Ticket,
@@ -3834,44 +3913,41 @@ impl Runner {
         tree: &Path,
         lanes: &[LaneCut],
     ) -> Result<Vec<Uncut>> {
-        let mut todo = Vec::new();
-        if t.tree.is_none() {
-            let pr = tree_pr(t, p).cloned();
-            todo.push(Uncut {
-                what: "the tree".into(),
-                url: url.to_owned(),
-                clone: self.data.repo_dir(&p.project.name),
-                remote: p.project.remote.clone(),
-                dir: tree.to_path_buf(),
-                branch: tree_branch(t, p, pr.as_ref())?,
-                start: format!("{}/{}", p.project.remote, p.project.base),
-                extra: pr.as_ref().and_then(|pr| extra_remote(p, None, pr)),
-                pr,
-                commit_pin: false,
-            });
-        }
-        for l in lanes {
-            let lane = &p.lanes[l.index];
-            let Some(url) = &lane.repo else {
-                continue;
-            };
-            let remote = p.lane_remote(lane).to_owned();
-            todo.push(Uncut {
-                what: format!("lane {}", lane.name),
-                url: url.clone(),
-                clone: self.data.lane_repo_dir(&p.project.name, &lane.name),
-                start: p.lane_start(lane),
-                remote,
-                dir: tree.join(&lane.path),
-                branch: l.branch.clone(),
-                extra: l.pr.as_ref().and_then(|pr| extra_remote(p, Some(lane), pr)),
-                pr: l.pr.clone(),
-                // A lane under a pull request is cut at the request's
-                // branch, so its `base` is not what it is cut from.
-                commit_pin: l.pr.is_none() && p.lane_pin(lane).is_some(),
-            });
-        }
-        Ok(todo)
+        cut_contexts(&self.data, t, p, lanes)
+            .into_iter()
+            .map(|CutContext { what, clone, lane }| {
+                let Some((l, url)) = lane else {
+                    let pr = tree_pr(t, p).cloned();
+                    return Ok(Uncut {
+                        what,
+                        url: url.to_owned(),
+                        clone,
+                        remote: p.project.remote.clone(),
+                        dir: tree.to_path_buf(),
+                        branch: tree_branch(t, p, pr.as_ref())?,
+                        start: format!("{}/{}", p.project.remote, p.project.base),
+                        extra: pr.as_ref().and_then(|pr| extra_remote(p, None, pr)),
+                        pr,
+                        commit_pin: false,
+                    });
+                };
+                let lane = &p.lanes[l.index];
+                Ok(Uncut {
+                    what,
+                    url: url.to_owned(),
+                    clone,
+                    start: p.lane_start(lane),
+                    remote: p.lane_remote(lane).to_owned(),
+                    dir: tree.join(&lane.path),
+                    branch: l.branch.clone(),
+                    extra: l.pr.as_ref().and_then(|pr| extra_remote(p, Some(lane), pr)),
+                    pr: l.pr.clone(),
+                    // A lane under a pull request is cut at the request's
+                    // branch, so its `base` is not what it is cut from.
+                    commit_pin: l.pr.is_none() && p.lane_pin(lane).is_some(),
+                })
+            })
+            .collect()
     }
 
     /// Every context's clone fetched, then looked at for a branch of
@@ -4147,9 +4223,9 @@ impl Runner {
         Ok(())
     }
 
-    /// A context's clone made if it is not there yet and fetched (with
-    /// a pull request, its branch fetched), so a cut starts from what
-    /// the remote has now. False when the ticket was parked instead.
+    /// A context's clone, already made by `clone_uncut`, fetched (with a
+    /// pull request, its branch fetched), so a cut starts from what the
+    /// remote has now. False when the ticket was parked instead.
     fn prepare(
         &mut self,
         t: &mut Ticket,
@@ -4159,7 +4235,6 @@ impl Runner {
     ) -> Result<bool> {
         let Uncut {
             what,
-            url,
             clone,
             remote,
             pr,
@@ -4168,15 +4243,6 @@ impl Runner {
             commit_pin,
             ..
         } = u;
-        if let Err(e) = self.git.ensure_clone(url, clone) {
-            self.park(
-                t,
-                ps,
-                &format!("{what}: could not clone {url}: {e:#}"),
-                now_ms,
-            )?;
-            return Ok(false);
-        }
         let fetched = match pr {
             Some(pr) => self.fetch_pull_request(clone, pr, extra.clone()),
             None => self.git.fetch(clone, remote),
@@ -9105,6 +9171,17 @@ impl Runner {
                 && pending < policy.waiting_on_me
                 && !self.disk_hold(policy, free_gb));
         if !may_start {
+            // A clone running off the pass is taken up, and the next one
+            // started, without a slot: nothing else would poll it.
+            if let Err(e) = self.poll_clones(t, ps, &p, now_ms) {
+                log_step_error(&t.id, &e);
+            }
+            if !t.active() {
+                return Ok(Some(Stepped {
+                    took_slot: false,
+                    asked: 0,
+                }));
+            }
             // Letting go of what the ticket has left behind starts
             // nothing, so it does not wait for a slot either.
             if let Err(e) = self.release_left(t, ps, &p, now_ms) {
@@ -9834,6 +9911,55 @@ pub(crate) fn tree_branch(
         Some(pr) => Ok(pr.local().to_owned()),
         None => crate::branch::tree(p, &t.source),
     }
+}
+
+/// A context the cut has yet to make, as far as its clone goes.
+struct CutContext<'a> {
+    /// `the tree` or `lane <name>`.
+    what: String,
+    /// The directory of the clone it is cut from.
+    clone: PathBuf,
+    /// For a lane, its cut and its repository's URL; `None` for the
+    /// tree.
+    lane: Option<(&'a LaneCut, &'a str)>,
+}
+
+/// The contexts still to make, in the order they are cloned and cut: the
+/// tree if it is not cut, then each of `lanes` with a repository of its
+/// own.
+fn cut_contexts<'a>(
+    data: &DataDir,
+    t: &Ticket,
+    p: &'a Pipeline,
+    lanes: &'a [LaneCut],
+) -> Vec<CutContext<'a>> {
+    let tree = t.tree.is_none().then(|| CutContext {
+        what: "the tree".to_owned(),
+        clone: data.repo_dir(&p.project.name),
+        lane: None,
+    });
+    let own = lanes.iter().filter_map(|l| {
+        let lane = &p.lanes[l.index];
+        Some(CutContext {
+            what: format!("lane {}", lane.name),
+            clone: data.lane_repo_dir(&p.project.name, &lane.name),
+            lane: Some((l, lane.repo.as_deref()?)),
+        })
+    });
+    tree.into_iter().chain(own).collect()
+}
+
+/// `cut_contexts` of `t`, each as its name and clone directory.
+pub(crate) fn clone_contexts(
+    data: &DataDir,
+    t: &Ticket,
+    p: &Pipeline,
+) -> Result<Vec<(String, PathBuf)>> {
+    let lanes = lanes_to_cut(t, p)?;
+    Ok(cut_contexts(data, t, p, &lanes)
+        .into_iter()
+        .map(|c| (c.what, c.clone))
+        .collect())
 }
 
 /// The lanes the cut has yet to record, in pipeline order. A ticket
@@ -11009,6 +11135,11 @@ pub(crate) fn guess_provider(remote: &str) -> &'static str {
     } else {
         "unknown"
     }
+}
+
+/// Whether `t` has a tree or a lane still to cut.
+fn trees_uncut(t: &Ticket, p: &Pipeline) -> bool {
+    p.cuts_worktrees() && (t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p))
 }
 
 /// How many lanes a ticket cuts: every lane of the pipeline, or for a

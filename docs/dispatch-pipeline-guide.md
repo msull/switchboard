@@ -154,7 +154,11 @@ refused.
 - `repo` is the repository's URL. Dispatch keeps its own clone of it
   under its data directory and fetches before every cut. Each ticket
   works in a worktree of that clone, so your own checkout is never
-  touched.
+  touched. The first clone, of this repository and of each lane's,
+  cannot prompt: over ssh the key must be usable from an agent or a
+  keychain (an `SSH_ASKPASS` program is not asked) and the host already
+  known, and over https git needs a credential helper or an askpass
+  program. Otherwise the first ticket parks with git's reason.
 - `base` is the branch tickets branch from (default `main`), and
   `remote` names the remote (default `origin`).
 - `space` is the Switchboard workspace every ticket's project goes
@@ -603,7 +607,7 @@ decisions = { lanes = "ask", finalize = "ask", review-code = "auto" }
 ```
 
 **Lanes with their own repositories.** A lane with `repo` is cloned by
-Dispatch too, and cut as a worktree at its `path` inside the ticket's
+Dispatch too (with no prompt, as the project's `repo` is), and cut as a worktree at its `path` inside the ticket's
 tree, so the layout matches a checkout of the workspace. `base` is the
 lane's own integration branch. Without it the lane branches from the
 project's `base`, which for the frontend is the wrong branch. `setup`

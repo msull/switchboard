@@ -580,9 +580,11 @@ pub fn status(runner: &Runner) -> Result<Status> {
     for t in &records {
         let p = runner.pipeline_of(t).ok();
         let mut view = ticket_view(t, p.as_ref());
-        view.waiting_for = p
-            .as_ref()
-            .and_then(|p| crate::services::waiting_for(t, p, &records));
+        // The cut comes before any stage, so a clone is named first.
+        view.waiting_for = p.as_ref().and_then(|p| {
+            crate::clone::waiting_for(&runner.data, t, p)
+                .or_else(|| crate::services::waiting_for(t, p, &records))
+        });
         tickets.push(view);
     }
     tickets.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));

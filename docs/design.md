@@ -2597,6 +2597,16 @@ Known gaps:
   than the stop limit, and a group whose spawn the Stop cut off before
   the save that records it. Stopping the groups on Stop, or a graceful
   stop, needs a signal handler or a port call in Dispatch.
+- A Stop leaves a repository's first clone running: it has its own
+  process group so it outlives the runner, and the next runner adopts
+  it (waits for it, or completes it from its `exit` file). `dispatch
+  health` shows it as `clone <name>: in progress for …s (process group
+  N; stop it with kill -- -N)`. To give up on a clone, park every
+  ticket waiting on it, then kill the group (`kill -- -N`; the recorded
+  pid is the `sh` wrapper's, not git's, so kill the group, not the
+  pid). A clone found by its command line, left by a runner from before
+  this, is named by a plain pid and is never signalled by Dispatch. See
+  "A first clone off the runner's pass".
 - A Stop during a deploy leaves the deploy running. The next runner
   waits for its group rather than killing it: a park, a close or a
   `rerun` holds until the group empties or the owner answers `stuck`
@@ -4975,6 +4985,93 @@ Known gaps:
   owner's app. `NSLocalNetworkUsageDescription` and `NSBonjourServices`
   stay; a refused registration (`PolicyDenied`) is an `Err` with the
   code in the log.
+
+## A first clone off the runner's pass (2026-11-30)
+
+Built (#418, spike 31): a repository's first clone (the project's or a
+lane's) no longer runs on the runner's pass. Before, `prepare` ran `git
+clone` under the writer lock, so for the minutes a large clone took no
+other ticket was stepped, the pass looked stale to `dispatch health`,
+and a port request that takes the writer lock queued behind it while
+holding the handler mutex, so `Status` calls waited too and the app
+dropped its client. A clone alone does not block `Status`; the lock
+behind it does. Either way the clone is now out of the lock and the
+handler path.
+
+The clone's state is a job directory per clone,
+`<data>/clones/<name of the repos/ directory>/` (mode 0700): `job.json`
+(`CloneJob { pid, started, ours, since_ms }`, no URL, since it may
+carry a credential), `repo/` (the staging clone), `exit` (git's exit
+status, written by the `sh` wrapper the clone runs under, through a
+temp file and a rename) and `stderr`. It is a status directory like
+`runner.json`, not a versioned record; no ticket or project record
+changed. The clone runs in its own process group, stdin and stdout
+null. On exit 0 the runner writes `repo/.git/dispatch-cloned`, renames
+`repo/` to `repos/<name>` and removes the job, so a `repos/<name>`
+made by this build is complete by construction; `.git` is never the
+test (spike 31: it is there from the start, and after SIGKILL nothing
+was checked out).
+
+`Repo::ensure_clone(url, dir, job)` returns `Ready` or `Waiting` and
+never waits: a marked clone is Ready; the runner's own finished child
+is reaped; an `exit` file is taken up (0 completes, anything else fails
+with git's stderr, so a failed checkout is no longer accepted); a live
+job is Waiting, unless a member of its group is stopped (state `T`, a
+terminal prompt from the background), which is killed and fails; a
+dead job fails if this runner spawned it (no restart loop) and is
+cleaned up otherwise; a live `git clone --quiet` into the directory or
+its staging that nothing recorded (a clone from before this build) is
+recorded as found and waited on, never signalled; a leftover `.git`
+with no marker is accepted and marked when `HEAD` names a commit, a
+local branch exists or a worktree is registered, removed and cloned
+again when none holds (a SIGKILL-shaped leftover), and left alone with
+an error when git cannot read it; then a new clone is started.
+
+`cut_trees` asks for each context's clone in order before `survey`, and
+returns at the first `Waiting`: one clone at a time, and nothing is
+fetched until every clone is Ready. A ticket that cannot take a step
+(no slot, the decision limit, a disk hold) but has a job directory for
+one of its uncut contexts polls its clones anyway: the finished one is
+taken up and the next started, a failure parks it; the fetch, the cut
+and the first stage keep today's limits. A waiting ticket reserves no
+slot. Two tickets of one project share one job; a failure is reported
+to the first that polls it. The ticket stays `Active`, and its card and
+`dispatch status` say `waiting for the clone of lane <name>` (or `the
+clone of the tree`) ahead of any resource wait. `dispatch health`
+prints a line per job, which never changes `ok`. `dispatch run --once`
+may return with a clone running; the next run adopts it.
+
+Prompts: the clone runs with `GIT_TERMINAL_PROMPT=0` and
+`GIT_SSH_COMMAND="<core.sshCommand or ssh> -o BatchMode=yes"`, so a
+custom key or wrapper is kept. Git's own askpass program (over https)
+and its credential helpers still work. ssh in batch mode asks for
+nothing, not even through `SSH_ASKPASS`: a clone over ssh that would ask
+for a passphrase, a password or a host key fails with ssh's reason and
+parks its ticket; typing a
+passphrase into the runner's pane no longer works for a first clone,
+which needs an ssh agent, a keychain or a credential helper. Later
+fetches are unchanged. After a park, `resume` tries again.
+
+Status: built and tested against a local origin whose upload-pack waits
+on a gate file, and against the fakes. Not run against the owner's
+remotes, timings or restart route. Whether the lane remotes clone with
+no prompt is for the owner.
+
+Known gaps:
+
+- The per-context fetch, `refresh_base_tree` (its fetch and the lanes'
+  setups) and later fetches that can prompt still run under the writer
+  lock. If a stall remains, look there.
+- No clone time limit and no `http.lowSpeedLimit`; whether a clone on a
+  dead network ever exits is unresolved. The wait stays visible in
+  `health` and blocks no other ticket.
+- A clone nothing recorded is found by its command line. A surviving
+  helper whose `git clone` parent is gone is not matched (not tested);
+  new clones go to staging, so it cannot collide with one.
+- Why the issue's clone outlived a restart is unresolved (spike 31: not
+  after `kill-session` of a runner leading its pane; yes when the runner
+  does not lead it). It is handled whatever made it.
+- A cheaper first clone is #421.
 
 ## Open questions
 

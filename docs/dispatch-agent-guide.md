@@ -192,8 +192,17 @@ calls to Switchboard and to the PR provider that failed in the last
 hour. Failures that repeat for one ticket with one error are one line
 with a count and the last and first time; `--verbose` lists each. A
 ticket with an open attempt the runner has not got on with for longer
-than `--stale` is named. Exit 1 means something is wrong; read
-the lines and report them. Do not restart the runner yourself.
+than `--stale` is named. A `clone <name>: …` line is a repository's
+first clone, made off the runner's pass: it can take many minutes and
+never changes the exit code. The `kill -- -<n>` it prints is the owner's
+way to give a clone up, so do not run it unless the owner asks. When
+they do, first `dispatch park` every ticket that reads `waiting for the
+clone of …` for it, since tickets of one project share a clone and one
+still active starts it again. Under the runner that started the clone,
+the first of them resumed parks once more with `the clone ended with no
+exit status`; resumed again, it clones afresh. Exit 1 means something is
+wrong; read the lines and report them. Do not restart the runner
+yourself.
 
 **Show.** `dispatch show X` prints the header (id, project, source,
 title), `stage <name> (i/n)` and the state; each lane with its branch,
@@ -582,9 +591,12 @@ Dispatch's data directory is `$DISPATCH_DATA_DIR`, by default
   object per line, appended at every ticket write.
 - `runner.json` is the runner's status after its last pass, which
   `dispatch health` reads.
+- `clones/<name>/` is a repository's first clone while it runs, which
+  `dispatch health` reads too; the finished clone moves to
+  `repos/<name>`.
 
-Tickets, queues, worktrees and those two files are hands-off: the commands are the
-whole interface to them. Pipeline files are the owner's, and the
+Tickets, queues, worktrees, those two files and `clones/` are hands-off:
+the commands are the whole interface to them. Pipeline files are the owner's, and the
 owner may delegate them to you; the next section says how.
 
 ## Managing a pipeline file, when the owner asks

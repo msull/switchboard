@@ -23,6 +23,8 @@
 //!   transcripts its sessions wrote and cached beside the ticket.
 //! - `port`, `git`, `github`, `bitbucket`: the outside world behind
 //!   traits with fakes.
+//! - `clone`: a repository's first clone, run off the pass: its job
+//!   directory, read by `git`, `health` and the ticket views.
 //! - `template`: prompt fields filled from a map; pure.
 //! - `scheduler`: one step of one ticket; decides from a probe of the
 //!   world, then acts through the traits.
@@ -51,6 +53,7 @@ pub mod branch;
 pub mod brief;
 pub mod check;
 mod child;
+pub mod clone;
 mod confine;
 pub mod events;
 pub mod git;

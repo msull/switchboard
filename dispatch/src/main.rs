@@ -486,10 +486,10 @@ fn status() -> Result<()> {
             )
         });
         let pending = t.waiting_on_you().len();
-        let holding = if let Some(why) = p
-            .as_ref()
-            .and_then(|p| dispatch::services::waiting_for(t, p, &tickets))
-        {
+        let holding = if let Some(why) = p.as_ref().and_then(|p| {
+            dispatch::clone::waiting_for(&runner.data, t, p)
+                .or_else(|| dispatch::services::waiting_for(t, p, &tickets))
+        }) {
             format!(" · waiting for {why}")
         } else if t.holds.is_empty() {
             String::new()

@@ -418,6 +418,9 @@ pub fn check(
             ));
         }
     }
+    // A clone runs off the pass, so it is shown whether or not the
+    // runner is up, and never changes `ok`.
+    lines.extend(crate::clone::health_lines(data, now_ms));
     lines.push(build_line(file.as_ref().map(|f| &f.build), cli));
     match switchboard_answers(switchboard_socket, timeout) {
         Ok(latency) => lines.push(format!("switchboard: answered in {latency} ms")),
@@ -658,6 +661,98 @@ mod tests {
         // A file from before the field reads with a blank build.
         let old: RunnerFile = serde_json::from_str(r#"{"pid": 7}"#).unwrap();
         assert_eq!(old.build, BuildId::default());
+    }
+
+    #[test]
+    fn a_clone_in_progress_is_a_line_and_never_changes_ok() {
+        use std::os::unix::process::CommandExt as _;
+
+        use crate::clone::{self, CloneJob};
+
+        let dir = tempfile::Builder::new()
+            .prefix("dc")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let data = DataDir::new(dir.path());
+        let file = RunnerFile {
+            pid: std::process::id(),
+            last_pass_ms: wall_ms(),
+            ..RunnerFile::default()
+        };
+        std::fs::write(
+            dir.path().join(RUNNER_FILE),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        let checked = || {
+            check(
+                &data,
+                &dir.path().join("control.sock"),
+                Duration::from_millis(200),
+                30_000,
+                wall_ms(),
+                false,
+                &BuildId::default(),
+            )
+        };
+        let before = checked();
+        let sleep = |group: bool| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30");
+            if group {
+                cmd.process_group(0);
+            }
+            cmd.spawn().unwrap()
+        };
+        let mut ours = sleep(true);
+        let mut found = sleep(false);
+        let mut gone = sleep(true);
+        let gone_pid = gone.id();
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        let job = |name: &str, pid: u32, ours: bool| {
+            let at = data.root.join(clone::CLONES_DIR).join(name);
+            clone::make_job_dir(&at).unwrap();
+            clone::write_job(
+                &at,
+                &CloneJob {
+                    pid,
+                    started: crate::git::leader_started(pid),
+                    ours,
+                    since_ms: wall_ms() - 312_000,
+                },
+            )
+            .unwrap();
+        };
+        job("P", ours.id(), true);
+        job("P@backend", found.id(), false);
+        job("P@frontend", gone_pid, true);
+        let after = checked();
+        let _ = ours.kill();
+        let _ = found.kill();
+        let _ = ours.wait();
+        let _ = found.wait();
+        assert_eq!(after.ok, before.ok);
+        assert!(!after.lines[0].contains("(stale)"), "{:?}", after.lines);
+        assert_eq!(
+            after.lines[1],
+            format!(
+                "clone P: in progress for 312s (process group {pid}; stop it with kill -- -{pid})",
+                pid = ours.id()
+            )
+        );
+        assert_eq!(
+            after.lines[2],
+            format!(
+                "clone P@backend: in progress for 312s (pid {}, left by an earlier runner)",
+                found.id()
+            )
+        );
+        assert_eq!(
+            after.lines[3],
+            "clone P@frontend: ended; the next poll takes it up"
+        );
+        assert_eq!(after.lines.len(), before.lines.len() + 3);
     }
 
     fn failures_for_folding() -> Vec<Failure> {
