@@ -458,6 +458,33 @@ fn a_rotated_host_key_marks_the_host_and_every_call_says_to_pair_again() {
 }
 
 #[test]
+fn the_address_that_answered_moves_to_the_front_of_the_stored_list() {
+    let mut r = rig();
+    r.pair("box", Scope::Control);
+    let dir = r.mcp_dir();
+    let good = r.addr.to_string();
+    // No port, so it fails at once without a name lookup.
+    let bad = "not an address".to_owned();
+    let mut hosts = config::load(&dir).unwrap();
+    hosts.hosts[0].addresses.insert(0, bad.clone());
+    config::save(&dir, &hosts).unwrap();
+    let token = r.token();
+
+    let (text, error) = r.tool("projects", json!({}));
+    assert!(!error, "{text}");
+    assert_eq!(
+        config::load(&dir).unwrap().hosts[0].addresses,
+        [good.clone(), bad.clone()]
+    );
+    let (text, error) = r.tool("hosts", json!({}));
+    assert!(!error, "{text}");
+    assert_eq!(json_of(&text)["hosts"][0]["addresses"], json!([good, bad]));
+    for line in &r.seen {
+        assert!(!line.contains(&token), "the token leaked: {line}");
+    }
+}
+
+#[test]
 fn an_old_host_without_the_owner_channel_is_named_too_old() {
     let mut r = rig();
     r.pair("box", Scope::Control);

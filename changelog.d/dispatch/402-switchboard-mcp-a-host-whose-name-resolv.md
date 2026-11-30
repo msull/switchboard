@@ -1,0 +1,1 @@
+Fixed: switchboard-mcp no longer waits 20 seconds on each address that does not answer a connection: it tries IPv4 first, gives each connect 3 seconds, and after a tool call moves the stored address that answered to the front.

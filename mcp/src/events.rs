@@ -96,7 +96,7 @@ pub enum Waited {
 
 impl Feed {
     fn open(host: &Host) -> Result<Arc<Self>, http::Failure> {
-        let tls = http::connect(&host.addresses, &host.spki_sha256, http::TIMEOUT)?;
+        let (tls, _) = http::connect(&host.addresses, &host.spki_sha256, http::TIMEOUT)?;
         let mut request = "wss://localhost/api/v1/events"
             .into_client_request()
             .map_err(|e| http::Failure::Io(e.to_string()))?;
