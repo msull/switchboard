@@ -90,6 +90,7 @@ fn record(project: ProjectId, kind: SessionKind, order: u32) -> SessionRecord {
         env_sets: Vec::new(),
         token_hash: None,
         standing: None,
+        replaced: Vec::new(),
         asking: None,
     }
 }
@@ -170,6 +171,7 @@ fn spawns(effects: &[Effect]) -> Vec<&Effect> {
 
 fn event(kind: EventKind, at_ms: u64) -> SessionEvent {
     SessionEvent {
+        source: None,
         at: Clock::at(at_ms).wall,
         seq: 0,
         record_id: None,
@@ -1709,6 +1711,7 @@ fn a_stop_keeps_what_it_listed_until_the_session_starts_or_ends() {
     let send = |core: &mut AppCore, kind: EventKind, at: u64| {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -1814,6 +1817,7 @@ fn the_session_view_says_what_the_stop_listed_and_until_when_it_holds() {
     assert_eq!((view.wakeup_at_ms, view.held_until_ms), (None, None));
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             ..event(
                 EventKind::Stopped {
@@ -1854,6 +1858,7 @@ fn a_stop_is_remembered_on_its_own_and_an_outside_wait_reads_as_waiting() {
     assert_eq!(core.session(id).unwrap().last_stop_at, None);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             ..event(EventKind::PromptSubmitted, 100)
         }]),
@@ -1863,6 +1868,7 @@ fn a_stop_is_remembered_on_its_own_and_an_outside_wait_reads_as_waiting() {
     assert_eq!(core.session(id).unwrap().last_stop_at, None);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             // A second later: the wall clock is whole seconds.
             ..event(
@@ -1911,6 +1917,7 @@ fn unknown_activity_is_starting_for_claude_working_for_codex_idle_for_others() {
     // The first hook ends the starting state.
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[0]),
             ..event(EventKind::SessionStart, 100)
         }]),
@@ -1950,6 +1957,7 @@ fn waiting_reason_follows_the_event() {
     for (i, (kind, expected)) in cases.into_iter().enumerate() {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(ids[0]),
                 ..event(kind.clone(), 1_000 * (u64::try_from(i).unwrap() + 1))
             }]),
@@ -1966,6 +1974,7 @@ fn host_liveness_overrides_activity() {
     let (mut core, _, ids) = with_records(&[agent()], |s| Some(running(s.id)));
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[0]),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -2653,6 +2662,9 @@ fn session_edits_save() {
 #[test]
 fn cloning_a_session_asks_for_a_transcript_copy_then_makes_a_cold_record() {
     let (mut core, id) = resumable_agent();
+    core.edit_session(id, &mut crate::core::action::Out::default(), |s| {
+        s.replaced = vec![Uuid::new_v4()];
+    });
     let handle = core.session(id).unwrap().resume.clone().unwrap();
     let e = core.dispatch(
         AppAction::CloneSession {
@@ -2705,6 +2717,10 @@ fn cloning_a_session_asks_for_a_transcript_copy_then_makes_a_cold_record() {
     assert_eq!(clone.kind, source.kind);
     assert_eq!(clone.cwd, source.cwd);
     assert_eq!(clone.resume, Some(forked));
+    assert!(
+        clone.replaced.is_empty(),
+        "the source's are not the clone's"
+    );
     assert_eq!(clone.layout.order, source.layout.order + 1);
     assert_eq!(clone.created, Clock::at(2).wall);
     assert!(!clone.not_resumable && !core.is_in_flight(clone.id));
@@ -3195,6 +3211,7 @@ fn events_match_by_record_id_not_cwd() {
     let (mut core, _, ids) = with_records(&[agent(), agent()], |s| Some(running(s.id)));
     let e = core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[1]),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -3226,6 +3243,7 @@ fn events_match_by_provider_session_id() {
     let (mut core, _) = loaded(vec![w], vec![running(ida), running(idb)]);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             provider_session_id: Some(hb.provider_id()),
             ..event(
                 EventKind::Stopped {
@@ -3254,6 +3272,7 @@ fn unmatched_events_are_ignored() {
                 100,
             ),
             SessionEvent {
+                source: None,
                 provider_session_id: Some("nobody".into()),
                 ..event(
                     EventKind::Stopped {
@@ -3264,6 +3283,7 @@ fn unmatched_events_are_ignored() {
                 )
             },
             SessionEvent {
+                source: None,
                 record_id: Some(RecordId::new()),
                 ..event(
                     EventKind::Stopped {
@@ -3284,6 +3304,7 @@ fn unmatched_events_are_ignored() {
 fn older_or_equal_events_are_ignored() {
     let (mut core, _, ids) = with_records(&[agent()], |s| Some(running(s.id)));
     let at = |kind, ms| SessionEvent {
+        source: None,
         record_id: Some(ids[0]),
         ..event(kind, ms)
     };
@@ -3406,6 +3427,7 @@ fn event_kinds_map_to_activities() {
     for (i, (kind, expected)) in cases.into_iter().enumerate() {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(ids[0]),
                 ..event(kind.clone(), 1_000 * (u64::try_from(i).unwrap() + 1))
             }]),
@@ -3431,6 +3453,7 @@ fn session_start_fills_in_transcript_path() {
     let (mut core, _) = loaded(vec![w], vec![]);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             transcript_path: Some("/t/1.jsonl".into()),
             ..event(EventKind::SessionStart, 100)
@@ -3449,6 +3472,7 @@ fn session_start_fills_in_transcript_path() {
     // A later start with a different path does not overwrite what we have.
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             transcript_path: Some("/t/2.jsonl".into()),
             ..event(EventKind::SessionStart, 200)
@@ -3490,11 +3514,13 @@ fn a_new_session_id_from_the_pane_rebinds_the_record_after_clear() {
     core.dispatch(
         AppAction::Events(vec![
             SessionEvent {
+                source: None,
                 record_id: Some(id),
                 provider_session_id: Some(old.to_string()),
                 ..event(EventKind::PromptSubmitted, 1000)
             },
             SessionEvent {
+                source: None,
                 provider_session_id: Some(new.to_string()),
                 transcript_path: Some("/t/new.jsonl".into()),
                 ..event(EventKind::SessionStart, 1500)
@@ -3513,6 +3539,7 @@ fn a_new_session_id_from_the_pane_rebinds_the_record_after_clear() {
     );
     let effects = core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             provider_session_id: Some(new.to_string()),
             transcript_path: Some("/t/new.jsonl".into()),
@@ -3556,6 +3583,7 @@ fn events_coalesce_saves_per_workspace() {
     let events = ids
         .iter()
         .map(|id| SessionEvent {
+            source: None,
             record_id: Some(*id),
             ..event(EventKind::PromptSubmitted, 100)
         })
@@ -3651,6 +3679,7 @@ fn sessions_sorted_by_state_then_order() {
     );
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[3]),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -3681,6 +3710,7 @@ fn all_sessions_sorted_waiting_first_then_project_recency() {
     );
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(old_agent),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -4857,6 +4887,7 @@ mod workflow {
         core.edit_session(source, &mut Out::default(), |s| {
             s.env_sets = vec!["dev".into()];
             s.token_hash = Some("h".into());
+            s.replaced = vec![Uuid::new_v4()];
         });
         core.dispatch(
             AppAction::StartWorkflow {
@@ -4877,6 +4908,7 @@ mod workflow {
         let planner = core.session(run_of(&core).planner.unwrap()).unwrap();
         assert!(planner.env_sets.is_empty());
         assert_eq!(planner.token_hash, None);
+        assert!(planner.replaced.is_empty());
     }
 
     #[test]
@@ -5148,6 +5180,7 @@ mod workflow {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at_ms: u64) {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at_ms)
             }]),
@@ -7170,6 +7203,7 @@ fn printed(id: RecordId, at_ms: u64) -> HostStatus {
 /// A hook event aimed at `id` by its record id.
 fn hook(id: RecordId, kind: EventKind, at_ms: u64) -> AppAction {
     AppAction::Events(vec![SessionEvent {
+        source: None,
         record_id: Some(id),
         ..event(kind, at_ms)
     }])
@@ -8085,6 +8119,9 @@ mod control {
     #[test]
     fn a_session_cloned_by_the_port_exists_before_its_copy_and_launches_from_it() {
         let (mut core, source) = resumable_agent();
+        core.edit_session(source, &mut crate::core::action::Out::default(), |s| {
+            s.replaced = vec![Uuid::new_v4()];
+        });
         let pid = core.session(source).unwrap().project;
         let effects = control(
             &mut core,
@@ -8115,6 +8152,7 @@ mod control {
         assert_eq!(record.notes, "Dispatch ticket 1, rebase");
         assert!(record.pending_launch);
         assert_eq!(record.resume, None, "no handle until the copy exists");
+        assert!(record.replaced.is_empty());
         assert_eq!(record.cwd, core.session(source).unwrap().cwd);
         assert!(
             effects
@@ -9887,6 +9925,7 @@ mod dispatch_page {
         assert_eq!(agents[0].reason, "Claude asks whether to trust this folder");
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::SessionStart, 100)
             }]),
@@ -9896,6 +9935,7 @@ mod dispatch_page {
         // A permission request of its own, with its reason.
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 seq: 1,
                 ..event(
@@ -9964,6 +10004,7 @@ mod dispatch_page {
         );
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::SessionStart, 100)
             }]),
@@ -10009,6 +10050,7 @@ mod dispatch_page {
         assert!(!core.counts_as_waiting(id));
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::PermissionRequested { tool: None }, 100)
             }]),
@@ -10065,6 +10107,7 @@ mod dispatch_page {
         assert_eq!(core.waiting_count(), before + 1);
         let prompt = |at| {
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::PromptSubmitted, at)
             }])
@@ -10076,6 +10119,7 @@ mod dispatch_page {
         );
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(
                     EventKind::Stopped {
@@ -10122,6 +10166,7 @@ mod dispatch_page {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -12007,6 +12052,7 @@ mod answering {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) -> Vec<Effect> {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -12506,6 +12552,7 @@ mod prompting {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) -> Vec<Effect> {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -14381,8 +14428,8 @@ mod window_fit {
 
 mod standing {
     use super::*;
-    use crate::core::ControlAction;
     use crate::core::standing::{STANDING_PROJECT, launch_prompt};
+    use crate::core::{ControlAction, REPLACED_KEPT};
     use crate::ports::standing::PreparedStanding;
 
     const ROOT: &str = "/data/standing";
@@ -14472,6 +14519,7 @@ mod standing {
     fn start(core: &mut AppCore, id: RecordId, sid: Option<Uuid>, at: u64) -> Vec<Effect> {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 provider_session_id: sid.map(|s| s.to_string()),
                 ..event(EventKind::SessionStart, at)
@@ -14633,6 +14681,7 @@ mod standing {
         assert!(pending(&core, id));
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::PromptSubmitted, 6_000)
             }]),
@@ -14953,6 +15002,294 @@ mod standing {
                 .error
                 .is_some_and(|e| e.contains("not a standing agent"))
         );
+    }
+
+    /// One hook event from the pane of `id`, with a Claude Code session
+    /// id and, for a start, what began it.
+    fn hook_from(
+        core: &mut AppCore,
+        id: RecordId,
+        kind: EventKind,
+        sid: Uuid,
+        source: Option<&str>,
+        at: u64,
+    ) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::Events(vec![SessionEvent {
+                source: source.map(str::to_owned),
+                record_id: Some(id),
+                provider_session_id: Some(sid.to_string()),
+                ..event(kind, at)
+            }]),
+            Clock::at(at),
+        )
+    }
+
+    fn ended(reason: &str) -> EventKind {
+        EventKind::SessionEnded {
+            reason: Some(reason.into()),
+        }
+    }
+
+    fn stopped() -> EventKind {
+        EventKind::Stopped {
+            last_message: Some("done".into()),
+            pending: None,
+        }
+    }
+
+    fn resume_id(core: &AppCore, id: RecordId) -> Option<String> {
+        core.session(id)
+            .and_then(|s| s.resume.as_ref())
+            .map(ResumeHandle::provider_id)
+    }
+
+    fn new_conversation_noticed(core: &AppCore) -> bool {
+        core.notices()
+            .iter()
+            .any(|n| n.text.contains("new conversation"))
+    }
+
+    /// A standing agent that ran under `old`, was restarted, and has its
+    /// replacement spawned under the returned new id; nothing from the
+    /// new process yet.
+    fn restarted() -> (AppCore, RecordId, Uuid, Uuid) {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let old = launch_claude(&mut core, id, 2_000);
+        start(&mut core, id, Some(old), 3_000);
+        core.dispatch(AppAction::RestartSession(id), Clock::at(10_000));
+        let new = launch_claude(&mut core, id, 11_000);
+        (core, id, old, new)
+    }
+
+    /// The measured order (`spikes/28-restart-hooks`): the old process's
+    /// end lands after the replacement spawned and before its start.
+    /// `Clock::at` keeps whole seconds of wall time, and an event no
+    /// newer than the last is dropped, so the events are a second apart.
+    #[test]
+    fn a_restarted_agents_old_end_leaves_the_new_session_and_its_brief() {
+        let (mut core, id, old, new) = restarted();
+        let effects = hook_from(&mut core, id, ended("other"), old, None, 12_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(resume_id(&core, id), Some(new.to_string()));
+        assert!(pending(&core, id));
+        let effects = start(&mut core, id, Some(new), 13_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+        assert!(!pending(&core, id));
+        assert!(!new_conversation_noticed(&core));
+        let effects = start(&mut core, id, Some(new), 14_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+    }
+
+    #[test]
+    fn a_replaced_conversations_events_after_the_new_start_change_nothing() {
+        let (mut core, id, old, new) = restarted();
+        start(&mut core, id, Some(new), 13_000);
+        let before = core.session(id).cloned().expect("record");
+        let kinds = [
+            (ended("other"), None),
+            (stopped(), None),
+            (
+                EventKind::Notification {
+                    kind: "idle_prompt".into(),
+                },
+                None,
+            ),
+            (EventKind::PromptSubmitted, None),
+            (EventKind::SessionStart, Some("startup")),
+            (EventKind::SessionStart, None),
+        ];
+        for (n, (kind, source)) in kinds.into_iter().enumerate() {
+            let at = 20_000 + n as u64 * 1_000;
+            let effects = hook_from(&mut core, id, kind.clone(), old, source, at);
+            assert!(effects.is_empty(), "{kind:?}: {effects:?}");
+            let after = core.session(id).expect("record");
+            assert_eq!(after.resume, before.resume, "{kind:?}");
+            assert_eq!(after.activity, before.activity, "{kind:?}");
+            assert_eq!(after.last_event_at, before.last_event_at, "{kind:?}");
+            assert_eq!(after.last_stop_at, before.last_stop_at, "{kind:?}");
+        }
+        assert!(!new_conversation_noticed(&core));
+    }
+
+    #[test]
+    fn an_old_stop_before_the_new_start_does_not_cost_the_brief() {
+        let (mut core, id, old, new) = restarted();
+        hook_from(&mut core, id, stopped(), old, None, 12_000);
+        let effects = start(&mut core, id, Some(new), 13_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+        assert_eq!(core.session(id).and_then(|s| s.last_stop_at), None);
+    }
+
+    #[test]
+    fn an_old_end_between_the_restart_and_the_launch_changes_nothing() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let old = launch_claude(&mut core, id, 2_000);
+        start(&mut core, id, Some(old), 3_000);
+        core.dispatch(AppAction::RestartSession(id), Clock::at(10_000));
+        let before = core.session(id).cloned().expect("record");
+        assert_eq!(before.replaced, vec![old]);
+        let effects = hook_from(&mut core, id, ended("other"), old, None, 11_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(core.session(id), Some(&before));
+        let new = launch_claude(&mut core, id, 12_000);
+        let effects = start(&mut core, id, Some(new), 13_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+    }
+
+    #[test]
+    fn a_clear_after_a_restart_still_rebinds_and_says_so() {
+        let (mut core, id, _, new) = restarted();
+        start(&mut core, id, Some(new), 13_000);
+        let third = Uuid::new_v4();
+        hook_from(&mut core, id, ended("clear"), new, None, 20_000);
+        let effects = hook_from(
+            &mut core,
+            id,
+            EventKind::SessionStart,
+            third,
+            Some("clear"),
+            21_000,
+        );
+        assert_eq!(resume_id(&core, id), Some(third.to_string()));
+        assert!(new_conversation_noticed(&core));
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0, "{effects:?}");
+    }
+
+    #[test]
+    fn an_in_pane_resume_back_to_a_replaced_conversation_is_heard() {
+        let (mut core, id, old, new) = restarted();
+        start(&mut core, id, Some(new), 13_000);
+        let effects = hook_from(
+            &mut core,
+            id,
+            EventKind::SessionStart,
+            old,
+            Some("resume"),
+            20_000,
+        );
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0, "{effects:?}");
+        let record = core.session(id).expect("record");
+        assert_eq!(resume_id(&core, id), Some(old.to_string()));
+        assert!(!record.replaced.contains(&old));
+        hook_from(&mut core, id, stopped(), old, None, 21_000);
+        assert_eq!(
+            core.session(id).and_then(|s| s.last_stop_at),
+            Some(Clock::at(21_000).wall)
+        );
+    }
+
+    #[test]
+    fn a_plain_agent_launched_fresh_ignores_its_old_conversations_end() {
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, agent(), 0);
+        r.resume = Some(claude_handle());
+        r.not_resumable = true;
+        let old = Uuid::parse_str(&r.resume.as_ref().unwrap().provider_id()).unwrap();
+        let id = r.id;
+        w.sessions.push(r);
+        let (mut core, _) = loaded(vec![w], vec![]);
+        core.dispatch(AppAction::ReturnToSession(id), Clock::at(5_000));
+        assert_eq!(core.session(id).unwrap().replaced, vec![old]);
+        let new = launch_claude(&mut core, id, 6_000);
+        let effects = hook_from(&mut core, id, ended("other"), old, None, 7_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(resume_id(&core, id), Some(new.to_string()));
+    }
+
+    #[test]
+    fn a_plain_agent_resumed_through_to_its_launch_lists_nothing() {
+        let (mut core, id) = resumable_agent();
+        let handle = core.session(id).unwrap().resume.clone().unwrap();
+        core.dispatch(AppAction::ReturnToSession(id), Clock::at(5));
+        core.dispatch(
+            AppAction::TranscriptChecked { id, exists: true },
+            Clock::at(6),
+        );
+        core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: Some(handle.clone()),
+                }),
+            },
+            Clock::at(7),
+        );
+        let record = core.session(id).unwrap();
+        assert_eq!(record.resume, Some(handle));
+        assert!(record.replaced.is_empty());
+    }
+
+    #[test]
+    fn a_discard_and_its_undo_ignore_the_conversation_they_left() {
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, agent(), 0);
+        let original = claude_handle();
+        let original_id = Uuid::parse_str(&original.provider_id()).unwrap();
+        r.resume = Some(original.clone());
+        let id = r.id;
+        w.sessions.push(r);
+        let (mut core, _) = loaded(vec![w], vec![running(id)]);
+        let cut_id = Uuid::new_v4();
+        let cut = ResumeHandle::ClaudeCode {
+            session_id: cut_id,
+            transcript: Some(PathBuf::from("/tmp/cut.jsonl")),
+        };
+        core.dispatch(
+            AppAction::TranscriptDiscarded {
+                id,
+                before: 1,
+                prompt: String::new(),
+                result: Ok(cut.clone()),
+            },
+            Clock::at(2),
+        );
+        hook_from(&mut core, id, ended("other"), original_id, None, 3_000);
+        let record = core.session(id).unwrap();
+        assert_eq!(record.resume, Some(cut.clone()));
+        assert!(record.discard.is_some());
+
+        core.dispatch(AppAction::UndoDiscard(id), Clock::at(4_000));
+        hook_from(&mut core, id, ended("other"), cut_id, None, 5_000);
+        let record = core.session(id).unwrap();
+        assert_eq!(record.resume, Some(original));
+        assert_eq!(record.discard, None);
+        assert!(record.replaced.contains(&cut_id));
+        assert!(!record.replaced.contains(&original_id));
+    }
+
+    #[test]
+    fn the_replaced_list_keeps_the_newest_and_no_duplicates() {
+        let p = project("p");
+        let mut r = record(p.id, agent(), 0);
+        let ids: Vec<Uuid> = (0..REPLACED_KEPT + 2).map(|_| Uuid::new_v4()).collect();
+        let handle = |id: Uuid| ResumeHandle::ClaudeCode {
+            session_id: id,
+            transcript: None,
+        };
+        for id in &ids {
+            r.replace_resume(Some(handle(*id)));
+        }
+        r.replace_resume(None);
+        assert_eq!(r.replaced, ids[ids.len() - REPLACED_KEPT..]);
+        // The same id again appends nothing; one back on comes off.
+        r.replace_resume(Some(handle(ids[3])));
+        r.replace_resume(Some(handle(ids[3])));
+        assert!(!r.replaced.contains(&ids[3]));
+        assert_eq!(r.replaced.len(), REPLACED_KEPT - 1);
+        // A Codex handle never enters it.
+        r.replace_resume(Some(ResumeHandle::Codex {
+            rollout_id: "r".into(),
+            transcript: None,
+        }));
+        r.replace_resume(None);
+        assert_eq!(r.replaced.len(), REPLACED_KEPT);
     }
 
     #[test]

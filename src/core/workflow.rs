@@ -484,6 +484,7 @@ impl AppCore {
             token_hash: None,
             standing: None,
             asking: None,
+            replaced: Vec::new(),
             ..source
         });
         // A run that opens with the owner's round waits on the planner's

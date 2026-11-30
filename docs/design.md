@@ -1351,6 +1351,34 @@ discard undo, and says so in a notice; the shell drops the cached
 conversation when a handle changes under an event. The old transcript
 stays on disk.
 
+A pane killed and replaced is the opposite case: the old process's
+`SessionEnd` (`reason=other`, its own id) arrives after the replacement
+was spawned, about 150 ms before the new `SessionStart` in the measured
+runs, though the order is not guaranteed (`spikes/28-restart-hooks`).
+Applied, that end rebound the record to the old id, so the new start
+read as a `/clear` ("started a new conversation"), a standing agent's
+brief was never sent, and a resume would have brought the old
+conversation back. So a launch that leaves a Claude Code id behind (a
+standing Restart, a plain agent's fresh fallback), a discard and its
+Undo record the id they left in `SessionRecord::replaced` (schema v19,
+the last eight, oldest first), and every event carrying one of those
+ids is ignored whole: no rebind, no activity, no stamps, no answer
+delivered. The guard does not lapse at the new start and needs no end
+to arrive. The one exception is a `SessionStart` with `source=resume`,
+which an in-pane `/resume` back to that conversation sends: it rebinds
+and takes the id off the list. The hook helper now copies the start's
+`source` into `events.log` for this. The list is saved with the handle
+change because an end written before a quit is applied on the replay
+after the relaunch, when no in-memory guard would remember the id. A
+resume that keeps its id lists nothing, and a `/clear` still rebinds
+with its notice.
+
+Two narrow gaps stay, both a `SessionStart` written just before a
+replacement and not yet applied by the once-a-second poll: a `/clear`
+there leaves the process on an id the record never held, so it is not
+listed and its events still rebind; and a `source=resume` start of the
+outgoing id there reads as an in-pane `/resume`.
+
 ## Removing with an undo (2026-09-25)
 
 Cards move as states change, so a click meant for one can land on
@@ -4248,8 +4276,10 @@ dialog or its Esc writes any hook line is not settled; if a lost prompt
 turns out to fire `UserPromptSubmit`, the check needs a turn count
 rather than a timestamp. No event carries a process identity, so a
 late event from the old process stamped after the spawn counts as the
-new one's (Continue relaunches only a gone pane, whose `SessionEnd` has
-already fired). Between the new process's `SessionStart` and its
+new one's when the relaunch keeps its session id (Continue relaunches
+only a gone pane, whose `SessionEnd` has already fired); a relaunch
+that replaces the id ignores the old one's events, short of the gaps
+in "Following /clear". Between the new process's `SessionStart` and its
 `UserPromptSubmit`, milliseconds apart, the prompt reads as not yet
 taken, the same window the `started` mark already has. A spawned pane
 that never reports any event is no longer blamed by this check.
@@ -4719,12 +4749,16 @@ into the pane on the first of two releases: the new session's own
 question shows), or `session.trust` answering the dialog, which sends it
 after the keys. The first clears `brief_pending` as it sends; the second
 leaves it until a submitted prompt is seen, so a prompt the dialog ate
-still shows "brief not sent". A record returned by resume has nothing owed. Codex has no hooks and binds its rollout only after a
-first prompt, so its brief rides argv, and a bound rollout clears the
-flag. A poll on the tick hashes the instructions file and stats the
-hand-off; a hash other than the launched one shows a "stale" chip until a
-Restart, and a brief still owed when it should have gone shows "brief
-not sent".
+still shows "brief not sent". The replaced pane's late events (its
+`SessionEnd` lands between the spawn and the new start) are ignored by
+id ("Following /clear"), so they neither take the record back to the old
+session nor make the new start read as a `/clear`. A record returned by
+resume has nothing owed. Codex has no hooks and binds its rollout only
+after a first prompt, so its brief rides argv, and a bound rollout
+clears the flag. A poll on the tick hashes the instructions file and
+stats the hand-off; a hash other than the launched one shows a "stale"
+chip until a Restart, and a brief still owed when it should have gone
+shows "brief not sent".
 
 The control port gains `standing.new {name, agent?, instructions?,
 launch_flags?}` (a creation; the record is reported once its directory

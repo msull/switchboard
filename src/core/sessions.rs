@@ -90,6 +90,7 @@ impl AppCore {
             env_sets: Vec::new(),
             token_hash: None,
             standing: None,
+            replaced: Vec::new(),
             asking: None,
         });
         out.touch(project);
@@ -114,7 +115,7 @@ impl AppCore {
         // A fresh agent is a new conversation: a handle left from the old
         // one would stop Codex discovery from binding the new rollout.
         if matches!(record.kind, SessionKind::Agent(_)) && record.resume.is_some() {
-            self.edit_session(id, out, |s| s.resume = None);
+            self.edit_session(id, out, |s| s.replace_resume(None));
         }
         // A record the control port owns is marked before its launch is
         // asked for, and saved with the mark, so a restart in between
@@ -641,7 +642,7 @@ impl AppCore {
         };
         self.kill_pane(id, out);
         self.edit_session(id, out, |s| {
-            s.resume = Some(handle);
+            s.replace_resume(Some(handle));
             s.not_resumable = false;
             s.discard = Some(Discarded {
                 previous,
@@ -672,7 +673,7 @@ impl AppCore {
         };
         self.kill_pane(id, out);
         self.edit_session(id, out, |s| {
-            s.resume = Some(discarded.previous);
+            s.replace_resume(Some(discarded.previous));
             s.not_resumable = false;
             s.discard = None;
         });
@@ -731,6 +732,9 @@ impl AppCore {
             token_hash: None,
             standing: None,
             asking: None,
+            // The copy's own launches fill it; the source's are no
+            // conversation this record was ever on.
+            replaced: Vec::new(),
             // `env_sets` comes from the source on purpose: the owner asked
             // for this copy of the same conversation, which keeps the
             // source's `env` the same way.
@@ -798,6 +802,7 @@ impl AppCore {
             token_hash: None,
             standing: None,
             asking: None,
+            replaced: Vec::new(),
             ..record
         });
         out.touch(record.project);
@@ -891,7 +896,7 @@ impl AppCore {
                     launch.argv.push(prompt);
                 }
                 if let Some(handle) = launch.resume {
-                    record.resume = Some(handle);
+                    record.replace_resume(Some(handle));
                     let project = record.project;
                     out.touch(project);
                 }

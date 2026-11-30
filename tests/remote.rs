@@ -1610,6 +1610,7 @@ fn seed_ask(port: &mut Port, id: RecordId) {
 /// One hook event for `id`, as the helper would log it.
 fn hook(port: &mut Port, id: RecordId, kind: EventKind) {
     port.app.dispatch(AppAction::Events(vec![SessionEvent {
+        source: None,
         at: SystemTime::now(),
         seq: 0,
         record_id: Some(id),

@@ -54,6 +54,11 @@ pub struct SessionEvent {
     pub cwd: Option<PathBuf>,
     pub transcript_path: Option<PathBuf>,
     pub kind: EventKind,
+    /// What began a `SessionStart`: `startup`, `resume`, `clear`,
+    /// `compact` or `fork`. `None` on other events and from an older
+    /// helper.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// Append-first log reader. The socket is only a wake-up; `poll` reads
