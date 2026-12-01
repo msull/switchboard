@@ -1,1 +1,0 @@
-Added: A standing Claude Code agent can answer a background wake that has nothing to report with NO_UPDATE; the previous reply stays, and the conversation on the Mac and web page shows a "no update" count. Existing agents learn this at their next Restart.
