@@ -287,9 +287,13 @@ impl WorkingChanges for GitChanges {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
         {
+            // `--min-age` takes the timestamp as it is. `--before` reads
+            // its value as a date, and git only takes a bare number for
+            // seconds from 100000000 up: a smaller one is a day of the
+            // month, so `--before=1` means the 1st of this month.
             Some(secs) => git(
                 dir,
-                &["rev-list", "-1", &format!("--before={secs}"), "HEAD"],
+                &["rev-list", "-1", &format!("--min-age={secs}"), "HEAD"],
             )
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -727,11 +731,17 @@ mod tests {
             (session.kind, session.sha.as_str()),
             (BaseKind::Session, head.trim())
         );
-        let before = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        assert_eq!(
-            GitChanges.work_base(root, Some(before)).unwrap().sha,
-            EMPTY_TREE
-        );
+        // Every small count of seconds, not only 1: read as a date, each
+        // of 1 to 31 is a day of this month, and whichever is today's
+        // would find the commit.
+        for secs in (1..=31).chain([1000]) {
+            let before = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            assert_eq!(
+                GitChanges.work_base(root, Some(before)).unwrap().sha,
+                EMPTY_TREE,
+                "{secs} s after the epoch"
+            );
+        }
     }
 
     #[test]
