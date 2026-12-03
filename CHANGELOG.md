@@ -10,6 +10,20 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-11-30
+
+### Added
+
+- A standing Claude Code agent can answer a background wake that has nothing to report with NO_UPDATE; the previous reply stays, and the conversation on the Mac and web page shows a "no update" count. Existing agents learn this at their next Restart.
+- Recent sessions sets have pills to choose which kinds of session they show and to hide Dispatch's unattended sessions; hiding is on by default, so sets you already have change on upgrade (the runner leaves at once, while other sessions Dispatch made earlier stay until they go quiet for the set's window; restart the Dispatch runner so that new ones are marked).
+- on the headset, a web page can sit in either side pane of a card, on a board as a tile, or in a window of its own: the system's web view, with back, forward and reload, so a page a session serves on the network renders as it does in Safari. A typed address or a page opened before is chosen in a pane's chooser, a web link tapped in a card asks where to open it (left pane, right pane, its own window or Safari), a link dragged from another app drops onto a pane or a board, and a page is pinned to a board from its bar or the board's Add page.
+
+### Fixed
+
+- switchboard-mcp no longer waits 20 seconds on each address that does not answer a connection: it tries IPv4 first, gives each connect 3 seconds, and after a tool call moves the stored address that answered to the front.
+- Restarting a running Claude Code standing agent now sends the new session its brief, with no "new conversation" notice; late events from a replaced session no longer move a card back to it or reverse a Discard or its Undo.
+- A repository's first clone no longer stops Dispatch: other tickets keep moving, the waiting ticket and dispatch health say what is being cloned, and a restarted runner waits for or cleans up an earlier clone instead of starting a second one (a clone that would need a terminal prompt now fails with its reason).
+
 ## [0.16.0] - 2026-11-24
 
 ### Added

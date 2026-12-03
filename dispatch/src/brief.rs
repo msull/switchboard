@@ -243,13 +243,82 @@ pub fn ticket_line(runner: &Runner, t: &Ticket, now: u64) -> String {
         .and_then(|p| p.stages.get(t.stage).map(|s| s.name.clone()))
         .unwrap_or_else(|| "done".to_owned());
     format!(
-        "{} {} {} · stage {stage} · {}{}",
+        "{} {} {} · stage {stage} · {}{}{}",
         t.id,
         t.source.label(),
         t.source.title,
         t.state.label(),
-        running_cost(runner, t, pipeline.as_ref(), now)
+        running_cost(runner, t, pipeline.as_ref(), now),
+        moved_on_clause(t)
     )
+}
+
+/// ` · PR #7 at <seen>, ticket at <head>` for each pull request whose
+/// last fetch found it somewhere the ticket is not, or nothing.
+fn moved_on_clause(t: &Ticket) -> String {
+    t.source
+        .pull_requests
+        .iter()
+        .filter(|pr| pr.moved_on())
+        .filter_map(|pr| {
+            let seen = pr.seen.as_ref()?;
+            Some(format!(
+                " · PR #{} at {}, ticket at {}",
+                pr.number,
+                events::short(&seen.head),
+                events::short(pr.ticket_head())
+            ))
+        })
+        .collect()
+}
+
+/// `YYYY-MM-DD` of `ms` since the epoch, in UTC.
+fn day(ms: u64) -> String {
+    let d = crate::git::yyyymmdd(ms);
+    format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+}
+
+/// What `show` says under a pull request's lane: where it was taken and
+/// where the ticket stands, each move since, and what the last fetch
+/// and the provider's last reading found when that is not where the
+/// ticket stands. Read from the record only.
+#[must_use]
+pub fn pull_request_lines(t: &Ticket, lane: &str, now: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for pr in t.source.pull_requests.iter().filter(|pr| pr.lane == lane) {
+        let at = pr.ticket_head();
+        out.push(format!(
+            "PR #{} taken at {}, ticket at {}",
+            pr.number,
+            events::short(&pr.head),
+            events::short(at)
+        ));
+        for m in &pr.moves {
+            out.push(format!(
+                "moved {} to {} before {} {}",
+                events::short(&m.from),
+                events::short(&m.to),
+                m.stage,
+                day(m.at_ms)
+            ));
+        }
+        if let Some(seen) = pr.seen.as_ref().filter(|_| pr.moved_on()) {
+            out.push(format!(
+                "the pull request is at {}, the ticket at {} (read {} ago)",
+                events::short(&seen.head),
+                events::short(at),
+                span(now.saturating_sub(seen.at_ms))
+            ));
+        }
+        if let Some(r) = pr.reported.as_ref().filter(|r| r.head != at) {
+            out.push(format!(
+                "the provider reports {} (read {} ago)",
+                events::short(&r.head),
+                span(now.saturating_sub(r.at_ms))
+            ));
+        }
+    }
+    out
 }
 
 /// ` · ~$1.23 so far` from the ticket's counts cache as it stands: no

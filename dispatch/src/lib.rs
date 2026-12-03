@@ -68,6 +68,7 @@ pub mod restart;
 pub mod review;
 pub mod runner_cmd;
 pub mod scheduler;
+pub mod scope;
 pub mod serve;
 pub mod services;
 pub mod store;
@@ -143,6 +144,8 @@ pub const USAGE: &str = "usage:
   dispatch run [--once]                    drive every ticket (once, or until stopped)
   dispatch runner stop|start|restart       stop or start the runner the app runs; restart waits for the new pid
   dispatch decide <ticket> <decision> <answer> [--note <text> | --file <path>]
+                                           on a review's fix, the note is the fix pass's scope:
+                                           fix --note \"take points 1 and 3; skip the rest\"
   dispatch decisions                       what waits on you
   dispatch status                          every ticket, its stage and state
   dispatch check <project|file>            list every problem in a pipeline file (exit 1 on an error)

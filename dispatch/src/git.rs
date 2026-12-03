@@ -302,6 +302,10 @@ pub trait Repo: Send {
     /// lines its diff changes. Read in Dispatch's clone, which outlives
     /// the ticket's trees.
     fn range_size(&self, dir: &Path, base: &str, head: &str) -> Result<RangeSize>;
+    /// The files the tree at `head` differs in from the tree at `base`,
+    /// in `dir`, with rename detection off so a rename lists its old
+    /// path and its new one. Read-only.
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>>;
     /// The names among `names` that neither the diff of `rev` against its
     /// parent nor the tree at `head` has, as `history::occurs` and
     /// `history::is_path` judge them. Read-only.
@@ -1698,6 +1702,19 @@ impl Repo for GitCli {
         })
     }
 
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        // `--no-renames` is explicit: `diff.renames` in a config would
+        // turn detection back on, and a rename out of the reviewed files
+        // must be caught by its old path.
+        let listing =
+            output(git_in(dir).args(["diff", "--name-only", "--no-renames", "-z", base, head]))?;
+        Ok(listing
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn absent(&self, dir: &Path, rev: &str, head: &str, names: &[String]) -> Result<Vec<String>> {
         if names.is_empty() {
             return Ok(Vec::new());
@@ -2195,12 +2212,21 @@ pub struct FakeRepo {
     /// reused branch's fork point, which a test sets apart from the
     /// `start` that `rev_parse` resolves.
     pub fork_points: std::collections::BTreeMap<PathBuf, String>,
+    /// Where a remote-tracking ref (`origin/pr/7`) stands, in every
+    /// directory, read by `rev_parse` before anything else: a branch
+    /// someone pushed to since it was taken. A `git merge --ff-only` of
+    /// one moves the tree's head there. Absent, a tracked branch's ref
+    /// stands at its worktree's head, as nobody pushed.
+    pub upstream_tips: std::collections::BTreeMap<String, String>,
     /// `branch_ahead` fails with this, as a missing `<remote>/<base>`
     /// makes git fail.
     pub fail_ahead: Option<String>,
     /// What `range_size` answers by `(dir, base, head)`; any other range
     /// is an error, as git's would be for a clone without the commits.
     pub ranges: std::collections::BTreeMap<(PathBuf, String, String), RangeSize>,
+    /// What `changed_files` answers by `(dir, base, head)`; any other
+    /// range is an error.
+    pub changed: std::collections::BTreeMap<(PathBuf, String, String), Vec<String>>,
     /// The names a tree lacks, whatever the rev and head; any other
     /// name is present.
     pub absent_names: std::collections::BTreeMap<PathBuf, Vec<String>>,
@@ -2642,6 +2668,12 @@ impl Repo for FakeRepo {
         if let Some(why) = self.fail_run.take() {
             bail!("{why}");
         }
+        if let ["git", "merge", "--ff-only", rev] =
+            argv.iter().map(String::as_str).collect::<Vec<_>>()[..]
+            && let Some(tip) = self.upstream_tips.get(rev)
+        {
+            self.heads.insert(dir.to_path_buf(), tip.clone());
+        }
         Ok(())
     }
     fn run_confined(
@@ -2771,18 +2803,33 @@ impl Repo for FakeRepo {
         if self.unreadable.iter().any(|r| r == rev) {
             bail!("fatal: Needed a single revision");
         }
+        if let Some(tip) = self.upstream_tips.get(rev) {
+            return Ok(tip.clone());
+        }
+        if self
+            .tracked
+            .iter()
+            .any(|(_, d, branch, remote)| d == dir && format!("{remote}/{branch}") == rev)
+            && let Some(head) = self.heads.get(dir)
+        {
+            return Ok(head.clone());
+        }
         Ok(self
             .bases
             .get(dir)
             .cloned()
             .unwrap_or_else(|| "base0000".into()))
     }
-    fn merge_base(&self, dir: &Path, _a: &str, _b: &str) -> Result<String> {
+    fn merge_base(&self, dir: &Path, a: &str, _b: &str) -> Result<String> {
         if self.no_merge_base.iter().any(|d| d == dir) {
             bail!("no merge base in {}: the fake was told so", dir.display());
         }
         if let Some(fork) = self.fork_points.get(dir) {
             return Ok(fork.clone());
+        }
+        // A tracked branch nobody rewrote: its head is under the next.
+        if self.tracked.iter().any(|(_, d, _, _)| d == dir) {
+            return Ok(a.to_owned());
         }
         Ok(self
             .bases
@@ -2870,6 +2917,12 @@ impl Repo for FakeRepo {
         self.ranges
             .get(&(dir.to_path_buf(), base.to_owned(), head.to_owned()))
             .copied()
+            .with_context(|| format!("no range {base}..{head} in {}", dir.display()))
+    }
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        self.changed
+            .get(&(dir.to_path_buf(), base.to_owned(), head.to_owned()))
+            .cloned()
             .with_context(|| format!("no range {base}..{head} in {}", dir.display()))
     }
     fn absent(&self, dir: &Path, _rev: &str, _head: &str, names: &[String]) -> Result<Vec<String>> {
@@ -3131,6 +3184,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn range_size(&self, dir: &Path, base: &str, head: &str) -> Result<RangeSize> {
         self.lock().unwrap().range_size(dir, base, head)
+    }
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        self.lock().unwrap().changed_files(dir, base, head)
     }
     fn absent(&self, dir: &Path, rev: &str, head: &str, names: &[String]) -> Result<Vec<String>> {
         self.lock().unwrap().absent(dir, rev, head, names)
@@ -4310,6 +4366,34 @@ mod tests {
         all.extend_from_slice(args);
         sh(dir, &all);
         sh(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    #[test]
+    fn a_range_lists_its_files_with_a_rename_as_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        let reviewed = commit(&wt, "r", "r1\n", &["-m", "R"]);
+        // The base gains a file the branch then merges.
+        sh(&wt, &["checkout", "-q", "-b", "side", &base]);
+        commit(&wt, "m", "m1\n", &["-m", "M"]);
+        sh(&wt, &["checkout", "-q", "dispatch/1-x"]);
+        sh(&wt, &["merge", "-q", "--no-edit", "side"]);
+        sh(&wt, &["mv", "r", "r2"]);
+        sh(&wt, &["commit", "-q", "-m", "rename"]);
+        let head = sh(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+        let cli = GitCli::default();
+        assert_eq!(
+            cli.changed_files(&wt, &reviewed, &head).unwrap(),
+            ["m", "r", "r2"]
+        );
+        // A config that turns rename detection on changes nothing.
+        sh(&wt, &["config", "diff.renames", "true"]);
+        assert_eq!(
+            cli.changed_files(&wt, &reviewed, &head).unwrap(),
+            ["m", "r", "r2"]
+        );
+        assert_eq!(cli.changed_files(&wt, &base, &reviewed).unwrap(), ["r"]);
+        assert!(cli.changed_files(&wt, "nope", &head).is_err());
     }
 
     #[test]

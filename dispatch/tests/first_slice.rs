@@ -942,6 +942,17 @@ fn setup_under_confine_runs_through_run_confined_and_the_merge_does_not() {
     let t =
         dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
             .unwrap();
+    // Both branches gained a commit on the remote since they were
+    // taken, so the sign-off's fetch fast-forwards them.
+    {
+        let tree = worktrees.join(&t.id);
+        let mut repo = env.repo.lock().unwrap();
+        for (dir, n) in [(tree.clone(), 9), (tree.join("docs"), 3)] {
+            repo.fork_points.insert(dir, "theirs00".into());
+            repo.upstream_tips
+                .insert(format!("origin/pr/{n}"), format!("new0000{n}"));
+        }
+    }
     env.steps_until(&t.id, "the sign-off question", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "inspect")
     });
@@ -3084,12 +3095,13 @@ fn a_ticket_from_pull_requests_checks_out_their_branches_and_watches_the_merges(
             "{pulls:?}"
         );
         assert!(repo.worktrees.is_empty(), "no branch of Dispatch's own");
-        let refreshed = repo
-            .ran
-            .iter()
-            .filter(|(_, argv)| argv.join(" ").starts_with("git merge --ff-only origin/pr/"))
-            .count();
-        assert_eq!(refreshed, 2, "each branch was brought up to date first");
+        // Fetched first; the remote had nothing new, so nothing merged.
+        assert!(
+            !repo
+                .ran
+                .iter()
+                .any(|(_, argv)| argv[..2] == ["git", "merge"])
+        );
     }
     assert!(t.attempts.iter().all(|a| a.kind == AttemptKind::GateOnly));
     let pending = env.pending(&id);
@@ -9682,7 +9694,12 @@ fn a_rerun_noted_start_over_reviews_the_whole_branch() {
         review_attempt(t).rounds[0].implementer.is_some()
     });
     let prompt = last_prompt_of(&env, "implementer");
-    assert!(prompt.ends_with("start over please"), "{prompt}");
+    assert!(
+        prompt.starts_with(
+            "The user looked at the previous attempt and sent it back: start over please"
+        ),
+        "{prompt}"
+    );
 }
 
 /// A note given to an attempt that failed before any fixer saw it is
@@ -9709,7 +9726,10 @@ fn a_note_survives_a_review_that_fails_before_its_fix_pass() {
         review_attempt(t).rounds[0].implementer.is_some()
     });
     let prompt = last_prompt_of(&env, "implementer");
-    assert!(prompt.ends_with("rename tmp"), "{prompt}");
+    assert!(
+        prompt.starts_with("The user looked at the previous attempt and sent it back: rename tmp"),
+        "{prompt}"
+    );
     fix_pass(
         &mut env,
         &id,
@@ -25928,6 +25948,9 @@ fn a_pull_request_ticket_under_a_template_keeps_the_pull_requests_branch() {
         local: "pr/5".into(),
         head: "pr000005".into(),
         title: KEYED_TITLE.into(),
+        seen: None,
+        reported: None,
+        moves: Vec::new(),
     };
     let id = take_titled_with(&mut env, KEYED_TITLE, &[], vec![pr])
         .unwrap()
@@ -26586,4 +26609,1040 @@ fn two_tickets_of_one_project_share_one_clone() {
     release_clone(&env, &backend);
     env.steps_until(&a, "A cut", |t, _| t.lanes.len() == 2);
     env.steps_until(&b, "B cut", |t, _| t.lanes.len() == 2);
+}
+
+/// Five points over two reviewers, three from lint and two from style,
+/// with the round question pending. The points' lines in the order the
+/// round file numbers them.
+fn five_points_asked(env: &mut Env) -> (String, Vec<String>) {
+    let id = at_review(env);
+    lint_exits(
+        env,
+        &id,
+        1,
+        1,
+        "- src/a.rs:1: alpha\n- src/a.rs:2: bravo\n- src/a.rs:3: charlie\n",
+    );
+    style_says(env, &id, 1, "- src/x.rs: delta\n- docs: echo\n");
+    env.steps_until(&id, "the round question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|d| d.name == "review-code")
+    });
+    let t = env.ticket(&id);
+    let feedback =
+        std::fs::read_to_string(review_attempt(&t).rounds[0].feedback.clone().unwrap()).unwrap();
+    let points: Vec<String> = feedback
+        .lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .filter(|l| l.starts_with("r1/"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(points.len(), 5, "{feedback}");
+    (id, points)
+}
+
+/// The round question answered `fix` with `note`.
+fn fix_noted(env: &mut Env, id: &str, note: Option<&str>) {
+    let d = env
+        .pending(id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    let now = env.tick();
+    env.runner.decide(id, &d.id, "fix", note, now).unwrap();
+}
+
+/// A point line's id: `r1/lint-2` of `r1/lint-2 (lint): text`.
+fn id_of(line: &str) -> &str {
+    line.split(' ').next().unwrap()
+}
+
+/// A point line's text after its id and reviewer.
+fn text_of(line: &str) -> &str {
+    line.split_once(": ").unwrap().1
+}
+
+/// The owner's `fix` note naming points 1, 3 and 5 is the fixer's
+/// scope: it opens the prompt ahead of everything, the fixer is given a
+/// file with only those points, and the two left out appear nowhere it
+/// reads. A restart between the answer and the launch loses none of it.
+#[test]
+fn a_fix_note_naming_points_passes_only_those_and_opens_the_prompt() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    for (k, line) in points.iter().enumerate() {
+        let listed = format!("\n{} {}", k + 1, id_of(line));
+        assert!(d.question.contains(&listed), "{}", d.question);
+    }
+    assert!(d.question.contains("fix --note"), "{}", d.question);
+    let note = "take points 1, 3 and 5; skip the rest; do not touch the changelog";
+    fix_noted(&mut env, &id, Some(note));
+    env.steps_until(&id, "the note on the round", |t, _| {
+        review_attempt(t).rounds[0].fix_note.is_some()
+    });
+    env.restart();
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    let round = &a.rounds[0];
+    assert_eq!(round.fix_note.as_deref(), Some(note));
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.starts_with(note), "{prompt}");
+    let feedback = round.feedback.clone().unwrap();
+    let chosen = feedback.parent().unwrap().join("fix-points.md");
+    assert_eq!(a.artifacts["r1/fix-points"], chosen);
+    assert!(prompt.contains(&chosen.display().to_string()), "{prompt}");
+    assert!(
+        !prompt.contains(&feedback.display().to_string()),
+        "{prompt}"
+    );
+    let given = std::fs::read_to_string(&chosen).unwrap();
+    for n in [1, 3, 5] {
+        let line = &points[n - 1];
+        assert!(given.contains(&format!("{n}. {line}")), "{given}");
+    }
+    for n in [2, 4] {
+        let line = &points[n - 1];
+        for text in [id_of(line), text_of(line)] {
+            assert!(!given.contains(text), "{text}: {given}");
+            assert!(!prompt.contains(text), "{text}: {prompt}");
+        }
+    }
+    assert!(prompt.contains("Only points 1, 3 and 5"), "{prompt}");
+    // An issue's ticket is no one else's branch.
+    assert!(!prompt.contains("someone else's branch"), "{prompt}");
+}
+
+/// A note that names no point, or names them in doubt, passes the whole
+/// round file; it still opens the prompt as the scope.
+#[test]
+fn a_fix_note_without_a_clear_selection_passes_the_whole_file() {
+    for note in ["keep the public API as it is", "take 1 and 3 or maybe 2"] {
+        let mut env = Env::new();
+        let (id, points) = five_points_asked(&mut env);
+        fix_noted(&mut env, &id, Some(note));
+        env.steps_until(&id, "the implementer", |t, _| {
+            review_attempt(t).rounds[0].implementer.is_some()
+        });
+        let t = env.ticket(&id);
+        let a = review_attempt(&t);
+        let feedback = a.rounds[0].feedback.clone().unwrap();
+        let prompt = last_prompt_of(&env, "implementer");
+        assert!(prompt.starts_with(note), "{prompt}");
+        assert!(prompt.contains(&feedback.display().to_string()), "{prompt}");
+        assert!(!a.artifacts.contains_key("r1/fix-points"));
+        assert!(!feedback.parent().unwrap().join("fix-points.md").exists());
+        assert!(!prompt.contains("Only points"), "{prompt}");
+        assert_eq!(points.len(), 5);
+    }
+}
+
+/// The points a fix note left out are closed: the next round lists them
+/// under their own heading, counts them in neither its open points nor
+/// its scan of them, and does not carry them.
+#[test]
+fn the_points_a_fix_note_left_out_are_listed_apart_and_not_carried() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some("take points 1, 3 and 5"));
+    let response = [1, 3, 5]
+        .iter()
+        .map(|n| format!("- {}: fixed it", id_of(&points[n - 1])))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fix_pass(&mut env, &id, 1, "fix00001", &response, 0);
+    round_started(&mut env, &id, 2);
+    lint_exits(&mut env, &id, 2, 0, "");
+    style_says(&mut env, &id, 2, "No findings.");
+    env.steps_until(&id, "round two gathered", |t, _| {
+        review_attempt(t).rounds[1].feedback.is_some()
+    });
+    let t = env.ticket(&id);
+    let round2 = &review_attempt(&t).rounds[1];
+    assert_eq!(round2.open_points, 0);
+    let text = std::fs::read_to_string(round2.feedback.clone().unwrap()).unwrap();
+    let heading = text.find("## Left out by the fix note").unwrap();
+    for n in [2, 4] {
+        let at = text.find(id_of(&points[n - 1])).unwrap();
+        assert!(heading < at, "{text}");
+    }
+    assert!(!text.contains("## Still open"), "{text}");
+    for n in [1, 3, 5] {
+        assert!(!text.contains(id_of(&points[n - 1])), "{text}");
+    }
+}
+
+/// The ticket's source made a pull request's, as one taken with
+/// `take_pull_requests` reads.
+fn as_pull_request(env: &mut Env, id: &str) {
+    let mut t = env.ticket(id);
+    t.source
+        .pull_requests
+        .push(dispatch::ticket::PullRequestSource {
+            lane: t.lanes[0].name.clone(),
+            provider: "github".into(),
+            repo: "repo".into(),
+            number: 9,
+            url: "https://example.invalid/repo/pull/9".into(),
+            branch: t.lanes[0].branch.clone(),
+            base: "main".into(),
+            remote: String::new(),
+            local: String::new(),
+            head: "base0000".into(),
+            title: "a pull request".into(),
+            seen: None,
+            reported: None,
+            moves: Vec::new(),
+        });
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+}
+
+/// A pull request's round with points, answered `fix` with `note`, and
+/// the fake's file lists: the reviewed diff holds `a.rs` and `b.rs`, the
+/// fix commit `fix00001` touches `a.rs` and `c.rs` (when `lists`). The
+/// implementer commits and answers.
+fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    as_pull_request(&mut env, &id);
+    fix_noted(&mut env, &id, note);
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let t = env.ticket(&id);
+    let round = review_attempt(&t).rounds[0].clone();
+    let tree = t.lanes[0].worktree.clone();
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.contains("someone else's branch"), "{prompt}");
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.heads.insert(tree.clone(), "fix00001".into());
+        if lists {
+            let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+            repo.changed.insert(
+                (tree.clone(), round.base.clone(), round.head.clone()),
+                s(&["a.rs", "b.rs"]),
+            );
+            repo.changed.insert(
+                (tree, round.head.clone(), "fix00001".into()),
+                s(&["a.rs", "c.rs"]),
+            );
+        }
+    }
+    env.finish(
+        &round.implementer.unwrap(),
+        &round.response.unwrap(),
+        "- r1/lint-1: fixed it\n",
+    );
+    (env, id)
+}
+
+/// On a pull request, a fix commit that touches a file outside the
+/// reviewed diff fails the round with the file named, and the owner may
+/// accept it, rerun or park; no checks start.
+#[test]
+fn a_pull_requests_fix_outside_the_reviewed_files_fails_the_round() {
+    let (mut env, id) = pull_request_fixed(None, true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    assert!(
+        matches!(&a.rounds[0].state, RoundState::Failed { reason } if reason.contains("c.rs")),
+        "{:?}",
+        a.rounds[0].state
+    );
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+    assert_eq!(a.rounds[0].head_after.as_deref(), Some("fix00001"));
+    assert!(a.gate.is_none(), "no checks");
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_eq!(d.options, vec!["rerun", "accept", "park"]);
+    assert!(d.question.contains("c.rs"), "{}", d.question);
+    assert!(d.question.contains("resets nothing"), "{}", d.question);
+    assert!(!d.question.contains("b.rs"), "{}", d.question);
+}
+
+/// The file check never passes by failing to run: a listing error fails
+/// the round.
+#[test]
+fn a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round() {
+    let (mut env, id) = pull_request_fixed(None, false);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert!(
+        matches!(&a.rounds[0].state, RoundState::Failed { reason } if reason.contains("could not be listed")),
+        "{:?}",
+        a.rounds[0].state
+    );
+    assert!(a.rounds[0].out_of_scope.is_empty());
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_eq!(d.options, vec!["rerun", "park"]);
+}
+
+/// A fix note that names the extra file lets it through, and the checks
+/// start; one that forbids it does not.
+#[test]
+fn a_fix_note_naming_the_extra_file_lets_it_through() {
+    let (mut env, id) = pull_request_fixed(Some("also update c.rs"), true);
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.rounds[0].state, RoundState::Fixed);
+    assert!(a.rounds[0].out_of_scope.is_empty());
+    assert_eq!(a.gate.as_ref().unwrap().head, "fix00001");
+
+    let (mut env, id) = pull_request_fixed(Some("do not touch c.rs"), true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+}
+
+/// `accept` keeps the commit outside the reviewed files: the attempt
+/// runs on, the round reads as fixed and the checks run at the commit.
+/// A resume after a park asks again with `accept` offered.
+#[test]
+fn accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it() {
+    let (mut env, id) = pull_request_fixed(None, true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let first = env.pending(&id).remove(0);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &first.id, "park", None, now)
+        .unwrap();
+    env.steps_until(&id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the question again", |t, _| {
+        !t.pending_decisions().is_empty()
+    });
+    let again = env.pending(&id).remove(0);
+    assert_ne!(again.id, first.id);
+    assert_eq!(again.options, vec!["rerun", "accept", "park"]);
+    assert!(again.question.contains("c.rs"), "{}", again.question);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &again.id, "accept", None, now)
+        .unwrap();
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    assert_eq!(a.state, AttemptState::Running);
+    assert_eq!(a.rounds[0].state, RoundState::Fixed);
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+    assert_eq!(a.gate.as_ref().unwrap().head, "fix00001");
+    assert_eq!(t.attempts_of("review-code").count(), 1);
+}
+
+// --- a pull request that moves on: a resume, a rerun or a restart
+// starts its stage on the pull request's new head.
+
+/// `pr_pipeline` with a deploy in the repo lane, an agent that looks at
+/// each branch and a second sign-off between the first and the merge
+/// watch.
+fn moving_pr_pipeline(worktrees: &std::path::Path) -> String {
+    pr_pipeline(worktrees)
+        .replacen(
+            "[[stages]]\nname = \"merge\"",
+            "[[stages]]\nname = \"deploy\"\ncontext = \"lane:repo\"\ngate = { kind = \"command\", in = \"lane:repo\", argv = [\"sh\", \"-c\", \"inv deploy\"] }\n\n[[stages]]\nname = \"review-code\"\noperator = \"implementer\"\ncontext = \"each\"\nwrites = [\"notes\"]\nprompt = \"Look at {branch}; notes to {notes}.\"\n\n[[stages]]\nname = \"signoff\"\ncontext = \"each\"\ngate = { kind = \"human\", decision = \"signoff\" }\n\n[[stages]]\nname = \"merge\"",
+            1,
+        )
+        .replacen(
+            "[[stages]]",
+            "[operators.implementer]\nkind = \"claude\"\n\n[[stages]]",
+            1,
+        )
+}
+
+/// A ticket from `repo/9` and `docs/3` under `moving_pr_pipeline`,
+/// signed off, deployed and with its review-code agents launched.
+fn at_moving_review(env: &mut Env) -> String {
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(
+        env.data.pr_pipeline(PROJECT),
+        moving_pr_pipeline(&worktrees),
+    )
+    .unwrap();
+    open_pr(env, "msull/switchboard", 9, "feature/escape", "Escape");
+    open_pr(env, "msull/docs", 3, "feature/escape-docs", "Docs");
+    seed_pr_bases(env);
+    let now = env.tick();
+    let id =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap()
+            .id;
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    env.steps_until(&id, "the deploy", |t, _| {
+        t.attempts_of("deploy").any(|a| a.gate.is_some())
+    });
+    exits(env, &deploy_key(&id, 1), 0);
+    env.steps_until(&id, "review-code's agents", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.session.is_some())
+            .count()
+            == 2
+    });
+    id
+}
+
+/// The repo lane's worktree.
+fn repo_tree(env: &Env, id: &str) -> PathBuf {
+    env.ticket(id).lanes[0].worktree.clone()
+}
+
+/// `origin/pr/9` gains a commit on top of the head the repo lane is at.
+fn pr9_pushed(env: &Env, id: &str, tip: &str) {
+    let tree = repo_tree(env, id);
+    let mut repo = env.repo.lock().unwrap();
+    let head = repo.heads[&tree].clone();
+    repo.fork_points.insert(tree, head);
+    repo.upstream_tips.insert("origin/pr/9".into(), tip.into());
+}
+
+/// `origin/pr/9` rewritten: a tip the repo lane's head is not under.
+fn pr9_force_pushed(env: &Env, id: &str, tip: &str) {
+    let tree = repo_tree(env, id);
+    let mut repo = env.repo.lock().unwrap();
+    repo.fork_points.insert(tree, "elsewhere".into());
+    repo.upstream_tips.insert("origin/pr/9".into(), tip.into());
+}
+
+fn parked_by_hand(env: &mut Env, id: &str) {
+    let now = env.tick();
+    env.runner.request_park(id, Some("for now"), now).unwrap();
+    env.steps_until(id, "parked", |t, _| is_parked(t));
+}
+
+fn resume(env: &mut Env, id: &str) {
+    let now = env.tick();
+    env.runner.resume(id, now).unwrap();
+}
+
+/// How many times the repo lane was fast-forwarded to `origin/pr/9`.
+fn pr9_merges(env: &Env) -> usize {
+    env.repo
+        .lock()
+        .unwrap()
+        .ran
+        .iter()
+        .filter(|(_, argv)| argv.join(" ") == "git merge --ff-only origin/pr/9")
+        .count()
+}
+
+/// `dispatch show <id>`, as the owner reads it.
+fn show_text(env: &Env, id: &str) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        .args(["show", id])
+        .env("DISPATCH_DATA_DIR", &env.data.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn pr9(t: &Ticket) -> &dispatch::ticket::PullRequestSource {
+    t.source
+        .pull_requests
+        .iter()
+        .find(|pr| pr.number == 9)
+        .unwrap()
+}
+
+#[test]
+fn a_resumed_pull_request_ticket_moves_to_the_new_head_before_its_stage_starts() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    let fetched_before = env.repo.lock().unwrap().fetched_pulls.len();
+    resume(&mut env, &id);
+    assert!(env.ticket(&id).pr_sync_due, "a resume asks for the fetch");
+    env.steps_until(&id, "review-code again", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.is_open() && a.session.is_some())
+            .count()
+            == 2
+    });
+    let t = env.ticket(&id);
+    {
+        let repo = env.repo.lock().unwrap();
+        assert!(
+            repo.fetched_pulls[fetched_before..]
+                .iter()
+                .any(|(_, r, n)| r == "origin" && *n == 9),
+            "{:?}",
+            repo.fetched_pulls
+        );
+        assert_eq!(repo.heads[&tree], "new00009");
+    }
+    assert_eq!(pr9_merges(&env), 1);
+    let pr = pr9(&t);
+    assert_eq!(pr.head, "head0009", "the head when taken is kept");
+    assert_eq!(pr.ticket_head(), "new00009");
+    // The fake cuts at `theirs00`, past the head the provider gave at
+    // the take: that is the first move, before the sign-off.
+    assert_eq!(pr.moves.len(), 2, "{:?}", pr.moves);
+    assert_eq!(
+        (pr.moves[0].stage.as_str(), pr.moves[0].from.as_str()),
+        ("inspect", "head0009")
+    );
+    let m = &pr.moves[1];
+    assert_eq!(
+        (m.stage.as_str(), m.from.as_str(), m.to.as_str()),
+        ("review-code", "theirs00", "new00009")
+    );
+    let sessions_started = t
+        .attempts_of("review-code")
+        .filter(|a| a.context == "repo" && a.is_open())
+        .map(|a| a.started_ms)
+        .max()
+        .unwrap();
+    assert!(m.at_ms <= sessions_started, "the move came first");
+    assert!(!t.pr_sync_due);
+    let texts = texts_of_kind(&env, &id, dispatch::events::Kind::HeadMoved);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.contains("before review-code"))
+            .collect::<Vec<_>>(),
+        ["PR #9 in lane repo: theirs0 to new0000 before review-code"]
+    );
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains("PR #9 taken at head000, ticket at new0000"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("moved theirs0 to new0000 before review-code"),
+        "{shown}"
+    );
+    // A second pass with nothing new moves nothing again.
+    env.step();
+    assert_eq!(pr9_merges(&env), 1);
+    assert_eq!(pr9(&env.ticket(&id)).moves.len(), 2);
+}
+
+/// Steps until `done`, answering each `rerun` question asked on the way
+/// with `rerun`.
+fn rerunning_until(env: &mut Env, id: &str, what: &str, done: impl Fn(&Ticket) -> bool) {
+    for _ in 0..12 {
+        if done(&env.ticket(id)) {
+            return;
+        }
+        while let Some(d) = pending_named(env, id, "rerun") {
+            answer(env, id, &d, "rerun");
+        }
+        env.step();
+    }
+    panic!("never reached {what}: {:#?}", env.ticket(id));
+}
+
+/// Every review-code agent still running writes its notes and stops.
+fn review_agents_finish(env: &mut Env, id: &str) {
+    let t = env.ticket(id);
+    let now = env.now;
+    for a in t.attempts_of("review-code").filter(|a| a.is_open()) {
+        std::fs::write(&a.artifacts["notes"], "looked").unwrap();
+        env.sb().stop(a.session.as_deref().unwrap(), now);
+    }
+    for _ in 0..SETTLE_POLLS {
+        env.step();
+    }
+}
+
+/// The open review-code attempt in the repo lane, once its agent runs.
+fn repo_review_running(t: &Ticket) -> bool {
+    t.attempts_of("review-code")
+        .any(|a| a.context == "repo" && a.is_open() && a.session.is_some())
+}
+
+/// The repo lane's move before review-code, as the source records it.
+fn moved_before_review(t: &Ticket) -> Vec<(String, String)> {
+    pr9(t)
+        .moves
+        .iter()
+        .filter(|m| m.stage == "review-code")
+        .map(|m| (m.from.clone(), m.to.clone()))
+        .collect()
+}
+
+#[test]
+fn a_rerun_sent_back_from_a_sign_off_starts_the_agent_on_the_new_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    review_agents_finish(&mut env, &id);
+    env.steps_until(&id, "the signoff question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "signoff")
+    });
+    pr9_pushed(&env, &id, "new00009");
+    let t = env.ticket(&id);
+    let repo_signoff = t
+        .pending_decisions()
+        .into_iter()
+        .find(|d| {
+            d.name == "signoff"
+                && d.attempt.as_ref().is_some_and(|(stage, n)| {
+                    t.attempts
+                        .iter()
+                        .any(|a| &a.stage == stage && a.n == *n && a.context == "repo")
+                })
+        })
+        .unwrap()
+        .clone();
+    let now = env.tick();
+    env.runner
+        .decide(
+            &id,
+            &repo_signoff.id,
+            "rerun",
+            Some("look at the new commit"),
+            now,
+        )
+        .unwrap();
+    assert!(env.ticket(&id).pr_sync_due);
+    env.steps_until(&id, "review-code again in the repo lane", |t, _| {
+        repo_review_running(t) && t.attempts_of("review-code").count() == 3
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        moved_before_review(&t),
+        [("theirs00".to_owned(), "new00009".to_owned())]
+    );
+    assert_eq!(
+        env.repo.lock().unwrap().heads[&repo_tree(&env, &id)],
+        "new00009"
+    );
+    // The docs lane's sign-off is still open, so its branch waits for it.
+    assert!(
+        t.attempts_of("signoff")
+            .any(|a| a.context == "docs" && a.is_open())
+    );
+    assert!(t.pr_sync_due);
+}
+
+#[test]
+fn a_rerun_of_a_failed_agent_starts_it_on_the_new_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    // The repo lane's agent stops without its notes and is given up on.
+    let t = env.ticket(&id);
+    let session = t
+        .attempts_of("review-code")
+        .find(|a| a.context == "repo")
+        .and_then(|a| a.session.clone())
+        .unwrap();
+    let now = env.now;
+    env.sb().stop(&session, now);
+    env.idle_past_grace();
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    pr9_pushed(&env, &id, "new00009");
+    answer_named(&mut env, &id, "rerun", "rerun");
+    assert!(env.ticket(&id).pr_sync_due);
+    env.steps_until(&id, "review-code again in the repo lane", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.context == "repo")
+            .count()
+            == 2
+            && repo_review_running(t)
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        moved_before_review(&t),
+        [("theirs00".to_owned(), "new00009".to_owned())]
+    );
+    assert_eq!(pr9_merges(&env), 1);
+}
+
+#[test]
+fn a_same_stage_restart_starts_on_the_new_head_and_a_ranged_one_is_still_refused() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    pr9_pushed(&env, &id, "new00009");
+    let t = restart_at(&mut env, &id, None);
+    assert!(t.pr_sync_due, "{:?}", t.state);
+    rerunning_until(&mut env, &id, "review-code again", |t| {
+        repo_review_running(t)
+            && t.attempts_of("review-code")
+                .filter(|a| a.context == "repo")
+                .count()
+                == 2
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        moved_before_review(&t),
+        [("theirs00".to_owned(), "new00009".to_owned())]
+    );
+    assert!(!t.pr_sync_due);
+    let e = restart_refused(&mut env, &id, Some("inspect"));
+    assert!(e.contains("someone else's branches"), "{e}");
+}
+
+#[test]
+fn a_force_push_parks_naming_both_heads_and_a_resume_past_it_runs_at_the_old_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    pr9_force_pushed(&env, &id, "forced09");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains(
+            "lane repo: PR #9 branch feature/escape was rewritten (a force push?): the ticket is at theirs00, the remote is at forced09"
+        ),
+        "{reason}"
+    );
+    let pr = pr9(&t);
+    assert!(moved_before_review(&t).is_empty());
+    assert_eq!(pr.ticket_head(), "theirs00");
+    assert_eq!(pr.seen.as_ref().unwrap().head, "forced09");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    // The owner resumes past it: the same tip is not asked about again,
+    // and the stage runs where the ticket is.
+    resume(&mut env, &id);
+    rerunning_until(&mut env, &id, "review-code again", |t| {
+        repo_review_running(t)
+            && t.attempts_of("review-code")
+                .filter(|a| a.context == "repo")
+                .count()
+                == 2
+    });
+    let t = env.ticket(&id);
+    assert!(t.active());
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    assert!(moved_before_review(&t).is_empty());
+}
+
+#[test]
+fn a_different_rewritten_tip_after_a_resume_parks_again() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    pr9_force_pushed(&env, &id, "forced09");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    resume(&mut env, &id);
+    rerunning_until(&mut env, &id, "review-code again", repo_review_running);
+    parked_by_hand(&mut env, &id);
+    pr9_force_pushed(&env, &id, "forced10");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked for the second rewrite", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("the remote is at forced10"), "{reason}");
+    assert_eq!(pr9(&t).seen.as_ref().unwrap().head, "forced10");
+}
+
+#[test]
+fn a_lane_ahead_of_the_remote_is_not_a_rewrite_and_is_left_alone() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    {
+        // The remote's tip is an ancestor of the lane's head: a commit
+        // made here and not pushed.
+        let mut repo = env.repo.lock().unwrap();
+        repo.fork_points.insert(tree.clone(), "behind09".into());
+        repo.upstream_tips
+            .insert("origin/pr/9".into(), "behind09".into());
+    }
+    resume(&mut env, &id);
+    rerunning_until(&mut env, &id, "review-code again", repo_review_running);
+    let t = env.ticket(&id);
+    assert!(t.active());
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    assert_eq!(pr9(&t).seen.as_ref().unwrap().head, "behind09");
+}
+
+#[test]
+fn new_commits_over_a_tree_that_is_not_clean_park_without_blaming_a_force_push() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    env.repo.lock().unwrap().dirty.push(tree.clone());
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("lane repo: PR #9 has new commits (theirs00 to new00009) but the tree at"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("is not clean, so the branch was not moved"),
+        "{reason}"
+    );
+    assert!(!reason.contains("force push"), "{reason}");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert!(moved_before_review(&t).is_empty());
+}
+
+#[test]
+fn a_mirrors_pull_request_moves_to_the_branch_its_remote_has() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    let text = moving_pr_pipeline(&worktrees).replace(
+        "repo = \"git@github.com:msull/docs.git\"\n",
+        "repo = \"git@github.com:msull/docs.git\"\nremotes = { bb = \"git@bitbucket.org:msull/docs.git\" }\n",
+    );
+    std::fs::write(env.data.pr_pipeline(PROJECT), text).unwrap();
+    env.bitbucket.lock().unwrap().prs.push((
+        "msull/docs".into(),
+        "feature/escape-docs".into(),
+        PullRequest {
+            number: 3,
+            url: "https://bitbucket.org/msull/docs/pull-requests/3".into(),
+            head: "theirs00".into(),
+            state: "open".into(),
+            mergeable: None,
+            branch: "feature/escape-docs".into(),
+            base: "dev".into(),
+            title: "Document escape".into(),
+            merge_commit: None,
+        },
+    ));
+    let now = env.tick();
+    let id = dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["bb:docs/3"], now)
+        .unwrap()
+        .id;
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "review-code's agent", |t, _| {
+        t.attempts_of("review-code").any(|a| a.session.is_some())
+    });
+    parked_by_hand(&mut env, &id);
+    let tree = env.ticket(&id).lanes[0].worktree.clone();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.fork_points.insert(tree.clone(), "theirs00".into());
+        repo.upstream_tips
+            .insert("bb/feature/escape-docs".into(), "bbnew003".into());
+    }
+    let fetched_before = env.repo.lock().unwrap().fetched.len();
+    resume(&mut env, &id);
+    env.steps_until(&id, "review-code again", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.is_open() && a.session.is_some())
+            .count()
+            == 1
+            && t.attempts_of("review-code").count() == 2
+    });
+    let repo = env.repo.lock().unwrap();
+    assert!(
+        repo.ran.iter().any(|(d, argv)| d == &tree
+            && argv.join(" ") == "git merge --ff-only bb/feature/escape-docs"),
+        "{:?}",
+        repo.ran
+    );
+    assert!(repo.fetched_pulls.is_empty(), "no pull ref on Bitbucket");
+    assert!(
+        repo.fetched[fetched_before..]
+            .iter()
+            .any(|(_, r)| r == "bb"),
+        "{:?}",
+        repo.fetched
+    );
+    assert_eq!(repo.heads[&tree], "bbnew003");
+    drop(repo);
+    let t = env.ticket(&id);
+    let pr = &t.source.pull_requests[0];
+    assert_eq!(pr.ticket_head(), "bbnew003");
+    assert_eq!(pr.moves.len(), 1, "{:?}", pr.moves);
+}
+
+#[test]
+fn no_fetch_lands_while_a_gate_runs_in_the_lane() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(
+        env.data.pr_pipeline(PROJECT),
+        moving_pr_pipeline(&worktrees),
+    )
+    .unwrap();
+    open_pr(&env, "msull/switchboard", 9, "feature/escape", "Escape");
+    open_pr(&env, "msull/docs", 3, "feature/escape-docs", "Docs");
+    seed_pr_bases(&env);
+    let now = env.tick();
+    let id =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap()
+            .id;
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    env.steps_until(&id, "the deploy running", |t, _| {
+        t.attempts_of("deploy").any(|a| a.gate.is_some())
+    });
+    let tree = repo_tree(&env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    // A sync asked for while the deploy's checks run in the repo lane.
+    let mut t = env.ticket(&id);
+    t.pr_sync_due = true;
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+    env.step();
+    env.step();
+    let t = env.ticket(&id);
+    assert!(t.pr_sync_due, "left for a later pass");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    assert!(t.attempts_of("deploy").any(Attempt::is_open));
+}
+
+#[test]
+fn earlier_stages_are_not_run_again_and_show_says_what_was_made_at_the_old_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    resume(&mut env, &id);
+    env.steps_until(&id, "review-code again", |t, _| {
+        repo_review_running(t) && !t.pr_sync_due
+    });
+    let t = env.ticket(&id);
+    assert_eq!(t.attempts_of("inspect").count(), 2, "no sign-off again");
+    assert_eq!(t.attempts_of("deploy").count(), 1, "no deploy again");
+    let deploy = t.attempts_of("deploy").next().unwrap();
+    let ended = deploy.ended_ms.unwrap();
+    assert_eq!(t.head_when("repo", ended), Some("theirs00"));
+    let shown = show_text(&env, &id);
+    let deploy_line = shown
+        .lines()
+        .skip_while(|l| *l != "deploy:")
+        .nth(1)
+        .unwrap();
+    assert!(deploy_line.ends_with(", made at theirs0"), "{shown}");
+    let inspect_answers: Vec<&str> = shown
+        .lines()
+        .filter(|l| l.contains("[inspect] inspect: answered proceed"))
+        .collect();
+    assert_eq!(inspect_answers.len(), 2, "{shown}");
+    assert_eq!(
+        inspect_answers
+            .iter()
+            .filter(|l| l.contains(", made at theirs0"))
+            .count(),
+        1,
+        "only the repo lane's answer is from before its move: {shown}"
+    );
+}
+
+/// The brief's text for the project, as the owner reads it.
+fn brief_text(env: &Env) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        .args(["brief", PROJECT])
+        .env("DISPATCH_DATA_DIR", &env.data.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn the_merge_watch_keeps_what_the_provider_reports_and_show_prints_it() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(env.data.pr_pipeline(PROJECT), pr_pipeline(&worktrees)).unwrap();
+    open_pr(&env, "msull/switchboard", 9, "feature/escape", "Escape");
+    open_pr(&env, "msull/docs", 3, "feature/escape-docs", "Docs");
+    seed_pr_bases(&env);
+    let now = env.tick();
+    let id =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap()
+            .id;
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    // The author pushed: the provider's open PR is ahead of the lane.
+    for (_, _, pr) in &mut env.prs.lock().unwrap().prs {
+        pr.head = format!("ahead00{}", pr.number);
+    }
+    env.steps_until(&id, "the merge watch's reading", |t, _| {
+        pr9(t).reported.is_some()
+    });
+    let t = env.ticket(&id);
+    assert_eq!(pr9(&t).reported.as_ref().unwrap().head, "ahead009");
+    assert!(
+        !pr9(&t).moved_on(),
+        "a provider's head is never the compared one"
+    );
+    let looked = env.prs.lock().unwrap().looked;
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains("the provider reports ahead00 (read "),
+        "{shown}"
+    );
+    let brief = brief_text(&env);
+    assert!(!brief.contains("PR #9 at"), "{brief}");
+    assert_eq!(
+        env.prs.lock().unwrap().looked,
+        looked,
+        "show reads no provider"
+    );
+}
+
+#[test]
+fn a_ticket_parked_by_a_force_push_says_where_the_pull_request_is() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    pr9_force_pushed(&env, &id, "forced09");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    assert!(pr9(&env.ticket(&id)).moved_on());
+    let looked = env.prs.lock().unwrap().looked;
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains("the pull request is at forced0, the ticket at theirs0 (read "),
+        "{shown}"
+    );
+    let brief = brief_text(&env);
+    assert!(
+        brief.contains(" · PR #9 at forced0, ticket at theirs0"),
+        "{brief}"
+    );
+    assert_eq!(env.prs.lock().unwrap().looked, looked);
 }

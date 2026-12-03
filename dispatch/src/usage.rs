@@ -1290,6 +1290,8 @@ prompt = "go"
             dirty_polls: 0,
             dirty_since_ms: None,
             nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
             started_ms: 1_000,
             ended_ms: Some(4_000),
         }];

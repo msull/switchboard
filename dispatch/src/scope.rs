@@ -1,0 +1,312 @@
+//! The owner's note on a fix answer, read as the fix pass's scope: which
+//! of a round's numbered points it passes to the fixer, and which files
+//! outside the reviewed diff it lets a fix commit touch. Pure: no I/O.
+//!
+//! The reading is deliberately narrow. A note that names point numbers
+//! plainly selects them; anything doubtful passes every point, and the
+//! note still reaches the fixer verbatim, so a misread never hides a
+//! point the owner meant to keep. A file is allowed only when a clause
+//! with no negative word names it, so "do not touch the changelog"
+//! allows nothing.
+
+use std::collections::BTreeSet;
+
+/// Which of a round's points a fix note passes to the fixer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Every open point: the note names none, or reading it is in doubt.
+    Whole,
+    /// These point numbers, ascending, and no other.
+    Selected(Vec<u32>),
+}
+
+/// Words that turn the numbers after them, in their clause, into points
+/// to leave out, and that keep a clause from allowing a file.
+const NEGATIVE: &[&str] = &[
+    "skip",
+    "skipping",
+    "except",
+    "excepting",
+    "not",
+    "ignore",
+    "ignoring",
+    "leave",
+    "leaving",
+    "exclude",
+    "excluding",
+    "without",
+    "drop",
+    "dropping",
+    "don't",
+    "dont",
+    "never",
+];
+
+/// Words that make a clause's numbers doubtful.
+const DOUBT: &[&str] = &["maybe", "or", "perhaps", "possibly"];
+
+/// A clause's first word that marks its bare numbers as point numbers,
+/// as in "take 1, 3 and 5", when the rest of the clause is only numbers
+/// and `JOINERS`. The overlap with `NEGATIVE` is on purpose: a negative
+/// verb also opens a points clause ("skip 2 and 4").
+const VERBS: &[&str] = &[
+    "take", "fix", "address", "handle", "only", "skip", "ignore", "leave", "exclude", "drop",
+];
+
+/// Words that may sit between the numbers of a verb-opened clause.
+const JOINERS: &[&str] = &["and", "also", "just", "&"];
+
+/// The points `note` selects of a round with `count` open points,
+/// numbered from 1. Numbers beyond `count` are dropped.
+#[must_use]
+pub fn selected(note: &str, count: u32) -> Selection {
+    let mut positive = BTreeSet::new();
+    let mut negative = BTreeSet::new();
+    let mut every = false;
+    for clause in clauses(&note.to_lowercase()) {
+        let ws = words(&clause);
+        let names_points = ws
+            .iter()
+            .any(|w| w.starts_with("point") || matches!(w.as_str(), "everything" | "all"))
+            || ws.split_first().is_some_and(|(first, rest)| {
+                VERBS.contains(&first.as_str())
+                    && rest.iter().all(|w| {
+                        numbers(w).is_some()
+                            || NEGATIVE.contains(&w.as_str())
+                            || JOINERS.contains(&w.as_str())
+                    })
+            });
+        if !names_points {
+            continue;
+        }
+        let numbered = ws.iter().any(|w| numbers(w).is_some());
+        if numbered && (clause.contains('?') || ws.iter().any(|w| DOUBT.contains(&w.as_str()))) {
+            return Selection::Whole;
+        }
+        let mut neg = false;
+        for w in &ws {
+            if NEGATIVE.contains(&w.as_str()) {
+                if neg && numbered {
+                    // "not not 2": a doubled negative is not read.
+                    return Selection::Whole;
+                }
+                neg = true;
+            } else if matches!(w.as_str(), "everything" | "all") && !neg {
+                every = true;
+            } else if let Some(ns) = numbers(w) {
+                let set = if neg { &mut negative } else { &mut positive };
+                set.extend(ns.into_iter().filter(|n| (1..=count).contains(n)));
+            }
+        }
+    }
+    if every && !positive.is_empty() {
+        return Selection::Whole;
+    }
+    let chosen: Vec<u32> = if positive.is_empty() {
+        if negative.is_empty() {
+            return Selection::Whole;
+        }
+        (1..=count).filter(|n| !negative.contains(n)).collect()
+    } else {
+        positive.difference(&negative).copied().collect()
+    };
+    if chosen.is_empty() || u32::try_from(chosen.len()).ok() == Some(count) {
+        Selection::Whole
+    } else {
+        Selection::Selected(chosen)
+    }
+}
+
+/// Whether `note` lets a fix commit touch `path`: a clause with no
+/// negative word names the path, its file name, or a directory prefix
+/// of it ending in `/`, as a whole word. A bare file name counts only
+/// when no other file of `made` has it, so "touch mod.rs" cannot allow
+/// a second `mod.rs` the owner did not mean.
+#[must_use]
+pub fn allows(note: &str, path: &str, made: &[String]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let unique = made
+        .iter()
+        .filter(|f| f.rsplit('/').next() == Some(name))
+        .count()
+        <= 1;
+    clauses(note).iter().any(|clause| {
+        let ws = words(clause);
+        if ws
+            .iter()
+            .any(|w| NEGATIVE.contains(&w.to_lowercase().as_str()))
+        {
+            return false;
+        }
+        ws.iter().any(|w| {
+            w == path
+                || (unique && w == name)
+                || (w.ends_with('/') && w.len() > 1 && path.starts_with(w.as_str()))
+        })
+    })
+}
+
+/// The files of `made` that are neither in `reviewed` nor allowed by
+/// `note`, in `made`'s order.
+#[must_use]
+pub fn outside(made: &[String], reviewed: &[String], note: Option<&str>) -> Vec<String> {
+    made.iter()
+        .filter(|f| !reviewed.contains(f) && !note.is_some_and(|n| allows(n, f, made)))
+        .cloned()
+        .collect()
+}
+
+/// A note's clauses: split at `;`, newlines, and a `.` that ends a
+/// sentence (one before whitespace or the end), so `c.rs` stays whole.
+fn clauses(note: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = note.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends = match c {
+            ';' | '\n' => true,
+            '.' => chars.peek().is_none_or(|n| n.is_whitespace()),
+            _ => false,
+        };
+        if ends {
+            out.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+    }
+    out.push(current);
+    out.into_iter().filter(|c| !c.trim().is_empty()).collect()
+}
+
+/// A clause's words, split at whitespace and commas, with quotes,
+/// brackets, `#` and a trailing `:` taken off.
+fn words(clause: &str) -> Vec<String> {
+    clause
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .map(|w| {
+            w.trim_matches(|c: char| matches!(c, '`' | '"' | '(' | ')' | '[' | ']' | ':' | '#'))
+                .to_owned()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// The numbers a word names: `3`, or the range `2-4`.
+fn numbers(word: &str) -> Option<Vec<u32>> {
+    if let Ok(n) = word.parse::<u32>() {
+        return Some(vec![n]);
+    }
+    let (a, b) = word.split_once('-')?;
+    let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+    (a <= b && b - a < 1000).then(|| (a..=b).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(ns: &[u32]) -> Selection {
+        Selection::Selected(ns.to_vec())
+    }
+
+    #[test]
+    fn a_note_selects_the_points_it_names() {
+        let cases: &[(&str, u32, Selection)] = &[
+            (
+                "take points 1, 3 and 5; skip the rest; do not touch the changelog",
+                5,
+                sel(&[1, 3, 5]),
+            ),
+            ("skip points 2 and 4", 5, sel(&[1, 3, 5])),
+            ("points 2-4", 5, sel(&[2, 3, 4])),
+            ("fix points #2 and #3", 5, sel(&[2, 3])),
+            ("points 1 and 9", 5, sel(&[1])),
+            ("be careful with the tests", 5, Selection::Whole),
+            ("take points 1 and 3, not 2", 5, sel(&[1, 3])),
+            (
+                "points 1, 3 and 5 but not the changelog",
+                5,
+                sel(&[1, 3, 5]),
+            ),
+            ("fix everything except 4", 5, sel(&[1, 2, 3, 5])),
+            ("take 1, 3 and 5, skip 2 and 4", 5, sel(&[1, 3, 5])),
+            // Doubt passes the whole file.
+            ("take points 1 and 3 or maybe 2", 5, Selection::Whole),
+            ("take 1 and 3 or maybe 2", 5, Selection::Whole),
+            ("points 1 and 3, not not 2", 5, Selection::Whole),
+            ("points 9 and 10", 5, Selection::Whole),
+            ("points 1 and 2?", 5, Selection::Whole),
+            (
+                "fix everything, especially points 2 and 3",
+                5,
+                Selection::Whole,
+            ),
+            ("points 1-5", 5, Selection::Whole),
+            // Numbers in a clause about something else are not points.
+            ("do not touch the 2 config files", 5, Selection::Whole),
+            ("skip the 2 flaky tests", 5, Selection::Whole),
+            ("leave the 3 snapshot files alone", 5, Selection::Whole),
+            ("fix the 3 failing tests in a.rs", 5, Selection::Whole),
+        ];
+        for (note, count, want) in cases {
+            assert_eq!(&selected(note, *count), want, "{note}");
+        }
+    }
+
+    #[test]
+    fn a_selection_never_holds_a_number_the_note_did_not_name() {
+        for note in [
+            "take points 1 and 3, not 2",
+            "points 1, 3 and 5 but not the changelog",
+            "take 1, 3 and 5, skip 2 and 4",
+        ] {
+            if let Selection::Selected(ns) = selected(note, 9) {
+                for n in ns {
+                    assert!(note.contains(&n.to_string()), "{note}: {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_is_allowed_only_by_a_clause_without_a_negative() {
+        let none: &[String] = &[];
+        assert!(allows("also update c.rs", "c.rs", none));
+        assert!(allows("also update c.rs", "src/c.rs", none));
+        assert!(allows(
+            "you may edit src/auth/ as needed",
+            "src/auth/login.rs",
+            none
+        ));
+        assert!(allows("touch src/lib.rs too.", "src/lib.rs", none));
+        assert!(!allows("also update c.rs", "d.rs", none));
+        assert!(!allows("also update abc.rs", "c.rs", none));
+        let both = "also update c.rs; do not touch d.rs";
+        assert!(allows(both, "c.rs", none));
+        assert!(!allows(both, "d.rs", none));
+        assert!(!allows("do not touch c.rs", "c.rs", none));
+        assert!(!allows(
+            "points 1, 3 and 5 but not the changelog",
+            "CHANGELOG.md",
+            none
+        ));
+        assert!(!allows("do not touch the changelog", "CHANGELOG.md", none));
+        // A bare name that two made files share allows neither; a path does.
+        let twins = ["a/mod.rs".to_owned(), "b/mod.rs".to_owned()];
+        assert!(!allows("also update mod.rs", "a/mod.rs", &twins));
+        assert!(allows("also update a/mod.rs", "a/mod.rs", &twins));
+    }
+
+    #[test]
+    fn outside_is_what_neither_the_review_nor_the_note_covers() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let made = s(&["a.rs", "c.rs", "d.rs"]);
+        let reviewed = s(&["a.rs", "b.rs"]);
+        assert_eq!(outside(&made, &reviewed, None), s(&["c.rs", "d.rs"]));
+        assert_eq!(
+            outside(&made, &reviewed, Some("also update c.rs")),
+            s(&["d.rs"])
+        );
+        assert!(outside(&s(&["a.rs"]), &reviewed, None).is_empty());
+    }
+}

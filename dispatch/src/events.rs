@@ -118,6 +118,9 @@ pub enum Kind {
     /// the ticket closed or at close; the text says how many files and
     /// why.
     EvidenceSwept,
+    /// A pull request's lane was fast-forwarded to the pull request's
+    /// new head before a stage started; `head` is the new one.
+    HeadMoved,
 }
 
 impl Kind {
@@ -153,6 +156,7 @@ impl Kind {
             Self::Revised => "revised",
             Self::Waits => "waits",
             Self::EvidenceSwept => "evidence-swept",
+            Self::HeadMoved => "head-moved",
         }
     }
 }
@@ -467,6 +471,7 @@ pub fn between(
             });
         }
     }
+    head_moved_events(&mut out, old, new, at_ms);
     tree_event(&mut out, &mut whole, old, new, at_ms);
     if let Some((kind, text)) = state
         && kind != Kind::Resumed
@@ -478,6 +483,38 @@ pub fn between(
         name_stages(&mut out, &whole, new, moved.map(|_| old.stage), names);
     }
     out
+}
+
+/// One `head-moved` event for each move a pull request's lane gained,
+/// under the stage it came before.
+fn head_moved_events(out: &mut Vec<Event>, old: &Ticket, new: &Ticket, at_ms: u64) {
+    for pr in &new.source.pull_requests {
+        let before = old
+            .source
+            .pull_requests
+            .iter()
+            .find(|x| x.lane == pr.lane && x.number == pr.number)
+            .map_or(0, |b| b.moves.len());
+        for m in pr.moves.iter().skip(before) {
+            out.push(Event {
+                head: Some(m.to.clone()),
+                ..Event::new(
+                    new,
+                    at_ms,
+                    Kind::HeadMoved,
+                    &m.stage,
+                    format!(
+                        "PR #{} in lane {}: {} to {} before {}",
+                        pr.number,
+                        pr.lane,
+                        short(&m.from),
+                        short(&m.to),
+                        m.stage
+                    ),
+                )
+            });
+        }
+    }
 }
 
 /// The tree's bring-up, as a lane's is logged, under the name `root`.
@@ -1944,6 +1981,7 @@ mod tests {
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,
@@ -2323,6 +2361,57 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_requests_new_move_is_one_head_moved_event() {
+        let mut t = ticket();
+        t.source.pull_requests = vec![crate::ticket::PullRequestSource {
+            lane: "backend".into(),
+            provider: "github".into(),
+            repo: "o/r".into(),
+            number: 7,
+            url: "u".into(),
+            branch: "their-work".into(),
+            base: "main".into(),
+            remote: "origin".into(),
+            local: "pr/7".into(),
+            head: "aaaa0001".into(),
+            title: "t".into(),
+            seen: None,
+            reported: None,
+            moves: Vec::new(),
+        }];
+        let mut moved = t.clone();
+        moved.source.pull_requests[0].seen = Some(crate::ticket::HeadReading {
+            head: "bbbb0002".into(),
+            at_ms: 1,
+        });
+        moved.source.pull_requests[0]
+            .moves
+            .push(crate::ticket::HeadMove {
+                stage: "review-code".into(),
+                from: "aaaa0001".into(),
+                to: "bbbb0002".into(),
+                at_ms: 1,
+            });
+        let events = between(Some(&t), &moved, 5, &names);
+        let e = events
+            .iter()
+            .find(|e| e.kind == Kind::HeadMoved)
+            .expect("a head-moved event");
+        assert_eq!(e.head.as_deref(), Some("bbbb0002"));
+        assert_eq!(e.stage, "review-code");
+        assert_eq!(
+            e.text,
+            "PR #7 in lane backend: aaaa000 to bbbb000 before review-code"
+        );
+        assert_eq!(Kind::HeadMoved.as_str(), "head-moved");
+        // A reading alone, or the same move written again, is no event.
+        let mut seen_only = t.clone();
+        seen_only.source.pull_requests[0].seen = moved.source.pull_requests[0].seen.clone();
+        assert!(kinds(Some(&t), &seen_only).is_empty());
+        assert!(kinds(Some(&moved), &moved.clone()).is_empty());
+    }
+
+    #[test]
     fn lanes_rounds_rewrites_and_states_each_have_their_event() {
         let t = ticket();
         let mut pushed = t.clone();
@@ -2364,6 +2453,8 @@ mod tests {
             dirty_polls: 0,
             dirty_since_ms: None,
             nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
             started_ms: 1,
             ended_ms: None,
         });

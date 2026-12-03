@@ -936,6 +936,29 @@ pub struct LaneView {
     pub merge_after_run: bool,
     /// The merge also waits for this step of that pipeline to pass.
     pub merge_after_step: Option<String>,
+    /// For a pull request's lane, the head the ticket stands at: the
+    /// last move's, else the head when taken.
+    pub pr_ticket_head: Option<String>,
+    /// What the last git fetch of the pull request's branch found.
+    pub pr_seen_head: Option<String>,
+    /// What the provider last said the open pull request's head was.
+    pub pr_reported_head: Option<String>,
+    /// Every fast-forward of the lane to a new head, oldest first.
+    pub pr_moves: Vec<HeadMoveView>,
+}
+
+/// A pull request's lane fast-forwarded to a new head before a stage.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeadMoveView {
+    /// The stage whose start it came before.
+    pub stage: String,
+    /// The head before the move.
+    pub from: String,
+    /// The head after it.
+    pub to: String,
+    /// When it moved, in milliseconds.
+    pub at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -944,6 +967,9 @@ pub struct AttemptView {
     pub stage: String,
     pub n: u32,
     pub context: String,
+    /// The pull request head the attempt was made at, when its lane has
+    /// moved to a new one since; absent when it is current.
+    pub made_at_head: Option<String>,
     /// `agent`, `workflow`, `review` or `gate-only`.
     pub kind: String,
     /// `starting`, `running`, `complete`, `failed` or `cancelled`.
@@ -1284,6 +1310,9 @@ pub struct DecisionView {
     /// The options that are refused without a note; a client asks for
     /// the note before it sends one of these.
     pub needs_note: Vec<String>,
+    /// The pull request head an answer was given at, when the lane of
+    /// the attempt it is about has moved to a new one since.
+    pub made_at_head: Option<String>,
 }
 
 /// One socket line as a request or reply.

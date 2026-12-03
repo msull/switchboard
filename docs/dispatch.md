@@ -1993,6 +1993,44 @@ session gone, the round fails. Its head is
 `head_after`, an authorised transition. Then
 the stage's checks run at that head, and the next round opens there.
 
+**The fix note is the fix pass's scope.** The three questions that
+authorise a fix pass (`review-code`, `review-cap`, a resolution's) list
+the open points numbered in `feedback.md`'s order, raised then carried
+(at most 20 lines, then how many more), and say that `fix --note "take
+points 1 and 3; skip the rest"` limits the pass. The note on `fix` or
+`more` is kept on the round (`ReviewRound.fix_note`), so a restart
+between the answer and the launch loses nothing, and it opens the
+fixer's prompt verbatim, ahead of the operator's guidance and the
+template; a send-back note that reaches the first fix pass opens it too
+(it used to end it). `scope.rs` reads the note: a clause that names
+points by number (`points 1, 3 and 5`, `2-4`, `#3`, `take 1 and 3`)
+selects them, a negative word (`skip`, `except`, `not`, ...) leaves out
+the numbers after it, and `fix everything except 4` leaves out 4. Any
+doubt (`?`, `maybe`, `or`, a doubled negative, numbers beside
+`everything`, no number in range) passes every point. When it selects,
+`fix-points.md` beside `response.md` holds only those points' lines with
+their numbers (artifact `r<n>/fix-points`) and is the fixer's
+`{feedback}`; the prompt says every other point is out of scope. A
+point the note left out and the response does not answer `fixed` is
+closed: the next round lists it under "Left out by the fix note",
+counted in neither its open points nor its numbering, and no rerun
+carries it. Point numbers are derived from the file, never stored.
+
+**A pull request's fix is checked against the reviewed files.** On a
+ticket taken from pull requests, the prompt says the branch is someone
+else's and only the reviewed files, plus any the fix note names, may
+change. When the fix is committed, before the checks,
+`git diff --name-only --no-renames base..head` of the round (what the
+reviewers read) is compared with `head..head_after` (what the fix
+changed; a tree diff, so a merge of the base shows the base's files and
+a rename both paths). A file in neither the reviewed diff nor a clause
+of the note that names it with no negative word fails the round with
+every such file named (`ReviewRound.out_of_scope`); a listing error
+fails it too. The question offers `rerun`, `accept` and `park`:
+`accept` keeps the commit and runs the checks at it; `rerun` reviews
+the branch as it is, so the owner resets the commit by hand first to
+undo it. Dispatch resets nothing. A resume asks the same three.
+
 **The checks** are the stage's own command gate, required. `like =
 "implement"` names an earlier stage's command gate by reference: an
 accepted head whose checks that stage already ran (same command, same
@@ -2704,7 +2742,14 @@ identity is the set of PRs with their providers, so a PR on a live
 ticket is refused until that ticket closes. The snapshot records each
 PR's lane, provider, repository, number, URL, branch, base, remote,
 the branch the lane checks out, head and title; the ticket's title is
-the first PR's.
+the first PR's. The head is the one taken and is never rewritten; each
+PR also keeps `seen`, what the last git fetch of its branch found,
+`reported`, what the provider last said the head of the open PR was
+(the `pr-checks` and merge-watch readings, which are the only provider
+reads), and `moves`, each fast-forward of the lane to a new head with
+the stage it came before. The ticket's head is the last move's, else
+the head taken. A cut that checks out a branch someone pushed to since
+the take records that as a move before the first stage.
 
 The lanes are the PRs' branches as their remote has them. The clone
 gains the named remote when it is a mirror. On GitHub the checkout is
@@ -2718,10 +2763,30 @@ without a repository of its own makes the tree itself that branch.
 Lanes no PR is in are not cut. Nothing in this mode pushes: a pull-request
 pipeline refuses a `rebaser` or `fixer` in its policy, and the
 conflicting or red readings of `pr-checks` stay questions for the
-author to act on. Each time a human gate opens, the branches are
-brought up to what the remote has (fetch, fast-forward); a branch that
-no longer fast-forwards, a force push, parks the ticket, since what
-was looked at is gone.
+author to act on.
+
+The branches are brought up to what the remote has (fetch,
+fast-forward) each time a human gate opens, and when a stage starts
+after a resume, a `rerun` answer or a restart at the current stage
+(`pr_sync_due` on the record, so a runner restarted in between still
+does it). The fetch is the branch's own remote-tracking ref,
+`<remote>/<local>`: the pull ref on GitHub, the branch on Bitbucket or
+a mirror. A lane with an attempt open is left until it closes, since a
+command gate fails and a review round parks when the tree moves under
+it; an external gate (`pr-checks`, the merge watch) reads the provider
+by number and fetches nothing. Each move is a `head-moved` event and a
+line under the lane in `dispatch show`. A branch whose new tip is not
+on top of the ticket's head, a force push, parks the ticket naming
+both heads (`... was rewritten (a force push?): the ticket is at
+<old>, the remote is at <new>`); a resume past it keeps the ticket at
+the old head until the branch is rewritten again. New commits over a
+tree that is not clean park with that said instead, and the branch is
+not moved. Earlier stages are not run again after a move: their
+attempts and answered decisions stay, and `show` marks them `made at
+<old>`. `show` and the brief say when the last fetch found the PR
+somewhere the ticket is not (`the pull request is at <new>, the
+ticket at <old>`); `show` also prints what the provider reports when
+it differs. Both read the record only.
 
 The pipeline is the tail of an issue's: what runs on the branch (the
 project's `deploy` and `try` stages, once built, bind to the PR head
@@ -2734,7 +2799,9 @@ reports the merge, as an issue ticket does.
 
 Later: a notes-only review stage before the sign-off; posting the
 approval or a request for changes to the provider from the decision;
-a PR that moves after sign-off asking again.
+a PR that moves after sign-off asking again; reading a waiting or
+parked ticket's PR on the provider's poll cadence, so a push shows
+without a resume; `dispatch refresh`.
 
 `pipelines/examples/Orchard.pr.toml` is that tail as the client project
 runs it, under the Orchard names: an `investigate` stage first, whose
@@ -3438,14 +3505,27 @@ and one against the real one:
 | `take <project> pr <lane>/<n>...` | A ticket on `<project>.pr.toml` with one PR per named lane, refused for a closed PR, an unknown or repeated lane, an unknown remote, two lanes in one repository, or a PR already on a live ticket |
 | A pull-request ticket's first pass | Each PR's lane is a worktree on the PR's branch tracking the remote (a GitHub PR from its pull ref on `pr/<n>`), chosen; no branch of Dispatch's own; lanes without a PR are not cut |
 | `take .. pr <remote>:<lane>/<n>` on a mirror | The clone gains that remote, the lane is checked out from it, the question shows the PR's base there, and the merge is read from that provider by number |
-| The sign-off gate opens on a pull-request ticket | Each branch is fetched and fast-forwarded first; a force push parks the ticket; `proceed` leads to `pr-merged`, and the merges close the ticket |
+| The sign-off gate opens on a pull-request ticket | Each branch is fetched first and fast-forwarded when the remote has new commits; a force push parks the ticket; `proceed` leads to `pr-merged`, and the merges close the ticket |
+| A parked pull-request ticket is resumed after its author pushed | Before the stage's agents start, the pull ref is fetched and the lane fast-forwarded to the new tip; one move with both heads is on the source, one `head-moved` event is logged, and `show` prints both; a second pass moves nothing (`a_resumed_pull_request_ticket_moves_to_the_new_head_before_its_stage_starts`) |
+| The same through a `rerun` answer: a sign-off sent back with a note, or a failed agent rerun | The agent starts again on the new head; a lane whose own sign-off is still open is left for later (`a_rerun_sent_back_from_a_sign_off_starts_the_agent_on_the_new_head`, `a_rerun_of_a_failed_agent_starts_it_on_the_new_head`) |
+| A same-stage restart of a pull-request ticket after a push | The stage starts on the new head; a ranged restart is still refused (`a_same_stage_restart_starts_on_the_new_head_and_a_ranged_one_is_still_refused`) |
+| A resume after a force push | Parks naming both heads; the lane and its moves are unchanged and `seen` is the rewritten tip; a resume past it runs the stage at the old head (`a_force_push_parks_naming_both_heads_and_a_resume_past_it_runs_at_the_old_head`) |
+| A resume after a push, the tree not clean | Parks saying the tree is not clean, not a force push; nothing moved (`new_commits_over_a_tree_that_is_not_clean_park_without_blaming_a_force_push`) |
+| A resume after a push to a mirror's branch | The mirror is fetched, no pull ref, and the lane is fast-forwarded to `<remote>/<branch>` (`a_mirrors_pull_request_moves_to_the_branch_its_remote_has`) |
+| Earlier stages after a move | Not run again; `show` marks the deploy attempt and the repo lane's answered sign-off `made at <old>` (`earlier_stages_are_not_run_again_and_show_says_what_was_made_at_the_old_head`) |
 | Two reviewers (one a command), no findings, `like = "implement"` at the same head | One pass; `implement`'s checks reused; the stage completes bound to the head; no implementer, no check run (`a_review_with_no_findings_completes_at_its_head_reusing_implements_checks`) |
 | Reviewers object | `feedback.md` with each point's reviewer and id; `review-code` asks; `fix` starts a fresh implementer with the file; its commit is checked at the new head; round two opens there with the earlier file in the prompt (`findings_are_fixed_by_a_fresh_implementer_and_checked_at_the_new_head`) |
 | A disputed point, no code change, the reviewer keeps it; the cap is reached | The point carries its original id, marked kept with the reason; fixed points close; `review-cap` offers accept, more, park; `accept` runs the checks at the reviewed head (not reused: a different head) and completes (`the_cap_offers_the_reviewed_head_and_accept_completes_at_it`) |
 | A disputed point the reviewer withdraws; `review-code = "auto"` | No question; the fix pass runs; the point closes in pass two, which converges (`a_withdrawn_point_closes_and_the_auto_dial_fixes_without_asking`) |
 | A rerun after three rounds and a failure | `carried_from` names the old attempt; round 1's reviewers are told the head it read through round 2, the settled points and the open ones under `a1/...` ids, and read only `git diff` since; the open point is still open in round 1's file and the settled one is not there (`a_rerun_review_carries_the_old_attempts_settled_and_open_points`) |
 | A rerun after a fix pass answers `fixed` and its checks fail | The point is open in round 1 marked "check the fix", not settled (`a_rerun_after_a_failed_fix_carries_the_fixed_point_open`) |
-| The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and ends the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
+| The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and opens the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
+| Five points over two reviewers; `fix --note "take points 1, 3 and 5; skip the rest; do not touch the changelog"`; a restart before the launch | The question lists the points numbered; the note is on the round and opens the fixer's prompt; `{feedback}` is `fix-points.md` holding points 1, 3 and 5 only; the other two appear nowhere the fixer reads (`a_fix_note_naming_points_passes_only_those_and_opens_the_prompt`) |
+| A fix note naming no point, or naming them in doubt | The whole `feedback.md`; the note still opens the prompt (`a_fix_note_without_a_clear_selection_passes_the_whole_file`) |
+| The fix answers the selected points `fixed` | Round two lists the other two under "Left out by the fix note", none open, none carried (`the_points_a_fix_note_left_out_are_listed_apart_and_not_carried`) |
+| A pull request's fix commit touches a file outside the reviewed diff | The round fails naming it, `out_of_scope` recorded, no checks; `rerun accept park`; a listing error fails the round too (`a_pull_requests_fix_outside_the_reviewed_files_fails_the_round`, `a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round`) |
+| The same with a note naming the file, or forbidding it | "also update c.rs" lets it through and the checks start; "do not touch c.rs" does not (`a_fix_note_naming_the_extra_file_lets_it_through`) |
+| `accept` on that question, after a park and resume | The resume asks `rerun accept park` again; `accept` runs the checks at the commit on the same attempt (`accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it`) |
 | Round 3 raises only a `style:` point | The round converges at the head the reviewers read with the point under "Left to the merge"; no fix pass; the checks run there and `summary.md` lists the point (`a_style_only_round_three_converges_and_leaves_the_point_to_the_merge`) |
 | Round 3's style reviewer declares every point left is wording, then lists one `style:` point | The declaration is under `## Reviewer notes`, not a point; the one point is `r3/style-1` under "Left to the merge" and the only one in `summary.md` (`a_wording_declaration_is_a_note_and_the_round_leaves_one_point`) |
 | Round 3's style reviewer writes only the declaration | The round converges with nothing left: the sentinel, then the note; the summary's "Left to the merge" is `None.` (`a_round_whose_only_style_feedback_is_the_declaration_converges_with_nothing_left`) |

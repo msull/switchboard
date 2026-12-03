@@ -1,1 +1,0 @@
-Fixed: Restarting a running Claude Code standing agent now sends the new session its brief, with no "new conversation" notice; late events from a replaced session no longer move a card back to it or reverse a Discard or its Undo.
