@@ -29,6 +29,8 @@ on stderr, naming the process that holds it; stdout is unchanged.
 ```
 dispatch take <project> <issue-number>           ticket from a GitHub issue
 dispatch take <project> pr [<remote>:]<lane>/<n>  ticket from someone else's pull request(s)
+dispatch take <project> --title <text> (--body <text> | --body-file <path>) [--key <id>] [--lane <name>]...
+                                                  ticket typed in, on a manual pipeline (a supervisor: --body only)
 dispatch status                                   every ticket: id, project, title, stage, state
 dispatch decisions                                what waits on the owner, with the exact answer command
 dispatch decide <ticket> <decision> <answer> [--note <text> | --file <path>]
@@ -190,8 +192,17 @@ calls to Switchboard and to the PR provider that failed in the last
 hour. Failures that repeat for one ticket with one error are one line
 with a count and the last and first time; `--verbose` lists each. A
 ticket with an open attempt the runner has not got on with for longer
-than `--stale` is named. Exit 1 means something is wrong; read
-the lines and report them. Do not restart the runner yourself.
+than `--stale` is named. A `clone <name>: …` line is a repository's
+first clone, made off the runner's pass: it can take many minutes and
+never changes the exit code. The `kill -- -<n>` it prints is the owner's
+way to give a clone up, so do not run it unless the owner asks. When
+they do, first `dispatch park` every ticket that reads `waiting for the
+clone of …` for it, since tickets of one project share a clone and one
+still active starts it again. Under the runner that started the clone,
+the first of them resumed parks once more with `the clone ended with no
+exit status`; resumed again, it clones afresh. Exit 1 means something is
+wrong; read the lines and report them. Do not restart the runner
+yourself.
 
 **Show.** `dispatch show X` prints the header (id, project, source,
 title), `stage <name> (i/n)` and the state; each lane with its branch,
@@ -580,9 +591,12 @@ Dispatch's data directory is `$DISPATCH_DATA_DIR`, by default
   object per line, appended at every ticket write.
 - `runner.json` is the runner's status after its last pass, which
   `dispatch health` reads.
+- `clones/<name>/` is a repository's first clone while it runs, which
+  `dispatch health` reads too; the finished clone moves to
+  `repos/<name>`.
 
-Tickets, queues, worktrees and those two files are hands-off: the commands are the
-whole interface to them. Pipeline files are the owner's, and the
+Tickets, queues, worktrees, those two files and `clones/` are hands-off:
+the commands are the whole interface to them. Pipeline files are the owner's, and the
 owner may delegate them to you; the next section says how.
 
 ## Managing a pipeline file, when the owner asks
@@ -630,9 +644,13 @@ change depends on the key:
   the ticket never ran. If the ticket was parked, or its deploy wrote a
   secret, the restart goes through `deploy` again first, behind a
   `rerun` question; the note waits for the tester.
-- A lane's `setup` runs once per worktree, before the lane's first
-  agent, and again after a restart that changed it: before the next
-  agent or the checks a `check` answer starts.
+- A lane's `setup` runs once per worktree, before the first stage
+  that serves the lane or runs in it (its `before`, `serve` and agent
+  wait for it; a `root` or `joined` stage sets up every chosen lane,
+  or every lane before the `lanes` decision), and again after a
+  restart that changed it: before the next agent, service, or the
+  checks a `check` answer starts. A setup that fails parks the ticket
+  with `lane <name>: setup failed`.
 - A `take` or `dispatch restart` refused with "is a code review stage
   and may not hold" means the live file names a resource in `needs` on
   a code review stage. Remove that stage's `needs` (when the owner

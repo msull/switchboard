@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Payload field to log field, in output order.
-const COPIED: [(&str, &str); 8] = [
+const COPIED: [(&str, &str); 9] = [
     ("session_id", "session_id"),
     ("cwd", "cwd"),
     ("transcript_path", "transcript_path"),
@@ -35,6 +35,7 @@ const COPIED: [(&str, &str); 8] = [
     ("reason", "reason"),
     ("error", "error"),
     ("last_assistant_message", "last_message"),
+    ("source", "source"),
 ];
 
 const LAST_MESSAGE_CHARS: usize = 200;
@@ -637,6 +638,18 @@ mod tests {
         assert!(line.contains("\"error\":\"rate_limit\""));
         assert!(line.contains("\"reason\":\"say \\\"hi\\\"\\n\""));
         assert!(line.contains(&format!("\"last_message\":\"{}\"", "x".repeat(200))));
+    }
+
+    #[test]
+    fn copies_what_began_a_session_start() {
+        let fields = vec![
+            ("session_id".to_string(), "s1".to_string()),
+            ("source".to_string(), "resume".to_string()),
+        ];
+        let line = build_line("SessionStart", &fields, None, false);
+        assert!(line.contains("\"source\":\"resume\""), "{line}");
+        let stop = build_line("Stop", &fields[..1], None, false);
+        assert!(stop.contains("\"source\":null"), "{stop}");
     }
 
     #[test]

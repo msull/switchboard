@@ -190,6 +190,12 @@ pub enum Body {
         /// `None`, so an older app reads the same request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaces: Option<String>,
+        /// What Dispatch says the session is for, so a Recent sessions
+        /// set can hide its unattended ones. Not written when `None`,
+        /// so an older app reads the same request; an older app ignores
+        /// the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_role: Option<DispatchRole>,
     },
     /// A new Claude Code session whose conversation is a copy of
     /// `source`'s whole transcript, in the source's project and cwd,
@@ -206,6 +212,29 @@ pub enum Body {
         /// a clone may be a different operator.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         env_sets: Vec<String>,
+        /// What Dispatch says the session is for, so a Recent sessions
+        /// set can hide its unattended ones. Not written when `None`,
+        /// so an older app reads the same request; an older app ignores
+        /// the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_role: Option<DispatchRole>,
+    },
+    /// A standing agent: a session whose identity is the directory
+    /// `<data dir>/standing/<name>/`, which holds its instructions and
+    /// the notes, ledger and hand-off it keeps, in the app's "Standing
+    /// agents" project. `instructions` is the owner's text for its
+    /// instructions file (an existing file is kept when absent);
+    /// `launch_flags` are extra flags for the agent's command line.
+    #[serde(rename = "standing.new")]
+    StandingNew {
+        name: String,
+        /// Claude Code when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        launch_flags: Vec<String>,
     },
     #[serde(rename = "space.new")]
     SpaceNew { name: String },
@@ -233,6 +262,9 @@ pub enum Body {
         /// reviewer starts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_round: Option<String>,
+        /// The mark for the reviewer and the planner the run makes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_role: Option<DispatchRole>,
     },
 
     // --- commands: idempotent state
@@ -242,6 +274,10 @@ pub enum Body {
     SessionKill { session: String },
     #[serde(rename = "session.remove")]
     SessionRemove { session: String },
+    /// Kill a standing agent and remove its record; its directory, and
+    /// so its memory, stays.
+    #[serde(rename = "standing.remove")]
+    StandingRemove { session: String },
     #[serde(rename = "session.notes")]
     SessionNotes { session: String, text: String },
     #[serde(rename = "session.waiting")]
@@ -352,6 +388,18 @@ pub enum Body {
     /// repeated by recovery, since it starts a paid turn.
     #[serde(rename = "session.resume")]
     SessionResume { session: String },
+    /// Kill a standing agent's pane and start a fresh session in its
+    /// directory with its launch prompt; never a resume. It starts a
+    /// paid turn, so it is never repeated by recovery.
+    #[serde(rename = "standing.restart")]
+    StandingRestart { session: String },
+    /// Start a new run of a command session that is not running: the
+    /// dead pane is cleared and the command launched fresh. Only a
+    /// runnable record (user-made, or an approved project entry) is
+    /// started; a running one is left alone. Never repeated by recovery,
+    /// since a command can do anything once more.
+    #[serde(rename = "session.run")]
+    SessionRun { session: String },
     #[serde(rename = "workflow.continue")]
     WorkflowContinue { run: String },
     /// The owner's objection to a converged or capped plan review: opens
@@ -419,10 +467,12 @@ impl Body {
             | Self::SessionClone { .. }
             | Self::SpaceNew { .. }
             | Self::SetNew { .. }
-            | Self::WorkflowStart { .. } => Class::Creation,
+            | Self::WorkflowStart { .. }
+            | Self::StandingNew { .. } => Class::Creation,
             Self::ProjectRemove { .. }
             | Self::SessionKill { .. }
             | Self::SessionRemove { .. }
+            | Self::StandingRemove { .. }
             | Self::SessionNotes { .. }
             | Self::SessionWaiting { .. }
             | Self::SessionAsk { .. }
@@ -448,6 +498,8 @@ impl Body {
             | Self::SessionSend { .. }
             | Self::SessionPrompt { .. }
             | Self::SessionResume { .. }
+            | Self::StandingRestart { .. }
+            | Self::SessionRun { .. }
             | Self::WorkflowContinue { .. }
             | Self::WorkflowObject { .. } => Class::NonReplayable,
             Self::Projects { .. }
@@ -535,6 +587,17 @@ pub struct EnvSetView {
     pub vars: Vec<EnvVarView>,
     #[serde(default)]
     pub aws: Option<AwsMethod>,
+}
+
+/// What Dispatch says a session it asks for is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchRole {
+    /// Runs without the owner: a stage agent, reviewer, fixer or lane
+    /// service.
+    Unattended,
+    /// Waits on the owner: a held stage or a supervisor.
+    Attended,
 }
 
 /// What a session runs as.
@@ -700,6 +763,25 @@ pub struct SessionView {
     /// process group. An older app omits it.
     #[serde(default)]
     pub pid: Option<u32>,
+    /// A standing agent's run of silent replies to wakes since its last
+    /// shown reply. Omitted when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<SilentView>,
+    /// When set, lists order and age the row by this instead of its
+    /// other times, in milliseconds since the epoch: a standing agent's
+    /// last shown reply, held while a wake runs or after a silent one.
+    /// Omitted when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_ms: Option<u64>,
+}
+
+/// A run of silent replies: how many, and when the last came, in
+/// milliseconds since the epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct SilentView {
+    pub count: u32,
+    #[serde(default)]
+    pub last_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -809,6 +891,10 @@ pub enum OpStatus {
 }
 
 /// One reply line.
+// A reply is built once per request and written out as one line, so a
+// large `Session` variant costs nothing worth a box at every site that
+// makes or matches one.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "reply")]
 pub enum Reply {
@@ -973,6 +1059,8 @@ mod tests {
             held_until_ms: Some(3),
             transcript: Some("/t/uuid.jsonl".into()),
             pid: None,
+            silent: None,
+            listed_ms: None,
         }
     }
 
@@ -1015,6 +1103,7 @@ mod tests {
                 env: BTreeMap::from([("DISPATCH_INPUT_PLAN".into(), "/plan.md".into())]),
                 env_sets: vec!["aws-dev".into()],
                 replaces: Some("s0".into()),
+                dispatch_role: Some(DispatchRole::Unattended),
             },
             Body::SessionClone {
                 source: "s1".into(),
@@ -1022,6 +1111,7 @@ mod tests {
                 prompt: "rebase".into(),
                 notes: "ticket".into(),
                 env_sets: vec!["aws-dev".into()],
+                dispatch_role: Some(DispatchRole::Unattended),
             },
             Body::SessionNew {
                 project: "p".into(),
@@ -1037,6 +1127,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
             Body::SpaceNew { name: "D".into() },
             Body::SetNew {
@@ -1050,6 +1141,7 @@ mod tests {
                 reviewer_cwd: Some("/att".into()),
                 reviewer_args: vec!["--model".into(), "haiku".into()],
                 owner_round: None,
+                dispatch_role: Some(DispatchRole::Attended),
             },
             Body::WorkflowStart {
                 source: "s".into(),
@@ -1058,6 +1150,7 @@ mod tests {
                 reviewer_cwd: None,
                 reviewer_args: Vec::new(),
                 owner_round: Some("objection".into()),
+                dispatch_role: None,
             },
             Body::ProjectRemove {
                 project: "p".into(),
@@ -1256,6 +1349,12 @@ mod tests {
         );
         assert_eq!(req.body.class(), Class::NonReplayable);
         assert_eq!(req.body.kind(), "session.prompt");
+        let run = Body::SessionRun {
+            session: "s".into(),
+        };
+        assert_eq!(run.class(), Class::NonReplayable);
+        assert_eq!(run.kind(), "session.run");
+        round_trip_request(run);
         round_trip_request(req.body);
         // A view from an older app has no refusal, which reads as none.
         let mut line = serde_json::to_value(session()).unwrap();
@@ -1428,6 +1527,48 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatch_role_rides_each_creation_line_and_none_writes_no_key() {
+        let lines = [
+            r#"{"op":"a","kind":"session.new","project":"p","name":"n","session_kind":"shell","cwd":"/r","launch":"shell"}"#,
+            r#"{"op":"a","kind":"session.clone","source":"s","name":"n","prompt":"p"}"#,
+            r#"{"op":"a","kind":"workflow.start","source":"s","plan":"/p.md","definition":"d"}"#,
+        ];
+        for line in lines {
+            // An older Dispatch's line, with no role, reads as `None`
+            // and writes back without the key.
+            let req = Request::parse(line).unwrap();
+            assert_eq!(dispatch_role(&req.body), None, "{line}");
+            assert!(!req.to_line().contains("dispatch_role"), "{line}");
+            for role in [DispatchRole::Unattended, DispatchRole::Attended] {
+                let marked = line.replace(
+                    r#""op":"a","#,
+                    &format!(
+                        r#""op":"a","dispatch_role":{},"#,
+                        serde_json::to_string(&role).unwrap()
+                    ),
+                );
+                let req = Request::parse(&marked).unwrap();
+                assert_eq!(dispatch_role(&req.body), Some(role), "{marked}");
+                let again = Request::parse(&req.to_line()).unwrap();
+                assert_eq!(again, req);
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&DispatchRole::Unattended).unwrap(),
+            r#""unattended""#
+        );
+    }
+
+    fn dispatch_role(body: &Body) -> Option<DispatchRole> {
+        match body {
+            Body::SessionNew { dispatch_role, .. }
+            | Body::SessionClone { dispatch_role, .. }
+            | Body::WorkflowStart { dispatch_role, .. } => *dispatch_role,
+            _ => None,
+        }
+    }
+
+    #[test]
     fn a_session_new_without_replaces_writes_no_replaces_key() {
         let line = Request::new(
             "a",
@@ -1442,6 +1583,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         )
         .to_line();
@@ -1574,5 +1716,37 @@ mod tests {
         let text = serde_json::to_string(&failed).unwrap();
         assert_eq!(text, r#"{"state":"paused","reason":"x","failed":true}"#);
         assert_eq!(serde_json::from_str::<RunState>(&text).unwrap(), failed);
+    }
+
+    #[test]
+    fn standing_commands_parse_with_defaults_and_classes() {
+        let req = Request::parse(r#"{"op":"o","kind":"standing.new","name":"ops"}"#).unwrap();
+        assert_eq!(
+            req.body,
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+            }
+        );
+        assert_eq!(req.body.class(), Class::Creation);
+        let codex = Body::StandingNew {
+            name: "rev".into(),
+            agent: Some(AgentKind::Codex),
+            instructions: Some("Review.".into()),
+            launch_flags: vec!["--model".into(), "o4".into()],
+        };
+        round_trip_request(codex);
+        let restart = Body::StandingRestart {
+            session: "s".into(),
+        };
+        assert_eq!(restart.kind(), "standing.restart");
+        assert_eq!(restart.class(), Class::NonReplayable);
+        let remove = Body::StandingRemove {
+            session: "s".into(),
+        };
+        assert_eq!(remove.kind(), "standing.remove");
+        assert_eq!(remove.class(), Class::Idempotent);
     }
 }

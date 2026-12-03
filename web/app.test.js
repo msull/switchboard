@@ -108,6 +108,15 @@ test('each sort orders the rows, the host order breaking ties', () => {
   assert.strictEqual(page.recencyMs({ last_activity_ms: 5, last_seen_ms: 9, last_stop_at_ms: 7 }), 9);
   assert.strictEqual(page.recencyMs({ last_activity_ms: null, last_seen_ms: undefined, last_stop_at_ms: 3 }), 3);
   assert.strictEqual(page.recencyMs({}), 0);
+  assert.strictEqual(page.recencyMs({ last_activity_ms: 50, last_seen_ms: 90, last_stop_at_ms: 70, listed_ms: 20 }), 20,
+    'a standing agent held at its last reply sorts by it');
+});
+
+test('the silent line counts the run and says when the last came', () => {
+  assert.strictEqual(page.silentLine({ count: 4 }), 'no update ×4');
+  assert.strictEqual(page.silentLine({ count: 1, last_ms: null }), 'no update ×1');
+  const at = new Date(2026, 10, 30, 7, 5).getTime();
+  assert.strictEqual(page.silentLine({ count: 4, last_ms: at }), 'no update ×4, last 07:05');
 });
 
 test('a waiting session hidden by any choice is counted', () => {

@@ -12,8 +12,9 @@ use super::document::{self, Body};
 use super::{DrawCtx, GAP, Renaming, UiState, theme};
 use crate::core::grid::{MIN_HEIGHT, MIN_WIDTH};
 use crate::core::{
-    AppAction, AppCore, CardState, Composer, GridRect, MenuKind, PinTarget, PinnedItem, RULE_SCALE,
-    RadialMenu, RecordId, SessionKind, SessionRecord, SetId, SetRule, UiRequest, clamp_scale,
+    AppAction, AppCore, CardState, Composer, GridRect, KindGroup, MenuKind, PinTarget, PinnedItem,
+    RULE_SCALE, RadialMenu, RecordId, RuleTally, SessionKind, SessionRecord, SetId, SetRule,
+    UiRequest, clamp_scale,
 };
 
 /// Arrange mode: while on, cards are moved and resized instead of
@@ -114,12 +115,14 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
         return;
     };
     header(cx, ui, set, &name, items.is_empty() || rule.is_some());
+    let tally = cx.core.rule_tally(set);
     if let Some(rule) = rule {
         rule_line(cx, ui, set, rule, running_only, card_scale);
+        filter_pills(cx, ui, set, rule, tally);
     }
     ui.label(theme::meta_text(
         ui,
-        count_text(items.len(), rule, running_only),
+        count_text(items.len(), rule, running_only, tally),
     ));
     if items.is_empty() {
         if rule.is_none() {
@@ -849,6 +852,7 @@ pub fn send_field_id(id: RecordId) -> egui::Id {
 fn send_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, running: bool) {
     let p = theme::palette(ui);
     let field_id = send_field_id(record.id);
+    let sending = cx.state.sending.contains(&record.id);
     let draft = cx.state.input_drafts.entry(record.id).or_default();
     let hint = if running {
         "Send a line…"
@@ -871,7 +875,7 @@ fn send_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, running:
         )
         .labelled_by(label.id);
     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none());
-    if response.lost_focus() && enter && !draft.trim().is_empty() {
+    if response.lost_focus() && enter && !sending && !draft.trim().is_empty() {
         let text = draft.clone();
         cx.dispatch(AppAction::SendMessage {
             id: record.id,
@@ -1206,12 +1210,15 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str, fixed: bool
 }
 
 /// How many cards a set shows, or why it shows none.
-fn count_text(n: usize, rule: Option<SetRule>, running_only: bool) -> String {
+fn count_text(n: usize, rule: Option<SetRule>, running_only: bool, tally: RuleTally) -> String {
     match (n, rule) {
-        (0, Some(SetRule::Recent { hours })) if running_only => {
+        (0, Some(SetRule::Recent { hours, .. })) if tally.any_reached_filters() => {
+            format!("The filters hide every session active in the last {hours} h")
+        }
+        (0, Some(SetRule::Recent { hours, .. })) if running_only => {
             format!("No running session active in the last {hours} h")
         }
-        (0, Some(SetRule::Recent { hours })) => {
+        (0, Some(SetRule::Recent { hours, .. })) => {
             format!("No session active in the last {hours} h")
         }
         (0, None) => "Nothing here yet.".to_owned(),
@@ -1231,7 +1238,7 @@ fn rule_line(
     running_only: bool,
     card_scale: u32,
 ) {
-    let SetRule::Recent { hours } = rule;
+    let SetRule::Recent { hours, .. } = rule;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let label = ui
@@ -1291,6 +1298,60 @@ fn rule_line(
             cx.dispatch(AppAction::SetRuleCardScale { set, scale: v });
         }
     });
+}
+
+/// A rule set's filters as pills, lit when they let sessions through,
+/// except the Dispatch pill, lit while it hides. A kind's pill shows
+/// while a session of that kind passes the other filters or while the
+/// kind is hidden, so a hidden kind can always be turned back on.
+fn filter_pills(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, rule: SetRule, tally: RuleTally) {
+    let SetRule::Recent {
+        show_unattended,
+        hidden,
+        ..
+    } = rule;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .selectable_label(!show_unattended, "Hide Dispatch's unattended")
+            .on_hover_text(
+                "Stage agents, reviewers, fixers, lane services and the runner. \
+                 Held stages, supervisors and the console stay.",
+            )
+            .clicked()
+        {
+            cx.dispatch(AppAction::SetRuleShowUnattended {
+                set,
+                show: !show_unattended,
+            });
+        }
+        for kind in KindGroup::ALL {
+            let n = tally.count(kind);
+            let shown = !hidden.hides(kind);
+            if n == 0 && shown {
+                continue;
+            }
+            if ui
+                .selectable_label(shown, format!("{} {n}", kind_group_label(kind)))
+                .clicked()
+            {
+                cx.dispatch(AppAction::SetRuleKindShown {
+                    set,
+                    kind,
+                    show: !shown,
+                });
+            }
+        }
+    });
+}
+
+fn kind_group_label(kind: KindGroup) -> &'static str {
+    match kind {
+        KindGroup::Agents => "Agents",
+        KindGroup::Shells => "Shells",
+        KindGroup::Services => "Services",
+        KindGroup::Commands => "Commands",
+    }
 }
 
 /// The name field while a rename is under way: Enter commits, Escape

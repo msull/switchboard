@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use crate::app::SwitchboardApp;
 use crate::core::{
-    AgentKind, AppAction, EnvVar, Launch, PinTarget, ProjectId, RecordId, SecretScope, SessionKind,
-    SetId, SetRule, SideTab, SpaceId,
+    AgentKind, AppAction, EnvVar, KindGroup, Launch, PinTarget, ProjectId, RecordId, SecretScope,
+    SessionKind, SetId, SetRule, SideTab, SpaceId,
 };
 use crate::ports::controller::ControllerEvent;
 
@@ -94,6 +94,8 @@ const EXTRA_LINES: &[&str] = &[
     "prompt-box",
     "theme",
     "sleep",
+    "standing-new",
+    "standing-restart",
 ];
 
 /// The lines `review_step` handles.
@@ -128,10 +130,12 @@ const RULE_SET_LINES: &[&str] = &[
     "running-only",
     "card-scale",
     "dismiss-from-set",
+    "show-unattended",
+    "show-kind",
 ];
 
-/// Rule sets: make one, change its hours, its running-only toggle or
-/// its card size, dismiss a session from it.
+/// Rule sets: make one, change its hours, its running-only toggle, its
+/// card size or its filters, dismiss a session from it.
 fn rule_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         // A rule set of the sessions active in the last `hours`, in the
@@ -141,7 +145,7 @@ fn rule_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
             let name = (!name.is_empty()).then(|| name.join(" "));
             app.dispatch(AppAction::NewRuleSet {
                 name,
-                rule: SetRule::Recent { hours },
+                rule: SetRule::recent(hours),
             });
         }
         // A set's name may hold spaces ("Recent sessions 2"), so it is
@@ -153,12 +157,27 @@ fn rule_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         }
         ["running-only", name @ .., on_off] if !name.is_empty() => {
             let set = working_set(app, &name.join(" "))?;
-            let on = match *on_off {
-                "on" => true,
-                "off" => false,
-                _ => return Err("bad on|off".into()),
-            };
+            let on = on_off_word(on_off)?;
             app.dispatch(AppAction::SetRuleRunningOnly { set, on });
+        }
+        // `on` lists Dispatch's unattended sessions, unlighting the
+        // set's Hide pill.
+        ["show-unattended", name @ .., on_off] if !name.is_empty() => {
+            let set = working_set(app, &name.join(" "))?;
+            let show = on_off_word(on_off)?;
+            app.dispatch(AppAction::SetRuleShowUnattended { set, show });
+        }
+        ["show-kind", name @ .., kind, on_off] if !name.is_empty() => {
+            let set = working_set(app, &name.join(" "))?;
+            let kind = match *kind {
+                "agents" => KindGroup::Agents,
+                "shells" => KindGroup::Shells,
+                "services" => KindGroup::Services,
+                "commands" => KindGroup::Commands,
+                _ => return Err("bad kind: agents|shells|services|commands".into()),
+            };
+            let show = on_off_word(on_off)?;
+            app.dispatch(AppAction::SetRuleKindShown { set, kind, show });
         }
         ["card-scale", name @ .., percent] if !name.is_empty() => {
             let set = working_set(app, &name.join(" "))?;
@@ -173,6 +192,14 @@ fn rule_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         _ => return Err(format!("unknown line: {}", w.join(" "))),
     }
     Ok(())
+}
+
+fn on_off_word(word: &str) -> Result<bool, String> {
+    match word {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("bad on|off".into()),
+    }
 }
 
 /// The workspace lines `space_step` handles, and the controller's.
@@ -550,6 +577,7 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
                 PinTarget::File(id, PathBuf::from(rel)),
             )?;
         }
+        ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
         _ => return Err(format!("unknown line: {}", w.join(" "))),
     }
     Ok(())
@@ -574,6 +602,31 @@ fn show_file(app: &mut SwitchboardApp, n: &str, path: &str, line: &[&str]) -> Re
         path: cwd.join(path),
         line,
     });
+    Ok(())
+}
+
+/// The standing agents' lines, kept out of `step` for length.
+fn standing_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    match w {
+        ["standing-new", n, rest @ ..] => {
+            let agent = match rest {
+                [] | ["claude"] => AgentKind::ClaudeCode,
+                ["codex"] => AgentKind::Codex,
+                _ => return Err("standing-new <name> [claude|codex]".into()),
+            };
+            app.dispatch(AppAction::NewStanding {
+                name: (*n).to_owned(),
+                agent,
+                instructions: None,
+                launch_flags: Vec::new(),
+            });
+        }
+        ["standing-restart", n] => {
+            let id = session(app, n)?;
+            app.dispatch(AppAction::RestartSession(id));
+        }
+        _ => return Err("standing-new <name> [claude|codex] | standing-restart <name>".into()),
+    }
     Ok(())
 }
 
@@ -626,7 +679,7 @@ fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         }
         [
             "set-env" | "set-secret" | "dotenv" | "environment" | "config" | "env-setup"
-            | "pairing" | "remote-devices" | "remote-listen",
+            | "pairing" | "pairing-agent" | "remote-devices" | "remote-listen",
             ..,
         ] => {
             env_step(app, w)?;
@@ -738,6 +791,13 @@ fn env_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         ["pairing", code] => app.dispatch(AppAction::OpenPairing {
             code: (*code).to_owned(),
             scope: crate::ports::remote::Scope::Read,
+            agent: false,
+        }),
+        // `pairing-agent ABCD2345` opens a control window for an agent.
+        ["pairing-agent", code] => app.dispatch(AppAction::OpenPairing {
+            code: (*code).to_owned(),
+            scope: crate::ports::remote::Scope::Control,
+            agent: true,
         }),
         ["remote-devices"] => {
             app.ui_state.remote_dialog = Some(crate::ui::remote::RemoteDraft::open(app.core()));

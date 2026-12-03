@@ -17,6 +17,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::core::ResumeHandle;
+use crate::core::standing::is_silent_reply;
 use crate::ports::transcript::{
     Activity, ActivityKind, Conversation, DETAIL_CAP, ToolDetail, TranscriptReader,
     TranscriptVersion, Turn, Usage,
@@ -75,7 +76,19 @@ impl TranscriptReader for ClaudeTranscripts {
         handle: &ResumeHandle,
         mask: &dyn Fn(&str) -> String,
     ) -> Result<Conversation, String> {
-        transcript_text(handle).map(|text| parse_with(&text, mask))
+        transcript_text(handle).map(|text| parse_with(&text, mask, false))
+    }
+
+    fn read_standing(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
+        transcript_text(handle).map(|text| parse_with(&text, &|s| s.to_owned(), true))
+    }
+
+    fn read_standing_masked(
+        &self,
+        handle: &ResumeHandle,
+        mask: &dyn Fn(&str) -> String,
+    ) -> Result<Conversation, String> {
+        transcript_text(handle).map(|text| parse_with(&text, mask, true))
     }
 
     fn modified(&self, handle: &ResumeHandle) -> Option<SystemTime> {
@@ -261,14 +274,141 @@ struct ToolResult {
 /// Parse a whole transcript. Public so tests can feed it text directly.
 #[must_use]
 fn parse(text: &str) -> Conversation {
-    parse_with(text, &|s| s.to_owned())
+    parse_with(text, &|s| s.to_owned(), false)
+}
+
+/// What opened a turn Claude Code started itself, in a `user` record's
+/// `turnOrigin` (`spikes/29-silent-turn`): a background task's or
+/// monitor's notification, a fired wakeup or cron, a subagent's report.
+const WAKE_ORIGINS: [&str; 3] = ["task_notification", "scheduled", "peer"];
+
+/// A wake folded onto the turn before it: what that turn showed when
+/// the wake began, so a silent reply can put it back.
+struct Segment {
+    final_text: String,
+    end: Option<SystemTime>,
+    final_row: Option<usize>,
+    /// The wake's own System row, when its prompt left one.
+    system_row: Option<usize>,
+    /// A person's message was queued into the wake.
+    joined: bool,
+    /// The wake's last text so far: its row and time.
+    reply: Option<(usize, Option<SystemTime>)>,
+}
+
+/// Whether a record starts a new turn, for the fold: a main-chain
+/// `user` record, not a tool result or a compaction summary, that says
+/// what opened it or that a person typed.
+fn is_boundary(r: &Value, content: &str) -> bool {
+    if str_field(r, "type") != Some("user") {
+        return false;
+    }
+    let flag = |k: &str| r.get(k).and_then(Value::as_bool) == Some(true);
+    if flag("isSidechain") || flag("isCompactSummary") {
+        return false;
+    }
+    if let Some(Value::Array(blocks)) = r.pointer("/message/content")
+        && blocks
+            .iter()
+            .any(|b| str_field(b, "type") == Some("tool_result"))
+    {
+        return false;
+    }
+    str_field(r, "turnOrigin").is_some() || (is_human_prompt(r) && !systemish(content))
+}
+
+/// A person's message queued into a running turn: an attachment, the
+/// transcript's only sign of it (`spikes/29-silent-turn`).
+fn is_queued_human(r: &Value) -> bool {
+    let Some(a) = r
+        .get("attachment")
+        .filter(|_| str_field(r, "type") == Some("attachment"))
+    else {
+        return false;
+    };
+    str_field(a, "type") == Some("queued_command")
+        && str_field(a, "commandMode") == Some("prompt")
+        && a.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
+}
+
+/// Close a wake segment on `turn`: a silent one (nobody joined, and its
+/// last text is exactly the silent reply) puts back what the turn showed
+/// before and drops the token and the wake's System row, keeping its
+/// tool rows and notes; any other with a reply ends the turn's run.
+fn close_segment(seg: Segment, turn: &mut Turn, final_row: &mut Option<usize>) {
+    let Some((row, at)) = seg.reply else {
+        return;
+    };
+    if seg.joined || !is_silent_reply(&turn.final_text) {
+        turn.silent = None;
+        return;
+    }
+    turn.final_text = seg.final_text;
+    turn.end = seg.end;
+    *final_row = seg.final_row;
+    let mut rows: Vec<usize> = std::iter::once(row).chain(seg.system_row).collect();
+    rows.sort_unstable();
+    for i in rows.into_iter().rev() {
+        turn.activity.remove(i);
+    }
+    let run = turn.silent.get_or_insert_default();
+    run.count += 1;
+    run.last = at;
+}
+
+/// One record's part in the fold, before the plain parse applies it:
+/// a person queued into a wake marks it joined; a boundary closes the
+/// open wake, and a wake record opens one on the last turn.
+fn fold_record(
+    r: &Value,
+    mask: &dyn Fn(&str) -> String,
+    conv: &mut Conversation,
+    final_rows: &mut [Option<usize>],
+    segment: &mut Option<Segment>,
+) {
+    if is_queued_human(r)
+        && let Some(seg) = segment
+    {
+        seg.joined = true;
+    }
+    let content = r
+        .pointer("/message/content")
+        .map_or_else(String::new, |c| mask(&text_of(c)));
+    if !is_boundary(r, &content) {
+        return;
+    }
+    if let Some(seg) = segment.take()
+        && let (Some(cur), Some(row)) = (conv.turns.last_mut(), final_rows.last_mut())
+    {
+        close_segment(seg, cur, row);
+    }
+    let opens_turn = is_human_prompt(r) && !systemish(&content);
+    let meta = r.get("isMeta").and_then(Value::as_bool) == Some(true);
+    let wake = str_field(r, "turnOrigin").is_some_and(|o| WAKE_ORIGINS.contains(&o))
+        && (meta || systemish(&content));
+    if !opens_turn
+        && wake
+        && let (Some(cur), Some(row)) = (conv.turns.last(), final_rows.last())
+    {
+        let len = cur.activity.len();
+        *segment = Some(Segment {
+            final_text: cur.final_text.clone(),
+            end: cur.end,
+            final_row: *row,
+            // The notification's own row, which the plain parse pushes.
+            system_row: (!meta).then_some(len),
+            joined: false,
+            reply: None,
+        });
+    }
 }
 
 /// The transcript with `mask` over every text before it is cut to a
 /// cap or shortened to a line, so a masked value crossing a cut is
 /// still found whole (the remote port's rule: mask the complete source
-/// text, then cut).
-fn parse_with(text: &str, mask: &dyn Fn(&str) -> String) -> Conversation {
+/// text, then cut). With `fold`, for a standing agent, a wake's silent
+/// reply leaves the turn it attaches to as it was and counts there.
+fn parse_with(text: &str, mask: &dyn Fn(&str) -> String, fold: bool) -> Conversation {
     let recs: Vec<Value> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -280,6 +420,9 @@ fn parse_with(text: &str, mask: &dyn Fn(&str) -> String) -> Conversation {
     let mut conv = Conversation::default();
     let mut totals = Totals::default();
     let mut cwd_seen = false;
+    // Per turn, the activity row its `final_text` came from.
+    let mut final_rows: Vec<Option<usize>> = Vec::new();
+    let mut segment: Option<Segment> = None;
     for r in &recs {
         let kind = str_field(r, "type");
         // Each `/rename` appends one; the latest is the current name.
@@ -314,6 +457,10 @@ fn parse_with(text: &str, mask: &dyn Fn(&str) -> String) -> Conversation {
             cwd_seen = true;
         }
 
+        if fold {
+            fold_record(r, mask, &mut conv, &mut final_rows, &mut segment);
+        }
+
         if is_human_prompt(r) {
             let content = r
                 .pointer("/message/content")
@@ -325,6 +472,7 @@ fn parse_with(text: &str, mask: &dyn Fn(&str) -> String) -> Conversation {
                 }
                 continue;
             }
+            final_rows.push(None);
             conv.turns.push(Turn {
                 n: conv.turns.len() + 1,
                 at,
@@ -341,7 +489,16 @@ fn parse_with(text: &str, mask: &dyn Fn(&str) -> String) -> Conversation {
         };
         match kind {
             Some("assistant") => {
-                assistant_record(cur, r, &results, at, mask);
+                if let Some(row) = assistant_record(cur, r, &results, at, mask) {
+                    if let Some(last) = final_rows.last_mut() {
+                        *last = Some(row);
+                    }
+                    match &mut segment {
+                        Some(seg) => seg.reply = Some((row, at)),
+                        // Text outside a wake is a reply that was shown.
+                        None => cur.silent = None,
+                    }
+                }
             }
             Some("system") if str_field(r, "subtype") != Some("bridge_status") => {
                 if let Some(c) = str_field(r, "content").filter(|c| !c.trim().is_empty()) {
@@ -352,17 +509,20 @@ fn parse_with(text: &str, mask: &dyn Fn(&str) -> String) -> Conversation {
             _ => {}
         }
     }
+    if let Some(seg) = segment.take()
+        && let (Some(cur), Some(row)) = (conv.turns.last_mut(), final_rows.last_mut())
+    {
+        close_segment(seg, cur, row);
+    }
     totals.finish(&mut conv);
 
-    // The final response is also the last text activity: show it once.
-    // (The viewer only drops it when it is the very last line; a hook
-    // or notification line after it would leave the duplicate.)
-    for turn in &mut conv.turns {
-        if let Some(i) = turn
-            .activity
-            .iter()
-            .rposition(|a| a.kind == ActivityKind::Text)
-        {
+    // The final response is also a text activity: show it once. It is
+    // the row the final text came from, which after a silent wake is
+    // not the last text row. (The viewer only drops it when it is the
+    // very last line; a hook or notification line after it would leave
+    // the duplicate.)
+    for (turn, row) in conv.turns.iter_mut().zip(final_rows) {
+        if let Some(i) = row {
             turn.activity.remove(i);
         }
     }
@@ -475,13 +635,15 @@ impl Totals {
 
 /// One assistant message's blocks (thinking, text, tool calls) applied
 /// to the current turn.
+/// Returns the row of the text it added, which is the turn's final text
+/// now; `None` for a message with no text.
 fn assistant_record(
     cur: &mut Turn,
     r: &Value,
     results: &HashMap<String, ToolResult>,
     at: Option<SystemTime>,
     mask: &dyn Fn(&str) -> String,
-) {
+) -> Option<usize> {
     let msg = r.get("message").cloned().unwrap_or(Value::Null);
     cur.assistant_msgs += 1;
     cur.end = at.or(cur.end);
@@ -551,7 +713,9 @@ fn assistant_record(
         let at_index = text_at.unwrap_or(cur.activity.len());
         cur.activity.insert(at_index, a);
         cur.final_text = joined;
+        return Some(at_index);
     }
+    None
 }
 
 fn activity(kind: ActivityKind, line: String, at: Option<SystemTime>) -> Activity {
@@ -1178,5 +1342,285 @@ mod tests {
         };
         assert!(ClaudeTranscripts.modified(&handle).is_some());
         assert_eq!(ClaudeTranscripts.read(&handle).unwrap().turns.len(), 4);
+    }
+
+    /// A standing agent's silent wakes, on records shaped as
+    /// `spikes/29-silent-turn` measured them, with invented text.
+    mod fold {
+        use super::*;
+        use crate::core::SilentRun;
+        use crate::core::standing::SILENT_REPLY;
+        use serde_json::json;
+
+        fn ts(s: u32) -> String {
+            format!("2026-11-30T10:{:02}:{:02}Z", s / 60, s % 60)
+        }
+
+        fn at(s: u32) -> Option<SystemTime> {
+            parse_time(&ts(s))
+        }
+
+        fn typed(text: &str, s: u32) -> Value {
+            json!({"type":"user","message":{"role":"user","content":text},"timestamp":ts(s),
+                "origin":{"kind":"human"},"promptSource":"typed","turnOrigin":"human"})
+        }
+
+        fn notification(s: u32) -> Value {
+            json!({"type":"user","timestamp":ts(s),
+                "message":{"role":"user","content":"<task-notification>\n<status>completed</status>\n</task-notification>"},
+                "origin":{"kind":"task-notification"},"promptSource":"system","turnOrigin":"task_notification"})
+        }
+
+        fn scheduled(s: u32) -> Value {
+            json!({"type":"user","isMeta":true,"timestamp":ts(s),
+                "message":{"role":"user","content":"check the build"},
+                "promptSource":"system","turnOrigin":"scheduled"})
+        }
+
+        fn handback(s: u32) -> Value {
+            json!({"type":"user","isMeta":true,"timestamp":ts(s),
+                "message":{"role":"user","content":"Another Claude session sent a report: ok"},
+                "origin":{"kind":"peer","handback":true},"promptSource":"system","turnOrigin":"peer"})
+        }
+
+        fn reply(text: &str, s: u32) -> Value {
+            json!({"type":"assistant","timestamp":ts(s),
+                "message":{"model":"m","content":[{"type":"text","text":text}]}})
+        }
+
+        fn tool(id: &str, s: u32) -> Value {
+            json!({"type":"assistant","timestamp":ts(s),
+                "message":{"model":"m","content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"echo hi"}}]}})
+        }
+
+        fn result(id: &str, s: u32) -> Value {
+            json!({"type":"user","timestamp":ts(s),
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"hi"}]}})
+        }
+
+        fn queued(mode: &str, kind: &str) -> Value {
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":mode,
+                "origin":{"kind":kind},"prompt":"also this"}})
+        }
+
+        fn text(records: &[Value]) -> String {
+            records.iter().map(|r| r.to_string() + "\n").collect()
+        }
+
+        fn folded(records: &[Value]) -> Conversation {
+            parse_with(&text(records), &|s| s.to_owned(), true)
+        }
+
+        fn plain(records: &[Value]) -> Conversation {
+            parse(&text(records))
+        }
+
+        #[test]
+        fn a_silent_wake_of_each_kind_keeps_the_answer_before_it() {
+            for opener in [notification, scheduled, handback] {
+                let c = folded(&[
+                    typed("watch the build", 0),
+                    reply("Watching.", 5),
+                    opener(60),
+                    reply(SILENT_REPLY, 65),
+                    opener(120),
+                    reply(&format!("{SILENT_REPLY}\n"), 125),
+                ]);
+                assert_eq!(c.turns.len(), 1);
+                let t = &c.turns[0];
+                assert_eq!(t.final_text, "Watching.");
+                assert_eq!(t.end, at(5));
+                assert!(t.activity.is_empty(), "{:?}", t.activity);
+                assert_eq!(
+                    t.silent,
+                    Some(SilentRun {
+                        count: 2,
+                        last: at(125)
+                    })
+                );
+                // A plain read shows what was written.
+                assert_eq!(
+                    plain(&[
+                        typed("w", 0),
+                        reply("Watching.", 5),
+                        opener(60),
+                        reply(SILENT_REPLY, 65)
+                    ])
+                    .turns[0]
+                        .final_text,
+                    SILENT_REPLY
+                );
+            }
+        }
+
+        #[test]
+        fn a_real_wake_reply_replaces_the_answer_and_ends_the_run() {
+            let c = folded(&[
+                typed("watch the build", 0),
+                reply("Watching.", 5),
+                notification(60),
+                reply(SILENT_REPLY, 65),
+                notification(120),
+                reply("The build broke.", 125),
+            ]);
+            let t = &c.turns[0];
+            assert_eq!(t.final_text, "The build broke.");
+            assert_eq!(t.end, at(125));
+            assert_eq!(t.silent, None);
+            // A silent wake after it counts from one again.
+            let c = folded(&[
+                typed("watch the build", 0),
+                reply("Watching.", 5),
+                notification(60),
+                reply(SILENT_REPLY, 65),
+                notification(120),
+                reply("The build broke.", 125),
+                scheduled(180),
+                reply(SILENT_REPLY, 185),
+            ]);
+            let t = &c.turns[0];
+            assert_eq!(t.final_text, "The build broke.");
+            assert_eq!(t.silent.as_ref().map(|r| r.count), Some(1));
+        }
+
+        #[test]
+        fn a_person_queued_into_a_wake_sees_the_token() {
+            let c = folded(&[
+                typed("watch", 0),
+                reply("Watching.", 5),
+                notification(60),
+                tool("t1", 61),
+                queued("prompt", "human"),
+                result("t1", 62),
+                reply(SILENT_REPLY, 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, SILENT_REPLY);
+            assert_eq!(c.turns[0].silent, None);
+            // A notification queued into a person's turn changes nothing.
+            let records = [
+                typed("do it", 0),
+                tool("t1", 1),
+                queued("task-notification", "task-notification"),
+                result("t1", 2),
+                reply(SILENT_REPLY, 5),
+            ];
+            assert_eq!(folded(&records), plain(&records));
+        }
+
+        #[test]
+        fn a_queued_persons_record_is_its_own_turn() {
+            let mut queued_turn = typed("then say papaya", 10);
+            queued_turn["promptSource"] = json!("queued");
+            let c = folded(&[
+                typed("count", 0),
+                reply("one two", 5),
+                queued_turn,
+                reply(SILENT_REPLY, 11),
+            ]);
+            assert_eq!(c.turns.len(), 2);
+            assert_eq!(c.turns[1].final_text, SILENT_REPLY);
+        }
+
+        #[test]
+        fn a_note_before_the_token_stays_and_the_answer_shows_once() {
+            let c = folded(&[
+                typed("watch", 0),
+                reply("Watching.", 5),
+                notification(60),
+                reply("Looking at the log.", 61),
+                tool("t1", 62),
+                result("t1", 63),
+                reply(SILENT_REPLY, 65),
+            ]);
+            let t = &c.turns[0];
+            assert_eq!(t.final_text, "Watching.");
+            let kinds: Vec<_> = t
+                .activity
+                .iter()
+                .map(|a| (a.kind, a.line.as_str()))
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    (ActivityKind::Text, "Looking at the log."),
+                    (ActivityKind::Tool, "Bash: echo hi"),
+                ]
+            );
+            assert_eq!(t.tools, 1);
+            assert_eq!(t.silent.as_ref().map(|r| r.count), Some(1));
+        }
+
+        #[test]
+        fn without_a_known_origin_the_token_shows() {
+            // A notification with no `turnOrigin` (the stray one after a
+            // hand-back) is no boundary.
+            let mut stray = notification(60);
+            stray.as_object_mut().unwrap().remove("turnOrigin");
+            let c = folded(&[
+                typed("w", 0),
+                reply("Watching.", 5),
+                stray,
+                reply(SILENT_REPLY, 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, SILENT_REPLY);
+            assert_eq!(c.turns[0].silent, None);
+            // An origin this build does not know.
+            let mut odd = scheduled(60);
+            odd["turnOrigin"] = json!("elsewhere");
+            let c = folded(&[
+                typed("w", 0),
+                reply("Watching.", 5),
+                odd,
+                reply(SILENT_REPLY, 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, SILENT_REPLY);
+            // A tool result inside the wake does not end it.
+            let c = folded(&[
+                typed("w", 0),
+                reply("Watching.", 5),
+                scheduled(60),
+                tool("t1", 61),
+                result("t1", 62),
+                reply(SILENT_REPLY, 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, "Watching.");
+            // A wake that has not replied changes nothing.
+            let records = [typed("w", 0), reply("Watching.", 5), notification(60)];
+            assert_eq!(folded(&records), plain(&records));
+        }
+
+        #[test]
+        fn a_wake_origin_on_a_typed_looking_record_opens_its_turn_as_before() {
+            let mut odd = scheduled(60);
+            odd.as_object_mut().unwrap().remove("isMeta");
+            let records = [
+                typed("w", 0),
+                reply("Watching.", 5),
+                odd,
+                reply(SILENT_REPLY, 65),
+            ];
+            let (c, p) = (folded(&records), plain(&records));
+            assert_eq!(c.turns.len(), p.turns.len());
+            assert_eq!(c.turns.len(), 2);
+            assert_eq!(c.turns[1].n, 2);
+            assert_eq!(c.turns[1].final_text, SILENT_REPLY);
+            assert_eq!(c, p);
+        }
+
+        #[test]
+        fn the_masked_read_folds_the_same_way() {
+            let records = [
+                typed("w", 0),
+                reply("Watching secret.", 5),
+                notification(60),
+                reply(SILENT_REPLY, 65),
+            ];
+            let mask = |s: &str| s.replace("secret", "******");
+            let c = parse_with(&text(&records), &mask, true);
+            assert_eq!(c.turns[0].final_text, "Watching ******.");
+            assert_eq!(c.turns[0].silent.as_ref().map(|r| r.count), Some(1));
+            let p = parse_with(&text(&records), &mask, false);
+            assert_eq!(p.turns[0].final_text, SILENT_REPLY);
+        }
     }
 }

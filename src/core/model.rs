@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump when the on-disk shape changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// How the UI picks its colours: follow the system, or force one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -383,6 +383,10 @@ pub struct WorkflowRun {
     /// reply; never shown as an id, only as a "Dispatch" mark.
     #[serde(default)]
     pub op: Option<String>,
+    /// The mark the request that started the run carried, given to the
+    /// planner too, which is made after the request has returned.
+    #[serde(default)]
+    pub dispatch_role: Option<DispatchRole>,
 }
 
 impl WorkflowRun {
@@ -629,8 +633,10 @@ pub struct WindowFrame {
 /// rules and dismissals; a v5 file reads as hand sets. v7 added a rule
 /// set's running-only toggle and card scale; a v6 file reads with the
 /// toggle off and the scale at 100. The bump keeps an older build from
-/// dropping them on its next save.
-pub const VIEWS_SCHEMA_VERSION: u32 = 7;
+/// dropping them on its next save. v8 added a rule set's filters
+/// (`show_unattended` and `hidden`); a v7 set reads hiding Dispatch's
+/// unattended sessions with every kind shown.
+pub const VIEWS_SCHEMA_VERSION: u32 = 8;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -828,12 +834,116 @@ pub enum SetRule {
         /// How far back the set looks, in hours; the core keeps it in
         /// `RULE_HOURS`.
         hours: u32,
+        /// Also list the sessions Dispatch marked unattended, and its
+        /// runner. Off, the default, hides them.
+        #[serde(default)]
+        show_unattended: bool,
+        /// The kinds of session the set leaves out.
+        #[serde(default)]
+        hidden: HiddenKinds,
     },
 }
 
 impl SetRule {
     /// The rule a new set starts with: the last day.
-    pub const DEFAULT: SetRule = SetRule::Recent { hours: 24 };
+    pub const DEFAULT: SetRule = SetRule::recent(24);
+
+    /// A rule looking back `hours`, with the default filters.
+    #[must_use]
+    pub const fn recent(hours: u32) -> SetRule {
+        SetRule::Recent {
+            hours,
+            show_unattended: false,
+            hidden: HiddenKinds::NONE,
+        }
+    }
+}
+
+/// The groups of session kind a rule set can hide. Every agent,
+/// standing agents included, is [`KindGroup::Agents`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindGroup {
+    Agents,
+    Shells,
+    Services,
+    Commands,
+}
+
+impl KindGroup {
+    /// Every group, in the order the pills are drawn.
+    pub const ALL: [KindGroup; 4] = [
+        KindGroup::Agents,
+        KindGroup::Shells,
+        KindGroup::Services,
+        KindGroup::Commands,
+    ];
+
+    /// The group `kind` belongs to.
+    #[must_use]
+    pub fn of(kind: SessionKind) -> Self {
+        match kind {
+            SessionKind::Agent(_) => KindGroup::Agents,
+            SessionKind::Shell => KindGroup::Shells,
+            SessionKind::Service => KindGroup::Services,
+            SessionKind::Command => KindGroup::Commands,
+        }
+    }
+}
+
+/// Which kinds a rule set leaves out. Nothing, by default; a key
+/// missing from the file reads as shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // four independent toggles
+pub struct HiddenKinds {
+    pub agents: bool,
+    pub shells: bool,
+    pub services: bool,
+    pub commands: bool,
+}
+
+impl HiddenKinds {
+    /// Every kind shown.
+    pub const NONE: HiddenKinds = HiddenKinds {
+        agents: false,
+        shells: false,
+        services: false,
+        commands: false,
+    };
+
+    /// Whether `group` is left out.
+    #[must_use]
+    pub fn hides(self, group: KindGroup) -> bool {
+        match group {
+            KindGroup::Agents => self.agents,
+            KindGroup::Shells => self.shells,
+            KindGroup::Services => self.services,
+            KindGroup::Commands => self.commands,
+        }
+    }
+
+    /// Leave `group` out, or show it again.
+    pub fn set(&mut self, group: KindGroup, hidden: bool) {
+        match group {
+            KindGroup::Agents => self.agents = hidden,
+            KindGroup::Shells => self.shells = hidden,
+            KindGroup::Services => self.services = hidden,
+            KindGroup::Commands => self.commands = hidden,
+        }
+    }
+}
+
+/// What Dispatch said a session it made is for. Set once when the
+/// record is made and never cleared; `None` on a record is "not
+/// Dispatch's".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchRole {
+    /// Runs without the owner: stage agents, reviewers, fixers, lane
+    /// services. Rule sets hide these by default.
+    Unattended,
+    /// Waits on the owner: a held stage or a supervisor.
+    Attended,
 }
 
 /// A session taken off a rule set by hand.
@@ -995,6 +1105,16 @@ impl AgentKind {
             Self::Codex => "Codex",
         }
     }
+
+    /// The file the agent reads its instructions from in its launch
+    /// directory: a standing agent's instructions are written there.
+    #[must_use]
+    pub fn instructions_file(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "CLAUDE.md",
+            Self::Codex => "AGENTS.md",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1048,6 +1168,14 @@ impl ResumeHandle {
             Self::ClaudeCode { session_id, .. } => session_id.to_string(),
             Self::Codex { rollout_id, .. } => rollout_id.clone(),
         }
+    }
+}
+
+/// The Claude Code session id of a handle, if it is one.
+fn claude_id(handle: Option<&ResumeHandle>) -> Option<Uuid> {
+    match handle {
+        Some(ResumeHandle::ClaudeCode { session_id, .. }) => Some(*session_id),
+        _ => None,
     }
 }
 
@@ -1187,6 +1315,67 @@ pub struct SessionRecord {
     /// at every spawn, so a dead pane's token stops working.
     #[serde(default)]
     pub token_hash: Option<String>,
+    /// Set for a standing agent: an agent whose identity is its
+    /// directory under `<data dir>/standing/`, which holds its
+    /// instructions and the notes it keeps, and which restarts into a
+    /// fresh session rather than resuming.
+    #[serde(default)]
+    pub standing: Option<Standing>,
+    /// The Claude Code session ids a launch, a discard or an Undo
+    /// discard took this record off, oldest first, the last
+    /// `REPLACED_KEPT` of them. A killed pane's process reports its end
+    /// after the replacement was spawned, so its late events are
+    /// recognized by id and ignored. Saved, because a late line written
+    /// before a quit is applied after the relaunch.
+    #[serde(default)]
+    pub replaced: Vec<Uuid>,
+    /// What Dispatch said this session is for, when Dispatch made it.
+    /// Set at creation and kept through a kill, resume or move; rule
+    /// sets read it, nothing else.
+    #[serde(default)]
+    pub dispatch_role: Option<DispatchRole>,
+}
+
+/// A standing agent's state. The memory is the files in its directory;
+/// this is only what Switchboard needs to restart it and to say when its
+/// instructions changed under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standing {
+    /// Hash of the instructions file as of the last launch; a different
+    /// current hash is "stale".
+    #[serde(default)]
+    pub seed_hash: Option<String>,
+    /// How many times it has been restarted into a fresh session.
+    #[serde(default)]
+    pub restart_count: u32,
+    /// Modified time of `handoff.md` when last seen.
+    #[serde(default)]
+    pub handoff_at: Option<SystemTime>,
+    /// The launch prompt is owed to the current session: set by each
+    /// launch, cleared when the prompt is sent. Persisted, so a relaunch
+    /// of the app between the spawn and the send does not lose it.
+    #[serde(default)]
+    pub brief_pending: bool,
+    /// Silent replies (`core::standing::SILENT_REPLY` to a wake no person
+    /// opened) since the last reply that was shown. `None` once a reply
+    /// is shown, a person types, or the session starts over.
+    #[serde(default)]
+    pub silent: Option<SilentRun>,
+    /// When the agent last finished a turn that was not silent: the time
+    /// lists order and age the row by while a wake runs or after a
+    /// silent one, so a no-news wake does not move it.
+    #[serde(default)]
+    pub replied_at: Option<SystemTime>,
+}
+
+/// A run of silent replies: how many, and when the last one came.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentRun {
+    /// Silent replies in the run.
+    pub count: u32,
+    /// When the latest one finished, if known.
+    #[serde(default)]
+    pub last: Option<SystemTime>,
 }
 
 /// How long background work may hold a stopped agent: a dev server or a
@@ -1331,6 +1520,9 @@ pub const ASK_CHOICES_MAX: usize = 6;
 /// The longest option a choice ask keeps, in characters, before the "…".
 pub const ASK_CHOICE_MAX_CHARS: usize = 60;
 
+/// How many replaced Claude Code session ids a record keeps.
+pub const REPLACED_KEPT: usize = 8;
+
 /// How many runs a record keeps; the logs of older ones are deleted
 /// with them.
 pub const RUNS_KEPT: usize = 20;
@@ -1399,6 +1591,28 @@ pub enum Approval {
 }
 
 impl SessionRecord {
+    /// Move the record to `next`, remembering the outgoing Claude Code
+    /// session id in `replaced` unless `next` is that same id, and taking
+    /// the incoming one off the list. A Codex handle never enters it.
+    pub fn replace_resume(&mut self, next: Option<ResumeHandle>) {
+        let outgoing = claude_id(self.resume.as_ref());
+        let incoming = claude_id(next.as_ref());
+        if let Some(old) = outgoing
+            && incoming != Some(old)
+            && !self.replaced.contains(&old)
+        {
+            self.replaced.push(old);
+            if self.replaced.len() > REPLACED_KEPT {
+                let excess = self.replaced.len() - REPLACED_KEPT;
+                self.replaced.drain(..excess);
+            }
+        }
+        if let Some(new) = incoming {
+            self.replaced.retain(|id| *id != new);
+        }
+        self.resume = next;
+    }
+
     /// The most recent run, if the record ever ran.
     #[must_use]
     pub fn last_run(&self) -> Option<&Run> {

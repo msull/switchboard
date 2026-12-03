@@ -23,6 +23,8 @@
 //!   transcripts its sessions wrote and cached beside the ticket.
 //! - `port`, `git`, `github`, `bitbucket`: the outside world behind
 //!   traits with fakes.
+//! - `clone`: a repository's first clone, run off the pass: its job
+//!   directory, read by `git`, `health` and the ticket views.
 //! - `template`: prompt fields filled from a map; pure.
 //! - `scheduler`: one step of one ticket; decides from a probe of the
 //!   world, then acts through the traits.
@@ -38,6 +40,8 @@
 //!   it.
 //! - `subscribe`: the tickets a supervisor follows, and the runner's
 //!   delivery of their events into its pane.
+//! - `brief`: a project's brief and a ticket's report, built from the
+//!   records, for the command line and the port alike.
 //! - `serve`: Dispatch's own port, tickets as views and the commands.
 
 // Tests assert emptiness with `assert!` throughout; the rest of the
@@ -46,8 +50,10 @@
 
 pub mod bitbucket;
 pub mod branch;
+pub mod brief;
 pub mod check;
 mod child;
+pub mod clone;
 mod confine;
 pub mod events;
 pub mod git;
@@ -62,6 +68,7 @@ pub mod restart;
 pub mod review;
 pub mod runner_cmd;
 pub mod scheduler;
+pub mod scope;
 pub mod serve;
 pub mod services;
 pub mod store;
@@ -131,9 +138,14 @@ pub const USAGE: &str = "usage:
   dispatch take <project> <issue-number>   make a ticket from an issue and queue it
   dispatch take <project> pr <lane>/<n>... a ticket from someone's pull requests, one per lane,
                                            on <project>.pr.toml; the lane may be left off with one lane
+  dispatch take <project> --title <text> (--body <text> | --body-file <path>) [--key <id>] [--lane <name>]...
+                                           a ticket typed in, for a pipeline with [source] kind = \"manual\";
+                                           --key names its branch through {key}, --lane hints its lanes
   dispatch run [--once]                    drive every ticket (once, or until stopped)
   dispatch runner stop|start|restart       stop or start the runner the app runs; restart waits for the new pid
   dispatch decide <ticket> <decision> <answer> [--note <text> | --file <path>]
+                                           on a review's fix, the note is the fix pass's scope:
+                                           fix --note \"take points 1 and 3; skip the rest\"
   dispatch decisions                       what waits on you
   dispatch status                          every ticket, its stage and state
   dispatch check <project|file>            list every problem in a pipeline file (exit 1 on an error)

@@ -11,6 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::child::{child_command, command};
+use crate::clone::{self, CloneJob, CloneState};
 use crate::history::{self, Commit, Group};
 use crate::ticket::CheckGroup;
 
@@ -40,8 +41,11 @@ pub enum Network {
 }
 
 pub trait Repo: Send {
-    /// A clone of `url` at `dir`, made if it is not there yet.
-    fn ensure_clone(&mut self, url: &str, dir: &Path) -> Result<()>;
+    /// A clone of `url` at `dir`, started off the pass if it is not
+    /// there yet: `Waiting` while a clone runs, `Ready` once `dir` is
+    /// complete. `job` is the clone's job directory (`crate::clone`).
+    /// It spawns, reads and renames; it never waits for a clone.
+    fn ensure_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<CloneState>;
     /// `core.hooksPath=.githooks` stored in the clone at `dir` when its
     /// checkout has a `.githooks` directory and the clone has no value of
     /// its own, so a commit in any of its worktrees runs that worktree's
@@ -69,6 +73,10 @@ pub trait Repo: Send {
     fn rename_branch(&mut self, repo: &Path, from: &str, to: &str) -> Result<()>;
     /// `git worktree add <dir> <branch>`: the existing branch at its head.
     fn worktree_checkout(&mut self, repo: &Path, dir: &Path, branch: &str) -> Result<()>;
+    /// `git checkout <branch>` inside the existing tree at `dir`: a lane
+    /// left detached put back on its branch. Git refuses when a local
+    /// change would be overwritten, and so does this.
+    fn checkout_branch(&mut self, dir: &Path, branch: &str) -> Result<()>;
     /// The commit `rev` names in `dir`.
     fn rev_parse(&self, dir: &Path, rev: &str) -> Result<String>;
     /// The merge base of `a` and `b` in `dir`.
@@ -294,6 +302,10 @@ pub trait Repo: Send {
     /// lines its diff changes. Read in Dispatch's clone, which outlives
     /// the ticket's trees.
     fn range_size(&self, dir: &Path, base: &str, head: &str) -> Result<RangeSize>;
+    /// The files the tree at `head` differs in from the tree at `base`,
+    /// in `dir`, with rename detection off so a rename lists its old
+    /// path and its new one. Read-only.
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>>;
     /// The names among `names` that neither the diff of `rev` against its
     /// parent nor the tree at `head` has, as `history::occurs` and
     /// `history::is_path` judge them. Read-only.
@@ -367,12 +379,19 @@ pub struct GitCli {
     /// Checks killed whose process group may still have members, by key:
     /// the group id, which is the killed child's pid.
     killed: std::collections::HashMap<String, u32>,
+    /// Clones this runner spawned, by the directory they make. An entry
+    /// stays until its job is taken up or fails, after the wrapper is
+    /// reaped too: the rest of its group may outlive it.
+    clones: std::collections::HashMap<PathBuf, std::process::Child>,
+    /// Arguments put after `--quiet` on every clone: none, but for a
+    /// test that holds one with an upload-pack of its own.
+    clone_extra: Vec<String>,
 }
 
 /// Whether process group `pgid` has a member. Signal 0 delivers nothing;
 /// `kill` succeeds only if some process in the group could be signalled.
 /// A command, not a syscall, since the crate forbids `unsafe`.
-fn group_alive(pgid: u32) -> bool {
+pub(crate) fn group_alive(pgid: u32) -> bool {
     command("kill")
         .args(["-0", "--", &format!("-{pgid}")])
         .stderr(std::process::Stdio::null())
@@ -384,7 +403,7 @@ fn group_alive(pgid: u32) -> bool {
 /// zone fixed, so every runner on the machine prints the same text for
 /// the same process; `None` if there is no such process or `ps` could
 /// not say.
-fn leader_started(pid: u32) -> Option<String> {
+pub(crate) fn leader_started(pid: u32) -> Option<String> {
     let out = command("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
@@ -397,6 +416,74 @@ fn leader_started(pid: u32) -> Option<String> {
 }
 
 impl GitCli {
+    /// A clone into `job`'s staging directory spawned, and its
+    /// `job.json` written.
+    fn start_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<()> {
+        clone::remove_job(job)?;
+        clone::make_job_dir(job)?;
+        let err = std::fs::File::create(clone::stderr_file(job))
+            .with_context(|| format!("create {}", clone::stderr_file(job).display()))?;
+        let ssh = ssh_command(job);
+        let child = clone_command(url, job, &ssh, &self.clone_extra)
+            .stderr(err)
+            .spawn()
+            .with_context(|| format!("start a clone of {url}"))?;
+        let pid = child.id();
+        self.clones.insert(dir.to_path_buf(), child);
+        let written = clone::write_job(
+            job,
+            &CloneJob {
+                pid,
+                started: leader_started(pid),
+                ours: true,
+                since_ms: crate::epoch_ms(std::time::SystemTime::now()),
+            },
+        );
+        if let Err(e) = written {
+            kill_group(pid);
+            self.reap(dir);
+            let _ = clone::remove_job(job);
+            return Err(e.context("write the clone's job"));
+        }
+        log::info!("{}: cloning {url} (process group {pid})", dir.display());
+        Ok(())
+    }
+
+    /// A clone whose wrapper wrote `exit`: on 0 marked complete and
+    /// moved to `dir`, else its job removed and git's stderr returned.
+    fn take_up(&mut self, dir: &Path, job: &Path) -> Result<CloneState> {
+        // The wrapper writes `exit` as its last act, so this wait ends
+        // at once.
+        self.reap(dir);
+        let status = clone::read_exit(job).unwrap_or_default();
+        if status != "0" {
+            let said = clone::stderr_tail(job);
+            clone::remove_job(job)?;
+            bail!("git clone exited {status}: {said}");
+        }
+        let staging = clone::staging(job);
+        std::fs::write(clone::marker(&staging), "")
+            .with_context(|| format!("mark {}", staging.display()))?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&staging, dir)
+            .with_context(|| format!("move {} to {}", staging.display(), dir.display()))?;
+        clone::remove_job(job)?;
+        log::info!("{}: cloned", dir.display());
+        // The project's `.githooks` become the clone's hooks path only
+        // now, so no hook from the fetched tree ran during the clone.
+        self.enable_hooks(dir)?;
+        Ok(CloneState::Ready)
+    }
+
+    /// This runner's clone child for `dir` waited for, if it holds one.
+    fn reap(&mut self, dir: &Path) {
+        if let Some(mut child) = self.clones.remove(dir) {
+            let _ = child.wait();
+        }
+    }
+
     /// Forget every killed group that is now empty, so an entry nothing
     /// reads back (a reviewer, a failed round's checks) does not outlive
     /// its group by more than one port call.
@@ -514,12 +601,139 @@ const NO_HOOKS: &str = "/nonexistent/switchboard-no-hooks";
 fn git() -> Command {
     let mut cmd = command("git");
     cmd.args(["-c", &format!("core.hooksPath={NO_HOOKS}")]);
+    remove_git_env(&mut cmd);
+    cmd
+}
+
+/// The caller's own `GIT_*` variables removed from `cmd`.
+fn remove_git_env(cmd: &mut Command) {
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(k);
         }
     }
+}
+
+/// The wrapper a clone runs under: git's exit status is written to the
+/// file named by `$0` (a temp file, then a rename), so a runner that did
+/// not spawn the clone, and cannot wait on it, still learns how it ended.
+const CLONE_WRAPPER: &str = r#""$@"; s=$?; printf %s "$s" > "$0.tmp" && mv "$0.tmp" "$0""#;
+
+/// The clone of `url` into `job`'s staging directory, under the wrapper,
+/// as the leader of its own process group, so it outlives a stopped
+/// runner and a later one can adopt it. It cannot wait on a terminal
+/// prompt: git's own is off, and ssh runs `ssh` (the configured
+/// `core.sshCommand` when there is one) in batch mode, so ssh asks for
+/// nothing, not even through `SSH_ASKPASS`. Git's own askpass program
+/// and its credential helpers still work.
+fn clone_command(url: &str, job: &Path, ssh: &str, extra: &[String]) -> Command {
+    let mut cmd = command("sh");
+    cmd.arg("-c")
+        .arg(CLONE_WRAPPER)
+        .arg(clone::exit_file(job))
+        .args(["git", "-c", &format!("core.hooksPath={NO_HOOKS}")])
+        .args(["clone", "--quiet"])
+        .args(extra)
+        .arg(url)
+        .arg(clone::staging(job));
+    remove_git_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", format!("{ssh} -o BatchMode=yes"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .process_group(0);
     cmd
+}
+
+/// The `core.sshCommand` git would use, read from `dir`, else `ssh`.
+fn ssh_command(dir: &Path) -> String {
+    git()
+        .args(["config", "--get", "core.sshCommand"])
+        .current_dir(dir)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ssh".to_owned())
+}
+
+/// Whether process group `pgid` has a member stopped (state `T`), as
+/// one that opened `/dev/tty` from the background is.
+fn group_stopped(pgid: u32) -> bool {
+    let Ok(out) = command("ps")
+        .args(["-A", "-o", "pgid=,state="])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+        let mut f = l.split_whitespace();
+        f.next().and_then(|g| g.parse::<u32>().ok()) == Some(pgid)
+            && f.next().is_some_and(|st| st.starts_with('T'))
+    })
+}
+
+/// `kill -KILL -- -<pgid>`.
+fn kill_group(pgid: u32) {
+    let _ = command("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stderr(std::process::Stdio::null())
+        .output();
+}
+
+/// The pid of a live `git clone` into `dir` or `staging` that nothing
+/// recorded, from the process listing.
+fn unrecorded_clone(dir: &Path, staging: &Path) -> Result<Option<u32>> {
+    let out = command("ps")
+        .args(["-A", "-ww", "-o", "pid=,args="])
+        .output()
+        .context("list processes")?;
+    if !out.status.success() {
+        bail!(
+            "listing processes exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| clone::clone_line_pid(l, dir, staging)))
+}
+
+/// Whether a clone at `dir` with no marker, and no clone running into
+/// it, is complete: `HEAD` names a commit, a local branch exists, or a
+/// worktree is registered. Only a clone git answers no to on all three
+/// has nothing Dispatch made in it. `Err` when git cannot read it.
+fn legacy_complete(dir: &Path) -> Result<bool> {
+    let git_dir = dir.join(".git");
+    let heads = output(git().arg("--git-dir").arg(&git_dir).args([
+        "for-each-ref",
+        "--count=1",
+        "refs/heads",
+    ]))
+    .with_context(|| format!("git cannot read the clone at {}", dir.display()))?;
+    if !heads.is_empty() {
+        return Ok(true);
+    }
+    let head = git()
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .output()
+        .with_context(|| format!("git in {}", dir.display()))?;
+    match head.status.code() {
+        Some(0) => return Ok(true),
+        Some(1) => {}
+        _ => bail!(
+            "git cannot read the clone at {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&head.stderr).trim()
+        ),
+    }
+    Ok(std::fs::read_dir(git_dir.join("worktrees")).is_ok_and(|mut d| d.next().is_some()))
 }
 
 /// `git -C <dir>`, as `git` makes it.
@@ -542,20 +756,90 @@ fn output(cmd: &mut Command) -> Result<String> {
 }
 
 impl Repo for GitCli {
-    fn ensure_clone(&mut self, url: &str, dir: &Path) -> Result<()> {
-        if dir.join(".git").exists() {
+    fn ensure_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<CloneState> {
+        // `.git` is never the test for a clone this code makes: it is
+        // there from the start. The marker is written only on success.
+        if clone::marker(dir).exists() {
+            clone::remove_job(job)?;
             // A clone made before Dispatch set the hooks path gets it now.
             // Best effort: a clone that works must still be cut from.
             let _ = self.enable_hooks(dir);
-            return Ok(());
+            return Ok(CloneState::Ready);
         }
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Reaped first, so a finished child is not read as a live group.
+        if let Some(child) = self.clones.get_mut(dir) {
+            let _ = child.try_wait();
         }
-        // Set after the clone, never on its command line, so no hook from
-        // the fetched tree runs during `git clone` itself.
-        output(git().args(["clone", "--quiet", url]).arg(dir))?;
-        self.enable_hooks(dir)
+        if clone::exit_file(job).exists() {
+            return self.take_up(dir, job);
+        }
+        if let Some(j) = clone::read_job(job) {
+            if clone::alive(&j) {
+                if j.ours && group_stopped(j.pid) {
+                    kill_group(j.pid);
+                    self.reap(dir);
+                    clone::remove_job(job)?;
+                    bail!(
+                        "the clone stopped waiting on a terminal prompt (a passphrase, a host key or a password) and was killed; \
+                         a clone runs with no terminal, so use an ssh agent, a keychain or a credential helper"
+                    );
+                }
+                return Ok(CloneState::Waiting);
+            }
+            // The wrapper may have written `exit` since the first look.
+            if clone::exit_file(job).exists() {
+                return self.take_up(dir, job);
+            }
+            clone::remove_job(job)?;
+            let mine = self.clones.contains_key(dir);
+            self.reap(dir);
+            if mine {
+                // Not cleaned up and started again: a clone killed over
+                // and over would restart in a loop.
+                bail!("the clone ended with no exit status (was its process group killed?)");
+            }
+            log::info!(
+                "{}: an earlier clone (pid {}) ended with no exit status; its job is removed",
+                dir.display(),
+                j.pid
+            );
+        }
+        if let Some(pid) = unrecorded_clone(dir, &clone::staging(job))? {
+            // Not proven ours, and its group may be a shell's: waited
+            // on, never signalled.
+            log::info!(
+                "{}: a clone nothing recorded is running (pid {pid}); waiting for it",
+                dir.display()
+            );
+            clone::make_job_dir(job)?;
+            clone::write_job(
+                job,
+                &CloneJob {
+                    pid,
+                    started: leader_started(pid),
+                    ours: false,
+                    since_ms: crate::epoch_ms(std::time::SystemTime::now()),
+                },
+            )?;
+            return Ok(CloneState::Waiting);
+        }
+        if dir.join(".git").exists() {
+            if legacy_complete(dir)? {
+                std::fs::write(clone::marker(dir), "")
+                    .with_context(|| format!("mark {}", dir.display()))?;
+                let _ = self.enable_hooks(dir);
+                return Ok(CloneState::Ready);
+            }
+            log::info!(
+                "{}: an unfinished clone with nothing checked out or branched; removed to clone again",
+                dir.display()
+            );
+            std::fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))?;
+        } else if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+            bail!("{} exists, is not empty and is not a clone", dir.display());
+        }
+        self.start_clone(url, dir, job)?;
+        Ok(CloneState::Waiting)
     }
 
     fn enable_hooks(&mut self, dir: &Path) -> Result<()> {
@@ -670,6 +954,11 @@ impl Repo for GitCli {
             std::fs::create_dir_all(parent)?;
         }
         output(git_in(repo).args(["worktree", "add"]).arg(dir).arg(branch))?;
+        Ok(())
+    }
+
+    fn checkout_branch(&mut self, dir: &Path, branch: &str) -> Result<()> {
+        output(git_in(dir).args(["checkout", "--quiet", branch]))?;
         Ok(())
     }
 
@@ -1413,6 +1702,19 @@ impl Repo for GitCli {
         })
     }
 
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        // `--no-renames` is explicit: `diff.renames` in a config would
+        // turn detection back on, and a rename out of the reviewed files
+        // must be caught by its old path.
+        let listing =
+            output(git_in(dir).args(["diff", "--name-only", "--no-renames", "-z", base, head]))?;
+        Ok(listing
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn absent(&self, dir: &Path, rev: &str, head: &str, names: &[String]) -> Result<Vec<String>> {
         if names.is_empty() {
             return Ok(Vec::new());
@@ -1636,6 +1938,19 @@ pub fn uncommitted(git: &dyn Repo, tree: Option<&Path>, lanes: &[PathBuf]) -> Re
     Ok(found)
 }
 
+/// Whether `tree` is clean once the lane worktrees in `lanes` (lanes
+/// with a repository of their own, nested in it) are read on their own
+/// terms: each lane must be clean, and so must the tree beside them. A
+/// plain `is_clean` would count a clean nested lane as untracked
+/// content. With no lanes, or with `tree` gone, it is `is_clean`, so a
+/// vanished tree still errors instead of passing as `uncommitted` would.
+pub fn is_clean_beside(git: &dyn Repo, tree: &Path, lanes: &[PathBuf]) -> Result<bool> {
+    if lanes.is_empty() || !tree.exists() {
+        return git.is_clean(tree);
+    }
+    Ok(uncommitted(git, Some(tree), lanes)?.is_empty())
+}
+
 /// Every change in `tree` that is not one of the worktrees in `lanes`
 /// or inside one, as absolute paths. What is inside a nested lane is
 /// that lane's repository's business, not the tree's.
@@ -1721,7 +2036,17 @@ impl Gate {
 /// set by the test, commands are recorded.
 #[derive(Debug, Default)]
 pub struct FakeRepo {
+    /// Clones made (answered `Ready`): url, dir, one entry per call.
     pub clones: Vec<(String, PathBuf)>,
+    /// Every `ensure_clone` call, by directory, held or not.
+    pub clone_asks: Vec<PathBuf>,
+    /// Directories whose clone is still running: `ensure_clone` writes a
+    /// `job.json` and answers `Waiting`. Once a test removes one, the
+    /// next call removes the job directory and is `Ready`.
+    pub hold_clones: std::collections::BTreeSet<PathBuf>,
+    /// The next `ensure_clone` fails with this, once, and removes the
+    /// job directory, as a clone that exited nonzero does.
+    pub fail_clone: Option<String>,
     /// Clones `enable_hooks` was called on.
     pub hooks_enabled: Vec<PathBuf>,
     /// Makes the next `enable_hooks` fail with this message.
@@ -1751,6 +2076,16 @@ pub struct FakeRepo {
     pub fail_fetch: Option<String>,
     /// Detached worktrees made or moved: repo, dir, commit.
     pub detached_trees: Vec<(PathBuf, PathBuf, String)>,
+    /// The head a tree had when `worktree_detached` moved it, which
+    /// `checkout_branch` puts back.
+    pub heads_aside: std::collections::BTreeMap<PathBuf, String>,
+    /// Trees put back on a branch by `checkout_branch`: dir, branch.
+    pub checked_out: Vec<(PathBuf, String)>,
+    /// The next `checkout_branch` fails with this, once.
+    pub fail_checkout: Option<String>,
+    /// Revisions `rev_parse` cannot read in any directory, as a commit
+    /// the clone does not have.
+    pub unreadable: Vec<String>,
     /// Worktrees moved: repo, from, to.
     pub moved: Vec<(PathBuf, PathBuf, PathBuf)>,
     /// The `origin` of a tree, for a project the pipeline names by `root`.
@@ -1828,6 +2163,10 @@ pub struct FakeRepo {
     /// What `changes` reports for a directory, as a test wrote it; a
     /// directory in `dirty` reports `.` besides.
     pub changes: std::collections::BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// Whether a directory with an entry in `changes` is also not
+    /// clean, as `git status` would count it, so a nested lane listed
+    /// there fails the plain check. Off, `is_clean` reads `dirty` alone.
+    pub changes_dirty: bool,
     /// Worktrees removed, in order: repo, dir. A repeated removal of
     /// the same directory is recorded again.
     pub removed: Vec<(PathBuf, PathBuf)>,
@@ -1873,12 +2212,21 @@ pub struct FakeRepo {
     /// reused branch's fork point, which a test sets apart from the
     /// `start` that `rev_parse` resolves.
     pub fork_points: std::collections::BTreeMap<PathBuf, String>,
+    /// Where a remote-tracking ref (`origin/pr/7`) stands, in every
+    /// directory, read by `rev_parse` before anything else: a branch
+    /// someone pushed to since it was taken. A `git merge --ff-only` of
+    /// one moves the tree's head there. Absent, a tracked branch's ref
+    /// stands at its worktree's head, as nobody pushed.
+    pub upstream_tips: std::collections::BTreeMap<String, String>,
     /// `branch_ahead` fails with this, as a missing `<remote>/<base>`
     /// makes git fail.
     pub fail_ahead: Option<String>,
     /// What `range_size` answers by `(dir, base, head)`; any other range
     /// is an error, as git's would be for a clone without the commits.
     pub ranges: std::collections::BTreeMap<(PathBuf, String, String), RangeSize>,
+    /// What `changed_files` answers by `(dir, base, head)`; any other
+    /// range is an error.
+    pub changed: std::collections::BTreeMap<(PathBuf, String, String), Vec<String>>,
     /// The names a tree lacks, whatever the rev and head; any other
     /// name is present.
     pub absent_names: std::collections::BTreeMap<PathBuf, Vec<String>>,
@@ -1966,10 +2314,31 @@ impl FakeRepo {
 }
 
 impl Repo for FakeRepo {
-    fn ensure_clone(&mut self, url: &str, dir: &Path) -> Result<()> {
+    fn ensure_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<CloneState> {
+        self.clone_asks.push(dir.to_path_buf());
+        if let Some(why) = self.fail_clone.take() {
+            clone::remove_job(job)?;
+            bail!("{why}");
+        }
+        if self.hold_clones.contains(dir) {
+            if clone::read_job(job).is_none() {
+                clone::make_job_dir(job)?;
+                clone::write_job(
+                    job,
+                    &CloneJob {
+                        pid: u32::MAX,
+                        started: None,
+                        ours: true,
+                        since_ms: 0,
+                    },
+                )?;
+            }
+            return Ok(CloneState::Waiting);
+        }
+        clone::remove_job(job)?;
         std::fs::create_dir_all(dir)?;
         self.clones.push((url.to_owned(), dir.to_path_buf()));
-        Ok(())
+        Ok(CloneState::Ready)
     }
     fn enable_hooks(&mut self, dir: &Path) -> Result<()> {
         if let Some(why) = self.fail_hooks.take() {
@@ -2089,6 +2458,24 @@ impl Repo for FakeRepo {
         self.heads.insert(dir.to_path_buf(), head);
         Ok(())
     }
+    fn checkout_branch(&mut self, dir: &Path, branch: &str) -> Result<()> {
+        if let Some(e) = self.fail_checkout.take() {
+            bail!("{e}");
+        }
+        if self.dirty.iter().any(|d| d == dir) {
+            bail!(
+                "error: your local changes in {} would be overwritten by checkout",
+                dir.display()
+            );
+        }
+        self.detached.retain(|d| d != dir);
+        if let Some(head) = self.heads_aside.remove(dir) {
+            self.heads.insert(dir.to_path_buf(), head);
+        }
+        self.checked_out
+            .push((dir.to_path_buf(), branch.to_owned()));
+        Ok(())
+    }
     fn worktree_track(
         &mut self,
         repo: &Path,
@@ -2124,7 +2511,8 @@ impl Repo for FakeRepo {
             .with_context(|| format!("no fake head for {}", dir.display()))
     }
     fn is_clean(&self, dir: &Path) -> Result<bool> {
-        Ok(!self.dirty.iter().any(|d| d == dir))
+        let changed = self.changes_dirty && self.changes.get(dir).is_some_and(|c| !c.is_empty());
+        Ok(!changed && !self.dirty.iter().any(|d| d == dir))
     }
     fn rebase_in_progress(&self, dir: &Path) -> Result<bool> {
         Ok(self.mid_rebase.iter().any(|d| d == dir))
@@ -2250,6 +2638,9 @@ impl Repo for FakeRepo {
         std::fs::create_dir_all(dir)?;
         if !self.detached.iter().any(|d| d == dir) {
             self.detached.push(dir.to_path_buf());
+            if let Some(head) = self.heads.get(dir).cloned() {
+                self.heads_aside.insert(dir.to_path_buf(), head);
+            }
         }
         self.heads.insert(dir.to_path_buf(), commit.to_owned());
         self.detached_trees
@@ -2276,6 +2667,12 @@ impl Repo for FakeRepo {
         self.ran.push((dir.to_path_buf(), argv.to_vec()));
         if let Some(why) = self.fail_run.take() {
             bail!("{why}");
+        }
+        if let ["git", "merge", "--ff-only", rev] =
+            argv.iter().map(String::as_str).collect::<Vec<_>>()[..]
+            && let Some(tip) = self.upstream_tips.get(rev)
+        {
+            self.heads.insert(dir.to_path_buf(), tip.clone());
         }
         Ok(())
     }
@@ -2402,19 +2799,37 @@ impl Repo for FakeRepo {
             leader_started: format!("started {pid}"),
         })
     }
-    fn rev_parse(&self, dir: &Path, _rev: &str) -> Result<String> {
+    fn rev_parse(&self, dir: &Path, rev: &str) -> Result<String> {
+        if self.unreadable.iter().any(|r| r == rev) {
+            bail!("fatal: Needed a single revision");
+        }
+        if let Some(tip) = self.upstream_tips.get(rev) {
+            return Ok(tip.clone());
+        }
+        if self
+            .tracked
+            .iter()
+            .any(|(_, d, branch, remote)| d == dir && format!("{remote}/{branch}") == rev)
+            && let Some(head) = self.heads.get(dir)
+        {
+            return Ok(head.clone());
+        }
         Ok(self
             .bases
             .get(dir)
             .cloned()
             .unwrap_or_else(|| "base0000".into()))
     }
-    fn merge_base(&self, dir: &Path, _a: &str, _b: &str) -> Result<String> {
+    fn merge_base(&self, dir: &Path, a: &str, _b: &str) -> Result<String> {
         if self.no_merge_base.iter().any(|d| d == dir) {
             bail!("no merge base in {}: the fake was told so", dir.display());
         }
         if let Some(fork) = self.fork_points.get(dir) {
             return Ok(fork.clone());
+        }
+        // A tracked branch nobody rewrote: its head is under the next.
+        if self.tracked.iter().any(|(_, d, _, _)| d == dir) {
+            return Ok(a.to_owned());
         }
         Ok(self
             .bases
@@ -2504,6 +2919,12 @@ impl Repo for FakeRepo {
             .copied()
             .with_context(|| format!("no range {base}..{head} in {}", dir.display()))
     }
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        self.changed
+            .get(&(dir.to_path_buf(), base.to_owned(), head.to_owned()))
+            .cloned()
+            .with_context(|| format!("no range {base}..{head} in {}", dir.display()))
+    }
     fn absent(&self, dir: &Path, _rev: &str, _head: &str, names: &[String]) -> Result<Vec<String>> {
         let lacks = self.absent_names.get(dir).cloned().unwrap_or_default();
         Ok(names
@@ -2517,8 +2938,8 @@ impl Repo for FakeRepo {
 /// A fake repository shared with a test, so a runner can be replaced (a
 /// restart) over the same heads and checks.
 impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
-    fn ensure_clone(&mut self, url: &str, dir: &Path) -> Result<()> {
-        self.lock().unwrap().ensure_clone(url, dir)
+    fn ensure_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<CloneState> {
+        self.lock().unwrap().ensure_clone(url, dir, job)
     }
     fn enable_hooks(&mut self, dir: &Path) -> Result<()> {
         self.lock().unwrap().enable_hooks(dir)
@@ -2549,6 +2970,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn worktree_checkout(&mut self, repo: &Path, dir: &Path, branch: &str) -> Result<()> {
         self.lock().unwrap().worktree_checkout(repo, dir, branch)
+    }
+    fn checkout_branch(&mut self, dir: &Path, branch: &str) -> Result<()> {
+        self.lock().unwrap().checkout_branch(dir, branch)
     }
     fn rev_parse(&self, dir: &Path, rev: &str) -> Result<String> {
         self.lock().unwrap().rev_parse(dir, rev)
@@ -2760,6 +3184,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn range_size(&self, dir: &Path, base: &str, head: &str) -> Result<RangeSize> {
         self.lock().unwrap().range_size(dir, base, head)
+    }
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        self.lock().unwrap().changed_files(dir, base, head)
     }
     fn absent(&self, dir: &Path, rev: &str, head: &str, names: &[String]) -> Result<Vec<String>> {
         self.lock().unwrap().absent(dir, rev, head, names)
@@ -3275,7 +3702,7 @@ mod tests {
         let repo = origin_and_clone(dir.path(), "p");
         let origin = dir.path().join("p-origin");
         let mut cli = GitCli::default();
-        cli.ensure_clone(origin.to_str().unwrap(), &repo)
+        clone_now(&mut cli, origin.to_str().unwrap(), &repo)
             .expect("a second call finds the clone");
         cli.fetch(&repo, "origin").unwrap();
         let wt = dir.path().join("wt").join("t1");
@@ -3326,6 +3753,29 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    /// The job directory a test's clone at `dir` uses: beside it, as
+    /// `DataDir::clone_job_dir` puts it beside `repos/`.
+    fn job_of(dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap()
+            .join(clone::CLONES_DIR)
+            .join(dir.file_name().unwrap())
+    }
+
+    /// `ensure_clone` asked until it is `Ready`, as the runner's passes
+    /// would, with a deadline.
+    fn clone_now(cli: &mut GitCli, url: &str, dir: &Path) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while cli.ensure_clone(url, dir, &job_of(dir))? == CloneState::Waiting {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the clone never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
     /// An origin with one commit on main, and Dispatch's clone of it.
     fn origin_and_clone(root: &Path, name: &str) -> PathBuf {
         let origin = root.join(format!("{name}-origin"));
@@ -3334,7 +3784,7 @@ mod tests {
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "root"]);
         let clone = root.join(format!("{name}-clone"));
         let mut cli = GitCli::default();
-        cli.ensure_clone(origin.to_str().unwrap(), &clone).unwrap();
+        clone_now(&mut cli, origin.to_str().unwrap(), &clone).unwrap();
         clone
     }
 
@@ -3367,9 +3817,7 @@ mod tests {
         sh(&origin, &["add", "."]);
         sh(&origin, &["commit", "-q", "-m", "hooks"]);
         let clone = root.join("h-clone");
-        GitCli::default()
-            .ensure_clone(origin.to_str().unwrap(), &clone)
-            .unwrap();
+        clone_now(&mut GitCli::default(), origin.to_str().unwrap(), &clone).unwrap();
         // `rebase_onto` replays a pick as the committer and sets no
         // identity of its own; a CI runner has none to auto-detect.
         sh(&clone, &["config", "--local", "user.name", "t"]);
@@ -3432,7 +3880,7 @@ mod tests {
         sh(&origin, &["commit", "-q", "-m", "hooks"]);
         let mut cli = GitCli::default();
         cli.fetch(&clone, "origin").unwrap();
-        cli.ensure_clone(origin.to_str().unwrap(), &clone).unwrap();
+        clone_now(&mut cli, origin.to_str().unwrap(), &clone).unwrap();
         assert_eq!(stored_hooks_path(&clone).as_deref(), Some(".githooks"));
     }
 
@@ -3462,14 +3910,14 @@ mod tests {
         sh(&clone, &["config", "--local", "--unset", "core.hooksPath"]);
         assert_eq!(stored_hooks_path(&clone), None);
         let mut cli = GitCli::default();
-        cli.ensure_clone(url, &clone).unwrap();
+        clone_now(&mut cli, url, &clone).unwrap();
         assert_eq!(stored_hooks_path(&clone).as_deref(), Some(".githooks"));
         // The owner's own value is theirs.
         sh(
             &clone,
             &["config", "--local", "core.hooksPath", "elsewhere"],
         );
-        cli.ensure_clone(url, &clone).unwrap();
+        clone_now(&mut cli, url, &clone).unwrap();
         assert_eq!(stored_hooks_path(&clone).as_deref(), Some("elsewhere"));
     }
 
@@ -3626,6 +4074,35 @@ mod tests {
         std::fs::remove_dir_all(&wt).unwrap();
         cli.worktree_detached(&repo, &wt, &first).unwrap();
         assert_eq!(cli.head(&wt).unwrap(), first);
+    }
+
+    #[test]
+    fn the_real_git_puts_a_detached_tree_back_on_its_branch_unless_an_edit_is_in_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = origin_and_clone(dir.path(), "p");
+        let first = commit(&repo, "f", "1\n", &["-m", "one"]);
+        let second = commit(&repo, "f", "2\n", &["-m", "two"]);
+        let mut cli = GitCli::default();
+        let wt = dir.path().join("wt").join("lane");
+        cli.worktree_add(&repo, &wt, "dispatch/1-x", &second)
+            .unwrap();
+        cli.worktree_detached(&repo, &wt, &first).unwrap();
+        assert_eq!(cli.branch_head(&wt, "dispatch/1-x").unwrap(), None);
+        cli.checkout_branch(&wt, "dispatch/1-x").unwrap();
+        assert_eq!(
+            cli.branch_head(&wt, "dispatch/1-x").unwrap(),
+            Some(second.clone())
+        );
+        // An edit to a file the two commits differ in is refused, and kept.
+        cli.worktree_detached(&repo, &wt, &first).unwrap();
+        std::fs::write(wt.join("f"), "mine\n").unwrap();
+        let err = format!(
+            "{:#}",
+            cli.checkout_branch(&wt, "dispatch/1-x").unwrap_err()
+        );
+        assert!(err.contains("would be overwritten"), "{err}");
+        assert_eq!(cli.head(&wt).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(wt.join("f")).unwrap(), "mine\n");
     }
 
     #[test]
@@ -3805,6 +4282,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_is_clean_beside_its_nested_lanes_when_both_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, lane) = nested(dir.path(), "backend");
+        let cli = GitCli::default();
+        let lanes = [lane.clone()];
+        assert!(is_clean_beside(&cli, &tree, &lanes).unwrap());
+        assert_eq!(
+            is_clean_beside(&cli, &tree, &[]).unwrap(),
+            cli.is_clean(&tree).unwrap(),
+            "with no lanes it is the plain check"
+        );
+        assert!(!is_clean_beside(&cli, &tree, &[]).unwrap());
+        std::fs::write(tree.join("stray.txt"), "x").unwrap();
+        assert!(!is_clean_beside(&cli, &tree, &lanes).unwrap());
+        std::fs::remove_file(tree.join("stray.txt")).unwrap();
+        std::fs::write(lane.join("todo.txt"), "x").unwrap();
+        assert!(!is_clean_beside(&cli, &tree, &lanes).unwrap());
+        std::fs::remove_dir_all(&tree).unwrap();
+        assert!(cli.is_clean(&tree).is_err());
+        assert!(
+            is_clean_beside(&cli, &tree, &lanes).is_err(),
+            "a vanished tree errors as the plain check does"
+        );
+    }
+
+    #[test]
     fn a_lane_under_an_untracked_parent_is_named_at_its_own_path() {
         let dir = tempfile::tempdir().unwrap();
         let (tree, lane) = nested(dir.path(), "packages/backend");
@@ -3863,6 +4366,34 @@ mod tests {
         all.extend_from_slice(args);
         sh(dir, &all);
         sh(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    #[test]
+    fn a_range_lists_its_files_with_a_rename_as_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        let reviewed = commit(&wt, "r", "r1\n", &["-m", "R"]);
+        // The base gains a file the branch then merges.
+        sh(&wt, &["checkout", "-q", "-b", "side", &base]);
+        commit(&wt, "m", "m1\n", &["-m", "M"]);
+        sh(&wt, &["checkout", "-q", "dispatch/1-x"]);
+        sh(&wt, &["merge", "-q", "--no-edit", "side"]);
+        sh(&wt, &["mv", "r", "r2"]);
+        sh(&wt, &["commit", "-q", "-m", "rename"]);
+        let head = sh(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+        let cli = GitCli::default();
+        assert_eq!(
+            cli.changed_files(&wt, &reviewed, &head).unwrap(),
+            ["m", "r", "r2"]
+        );
+        // A config that turns rename detection on changes nothing.
+        sh(&wt, &["config", "diff.renames", "true"]);
+        assert_eq!(
+            cli.changed_files(&wt, &reviewed, &head).unwrap(),
+            ["m", "r", "r2"]
+        );
+        assert_eq!(cli.changed_files(&wt, &base, &reviewed).unwrap(), ["r"]);
+        assert!(cli.changed_files(&wt, "nope", &head).is_err());
     }
 
     #[test]
@@ -4467,5 +4998,416 @@ mod tests {
         assert!(text.starts_with("dispatch: confined; writable "), "{text}");
         assert!(text.ends_with("exited exit status: 3: nope"), "{text}");
         assert!(!text.contains("sandbox-exec"), "{text}");
+    }
+
+    /// An origin served through an upload-pack that waits for a gate
+    /// file, so a clone of it runs until the test opens the gate. On
+    /// drop the gate opens and every group the test noted is killed.
+    struct Gated {
+        _root: tempfile::TempDir,
+        url: String,
+        gate: PathBuf,
+        /// Written by the upload-pack: git is running in the group.
+        asked: PathBuf,
+        script: PathBuf,
+        dir: PathBuf,
+        job: PathBuf,
+        groups: Vec<u32>,
+    }
+
+    impl Gated {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let root = tempfile::tempdir().unwrap();
+            let origin = root.path().join("origin");
+            std::fs::create_dir_all(origin.join(".githooks")).unwrap();
+            sh(&origin, &["init", "-q", "-b", "main"]);
+            std::fs::write(origin.join(".githooks/pre-commit"), "#!/bin/sh\n").unwrap();
+            sh(&origin, &["add", "."]);
+            sh(&origin, &["commit", "-q", "-m", "root"]);
+            let gate = root.path().join("gate");
+            let asked = root.path().join("asked");
+            let script = root.path().join("upload-pack.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec git upload-pack \"$@\"\n",
+                    asked.display(),
+                    gate.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let dir = root.path().join("repos").join("p");
+            let job = root.path().join(clone::CLONES_DIR).join("p");
+            Self {
+                url: format!("file://{}", origin.display()),
+                gate,
+                asked,
+                script,
+                dir,
+                job,
+                groups: Vec::new(),
+                _root: root,
+            }
+        }
+
+        /// A runner whose clones go through the gated upload-pack.
+        fn cli(&self) -> GitCli {
+            GitCli {
+                clone_extra: vec!["-u".into(), self.script.display().to_string()],
+                ..GitCli::default()
+            }
+        }
+
+        fn ensure(&mut self, cli: &mut GitCli) -> Result<CloneState> {
+            let state = cli.ensure_clone(&self.url, &self.dir, &self.job);
+            if let Some(j) = clone::read_job(&self.job)
+                && j.ours
+            {
+                self.groups.push(j.pid);
+            }
+            state
+        }
+
+        fn open(&self) {
+            std::fs::write(&self.gate, "").unwrap();
+        }
+    }
+
+    impl Drop for Gated {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.gate, "");
+            for pgid in &self.groups {
+                kill_group(*pgid);
+            }
+        }
+    }
+
+    /// Polls `f` until it holds, failing after a deadline.
+    fn until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !f() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_clone_runs_off_the_pass_and_is_taken_up_when_it_ends() {
+        let mut g = Gated::new();
+        let mut cli = g.cli();
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        assert!(!g.dir.exists(), "staged, not at its place");
+        let j = clone::read_job(&g.job).unwrap();
+        assert!(j.ours);
+        assert!(clone::pending(&g.job));
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        assert_eq!(clone::read_job(&g.job).unwrap().pid, j.pid, "one clone");
+        g.open();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while g.ensure(&mut cli).unwrap() == CloneState::Waiting {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(clone::marker(&g.dir).exists());
+        assert!(!g.job.exists());
+        assert_eq!(stored_hooks_path(&g.dir).as_deref(), Some(".githooks"));
+        assert!(cli.clones.is_empty(), "reaped");
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Ready);
+    }
+
+    #[test]
+    fn a_restarted_runner_waits_for_the_clone_and_completes_it_from_its_exit() {
+        let mut g = Gated::new();
+        let mut first = g.cli();
+        assert_eq!(g.ensure(&mut first).unwrap(), CloneState::Waiting);
+        let pid = clone::read_job(&g.job).unwrap().pid;
+        let mut second = g.cli();
+        assert_eq!(g.ensure(&mut second).unwrap(), CloneState::Waiting);
+        assert!(second.clones.is_empty(), "no second clone");
+        assert_eq!(clone::read_job(&g.job).unwrap().pid, pid);
+        // The clone ends with no runner polling it.
+        g.open();
+        until("the wrapper writes exit", || {
+            clone::exit_file(&g.job).exists()
+        });
+        assert_eq!(g.ensure(&mut second).unwrap(), CloneState::Ready);
+        assert!(clone::marker(&g.dir).exists());
+        assert!(!g.job.exists());
+        first.reap(&g.dir);
+    }
+
+    #[test]
+    fn a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own() {
+        let mut g = Gated::new();
+        let mut first = g.cli();
+        assert_eq!(g.ensure(&mut first).unwrap(), CloneState::Waiting);
+        let pid = clone::read_job(&g.job).unwrap().pid;
+        kill_term(pid);
+        first.reap(&g.dir);
+        until("the group is gone", || !group_alive(pid));
+        assert!(
+            !clone::exit_file(&g.job).exists(),
+            "TERM takes the wrapper too"
+        );
+        // Under a runner that did not spawn it: cleaned and started again.
+        let mut second = g.cli();
+        assert_eq!(g.ensure(&mut second).unwrap(), CloneState::Waiting);
+        let again = clone::read_job(&g.job).unwrap().pid;
+        assert_ne!(again, pid);
+        // Under the runner that spawned it: an error, not a loop.
+        kill_term(again);
+        let mut answer = Ok(CloneState::Waiting);
+        until("the owner reports it", || {
+            answer = g.ensure(&mut second);
+            !matches!(answer, Ok(CloneState::Waiting))
+        });
+        let e = answer.unwrap_err().to_string();
+        assert!(e.contains("no exit status"), "{e}");
+        assert!(!g.job.exists());
+        assert!(!g.dir.exists());
+    }
+
+    #[test]
+    fn a_clone_whose_wrapper_ends_first_is_still_this_runners() {
+        let mut g = Gated::new();
+        let mut cli = g.cli();
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        let pid = clone::read_job(&g.job).unwrap().pid;
+        until("git reaches the upload-pack", || g.asked.exists());
+        command("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        until("the wrapper ends", || {
+            let wrapper = cli.clones.get_mut(&g.dir).unwrap();
+            wrapper.try_wait().unwrap().is_some()
+        });
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        kill_group(pid);
+        until("the group is gone", || !group_alive(pid));
+        let e = g.ensure(&mut cli).unwrap_err().to_string();
+        assert!(e.contains("no exit status"), "{e}");
+        assert!(cli.clones.is_empty());
+        assert!(!g.job.exists());
+    }
+
+    fn kill_term(pgid: u32) {
+        command("kill")
+            .args(["-TERM", "--", &format!("-{pgid}")])
+            .status()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_bad_url_fails_with_gits_reason_and_leaves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("repos").join("p");
+        let url = format!("file://{}", root.path().join("missing").display());
+        let e = clone_now(&mut GitCli::default(), &url, &dir)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("git clone exited 128: "), "{e}");
+        assert!(e.contains("missing"), "{e}");
+        assert!(!dir.exists());
+        assert!(!job_of(&dir).exists());
+    }
+
+    #[test]
+    fn a_clone_stopped_on_a_prompt_is_killed_and_fails() {
+        let mut g = Gated::new();
+        let mut cli = g.cli();
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        let pid = clone::read_job(&g.job).unwrap().pid;
+        command("kill")
+            .args(["-STOP", "--", &format!("-{pid}")])
+            .status()
+            .unwrap();
+        until("the group shows stopped", || group_stopped(pid));
+        let e = g.ensure(&mut cli).unwrap_err().to_string();
+        assert!(e.contains("terminal prompt"), "{e}");
+        until("the group is gone", || !group_alive(pid));
+        assert!(!g.job.exists());
+        assert!(!g.dir.exists());
+    }
+
+    #[test]
+    fn a_clone_nothing_recorded_is_waited_on_and_never_signalled() {
+        let mut g = Gated::new();
+        std::fs::create_dir_all(g.dir.parent().unwrap()).unwrap();
+        // Today's shape: a plain clone straight into the directory.
+        let mut orphan = git()
+            .args(["clone", "--quiet", "-u"])
+            .arg(&g.script)
+            .arg(&g.url)
+            .arg(&g.dir)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        g.groups.push(orphan.id());
+        let mut cli = GitCli::default();
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        let j = clone::read_job(&g.job).unwrap();
+        assert!(!j.ours);
+        assert_eq!(j.pid, orphan.id());
+        assert!(!clone::staging(&g.job).exists(), "no second clone");
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        assert!(cli.clones.is_empty());
+        assert!(matches!(orphan.try_wait(), Ok(None)), "not signalled");
+        g.open();
+        assert!(orphan.wait().unwrap().success());
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Ready);
+        assert!(clone::marker(&g.dir).exists());
+        assert!(!g.job.exists());
+    }
+
+    /// A clone of `origin` at `dir` cut short after its fetch: `.git`,
+    /// the remote's refs, and `HEAD` with no commit, as SIGKILL leaves it.
+    fn unfinished_clone(origin: &Path, dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(dir, &["init", "-q", "-b", "main"]);
+        sh(dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(dir, &["fetch", "-q", "origin"]);
+    }
+
+    #[test]
+    fn a_complete_clone_from_before_the_marker_is_accepted_and_marked() {
+        let root = tempfile::tempdir().unwrap();
+        origin_and_clone(root.path(), "p");
+        let origin = root.path().join("p-origin");
+        let dir = root.path().join("repos").join("old");
+        std::fs::create_dir_all(root.path().join("repos")).unwrap();
+        sh(
+            &root.path().join("repos"),
+            &["clone", "-q", origin.to_str().unwrap(), "old"],
+        );
+        let mut cli = GitCli::default();
+        let state = cli
+            .ensure_clone(origin.to_str().unwrap(), &dir, &job_of(&dir))
+            .unwrap();
+        assert_eq!(state, CloneState::Ready);
+        assert!(clone::marker(&dir).exists());
+    }
+
+    #[test]
+    fn an_unfinished_clone_is_replaced_and_a_used_one_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        origin_and_clone(root.path(), "p");
+        let origin = root.path().join("p-origin");
+        let url = origin.to_str().unwrap();
+        let mut cli = GitCli::default();
+
+        // SIGKILL-shaped: replaced by a full clone.
+        let killed = root.path().join("repos").join("killed");
+        unfinished_clone(&origin, &killed);
+        std::fs::write(killed.join("sentinel"), "").unwrap();
+        clone_now(&mut cli, url, &killed).unwrap();
+        assert!(!killed.join("sentinel").exists(), "replaced");
+        assert!(clone::marker(&killed).exists());
+        assert!(cli.rev_parse(&killed, "HEAD").is_ok());
+
+        // A local branch: something was made in it, so it is kept.
+        let branched = root.path().join("repos").join("branched");
+        unfinished_clone(&origin, &branched);
+        sh(&branched, &["branch", "keep", "origin/main"]);
+        std::fs::write(branched.join("sentinel"), "").unwrap();
+        let state = cli
+            .ensure_clone(url, &branched, &job_of(&branched))
+            .unwrap();
+        assert_eq!(state, CloneState::Ready);
+        assert!(branched.join("sentinel").exists());
+
+        // A worktree entry: kept too.
+        let treed = root.path().join("repos").join("treed");
+        unfinished_clone(&origin, &treed);
+        let wt = root.path().join("wt");
+        sh(
+            &treed,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt.to_str().unwrap(),
+                "origin/main",
+            ],
+        );
+        std::fs::write(treed.join("sentinel"), "").unwrap();
+        let state = cli.ensure_clone(url, &treed, &job_of(&treed)).unwrap();
+        assert_eq!(state, CloneState::Ready);
+        assert!(treed.join("sentinel").exists());
+
+        // One git cannot read: an error, and nothing deleted.
+        let broken = root.path().join("repos").join("broken");
+        std::fs::create_dir_all(broken.join(".git")).unwrap();
+        std::fs::write(broken.join("sentinel"), "").unwrap();
+        let e = cli
+            .ensure_clone(url, &broken, &job_of(&broken))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot read"), "{e}");
+        assert!(broken.join("sentinel").exists());
+        assert!(broken.join(".git").exists());
+    }
+
+    #[test]
+    fn a_marked_clone_of_an_origin_whose_head_dangles_stays_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        sh(&origin, &["init", "-q", "-b", "main"]);
+        sh(&origin, &["commit", "-q", "--allow-empty", "-m", "root"]);
+        sh(&origin, &["symbolic-ref", "HEAD", "refs/heads/nowhere"]);
+        let dir = root.path().join("repos").join("p");
+        let url = format!("file://{}", origin.display());
+        let mut cli = GitCli::default();
+        clone_now(&mut cli, &url, &dir).unwrap();
+        assert!(clone::marker(&dir).exists());
+        std::fs::write(dir.join("sentinel"), "").unwrap();
+        let state = cli.ensure_clone(&url, &dir, &job_of(&dir)).unwrap();
+        assert_eq!(state, CloneState::Ready);
+        assert!(dir.join("sentinel").exists(), "not cloned again");
+        assert!(!job_of(&dir).exists());
+    }
+
+    #[test]
+    fn a_clone_cannot_prompt_and_keeps_the_configured_ssh() {
+        let job = Path::new("/d/clones/p");
+        let cmd = clone_command("u", job, "ssh -i /k/id", &[]);
+        let env: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("GIT_SSH_COMMAND").map(String::as_str),
+            Some("ssh -i /k/id -o BatchMode=yes")
+        );
+        assert!(!env.contains_key(RECORD_TOKEN_ENV));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[2], "/d/clones/p/exit");
+        assert_eq!(args.last().map(String::as_str), Some("/d/clones/p/repo"));
+
+        let root = tempfile::tempdir().unwrap();
+        sh(root.path(), &["init", "-q"]);
+        sh(
+            root.path(),
+            &["config", "--local", "core.sshCommand", "my-ssh -i k"],
+        );
+        assert_eq!(ssh_command(root.path()), "my-ssh -i k");
     }
 }

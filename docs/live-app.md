@@ -30,9 +30,15 @@ obeyed.
   control port, not `tmux send-keys` on the `switchboard` socket, not a
   script `send` line. The owner pastes feedback into a pane themselves,
   or it travels as a Dispatch decision. Keys may go only into panes on a
-  `switchboard-test-*` socket.
+  `switchboard-test-*` socket. The one sanctioned write into an agent
+  from another agent is `switchboard-mcp`'s: `ask_supervisor`, which
+  the runner types into a supervisor's pane headed `Owner message <id>
+  (from mcp:<device>)` and the host logs, and ticket decisions, which
+  Dispatch stamps `mcp:<device>` and holds to the supervisor's table.
 - **Never resume an agent.** A resume spends a turn; the owner decides.
-  If a kill stops an agent, say which one and leave it.
+  If a kill stops an agent, say which one and leave it. Through
+  `switchboard-mcp`, `resume` sends only with `confirm: true`, which an
+  agent sets only when the owner has said to resume that session.
 - **Ask questions as prose** in the reply, numbered, each with a
   recommendation. The owner reads sessions through Switchboard's own
   views, where `AskUserQuestion` pickers show nothing and arrow keys do
@@ -51,6 +57,24 @@ obeyed.
 - **Headset off means hands off.** When the owner says the headset is
   offline, do not install to it or push for it until they say it is
   back. Work that needs no headset goes on.
+
+## The MCP server
+
+`switchboard-mcp` is in the bundle beside `switchboard-ask`. An agent
+session on the owner laptop runs it as a stdio MCP server
+(`claude mcp add switchboard -- ~/Applications/Switchboard.app/Contents/MacOS/switchboard-mcp`)
+and reaches the agent box through the box's remote port as the headset
+does: pinned TLS and a bearer token. To pair, open Remote devices on
+the box, choose Control, tick Agent, allow pairing, and run
+`switchboard-mcp pair box --address <ip>:43187 --spki <key> --code <code>`
+on the laptop with the key and the code the dialog shows; `pair` says
+so when the window was not opened with Agent ticked. The config
+directory is `~/.config/switchboard-mcp` (`SWITCHBOARD_MCP_DIR`),
+`0700`, and `hosts.json` in it is `0600` with the token in plain text:
+any process of the laptop's user can read it, agent sessions included.
+A key rotation on the box drops every pairing; the next call says to
+pair again. Every write the server makes is in the box's
+`operations.log` or Dispatch's event log under `mcp:<device>`.
 
 ## The Swift client on the headset
 
@@ -145,13 +169,14 @@ check this). A release is `./scripts/bump.sh patch|minor|major`, a commit
 "Release X.Y.Z" through the hook on a branch, a pull request that merges
 it to `main` (`main` takes pull requests only; nothing pushes it
 directly, and the merge publishes nothing), then the "Release" workflow,
-run by the owner from the Actions tab or `gh workflow run release`. It
+started from the Actions tab or `gh workflow run release`. It
 runs from `main` only, waits for the owner's approval of the `release`
 environment that holds the signing identity and the notarization key,
 and then runs `scripts/release.sh`: build, sign, notarize, tag, publish
 with the changelog section as notes. An agent prepares a release (the
-bump pull request) on the owner's word and never starts the workflow;
-the owner does, when ready. `scripts/release.sh` on a Mac is the
+bump pull request) on the owner's word, and starts the workflow only
+when the owner says to; approving the `release` environment is always
+the owner's. `scripts/release.sh` on a Mac is the
 fallback and does the same without notarization unless the `NOTARY_*`
 variables are set. Minor when the folded section has an `Added:`
 heading, patch when it has only `Changed:` and `Fixed:`; the owner wants
@@ -262,6 +287,12 @@ has the recipe. What they leave behind and what goes wrong:
 
 ## Rust-side and tooling lessons
 
+- eframe skips `ui` while the root window is occluded or minimized, and a
+  locked screen hides it, so only `logic` runs. Anything a device or a
+  worker can set off must finish there. A spoken "send" from the headset
+  once sat in the editors' outbox, drained only by a frame, after the
+  editor had cleared the draft: the message vanished with no error on a
+  locked Mac, while the Send button, which needs no frame, worked.
 - Keep the per-worktree `target` directory (`.cargo/config.toml` in a
   Dispatch worktree). Cargo names workspace-member artifacts without the
   source path and judges freshness by mtime, so a shared target lets a
@@ -281,7 +312,10 @@ has the recipe. What they leave behind and what goes wrong:
   saved from `main` only.
 - A pre-commit hook run takes about five minutes (fmt, clippy pedantic,
   the workspace tests, the vendored terminal's tests); run commits in
-  the background and keep working. `--no-verify` is never used. The
+  the background and keep working. A commit that stages only files
+  under `client/` runs `swift test` instead, in seconds and with no
+  Rust build, which is what lets headset work go on from a Mac whose
+  `target/` is cold. `--no-verify` is never used. The
   Python-script edits in this repo's history assert each anchor occurs
   exactly once and write only at the end, so a failed assert changes
   nothing.
@@ -307,5 +341,19 @@ hang in the agent pane:
 - `--add-dir` alone still asks before creating a file there; only an
   `Edit(//abs/dir/**)` allow rule writes unattended, a `Write(...)` rule
   is ignored.
+
+- A standing agent's launch prompt never rides Claude Code's command
+  line, since a positional prompt may be lost to the folder-trust
+  dialog; it is typed into the pane on the new session's own
+  `SessionStart` or right after `session.trust` answers the dialog,
+  whichever comes first. The dialog shows unless some ancestor of the
+  data directory is trusted in `~/.claude.json`; either way the trust
+  path covers it. Codex has no hooks, so its brief stays on argv.
+- Claude Code reads every `CLAUDE.md` from the launch directory up to
+  `/`, and `~/.claude/CLAUDE.md`, so a standing agent's instructions are
+  its own file plus whatever sits above the data directory. Its
+  auto-memory lives under `~/.claude/projects/` keyed by the directory
+  (the data directory is not in a git repository); Switchboard depends
+  on `notes.md`, `ledger.md` and `handoff.md`, not on that memory.
 
 When an unattended launch stalls, capture the test tmux pane first.

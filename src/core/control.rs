@@ -15,9 +15,9 @@ use super::action::{AppAction, Out, RULE_COLUMNS, TYPED_HOLD};
 use super::env::{SecretScope, valid_set_name, valid_var_name};
 use super::{
     Activity, AgentKind, AppCore, Ask, AskKind, AwsMethod, Clock, DISPATCH_WORKFLOW_PREFIX,
-    ENV_SETUP_LOCKED, Effect, EnvSet, EnvVar, GridRect, Launch, PinTarget, PinnedItem, ProjectId,
-    RecordId, SessionKind, SetId, SetRule, Space, SpaceId, WorkflowDefinition, WorkflowId,
-    WorkingSet, grid,
+    DispatchRole, ENV_SETUP_LOCKED, Effect, EnvSet, EnvVar, GridRect, Launch, PinTarget,
+    PinnedItem, ProjectId, RecordId, SessionKind, SetId, SetRule, Space, SpaceId,
+    WorkflowDefinition, WorkflowId, WorkingSet, grid,
 };
 use crate::ports::host::Liveness;
 
@@ -47,6 +47,8 @@ pub enum ControlAction {
         /// The record whose hand-placed working-set pins the new
         /// session takes over in place.
         replaces: Option<RecordId>,
+        /// What Dispatch says the session is for (`SessionRecord::dispatch_role`).
+        dispatch_role: Option<DispatchRole>,
     },
     /// A Claude Code session cloned from `source`'s whole transcript,
     /// launched with `prompt`.
@@ -57,6 +59,8 @@ pub enum ControlAction {
         notes: String,
         /// The clone's own environment sets, never the source's.
         env_sets: Vec<String>,
+        /// The clone's own mark, never the source's.
+        dispatch_role: Option<DispatchRole>,
     },
     SendInput {
         id: RecordId,
@@ -81,6 +85,10 @@ pub enum ControlAction {
     /// Resume an agent's conversation without opening a terminal; never
     /// a fresh launch.
     Resume(RecordId),
+    /// A new run of a command record that is not running: its dead pane
+    /// cleared and the command launched fresh. Only a runnable command
+    /// is run; an agent, a shell or a service is refused.
+    Run(RecordId),
     Remove(RecordId),
     SetNotes {
         id: RecordId,
@@ -104,6 +112,17 @@ pub enum ControlAction {
     },
     /// Answer Claude's folder trust question in the pane with yes.
     TrustFolder(RecordId),
+    /// A standing agent in `<data dir>/standing/<name>/`.
+    NewStanding {
+        name: String,
+        agent: AgentKind,
+        instructions: Option<String>,
+        launch_flags: Vec<String>,
+    },
+    /// A fresh session for a standing agent; refused for any other.
+    RestartStanding(RecordId),
+    /// Kill a standing agent and drop its record; refused for any other.
+    RemoveStanding(RecordId),
     /// The project's directory moved.
     SetProjectRoot {
         id: ProjectId,
@@ -139,6 +158,8 @@ pub enum ControlAction {
         reviewer_args: Vec<String>,
         /// The owner's objection the run opens with as round 1.
         owner_round: Option<String>,
+        /// The mark for the run's reviewer and planner.
+        dispatch_role: Option<DispatchRole>,
     },
     PauseWorkflow(WorkflowId),
     ContinueWorkflow(WorkflowId),
@@ -214,6 +235,7 @@ impl AppCore {
                 | ControlAction::NewSpace { .. }
                 | ControlAction::NewSet { .. }
                 | ControlAction::StartWorkflow { .. }
+                | ControlAction::NewStanding { .. }
         );
         let kind = control_kind(&action);
         let made = self.apply_control(action, now, out);
@@ -277,6 +299,7 @@ impl AppCore {
                 env,
                 env_sets,
                 replaces,
+                dispatch_role,
             } => {
                 if let Some(text) = self.host_unavailable("start", &name) {
                     self.error(text);
@@ -289,6 +312,7 @@ impl AppCore {
                     s.notes = notes;
                     s.env = env.into_iter().collect();
                     s.env_sets = env_sets;
+                    s.dispatch_role = dispatch_role;
                 });
                 if let Some(old) = replaces {
                     self.take_over_pins(old, id, out);
@@ -305,13 +329,23 @@ impl AppCore {
                 prompt,
                 notes,
                 env_sets,
+                dispatch_role,
             } => {
                 if let Some(text) = self.host_unavailable("start", &name) {
                     self.error(text);
                     return Vec::new();
                 }
-                self.clone_into(source, name, prompt, notes, env_sets, now, out)
-                    .map_or_else(Vec::new, |id| vec![made(K::Session, id.0)])
+                self.clone_into(
+                    source,
+                    name,
+                    prompt,
+                    notes,
+                    env_sets,
+                    dispatch_role,
+                    now,
+                    out,
+                )
+                .map_or_else(Vec::new, |id| vec![made(K::Session, id.0)])
             }
             ControlAction::SendInput { id, text } => {
                 self.mark_relayed(id);
@@ -339,6 +373,10 @@ impl AppCore {
             }
             ControlAction::Resume(id) => {
                 self.control_resume(id, now, out);
+                Vec::new()
+            }
+            ControlAction::Run(id) => {
+                self.control_run(id, now, out);
                 Vec::new()
             }
             ControlAction::Remove(id) => {
@@ -369,6 +407,34 @@ impl AppCore {
             }
             ControlAction::TrustFolder(id) => {
                 self.trust_folder(id, out);
+                Vec::new()
+            }
+            // The record is made when its directory is ready, and the
+            // outcome gains it then (`standing_prepared`).
+            ControlAction::NewStanding {
+                name,
+                agent,
+                instructions,
+                launch_flags,
+            } => {
+                self.standing_action(
+                    AppAction::NewStanding {
+                        name,
+                        agent,
+                        instructions,
+                        launch_flags,
+                    },
+                    now,
+                    out,
+                );
+                Vec::new()
+            }
+            ControlAction::RestartStanding(id) => {
+                self.restart_standing(id, now, out);
+                Vec::new()
+            }
+            ControlAction::RemoveStanding(id) => {
+                self.standing_action(AppAction::RemoveStanding(id), now, out);
                 Vec::new()
             }
             ControlAction::MoveSession { id, project } => {
@@ -453,6 +519,7 @@ impl AppCore {
                 reviewer_cwd,
                 reviewer_args,
                 owner_round,
+                dispatch_role,
             } => {
                 let before: Vec<WorkflowId> = self.workflows().map(|r| r.id).collect();
                 self.start_workflow(
@@ -462,6 +529,7 @@ impl AppCore {
                     reviewer_cwd,
                     reviewer_args,
                     owner_round,
+                    dispatch_role,
                     now,
                     out,
                 );
@@ -812,6 +880,15 @@ impl AppCore {
                 Some(Liveness::Running { pid, .. }) => Some(*pid),
                 _ => None,
             },
+            silent: s
+                .standing
+                .as_ref()
+                .and_then(|st| st.silent.as_ref())
+                .map(|run| wire::SilentView {
+                    count: run.count,
+                    last_ms: run.last.and_then(epoch_ms),
+                }),
+            listed_ms: self.listed_at(id).and_then(epoch_ms),
         })
     }
 
@@ -870,7 +947,7 @@ impl AppCore {
                     .collect(),
                 op: s.op.clone(),
                 rule: s.rule.map(|r| match r {
-                    SetRule::Recent { hours } => wire::SetRule::Recent { hours },
+                    SetRule::Recent { hours, .. } => wire::SetRule::Recent { hours },
                 }),
             })
             .collect()
@@ -1163,11 +1240,15 @@ fn control_kind(action: &ControlAction) -> String {
         ControlAction::Prompt { .. } => "session.prompt",
         ControlAction::Kill(_) => "session.kill",
         ControlAction::Resume(_) => "session.resume",
+        ControlAction::Run(_) => "session.run",
         ControlAction::Remove(_) => "session.remove",
         ControlAction::SetNotes { .. } => "session.notes",
         ControlAction::SetWaiting { .. } => "session.waiting",
         ControlAction::Ask { .. } => "session.ask",
         ControlAction::TrustFolder(_) => "session.trust",
+        ControlAction::NewStanding { .. } => "standing.new",
+        ControlAction::RestartStanding(_) => "standing.restart",
+        ControlAction::RemoveStanding(_) => "standing.remove",
         ControlAction::MoveSession { .. } => "session.move",
         ControlAction::RenameProject { .. } => "project.rename",
         ControlAction::SetProjectRoot { .. } => "project.root",
@@ -1195,6 +1276,13 @@ fn control_kind(action: &ControlAction) -> String {
 
 fn parse_id(kind: &str, text: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(text).map_err(|_| format!("{kind} id {text:?} is not a uuid"))
+}
+
+fn dispatch_role(role: wire::DispatchRole) -> DispatchRole {
+    match role {
+        wire::DispatchRole::Unattended => DispatchRole::Unattended,
+        wire::DispatchRole::Attended => DispatchRole::Attended,
+    }
 }
 
 fn session_kind(kind: wire::SessionKind) -> SessionKind {
@@ -1307,6 +1395,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 env,
                 env_sets,
                 replaces,
+                dispatch_role: role,
             } => Self::NewSession {
                 project: project(&p)?,
                 name,
@@ -1318,6 +1407,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 env,
                 env_sets,
                 replaces: replaces.as_deref().map(session).transpose()?,
+                dispatch_role: role.map(dispatch_role),
             },
             wire::Body::SessionClone {
                 source: s,
@@ -1325,12 +1415,14 @@ impl TryFrom<wire::Body> for ControlAction {
                 prompt,
                 notes,
                 env_sets,
+                dispatch_role: role,
             } => Self::CloneSession {
                 source: session(&s)?,
                 name,
                 prompt,
                 notes,
                 env_sets,
+                dispatch_role: role.map(dispatch_role),
             },
             wire::Body::SessionSend { session: s, text } => Self::SendInput {
                 id: session(&s)?,
@@ -1342,6 +1434,7 @@ impl TryFrom<wire::Body> for ControlAction {
             },
             wire::Body::SessionKill { session: s } => Self::Kill(session(&s)?),
             wire::Body::SessionResume { session: s } => Self::Resume(session(&s)?),
+            wire::Body::SessionRun { session: s } => Self::Run(session(&s)?),
             wire::Body::SessionRemove { session: s } => Self::Remove(session(&s)?),
             wire::Body::SessionNotes { session: s, text } => Self::SetNotes {
                 id: session(&s)?,
@@ -1369,6 +1462,22 @@ impl TryFrom<wire::Body> for ControlAction {
                 choices,
             },
             wire::Body::SessionTrust { session: s } => Self::TrustFolder(session(&s)?),
+            wire::Body::StandingNew {
+                name,
+                agent,
+                instructions,
+                launch_flags,
+            } => Self::NewStanding {
+                name,
+                agent: match agent {
+                    None | Some(wire::AgentKind::Claude) => AgentKind::ClaudeCode,
+                    Some(wire::AgentKind::Codex) => AgentKind::Codex,
+                },
+                instructions,
+                launch_flags,
+            },
+            wire::Body::StandingRestart { session: s } => Self::RestartStanding(session(&s)?),
+            wire::Body::StandingRemove { session: s } => Self::RemoveStanding(session(&s)?),
             wire::Body::SessionMove {
                 session: s,
                 project: p,
@@ -1403,6 +1512,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 reviewer_cwd,
                 reviewer_args,
                 owner_round,
+                dispatch_role: role,
             } => Self::StartWorkflow {
                 source: session(&source)?,
                 plan,
@@ -1410,6 +1520,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 reviewer_cwd,
                 reviewer_args,
                 owner_round,
+                dispatch_role: role.map(dispatch_role),
             },
             wire::Body::WorkflowPause { run: r } => Self::PauseWorkflow(run(&r)?),
             wire::Body::WorkflowContinue { run: r } => Self::ContinueWorkflow(run(&r)?),

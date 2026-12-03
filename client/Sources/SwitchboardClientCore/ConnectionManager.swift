@@ -271,8 +271,10 @@ public enum UnifiedOrder {
             let ra = CardRank.rank(of: a.session.card)
             let rb = CardRank.rank(of: b.session.card)
             if ra != rb { return ra < rb }
-            let ta = a.session.lastStopAtMs ?? 0
-            let tb = b.session.lastStopAtMs ?? 0
+            // A standing agent's held reply time, when the host sends
+            // one, so a wake with nothing to say does not move it.
+            let ta = a.session.listedMs ?? a.session.lastStopAtMs ?? 0
+            let tb = b.session.listedMs ?? b.session.lastStopAtMs ?? 0
             if ta != tb { return ta > tb }
             return a.ref.recordID < b.ref.recordID
         }
@@ -613,6 +615,24 @@ public actor ConnectionManager {
     /// Close a ticket.
     public func closeTicket(_ ref: TicketRef) async -> CommandOutcome {
         await connections[ref.serverID]?.closeTicket(ref.ticketID) ?? .unanswered("no host")
+    }
+
+    /// The files a session wrote, with their counts against the base.
+    public func readEditedFiles(_ ref: SessionRef) async throws -> EditedFilesBody {
+        guard let connection = connections[ref.serverID] else { throw RemoteError.transport("no host") }
+        return try await connection.readEditedFiles(ref.recordID)
+    }
+
+    /// One file's diff against a base the files list named.
+    public func readDiff(_ ref: SessionRef, base: String, path: String) async throws -> FileDiffBody {
+        guard let connection = connections[ref.serverID] else { throw RemoteError.transport("no host") }
+        return try await connection.readDiff(ref.recordID, base: base, path: path)
+    }
+
+    /// The files of every project on `host` whose path matches `query`.
+    public func findFiles(on host: ServerID, _ query: String) async throws -> FindBody {
+        guard let connection = connections[host] else { throw RemoteError.transport("no host") }
+        return try await connection.findFiles(query)
     }
 
     /// One file of a ticket by its key.

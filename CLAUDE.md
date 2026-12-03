@@ -17,8 +17,11 @@ rehydrated?" before "what does the pane look like?"
   environment variables, and the data directory contents. Keep all three
   current.
 - `spikes/*/README.md` hold verified commands and measured numbers. Copy
-  from them rather than re-deriving; add a new spike directory for any
-  new risky mechanism before building on it.
+  from them rather than re-deriving (`scripts/spikes.sh` lists them).
+  Before building on any new risky mechanism, add a spike directory,
+  `spikes/<YYYYMMDD-HHMM>-<slug>/` (UTC start time), whose README starts
+  with a `Question:` line and an `Answer:` line; add no index row
+  (`spikes/README.md`).
 - `docs/lessons.md` explains why the architecture is shaped this way.
 - `docs/live-app.md` is the guide to working on the running app and the
   headset: the rules that bind an agent there, how a build reaches the
@@ -45,11 +48,13 @@ one `Added:`, `Changed:` or `Fixed:` line (format in
 `./scripts/bump.sh` folds the fragments. A release is
 `./scripts/bump.sh patch|minor|major`, a commit "Release X.Y.Z" merged
 to `main` through a pull request (`main` takes nothing else), then the
-"Release" workflow, which only the owner starts; the version in
+"Release" workflow, which starts only on the owner's word and runs only
+on their approval; the version in
 `Cargo.toml` is the one source and running apps update themselves from
 the GitHub release.
 
-The pre-commit hook runs the first four. Enable it with
+The pre-commit hook runs the first four, or `swift test` alone for a
+commit that touches only `client/`. Enable it with
 `git config core.hooksPath .githooks` on a fresh clone. Never commit with
 `--no-verify`. Nothing that reaches GitHub carries tool attribution:
 no `Claude-Session:` trailer, no `Co-Authored-By` for an assistant, no
@@ -219,11 +224,13 @@ API does not match expectations, read the crate source under
 
 ## Platform-specific code
 
-The crate forbids `unsafe`. Native calls (AppKit via `objc2`,
-`security-framework`) go in a small adapter behind
-`#[cfg(target_os = "macos")]` using safe wrapper crates. If a wrapper is
-unsafe, scope an `allow` to that one module rather than lifting the
-crate-wide ban. macOS-only dependencies go in the
+The workspace lint denies `unsafe` (`deny`, not `forbid`, so one module
+can opt out). Native calls (AppKit via `objc2`, `security-framework`) go
+in a small adapter behind `#[cfg(target_os = "macos")]` using safe
+wrapper crates. If a wrapper is unsafe, or there is none, scope an
+`allow(unsafe_code)` to that one module rather than lifting the ban:
+`src/adapters/dnssd.rs` (the `DNSServiceRegister` FFI) is today the one
+module with it. macOS-only dependencies go in the
 `[target.'cfg(target_os = "macos")'.dependencies]` table.
 
 The bundle must be signed with a stable identity: Accessibility grants

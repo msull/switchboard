@@ -586,7 +586,8 @@ scrollback on disk. Added now:
 - **Restart** on the session header of a shell, command, or service:
   kills the pane if there is one and launches the record fresh; idempotent
   while the relaunch is in flight. Agents get no Restart (it would
-  discard the conversation); Return covers them.
+  discard the conversation), except a standing agent's (below,
+  "Standing agents"); Return covers them.
 - **Autostart** checkbox on a service's header; the reconcile on start
   already launched cold autostart services.
 - **Scrollback after the pane is gone.** The raw `pipe-pane` stream is
@@ -1350,6 +1351,34 @@ discard undo, and says so in a notice; the shell drops the cached
 conversation when a handle changes under an event. The old transcript
 stays on disk.
 
+A pane killed and replaced is the opposite case: the old process's
+`SessionEnd` (`reason=other`, its own id) arrives after the replacement
+was spawned, about 150 ms before the new `SessionStart` in the measured
+runs, though the order is not guaranteed (`spikes/28-restart-hooks`).
+Applied, that end rebound the record to the old id, so the new start
+read as a `/clear` ("started a new conversation"), a standing agent's
+brief was never sent, and a resume would have brought the old
+conversation back. So a launch that leaves a Claude Code id behind (a
+standing Restart, a plain agent's fresh fallback), a discard and its
+Undo record the id they left in `SessionRecord::replaced` (schema v19,
+the last eight, oldest first), and every event carrying one of those
+ids is ignored whole: no rebind, no activity, no stamps, no answer
+delivered. The guard does not lapse at the new start and needs no end
+to arrive. The one exception is a `SessionStart` with `source=resume`,
+which an in-pane `/resume` back to that conversation sends: it rebinds
+and takes the id off the list. The hook helper now copies the start's
+`source` into `events.log` for this. The list is saved with the handle
+change because an end written before a quit is applied on the replay
+after the relaunch, when no in-memory guard would remember the id. A
+resume that keeps its id lists nothing, and a `/clear` still rebinds
+with its notice.
+
+Two narrow gaps stay, both a `SessionStart` written just before a
+replacement and not yet applied by the once-a-second poll: a `/clear`
+there leaves the process on an id the record never held, so it is not
+listed and its events still rebind; and a `source=resume` start of the
+outgoing id there reads as an in-pane `/resume`.
+
 ## Removing with an undo (2026-09-25)
 
 Cards move as states change, so a click meant for one can land on
@@ -1679,7 +1708,10 @@ holds three) is Dispatch's clone of that repository too, cut as a
 worktree at the lane's path inside the ticket's tree; every lane is
 cut before the first stage, the `lanes` decision only chooses which
 lanes the stages run in (label hints answer it when the dial says
-auto), and a lane's setup runs once before its first agent. A review
+auto), and a lane's setup runs once, finished before the first stage
+that serves the lane or runs in it starts anything there (a root or
+joined stage sets up every chosen lane, or every cut lane before the
+lanes decision; a failure parks). A review
 stage's reviewer may be Claude Code or Codex; the operator's flags go
 over the port with `workflow.start`. What each kind needs is answered
 by `OperatorKind` alone (a Claude Code reviewer runs in the ticket's
@@ -2049,15 +2081,18 @@ of one workspace is reached by switching to it.
 
 A rule set is a working set whose cards a rule chooses instead of the
 user. One rule exists: every session of the set's workspace active in
-the last N hours (default 24, 1 to 720), newest first, laid out by the
-core left to right at one card size (`grid::flow`, 10 by 8). The rule
-is the record (`WorkingSet.rule`, `SetRule::Recent { hours }`, on disk
-`{"kind": "recent", "hours": 24}`); membership is a cache
-(`AppCore::rule_members`) worked out again after every action, so nothing
-is written per card and a tick never saves. Everything that draws or
-walks a set reads `AppCore::set_cards`: a hand set's pins, or a rule
-set's members laid out. views.json is v7, so an older build leaves a
-file with rules alone; a v5 file reads as hand sets.
+the last N hours (default 24, 1 to 720) that its filters (below) let
+through, newest first, laid out by the core left to right at one card
+size (`grid::flow`, 10 by 8). The rule is the record
+(`WorkingSet.rule`,
+`SetRule::Recent { hours, show_unattended, hidden }`, on disk
+`{"kind": "recent", "hours": 24, "show_unattended": false, "hidden": {...}}`,
+`hidden` one bool per kind group); membership is a cache
+(`AppCore::rule_members`) worked out again after every action, so
+nothing is written per card and a tick never saves. Everything that
+draws or walks a set reads `AppCore::set_cards`: a hand set's pins, or
+a rule set's members laid out. views.json is v8, so an older build
+leaves a file with rules alone; a v5 file reads as hand sets.
 
 Two settings sit beside the rule. `WorkingSet.running_only` leaves out
 members whose pane is not running (`AppCore::is_running`). It is applied
@@ -2073,6 +2108,75 @@ growing 1.4 times as fast as the height (90 is 9 by 7, 100 is 10 by 8,
 added in views v7; a v6 file reads with the toggle off and the scale
 at 100. Clone and Move to carry them. The header shows them as a
 "Running only" checkbox and a "Card size" slider after the hours.
+
+### Filters: Dispatch's unattended sessions and session kinds (2026-11-30)
+
+The rule carries two filters (views v8): `show_unattended` and
+`hidden: HiddenKinds` (one bool per `KindGroup`: agents, standing
+agents included, shells, services, commands). Both default to the plain
+`false`, so a v7 set, and every new one, reads hiding Dispatch's
+unattended sessions with every kind shown. Only the kind filters'
+defaults reproduce the old membership: a set that listed Dispatch's
+workers before the upgrade stops listing the marked ones and the runner
+once it loads. `new_rule_set` clamps the hours and keeps the filters it
+is given; Clone and Move to copy the whole rule.
+
+Who is Dispatch's is a mark on the record, never a guess from a name,
+a space, notes or an `op`: `SessionRecord::dispatch_role`
+(`DispatchRole::Unattended` or `Attended`, schema v21), set once when
+the record is made and never cleared, so a kill, resume, restart or
+move keeps it and an answered held stage stays attended. It arrives as
+an optional `dispatch_role` on `session.new`, `session.clone` and
+`workflow.start`; the last saves it on the run
+(`WorkflowRun::dispatch_role`) because the planner is made after the
+request has returned. A clone, the window's or the port's, and a
+workflow's planner take the mark the request names, never the
+source's: an owner's clone or run of a Dispatch session is unmarked.
+Dispatch marks a held stage's launch and relaunch and the supervisor
+`attended`; every other stage agent, the conflict rebaser and PR fixer
+(fresh or cloned), reviewers, the round implementer, the message
+rewriter, lane services and its `workflow.start` `unattended`. The
+runner is matched by `Settings.dispatch_runner`, so it is hidden even
+if made before the mark; the console, standing agents, definitions,
+the owner's window, CLI, MCP and a paired device (whose
+`remote_new_session` builds its own body) are unmarked. The control
+socket does not identify its callers, so any local process allowed on
+the 0600 socket can send the mark; all it changes is what a rule set
+lists.
+
+`members_at` applies them after the window, dismissals, space and
+running-only: unless `show_unattended`, it drops a session marked
+unattended or whose id is the runner's and counts it; it tallies the
+rest by `KindGroup`; then drops the hidden kinds. The tally
+(`AppCore::rule_tally`, a `RuleTally`) is cached beside `rule_members`
+and never saved, so a kind's count is what the set shows with that pill
+lit given every other filter. Dismissals are unchanged: a filtered
+session keeps its dismissal. Sets have no waiting badge; the rail's
+space and project waiting counts still count a hidden session.
+
+Sets do not read `switchboard_control::is_dispatch_worker_op`, the
+remote port's worker scope. `Scheduler::send` gives every ticket
+request the same `<ticket>-<nonce>` op, a held stage's included, so it
+would hide sessions the owner works in, and for older records it is
+the guess the mark replaces. The remote scope stays as it was, so a
+device's `sessions` listing and a set's `items` can differ.
+
+The header draws a wrapping row of pills under the hours: "Hide
+Dispatch's unattended", lit while it hides, then "Agents N", "Shells
+N", "Services N", "Commands N", lit when shown, each drawn while its
+count is above zero or its kind is hidden. An empty set that a filter
+emptied says "The filters hide every session active in the last N h".
+Script lines: `show-unattended <set> on|off` (`on` unlights the Hide
+pill) and `show-kind <set> agents|shells|services|commands on|off`.
+
+Known gaps: the headset and the web page draw no pills (the web page
+lists no sets). The wire's `rule` carries only `hours`, so a CLI or
+MCP reader of a `set` reply can see `items` leave out sessions active
+inside that window with nothing in the reply to say why. Sessions from
+before the mark read as not Dispatch's and leave a set only once quiet
+for its window; one whose pane keeps printing, such as an old lane
+service, stays as long as it does. A runner on an old image marks
+nothing until it is restarted.
 
 Activity (`AppCore::last_active`) is the latest of `last_seen` (the
 launch, and every hook event), `last_event_at`, `last_stop_at`, and the
@@ -2104,7 +2208,8 @@ active covers every workspace with no code of its own. Clone and Move
 to carry the rule and the dismissals. The control port's `set` replies
 carry `rule`, with `items` the members laid out at 24 columns. Script
 lines: `new-recent-set`, `set-hours`, `running-only <set> on|off`,
-`card-scale <set> <percent>`, `dismiss-from-set`; all but the first
+`card-scale <set> <percent>`, `dismiss-from-set`, `show-unattended`,
+`show-kind`; all but the first
 take a multi-word set name (every word but the last). Hours from any
 sender are clamped to 1 to 720. The rail lists rule sets before hand
 sets, each in record order (`AppCore::working_sets_in_rail_order`); the
@@ -2565,6 +2670,16 @@ Known gaps:
   than the stop limit, and a group whose spawn the Stop cut off before
   the save that records it. Stopping the groups on Stop, or a graceful
   stop, needs a signal handler or a port call in Dispatch.
+- A Stop leaves a repository's first clone running: it has its own
+  process group so it outlives the runner, and the next runner adopts
+  it (waits for it, or completes it from its `exit` file). `dispatch
+  health` shows it as `clone <name>: in progress for …s (process group
+  N; stop it with kill -- -N)`. To give up on a clone, park every
+  ticket waiting on it, then kill the group (`kill -- -N`; the recorded
+  pid is the `sh` wrapper's, not git's, so kill the group, not the
+  pid). A clone found by its command line, left by a runner from before
+  this, is named by a plain pid and is never signalled by Dispatch. See
+  "A first clone off the runner's pass".
 - A Stop during a deploy leaves the deploy running. The next runner
   waits for its group rather than killing it: a park, a close or a
   `rerun` holds until the group empties or the owner answers `stuck`
@@ -3344,8 +3459,10 @@ Built so far:
   reply synchronizes with the frame), the connection pools, the
   handshake timeout and the subscriber overflow hold under a stall and
   an unread socket, a wrong pin fails at the handshake, and `mdns-sd`
-  advertises a service `dns-sd` sees. The largest transcript on this
-  machine (146 MB) reads and parses in 290 ms at 575 MB peak, which
+  advertises a service `dns-sd` sees (the host has since moved to
+  mDNSResponder, see "Bonjour through mDNSResponder"). The largest
+  transcript on this machine (146 MB) reads and parses in 290 ms at
+  575 MB peak, which
   settles that content work runs off the frame and argues for one
   content worker rather than one per connection. ctime and inode see
   the same-size rewrite, the rename and the regrown log that mtime,
@@ -3392,10 +3509,10 @@ Built so far:
   screen cache of A4), Bonjour (A2), and `server_name` lives in
   `identity.json` rather than `Settings`, which the spec now says.
 - **A2, two hosts and the first client.** The host advertises
-  `_switchboard._tcp` through `mdns-sd` (`adapters/bonjour.rs`, a stub
-  off macOS) while the port is on the local network, under the display
-  name with a short id suffix and TXT `v`, `name` and `id`; a rename
-  re-advertises, loopback withdraws. The Swift package under `client/`
+  `_switchboard._tcp` through mDNSResponder (`adapters/bonjour.rs` over
+  `adapters/dnssd.rs`, a stub off macOS) while the port is on the local
+  network, under the display name with a short id suffix and TXT `v`,
+  `name` and `id`; a rename re-advertises, loopback withdraws. The Swift package under `client/`
   is the protocol (the wire views as `Codable`, decoded against
   fixtures the Rust port writes and checks), the transport (`URLSession`
   with a delegate that accepts only a certificate over the pinned
@@ -3497,6 +3614,9 @@ Built so far:
   listen setting is saved on, otherwise at the first tick of "Allow
   devices on the local network". The keys are necessary but not shown
   to be sufficient for a Developer ID build that sends raw multicast.
+  The host no longer sends multicast itself (it registers through
+  mDNSResponder); whether the prompt still appears is not yet observed,
+  so the keys and the hint stay.
 - **B2, card windows.** A session in the browser opens as a window of
   its own through `WindowGroup(for: CardWindowRequest.self)`: a
   request is the qualified session plus a window id, so two requests
@@ -3809,7 +3929,9 @@ Built so far:
   ticket view; tickets and a ticket's worker session (read by id) are
   not gated on `scope`, which filters only the projects, sessions and
   waiting lists. Removing dead sessions
-  from a device. The Recent sessions set counts worker sessions. The
+  from a device. A Recent sessions set is not scope-filtered: by
+  default it leaves out sessions marked unattended, and it still holds
+  attended and unmarked older workers (see "Rule sets"). The
   screen and run-output modes follow the end without the
   conversation's end marker. The draft path makes the editor on the
   frame (`prompt_box::ensure_editor` reads the voice key there), so an
@@ -4239,8 +4361,10 @@ dialog or its Esc writes any hook line is not settled; if a lost prompt
 turns out to fire `UserPromptSubmit`, the check needs a turn count
 rather than a timestamp. No event carries a process identity, so a
 late event from the old process stamped after the spawn counts as the
-new one's (Continue relaunches only a gone pane, whose `SessionEnd` has
-already fired). Between the new process's `SessionStart` and its
+new one's when the relaunch keeps its session id (Continue relaunches
+only a gone pane, whose `SessionEnd` has already fired); a relaunch
+that replaces the id ignores the old one's events, short of the gaps
+in "Following /clear". Between the new process's `SessionStart` and its
 `UserPromptSubmit`, milliseconds apart, the prompt reads as not yet
 taken, the same window the `started` mark already has. A spawned pane
 that never reports any event is no longer blamed by this check.
@@ -4506,6 +4630,523 @@ Known gaps: whether eframe 0.37 still runs only `App::logic` while
 the window is hidden (spike 12, `src/cadence.rs`) is not re-measured;
 the signed bundle's grants are the owner's to check. No record or
 schema change.
+
+## A held joined stage reads its nested lanes (2026-11-02)
+
+A held stage in the joined context could not be answered `proceed` in
+a workspace whose lanes are repositories of their own: the joined
+context's tree is the ticket's tree, a clean lane worktree nested in it
+is untracked content to the outer repository's `git status`, and the
+plain `is_clean` refused it. `git::is_clean_beside` reads each nested
+lane on its own and the tree beside them, as a close's preflight
+(`uncommitted`) does, and falls back to the plain check with no lanes
+or with the tree gone, so a vanished tree still errors. The
+scheduler's `tree_clean` lists, in the root or joined context only, the
+lanes that `removes_lane` names and that sit strictly inside the
+directory; a lane's own context keeps the plain check, since a lane at
+`path = "."` shares its directory with the ticket's tree and another
+lane's work is not its business. Every clean-tree check that can
+receive the ticket's tree (the held `proceed`, an agent stage's command
+gate, a gate's start and poll, the code review's rounds, fixes, checks
+and rewrites, `back_to_checks`) takes it. A lane without a repository
+is a directory of the tree and is never excluded: one at `path = "."`
+would filter every change. The fake repository's `changes_dirty` makes
+its `is_clean` count a seeded `changes` entry, as real git would.
+
+Known gaps: a joined completion records only the root tree's head,
+while `docs/dispatch.md` says a joined result records every lane's;
+how a moved lane head voids such an attempt is not traced. The root
+rebase passes lanes without a repository to `tree_changes` and can hide
+their changes.
+
+## Every listed lane is served (2026-11-02)
+
+A stage's `services` serve every lane they name, chosen or not: a lane
+the ticket is not working on is still needed for testing. Every lane
+with a repository of its own is cut at the start as before; once the
+`lanes` decision is answered, `choose_lanes` detaches each such lane
+not chosen at its base (`Pipeline::lane_start`: its remote's branch,
+or the commit its `base` pins) and checks a chosen one left detached
+back out on its branch (`Repo::checkout_branch`), parking with git's
+message when git refuses. A lane with no repository of its own is a
+path in the ticket's one tree and is not served unchosen, as before.
+Each served lane's `setup` runs once in its tree before anything of it
+is served: the stage setup that finishes a lane's setup before the
+stage serves it (`ensure_stage_setup`) counts a served unchosen lane
+as served, parking on a failure. A restart
+leaves an unchosen lane out of its reset targets, and one across the
+`lanes` gate puts every detached lane back on its branch first.
+
+A lane with a repository of its own may pin its `base` to a commit,
+written `commit:<sha>` (a bare hex-looking name such as `20251101` is a
+branch): it is cut from the bare sha, never `<remote>/<sha>`, read in
+the clone after the plain fetch, and a sha the clone does not have parks
+the ticket naming it. A pin on `[project] base` or on a lane without a
+repository is refused when the pipeline is read. Fetching a bare sha from a hosted remote is not built. A chosen
+lane pinned to a commit is never brought up, since its base never
+moves. No record or schema change.
+
+Known gaps: a lane pinned to a commit and chosen would still open its
+pull request against `base`, which is not a branch; the pin is meant
+for a lane that is only served. The `setup` of a served lane now runs
+before its service whether or not it was chosen, so a chosen lane's
+setup can run before its first agent at a serving stage, and a restart
+that changes a served unchosen lane's `setup` runs it again, once, in
+that lane's detached tree. A stage that names services may not come at
+or before the `lanes` gate, since choosing the lanes moves the trees a
+running service would be serving from (`dispatch check` refuses it).
+
+## Host work off the frame (2026-11-06)
+
+Every tmux call is a process launch, and the frame used to wait on them:
+a list a second, and a capture per card every two seconds. On a quiet Mac
+each call costs about 4 ms whatever the number of sessions (`tmux_call_timings`
+in `tests/gate.rs`), so a caption cycle over 30 cards held the frame for
+about 140 ms, and a loaded machine stretches every call. Keys typed during
+a stall are queued, not lost, so it read as lag. Host polls and pane writes
+now run on `src/hostwork.rs`, whose answers `logic` drains next to the diff
+reads. No record changes shape, and every answer enters the core as an
+action that already exists (`HostListed`, `PromptSeen`, `Failed`). Captions
+and snapshots are UI state, written at the drain.
+
+Two lanes, each one thread on a FIFO channel. The read lane takes lists
+and capture batches, at most one of each out at a time, so a slow tmux
+cannot pile up polls. The write lane takes every pane write in the order
+its effect ran. A send's text, its pause and its Enter are one job
+(`ProcessHost::send_line`), which makes order a property of the queue: the
+detached Enter thread behind `write_line` could let two sends to one pane
+inside its 150 ms reach it as text, text, Enter, Enter. One lane for all
+writes also means no two pastes on a pane's `sb-send-<host>` buffer overlap.
+The cost is that a write waits for the ones before it, Stop included, each
+line taking at least the 150 ms pause.
+
+The list generation guard. A list result can write the record
+(`host_listed` through `keep_last_output`), and a list asked for before a
+spawn does not show the new pane and would mark it gone. `spawn`, `kill`
+and `attach`, still on the frame, move `host_gen`, and a list stamped with
+an older value is dropped; the next poll is at most a tick away. The
+startup list stays a direct call in `start`, before the first frame,
+because `rearm_discoveries` reads what it reconciles.
+
+The draft guard. A message box keeps its draft until the pane has the text,
+now across frames, so `UiState::sending` holds the sessions with a box's
+message out, and Send and Enter are inert for them. The Prompt Box editor
+empties itself when it queues, so it needs no guard; a failed write hands
+its text back at the drain.
+
+The badge follows the drain: a hidden pass that hears a list answer updates
+the Dock count, since that pass, not the one that asked, has the new count.
+
+`logic` itself, on the switchboard view, one tick with a real tmux, base
+against this change: about 24 ms at 1 session, 75 ms at 10 and 140 ms at 30
+before; after, under 2 ms at each, but for one 10.8 ms pass at 10 sessions, a
+known gap: likely the first pass after startup, not confirmed.
+
+Known gaps:
+
+- `spawn`, `kill` and `attach` still block the frame.
+- A hung tmux child is never killed (there is no timeout), so its lane stays
+  busy until tmux answers. A hung write leaves Send inert for that session
+  and every later write queued.
+- Captions and trust results may land one cycle late.
+- A write queued at quit may be lost with its notice and draft, which are not
+  durable.
+- `turn_block` layout stays on the frame. The transcript read and parse
+  moved off it with the section below.
+- A write queued before a restart of its session (kill, then spawn under the
+  same host id) can outlive the pane it was meant for: `kill` and `spawn`
+  run on the frame and do not wait for the write lane, so the text lands in
+  the new process or fails against a dead pane.
+
+## Session views open at the end of the current conversation (2026-11-06)
+
+Coming back to a session showed the copy read before leaving, at a
+place that had little to do with the end of it, and the area went blank
+when the owner scrolled before the load finished. The rule: a session
+always opens at its end, and goes up only when the owner scrolls up.
+Nothing is saved or restored, so this needs no record field and no saved
+place.
+
+The rule in "Following /clear" above, "each window remembers which
+conversation it drew last frame", now counts only a frame that drew a conversation. A frame with
+only the loading line leaves the record out, so the jump to the end
+waits for the first frame that has one, however long the read takes.
+
+Coming to a session starts a refresh at once: a stat, and a read only
+if the file changed; the two-second tick stays as the safety net. The
+read runs on a thread of its own and the frame drains the answer, one
+reader per session at a time (`ConversationCache::begin_read`). An
+answer for a resume handle the session has since left (a `/clear`, a
+discard) is dropped and the current file read. While a read runs the
+cached copy stays on screen with "Updating…" on its header line; with
+no copy yet, "Loading the conversation…" and the pane snapshot sit in
+the conversation's own scroll area, so a wheel event always lands on
+it. A session in its own window is refreshed whatever the main window
+shows, since its page says it is loading until that happens.
+
+Each session has its own scroll id, so an offset and a stuck flag no
+longer travel from one conversation to the next. A jump to the end
+removes the area's stored scroll state before drawing, and discards
+that pass, so the next is the one painted. A scroll offset past the end
+is not a way to get there in egui 0.37: with stored bounds, egui takes
+it for an overscroll, leaves it unclamped and springs it back over many
+frames with the turns far above the view, and at `1.0e9` it also lays
+the turns out where `f32` holds only multiples of 64, so the height it
+measures is wrong. A fresh state is stuck to the end and lands there
+exactly, so the view then follows new content until the user scrolls.
+
+A message sent by any route (the message box, a working-set card, the
+editor's outbox) makes every window forget it drew that session, so each
+one jumps on the next frame that draws the conversation, even from
+scrolled up; the reply is followed until
+the user scrolls up, after which new content does not pull them back.
+
+Known gap: laying out every turn of a very long conversation on every
+frame is untouched. If a session stalls with the read off the frame
+thread, a virtualised turn list is the follow-up.
+
+## Standing agents (2026-11-09)
+
+A standing agent is a session record whose identity is its directory,
+`<data dir>/standing/<name>/`, of either agent kind. The directory holds
+its instructions, in the kind's file (`AgentKind::instructions_file`:
+`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex), and the
+`notes.md`, `ledger.md` and `handoff.md` the agent keeps. Those files are
+the memory; nothing depends on the agent tool's own memory. Restart is a
+kill and a fresh launch in the same directory, never a resume, so a
+standing agent can run for months across fresh sessions.
+
+The record is an ordinary card in one project, "Standing agents", whose
+root is `<data dir>/standing/`, made by the first one. The record adds
+only `SessionRecord::standing` (schema v18): the instructions hash as of
+the last launch, the restart count, the hand-off's modified time, and
+`brief_pending`, which says the launch prompt is owed to the current
+session. The instructions file is Switchboard's base text, a marker line,
+and the owner's text; the card's Instructions editor shows the base read
+only and saves the owner's part through the store's atomic path, with a
+`.bak`. The launch prompt and the base text are built from one
+convention string, so they cannot disagree.
+
+The launch prompt is never on Claude Code's command line, because a
+positional prompt may not survive the folder-trust dialog. It is typed
+into the pane on the first of two releases: the new session's own
+`SessionStart` (its id matches the one the launch chose, and no trust
+question shows), or `session.trust` answering the dialog, which sends it
+after the keys. The first clears `brief_pending` as it sends; the second
+leaves it until a submitted prompt is seen, so a prompt the dialog ate
+still shows "brief not sent". The replaced pane's late events (its
+`SessionEnd` lands between the spawn and the new start) are ignored by
+id ("Following /clear"), so they neither take the record back to the old
+session nor make the new start read as a `/clear`. A record returned by
+resume has nothing owed. Codex has no hooks and binds its rollout only
+after a first prompt, so its brief rides argv, and a bound rollout
+clears the flag. A poll on the tick hashes the instructions file and
+stats the hand-off; a hash other than the launched one shows a "stale"
+chip until a Restart, and a brief still owed when it should have gone
+shows "brief not sent".
+
+The control port gains `standing.new {name, agent?, instructions?,
+launch_flags?}` (a creation; the record is reported once its directory
+is ready, one action later), `standing.restart {session}`
+(non-replayable: it starts a paid turn) and `standing.remove {session}`
+(idempotent; the directory stays, so a standing agent made again under
+the name finds its memory).
+
+Known gaps:
+
+- No way to make a standing agent from the UI; only `standing.new` and
+  the `standing-new` script line.
+- No autostart: a standing agent comes back cold after the app restarts
+  and needs Restart, because the hard rule says agents are never resumed
+  or launched automatically.
+- Codex's instructions file name (`AGENTS.md` in its launch directory),
+  and whether a Codex trust dialog can swallow the argv brief, are not
+  verified; the recovery is the "brief not sent" chip and Restart.
+- Claude Code loads every ancestor `CLAUDE.md` of the data directory and
+  `~/.claude/CLAUDE.md` too; the stale marker covers only the
+  directory's own file.
+- When a `SessionStart` arrives while the card still holds the trust
+  mark (the owner answered the question in the terminal and the pane was
+  not read again yet), the brief is not sent: the hook clears the mark,
+  so no answer through the card follows. The "brief not sent" chip shows,
+  and Restart or a typed prompt recovers it.
+- Neither release has been watched on a live pane: when `SessionStart`
+  fires relative to the dialog, and whether the input box takes typed
+  text that early, are not measured.
+
+### Silent turns
+
+A Claude Code standing agent woken by something other than a person (a
+background task's or monitor's notification, a fired wakeup or cron, a
+subagent's report) may answer with exactly `NO_UPDATE`
+(`core::standing::SILENT_REPLY`) when nothing changed. The base text above
+the marker teaches it, for Claude Code only. Such a reply leaves the last
+shown answer in place and adds no waiting state, notice or notification;
+the card reads working during the wake and idle after.
+`spikes/29-silent-turn` measured what each source says.
+
+- **Eligibility** is positive and lives in the core, transient
+  (`AppCore::turns`, a `TurnState` per Claude Code standing record). An
+  injected `UserPromptSubmit` (including a fired cron) between turns
+  opens a wake; a typed prompt inside it makes it the person's
+  (`Joined`, which stays the person's through the next `Stop`, because a
+  queued message may run as its own turn with no hook). A notification
+  inside a typed turn never makes it a wake. A `Stop` is silent only
+  from a wake, with `last_assistant_message` trimmed equal to the token.
+  With no state after a restart, only a record saved idle can wake.
+  The absence of a typed prompt never makes a turn eligible.
+- **The record** (schema v20) adds `Standing::silent`, the run since the
+  last shown reply (count and last time), and `Standing::replied_at`,
+  the last `Stop` that was not silent. A shown reply, a typed prompt,
+  `StopFailure`, a `SessionStart` outside a turn, a launch and a spawn
+  end the run. No reply text is stored.
+- **The parser fold** (`TranscriptReader::read_standing`, used for a
+  standing record by the session view and the content worker) reads each
+  `user` record's `turnOrigin` before the `isMeta` rejection. A wake
+  record (`task_notification`, `scheduled` or `peer`, and `isMeta` or a
+  systemish prompt) opens a segment on the turn before it; a human
+  `queued_command` attachment marks the segment joined. At the next
+  boundary a segment that nobody joined and that ended in the token puts
+  back the turn's answer and end time, drops the token and the wake's
+  System row, keeps its tools and notes, and adds one to `Turn::silent`.
+  A turn opens for exactly the records plain `read` opens one for, so
+  turn numbers and `fork`'s prompt count agree. The duplicate removal now
+  drops the row the answer came from rather than the last text row.
+- **Lists**: `AppCore::listed_at` is `replied_at` while a wake runs or a
+  run is set, unless the card waits on the owner. The wire's
+  `SessionView` carries it as `listed_ms`, with the run as `silent`; the
+  web page orders and ages a row by `listed_ms` when it is present; the
+  headset only orders by it, and its "Last stop" time is still the last
+  stop's. A turn's JSON carries `silent` when set, and the Mac and the
+  web page draw `no update ×4, last 17:56` under the answer. The headset
+  has no such line.
+- **Restart** rewrites the base text above the marker before the launch
+  (`StandingFiles::refresh_base`, through the atomic path with a `.bak`,
+  only when the bytes change), keeping the owner's bytes after the marker
+  as they are; a file without the marker is left alone. Its hash becomes
+  both the seen and the launched one. Running agents are never
+  rewritten, so an agent learns the token at its next Restart.
+
+Known gaps:
+
+- Codex standing agents are never silent and are not taught the token:
+  no injected signal is known for Codex.
+- Other Claude Code transcript versions: the fold rests on `turnOrigin`
+  as 2.1.332 writes it. With no recognised origin nothing is folded and
+  the token shows as written.
+- Not measured: a notification enqueued during a turn with no tool call,
+  an Esc interrupt, messages from another interactive session, `/loop`.
+- The core and the parser can disagree: the core may count a run the
+  transcript does not show (no recognised origin), and the parser folds a
+  wake that a queued message outlasted with no tool call, which the core,
+  having seen the typed hook, does not count. Neither infers eligibility
+  to match the other.
+- While a wake is still running, text it wrote before the token can show
+  as the turn's answer until the token arrives.
+- Recency rule sets and card dismissals on the Mac still see a wake as
+  activity, so a wake can bring a dismissed card back.
+- The headset orders by `listed_ms` but draws no "no update" line; an
+  installed headset build keeps the old order until it is updated.
+- Whether agents use the token is not settled: in the spike, notification
+  turns complied and scheduled turns replied in prose.
+
+## Switchboard MCP status (2026-11-09)
+
+Built: `switchboard-mcp` (`mcp/`, in the bundle), an MCP server an
+agent session runs on stdio to watch and drive paired hosts through
+their remote port, as the headset does. It answers both handshakes,
+lists the reads, `wait`, `new_session`, `run`, `decide`,
+`close_ticket`, `ask_supervisor`, `dispatch report|park`, `resume`
+(sent only with `confirm`) and `add_project`, and has no raw send and
+no shell. Its paired hosts and their tokens are in `hosts.json`, `0600`
+in its `0700` config directory. One event subscription per host serves
+every `wait`, `run` and `ask_supervisor` in the process.
+
+On the host: a pairing window carries an Agent choice the owner makes,
+and the device paired in it is marked (`PairedDevice.agent`); its
+decisions, closes and parks reach Dispatch as `mcp:<device>`, held to
+the project's supervisor table and logged as the event's actor
+(`Actor::Agent` for the command-line rules). The owner channel queues a
+message on the project's record (`Supervision.asks`, record version
+32) and the runner types it into the supervisor's pane before any
+subscription burst, once, through the same delivery record and
+`session.prompt` a subscription uses; its answer is read from the
+supervisor's transcript, not stored. The port gains a project's brief
+(`dispatch brief` as a view, `dispatch/src/brief.rs`), a ticket's
+report, park, `session.run` of an approved command, `POST projects`
+below a folder of the home directory, the `owner_channel` capability,
+and a per-source window on every `/api/v1/` path but `events`
+(docs/remote-client.md §4.3 and §4.6).
+
+Known gaps: `dispatch restart` through the MCP, which needs a `may`
+entry for an agent; `session kill` over the port, which needs a
+`confirm` on `SessionKill` first; a seed line naming `Owner message` in
+the supervisor guide, which would mark every supervisor's seed stale;
+whether `project add` roots should be an allow-list; whether a
+plaintext token file is acceptable beyond the owner's laptop. The live
+check (`tests/live.rs`, `owner_message_live`) reads a headed message
+back from a one-turn haiku session's transcript; the typing between
+turns in a real pane is checked only against the fake.
+
+Dialing (2026-11-30, #402): `http::connect` resolves each stored
+address in turn and dials its results IPv4 first, since the host listens
+on IPv4 only, then IPv6, each family in the resolver's order. An IPv6
+link-local address without a scope id is dropped (it names no interface
+and fails at once anyway); a scoped one names an interface, so it can be
+dialed and stays as a fallback. Each TCP
+connect gets `CONNECT_TIMEOUT` (3 s); reads and writes, the TLS
+handshake's included, keep the 20 s `TIMEOUT`. Spike 30 measured a
+silent address lasting exactly as long as the caller's connect timeout
+(3, 20 and 45 s) and a healthy LAN host answering in under 15 ms. A
+tool exchange that gets any reply from a stored address other than the
+first moves that string to the front of the host's `addresses`, in
+memory for the rest of the call and in `hosts.json` through
+`config::prefer_address` (under the lock, only while the token is the
+same; the usual case writes nothing). Pairing and the event
+subscription dial the same way but store nothing. The stored strings
+are reordered; no resolved IP is saved, so the client never adds an
+address that can go stale or that the owner did not type.
+
+Known gaps in dialing:
+- A host that accepts TCP and then stalls still costs the 20 s read
+  timeout per address, since the handshake has no limit of its own.
+- A name lookup runs outside the connect timeout: an absent `.local`
+  name takes 5 s to fail (spike 30).
+- Each exchange opens a new connection; one per tool call is a
+  follow-up.
+- 3 s is untested on lossy Wi-Fi or against a sleeping Mac behind a
+  sleep proxy; only one idle LAN peer was timed.
+- The reorder can move an owner-typed literal ahead of a name. If
+  another Switchboard later holds that IP, its `Pin` failure marks the
+  host `needs_pairing` before the name is tried. To recover, edit
+  `hosts.json` to put the name back first and set `needs_pairing` to
+  `false` (this works while the real host's key and the token are still
+  good), or pair again, which replaces the entry with the one address
+  given (`mcp/src/pair.rs`), so any fallback has to be added back by
+  hand. A follow-up that remembers resolved IPs has to settle first how
+  to treat a `Pin` failure from a promoted address.
+
+## Bonjour through mDNSResponder (2026-11-10)
+
+Built: the host's `_switchboard._tcp` record is registered with the
+system's mDNSResponder through `DNSServiceRegister`
+(`adapters/dnssd.rs`, FFI against libSystem, the one module allowed
+`unsafe`), replacing the in-process `mdns-sd` responder that bound UDP
+5353 beside the system's. One responder now answers for the Mac; the
+record is among the services a Sleep Proxy can hold for it; it is
+deregistered when the ref is deallocated (withdraw, drop) and when the
+app is killed (spike 27; measured with the app itself: a SIGKILL takes
+the record out of a `dns-sd -B` browse about a second later, where the
+`mdns-sd` record stayed listed). The record carries no host name of its
+own (`NULL` host, so mDNSResponder uses the Mac's), and an
+advertisement equal to the one in force is not registered again. If
+mDNSResponder renames the instance on a conflict, the name it used is
+logged at warn; nothing reads it back.
+
+Known gaps:
+- The listener stays IPv4-only (`0.0.0.0`) while mDNSResponder
+  publishes every address it has for the Mac, IPv6 included; a client
+  that dials an AAAA answer finds nothing. Binding `[::]` is the
+  follow-up.
+- A TTL-0 goodbye on the wire at quit or kill is not captured: that
+  needs `tcpdump` as root on UDP 5353. Left to the owner (`sudo tcpdump -i any -vv -n 'udp port
+  5353'` across a quit and a kill). The client's pre-flight re-resolve
+  stays either way.
+- If mDNSResponder restarts, the registration ends (logged) and is not
+  rebuilt until the next `advertise` call, which registers again because
+  the worker no longer holds a registration.
+- The Local Network prompt on the signed bundle is unverified before
+  and after: observing it means installing a signed bundle over the
+  owner's app. `NSLocalNetworkUsageDescription` and `NSBonjourServices`
+  stay; a refused registration (`PolicyDenied`) is an `Err` with the
+  code in the log.
+
+## A first clone off the runner's pass (2026-11-30)
+
+Built (#418, spike 31): a repository's first clone (the project's or a
+lane's) no longer runs on the runner's pass. Before, `prepare` ran `git
+clone` under the writer lock, so for the minutes a large clone took no
+other ticket was stepped, the pass looked stale to `dispatch health`,
+and a port request that takes the writer lock queued behind it while
+holding the handler mutex, so `Status` calls waited too and the app
+dropped its client. A clone alone does not block `Status`; the lock
+behind it does. Either way the clone is now out of the lock and the
+handler path.
+
+The clone's state is a job directory per clone,
+`<data>/clones/<name of the repos/ directory>/` (mode 0700): `job.json`
+(`CloneJob { pid, started, ours, since_ms }`, no URL, since it may
+carry a credential), `repo/` (the staging clone), `exit` (git's exit
+status, written by the `sh` wrapper the clone runs under, through a
+temp file and a rename) and `stderr`. It is a status directory like
+`runner.json`, not a versioned record; no ticket or project record
+changed. The clone runs in its own process group, stdin and stdout
+null. On exit 0 the runner writes `repo/.git/dispatch-cloned`, renames
+`repo/` to `repos/<name>` and removes the job, so a `repos/<name>`
+made by this build is complete by construction; `.git` is never the
+test (spike 31: it is there from the start, and after SIGKILL nothing
+was checked out).
+
+`Repo::ensure_clone(url, dir, job)` returns `Ready` or `Waiting` and
+never waits: a marked clone is Ready; the runner's own finished child
+is reaped; an `exit` file is taken up (0 completes, anything else fails
+with git's stderr, so a failed checkout is no longer accepted); a live
+job is Waiting, unless a member of its group is stopped (state `T`, a
+terminal prompt from the background), which is killed and fails; a
+dead job fails if this runner spawned it (no restart loop) and is
+cleaned up otherwise; a live `git clone --quiet` into the directory or
+its staging that nothing recorded (a clone from before this build) is
+recorded as found and waited on, never signalled; a leftover `.git`
+with no marker is accepted and marked when `HEAD` names a commit, a
+local branch exists or a worktree is registered, removed and cloned
+again when none holds (a SIGKILL-shaped leftover), and left alone with
+an error when git cannot read it; then a new clone is started.
+
+`cut_trees` asks for each context's clone in order before `survey`, and
+returns at the first `Waiting`: one clone at a time, and nothing is
+fetched until every clone is Ready. A ticket that cannot take a step
+(no slot, the decision limit, a disk hold) but has a job directory for
+one of its uncut contexts polls its clones anyway: the finished one is
+taken up and the next started, a failure parks it; the fetch, the cut
+and the first stage keep today's limits. A waiting ticket reserves no
+slot. Two tickets of one project share one job; a failure is reported
+to the first that polls it. The ticket stays `Active`, and its card and
+`dispatch status` say `waiting for the clone of lane <name>` (or `the
+clone of the tree`) ahead of any resource wait. `dispatch health`
+prints a line per job, which never changes `ok`. `dispatch run --once`
+may return with a clone running; the next run adopts it.
+
+Prompts: the clone runs with `GIT_TERMINAL_PROMPT=0` and
+`GIT_SSH_COMMAND="<core.sshCommand or ssh> -o BatchMode=yes"`, so a
+custom key or wrapper is kept. Git's own askpass program (over https)
+and its credential helpers still work. ssh in batch mode asks for
+nothing, not even through `SSH_ASKPASS`: a clone over ssh that would ask
+for a passphrase, a password or a host key fails with ssh's reason and
+parks its ticket; typing a
+passphrase into the runner's pane no longer works for a first clone,
+which needs an ssh agent, a keychain or a credential helper. Later
+fetches are unchanged. After a park, `resume` tries again.
+
+Status: built and tested against a local origin whose upload-pack waits
+on a gate file, and against the fakes. Not run against the owner's
+remotes, timings or restart route. Whether the lane remotes clone with
+no prompt is for the owner.
+
+Known gaps:
+
+- The per-context fetch, `refresh_base_tree` (its fetch and the lanes'
+  setups) and later fetches that can prompt still run under the writer
+  lock. If a stall remains, look there.
+- No clone time limit and no `http.lowSpeedLimit`; whether a clone on a
+  dead network ever exits is unresolved. The wait stays visible in
+  `health` and blocks no other ticket.
+- A clone nothing recorded is found by its command line. A surviving
+  helper whose `git clone` parent is gone is not matched (not tested);
+  new clones go to staging, so it cannot collide with one.
+- Why the issue's clone outlived a restart is unresolved (spike 31: not
+  after `kill-session` of a runner leading its pane; yes when the runner
+  does not lead it). It is handled whatever made it.
+- A cheaper first clone is #421.
 
 ## Open questions
 

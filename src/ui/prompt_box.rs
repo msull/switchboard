@@ -22,13 +22,15 @@ use crate::core::{
 };
 use crate::sync::lock_recover;
 
-/// Prompts sent from editors, waiting for the frame to end so they can
-/// be dispatched with the app borrowed mutably.
+/// Prompts sent from editors, waiting for the app to be free to
+/// dispatch them: the end of a frame, or the next `logic` pass while
+/// the window is hidden and no frame comes.
 pub type Outbox = Arc<Mutex<Vec<(RecordId, String)>>>;
 
 /// Where a session's editor sends: the pane, if it is running. The flag
-/// is refreshed every frame before the editor draws, so a Send into a
-/// dead session fails at once and the prompt stays.
+/// is refreshed by [`service`] and whenever [`ensure_editor`] hands the
+/// editor out, so a Send into a dead session fails at once and the
+/// prompt stays.
 struct PaneSink {
     id: RecordId,
     running: Arc<AtomicBool>,
@@ -181,7 +183,14 @@ pub fn pump(cx: &mut DrawCtx<'_>) -> Option<std::time::Duration> {
         }
     }
     hold_listen(cx);
-    let boxes = &mut cx.state.prompt_boxes;
+    service(core, &mut cx.state.prompt_boxes)
+}
+
+/// The editors' upkeep that cannot wait for a frame. A device dictates
+/// into an editor and an AI pass finishes in one whether or not the
+/// window is drawn, and eframe draws nothing while it is occluded, which
+/// a locked screen makes it.
+pub fn service(core: &AppCore, boxes: &mut PromptBoxes) -> Option<std::time::Duration> {
     boxes.editors.retain(|id, _| core.session(*id).is_some());
     boxes.running.retain(|id, _| core.session(*id).is_some());
     // Every editor's sink learns whether its pane runs, every frame:
@@ -373,6 +382,8 @@ pub fn ensure_editor<'a>(
         .entry(record.id)
         .or_insert_with(|| Arc::new(AtomicBool::new(false)))
         .clone();
+    // A request can reach the editor with no frame since the pane changed.
+    running.store(core.is_running(record.id), Ordering::Relaxed);
     let native = boxes.native;
     let outbox = boxes.outbox.clone();
     let saved = boxes.saved.clone();
@@ -694,6 +705,17 @@ pub struct DraftView {
     pub ai: bool,
     /// An AI pass is running.
     pub busy: bool,
+    /// On the reply to a dictation batch only: the batch's spoken send
+    /// went, so the device can stop listening as its Send button does.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sent: bool,
+}
+
+/// How many prompts wait to reach their panes, to tell whether something
+/// applied to an editor sent one.
+#[must_use]
+pub fn queued_sends(boxes: &PromptBoxes) -> usize {
+    lock_recover(&boxes.outbox, "outbox (count)").len()
 }
 
 #[must_use]
@@ -719,6 +741,7 @@ pub fn draft_view(editor: &Editor) -> DraftView {
         can_redo: doc.can_redo(),
         ai: editor.ai_available(),
         busy: core.ai_busy(),
+        sent: false,
     }
 }
 
@@ -804,9 +827,18 @@ pub struct DictationEvent {
 /// provisional text and commit on their final, a stop closes it.
 /// Unknown kinds are skipped, so an older host tolerates a newer
 /// device.
+///
+/// A final that closes on the spoken send becomes two finals, the words
+/// and then the command alone, so the editor's own parser runs the
+/// command once. The second needs a sequence of its own between the
+/// device's numbers, which is why every sequence here is doubled, and an
+/// utterance the device never uses. A resent batch is still refused as a
+/// duplicate, so it cannot send twice.
 pub fn apply_dictation(editor: &mut Editor, session: u64, events: &[DictationEvent]) {
     use promptbox::core::AppAction as A;
     use promptbox::ports::speech::{SpeechEvent, SpeechEventKind};
+    const SPOKEN_SEND_UTTERANCE: u64 = 1 << 63;
+    let trigger = editor.settings().trigger.clone();
     let mut actions = Vec::with_capacity(events.len());
     for event in events {
         let kind = match event.kind.as_str() {
@@ -830,19 +862,75 @@ pub fn apply_dictation(editor: &mut Editor, session: u64, events: &[DictationEve
                 revision: event.revision,
                 text: event.text.clone(),
             },
-            "final" => SpeechEventKind::Final {
-                utterance: event.utterance,
-                text: event.text.clone(),
-                confidence: None,
-            },
+            "final" => {
+                let (words, phrase) = split_trailing_send(&event.text, &trigger)
+                    .map_or((event.text.as_str(), None), |(w, p)| (w, Some(p)));
+                if let Some(phrase) = phrase {
+                    let final_of = |sequence, utterance, text: &str| {
+                        A::SpeechEventReceived(SpeechEvent {
+                            session,
+                            sequence,
+                            audio_range: 0..0,
+                            kind: SpeechEventKind::Final {
+                                utterance,
+                                text: text.to_owned(),
+                                confidence: None,
+                            },
+                        })
+                    };
+                    let sequence = event.sequence.saturating_mul(2);
+                    actions.push(final_of(sequence, event.utterance, words));
+                    actions.push(final_of(
+                        sequence.saturating_add(1),
+                        event.utterance | SPOKEN_SEND_UTTERANCE,
+                        phrase,
+                    ));
+                    continue;
+                }
+                SpeechEventKind::Final {
+                    utterance: event.utterance,
+                    text: event.text.clone(),
+                    confidence: None,
+                }
+            }
             _ => continue,
         };
         actions.push(A::SpeechEventReceived(SpeechEvent {
             session,
-            sequence: event.sequence,
+            sequence: event.sequence.saturating_mul(2),
             audio_range: 0..0,
             kind,
         }));
     }
     editor.apply(actions);
+}
+
+/// Splits a chunk that has words and then closes on the trigger and
+/// "send" into those words and the phrase. The recognizer decides where a
+/// chunk ends and a pause does not reliably end one, so the parser's rule
+/// that a trigger must come first would leave this phrase as text. Only
+/// the send, and only as the very last words: the trigger anywhere else
+/// is still dictation. The parser decides what counts as the trigger; the
+/// last word has to be "send" exactly, since a send cannot be taken back.
+fn split_trailing_send<'a>(text: &'a str, trigger: &str) -> Option<(&'a str, &'a str)> {
+    use promptbox::core::commands::{Command, extract};
+    let mut start = text.len();
+    // A trigger can come through as two words, so up to three in all.
+    for words in 1..=3 {
+        start = text[..start]
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_whitespace())
+            .len();
+        let tail = &text[start..];
+        if words == 1 {
+            let last = tail.trim().trim_matches(|c: char| !c.is_alphanumeric());
+            if !last.eq_ignore_ascii_case("send") {
+                return None;
+            }
+        } else if extract(tail, trigger).commands == [Command::Send] {
+            let before = text[..start].trim_end().trim_end_matches(',');
+            return (!before.is_empty()).then_some((before, tail));
+        }
+    }
+    None
 }

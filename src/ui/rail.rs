@@ -434,7 +434,7 @@ fn working_set_rows(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: boo
         });
     }
     let recent = if compact { "+R" } else { "+ Recent sessions" };
-    let SetRule::Recent { hours } = SetRule::DEFAULT;
+    let SetRule::Recent { hours, .. } = SetRule::DEFAULT;
     if ui
         .add(
             egui::Button::new(

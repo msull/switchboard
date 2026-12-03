@@ -86,7 +86,8 @@ fn call(port: &mut Port, request: Request) -> Reply {
 }
 
 /// Send `request` from a client thread and run `turn` on the app until
-/// the reply arrives, failing after five seconds.
+/// the reply arrives, failing after five seconds. Whatever the request
+/// queued for a pane has reached it on return.
 fn call_with(
     port: &mut Port,
     request: Request,
@@ -103,6 +104,7 @@ fn call_with(
         turn(&mut port.app);
         std::thread::sleep(Duration::from_millis(2));
     }
+    port.app.settle_host();
     client.join().expect("client thread")
 }
 
@@ -128,6 +130,7 @@ fn session_new(project: &str, prompt: Option<&str>) -> Body {
         env: std::collections::BTreeMap::new(),
         env_sets: Vec::new(),
         replaces: None,
+        dispatch_role: None,
     }
 }
 
@@ -1118,6 +1121,7 @@ fn granted_session(env: &mut EnvPort) -> (String, String) {
                 env: std::collections::BTreeMap::new(),
                 env_sets: vec!["dev".into()],
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );

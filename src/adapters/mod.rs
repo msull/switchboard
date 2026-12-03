@@ -9,6 +9,9 @@ pub mod controller;
 pub mod diff;
 pub mod dispatch;
 pub mod displays;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod dnssd;
 pub mod dock;
 pub mod dotenv;
 pub mod fakes;
@@ -22,6 +25,7 @@ pub mod project_config;
 pub mod remote;
 pub mod round_files;
 pub mod scrollback;
+pub mod standing;
 pub mod store;
 pub mod tmux;
 pub mod transcript;

@@ -154,7 +154,11 @@ refused.
 - `repo` is the repository's URL. Dispatch keeps its own clone of it
   under its data directory and fetches before every cut. Each ticket
   works in a worktree of that clone, so your own checkout is never
-  touched.
+  touched. The first clone, of this repository and of each lane's,
+  cannot prompt: over ssh the key must be usable from an agent or a
+  keychain (an `SSH_ASKPASS` program is not asked) and the host already
+  known, and over https git needs a credential helper or an askpass
+  program. Otherwise the first ticket parks with git's reason.
 - `base` is the branch tickets branch from (default `main`), and
   `remote` names the remote (default `origin`).
 - `space` is the Switchboard workspace every ticket's project goes
@@ -168,10 +172,16 @@ names it, and it never edits labels.
 
 **`[[lanes]]`** are the places a ticket works. A single repository has
 one lane at `path = "."`. `setup` runs once in each new worktree,
-before the lane's first agent. It buys a tree that is ready to build
-when the agent starts. Without it, the first agent spends its turn
-fetching dependencies, and the gate may fail on a cold cache. Make it
-safe to run twice: a restart that changed it runs it again.
+before the first stage that serves the lane or runs in it, and
+finishes before that stage's `before`, `serve` or agent starts. A
+`root` or `joined` stage sets up every chosen lane, or every lane
+before the `lanes` decision has chosen any, so an investigator in the
+ticket's tree finds each lane installed; name the lane trees in its
+prompt (`{project.root}` plus each lane's `path`). It buys a tree
+that is ready to build when the agent starts. Without it, the first
+agent spends its turn fetching dependencies, and the gate may fail on
+a cold cache. A setup that fails parks the ticket. Make it safe to
+run twice: a restart that changed it runs it again.
 
 **`[operators.<name>]`** are the agents. `kind = "claude"` is Claude
 Code, whose Stop is the signal that an attempt finished. `guidance`
@@ -230,9 +240,11 @@ merge. It never merges anything itself. While it waits, its decision
 in place of `repo` works in that directory as it is, with no clone and
 no branch per ticket. `[source] kind = "task-file"` with `path` and
 `marker` names the lines of a file that carry the marker as its
-tickets, and `kind = "manual"` a ticket typed on the command line;
-both parse today, and nothing takes a ticket from either yet, so a
-GitHub issue is the only intake. That shape also gives up code review
+tickets, and `kind = "manual"` a ticket typed on the command line with
+`dispatch take <project> --title <text> --body <text> [--key <id>]
+[--lane <name>]...` (see
+[Tickets typed in](dispatch.md#tickets-typed-in)). Nothing takes a
+ticket from a task file yet. That shape also gives up code review
 (step 2) and `without_lane` (step 4), both of which need a clone.
 [Pipeline: PTA](dispatch.md#pipeline-pta) is the worked example.
 
@@ -309,6 +321,18 @@ guidance = "Address one round of review points on the branch. For each point, fi
   pass without asking. With the default `ask`, every round with open
   points is a question. `auto` pairs with `style_rounds`: rounds go
   on unasked until only wording is left, and then they stop.
+
+The question lists the open points by number. A note on `fix` is the
+fix pass's scope: `dispatch decide <ticket> <id> fix --note "take
+points 1 and 3; skip the rest"` gives the fixer only those points, and
+the note opens its prompt. The points left out are closed, listed in
+the next round under "Left out by the fix note". A note in doubt ("1
+and 3 or maybe 2") passes every point and still reaches the fixer
+verbatim. On a ticket of someone else's pull requests, a fix commit
+that touches a file the review did not read fails the round, naming
+the file, unless the note names it ("also update CHANGELOG.md"); the
+question offers `accept` to keep the commit. Dispatch never resets it:
+to undo it, reset the branch yourself and answer `rerun`.
 
 **`budget_usd`** on an operator is meant as a budget per ticket across
 that operator's attempts, priced by `[policy] rates` (step 8).
@@ -595,7 +619,7 @@ decisions = { lanes = "ask", finalize = "ask", review-code = "auto" }
 ```
 
 **Lanes with their own repositories.** A lane with `repo` is cloned by
-Dispatch too, and cut as a worktree at its `path` inside the ticket's
+Dispatch too (with no prompt, as the project's `repo` is), and cut as a worktree at its `path` inside the ticket's
 tree, so the layout matches a checkout of the workspace. `base` is the
 lane's own integration branch. Without it the lane branches from the
 project's `base`, which for the frontend is the wrong branch. `setup`

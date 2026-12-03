@@ -17,6 +17,7 @@ use super::model::{
     SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, Views, WindowFrame, Workspace,
 };
 use super::model::{BACKGROUND_HOLD, StopPending, WAKEUP_HOLD, Wakeup};
+use super::model::{DispatchRole, HiddenKinds, KindGroup};
 use super::reconcile::RECORD_ID_ENV;
 use crate::ports::agent::AgentLaunch;
 use crate::ports::changes::{DiffBody, DiffLine, FileDiff, FileStatus, LineKind};
@@ -89,6 +90,9 @@ fn record(project: ProjectId, kind: SessionKind, order: u32) -> SessionRecord {
         env: Vec::new(),
         env_sets: Vec::new(),
         token_hash: None,
+        standing: None,
+        replaced: Vec::new(),
+        dispatch_role: None,
         asking: None,
     }
 }
@@ -169,6 +173,7 @@ fn spawns(effects: &[Effect]) -> Vec<&Effect> {
 
 fn event(kind: EventKind, at_ms: u64) -> SessionEvent {
     SessionEvent {
+        source: None,
         at: Clock::at(at_ms).wall,
         seq: 0,
         record_id: None,
@@ -1708,6 +1713,7 @@ fn a_stop_keeps_what_it_listed_until_the_session_starts_or_ends() {
     let send = |core: &mut AppCore, kind: EventKind, at: u64| {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -1813,6 +1819,7 @@ fn the_session_view_says_what_the_stop_listed_and_until_when_it_holds() {
     assert_eq!((view.wakeup_at_ms, view.held_until_ms), (None, None));
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             ..event(
                 EventKind::Stopped {
@@ -1853,6 +1860,7 @@ fn a_stop_is_remembered_on_its_own_and_an_outside_wait_reads_as_waiting() {
     assert_eq!(core.session(id).unwrap().last_stop_at, None);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             ..event(EventKind::PromptSubmitted, 100)
         }]),
@@ -1862,6 +1870,7 @@ fn a_stop_is_remembered_on_its_own_and_an_outside_wait_reads_as_waiting() {
     assert_eq!(core.session(id).unwrap().last_stop_at, None);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             // A second later: the wall clock is whole seconds.
             ..event(
@@ -1910,6 +1919,7 @@ fn unknown_activity_is_starting_for_claude_working_for_codex_idle_for_others() {
     // The first hook ends the starting state.
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[0]),
             ..event(EventKind::SessionStart, 100)
         }]),
@@ -1949,6 +1959,7 @@ fn waiting_reason_follows_the_event() {
     for (i, (kind, expected)) in cases.into_iter().enumerate() {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(ids[0]),
                 ..event(kind.clone(), 1_000 * (u64::try_from(i).unwrap() + 1))
             }]),
@@ -1965,6 +1976,7 @@ fn host_liveness_overrides_activity() {
     let (mut core, _, ids) = with_records(&[agent()], |s| Some(running(s.id)));
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[0]),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -2652,6 +2664,9 @@ fn session_edits_save() {
 #[test]
 fn cloning_a_session_asks_for_a_transcript_copy_then_makes_a_cold_record() {
     let (mut core, id) = resumable_agent();
+    core.edit_session(id, &mut crate::core::action::Out::default(), |s| {
+        s.replaced = vec![Uuid::new_v4()];
+    });
     let handle = core.session(id).unwrap().resume.clone().unwrap();
     let e = core.dispatch(
         AppAction::CloneSession {
@@ -2704,6 +2719,10 @@ fn cloning_a_session_asks_for_a_transcript_copy_then_makes_a_cold_record() {
     assert_eq!(clone.kind, source.kind);
     assert_eq!(clone.cwd, source.cwd);
     assert_eq!(clone.resume, Some(forked));
+    assert!(
+        clone.replaced.is_empty(),
+        "the source's are not the clone's"
+    );
     assert_eq!(clone.layout.order, source.layout.order + 1);
     assert_eq!(clone.created, Clock::at(2).wall);
     assert!(!clone.not_resumable && !core.is_in_flight(clone.id));
@@ -3194,6 +3213,7 @@ fn events_match_by_record_id_not_cwd() {
     let (mut core, _, ids) = with_records(&[agent(), agent()], |s| Some(running(s.id)));
     let e = core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[1]),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -3225,6 +3245,7 @@ fn events_match_by_provider_session_id() {
     let (mut core, _) = loaded(vec![w], vec![running(ida), running(idb)]);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             provider_session_id: Some(hb.provider_id()),
             ..event(
                 EventKind::Stopped {
@@ -3253,6 +3274,7 @@ fn unmatched_events_are_ignored() {
                 100,
             ),
             SessionEvent {
+                source: None,
                 provider_session_id: Some("nobody".into()),
                 ..event(
                     EventKind::Stopped {
@@ -3263,6 +3285,7 @@ fn unmatched_events_are_ignored() {
                 )
             },
             SessionEvent {
+                source: None,
                 record_id: Some(RecordId::new()),
                 ..event(
                     EventKind::Stopped {
@@ -3283,6 +3306,7 @@ fn unmatched_events_are_ignored() {
 fn older_or_equal_events_are_ignored() {
     let (mut core, _, ids) = with_records(&[agent()], |s| Some(running(s.id)));
     let at = |kind, ms| SessionEvent {
+        source: None,
         record_id: Some(ids[0]),
         ..event(kind, ms)
     };
@@ -3405,6 +3429,7 @@ fn event_kinds_map_to_activities() {
     for (i, (kind, expected)) in cases.into_iter().enumerate() {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(ids[0]),
                 ..event(kind.clone(), 1_000 * (u64::try_from(i).unwrap() + 1))
             }]),
@@ -3430,6 +3455,7 @@ fn session_start_fills_in_transcript_path() {
     let (mut core, _) = loaded(vec![w], vec![]);
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             transcript_path: Some("/t/1.jsonl".into()),
             ..event(EventKind::SessionStart, 100)
@@ -3448,6 +3474,7 @@ fn session_start_fills_in_transcript_path() {
     // A later start with a different path does not overwrite what we have.
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             transcript_path: Some("/t/2.jsonl".into()),
             ..event(EventKind::SessionStart, 200)
@@ -3489,11 +3516,13 @@ fn a_new_session_id_from_the_pane_rebinds_the_record_after_clear() {
     core.dispatch(
         AppAction::Events(vec![
             SessionEvent {
+                source: None,
                 record_id: Some(id),
                 provider_session_id: Some(old.to_string()),
                 ..event(EventKind::PromptSubmitted, 1000)
             },
             SessionEvent {
+                source: None,
                 provider_session_id: Some(new.to_string()),
                 transcript_path: Some("/t/new.jsonl".into()),
                 ..event(EventKind::SessionStart, 1500)
@@ -3512,6 +3541,7 @@ fn a_new_session_id_from_the_pane_rebinds_the_record_after_clear() {
     );
     let effects = core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(id),
             provider_session_id: Some(new.to_string()),
             transcript_path: Some("/t/new.jsonl".into()),
@@ -3555,6 +3585,7 @@ fn events_coalesce_saves_per_workspace() {
     let events = ids
         .iter()
         .map(|id| SessionEvent {
+            source: None,
             record_id: Some(*id),
             ..event(EventKind::PromptSubmitted, 100)
         })
@@ -3650,6 +3681,7 @@ fn sessions_sorted_by_state_then_order() {
     );
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(ids[3]),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -3680,6 +3712,7 @@ fn all_sessions_sorted_waiting_first_then_project_recency() {
     );
     core.dispatch(
         AppAction::Events(vec![SessionEvent {
+            source: None,
             record_id: Some(old_agent),
             ..event(EventKind::PermissionRequested { tool: None }, 100)
         }]),
@@ -4856,6 +4889,7 @@ mod workflow {
         core.edit_session(source, &mut Out::default(), |s| {
             s.env_sets = vec!["dev".into()];
             s.token_hash = Some("h".into());
+            s.replaced = vec![Uuid::new_v4()];
         });
         core.dispatch(
             AppAction::StartWorkflow {
@@ -4876,6 +4910,7 @@ mod workflow {
         let planner = core.session(run_of(&core).planner.unwrap()).unwrap();
         assert!(planner.env_sets.is_empty());
         assert_eq!(planner.token_hash, None);
+        assert!(planner.replaced.is_empty());
     }
 
     #[test]
@@ -5147,6 +5182,7 @@ mod workflow {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at_ms: u64) {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at_ms)
             }]),
@@ -6316,6 +6352,7 @@ mod workflow {
                     reviewer_cwd: None,
                     reviewer_args: Vec::new(),
                     owner_round: Some("  Step 3 deletes data.  ".into()),
+                    dispatch_role: None,
                 },
             },
             Clock::at(100),
@@ -7126,7 +7163,7 @@ fn recent_set(core: &mut AppCore, hours: u32, at: u64) -> SetId {
     core.dispatch(
         AppAction::NewRuleSet {
             name: None,
-            rule: SetRule::Recent { hours },
+            rule: SetRule::recent(hours),
         },
         Clock::at(at),
     );
@@ -7169,6 +7206,7 @@ fn printed(id: RecordId, at_ms: u64) -> HostStatus {
 /// A hook event aimed at `id` by its record id.
 fn hook(id: RecordId, kind: EventKind, at_ms: u64) -> AppAction {
     AppAction::Events(vec![SessionEvent {
+        source: None,
         record_id: Some(id),
         ..event(kind, at_ms)
     }])
@@ -7292,11 +7330,11 @@ fn a_new_rule_sets_hours_are_clamped() {
     let high = recent_set(&mut core, 10_000, 1_000);
     assert_eq!(
         core.working_set(low).unwrap().rule,
-        Some(SetRule::Recent { hours: 1 })
+        Some(SetRule::recent(1))
     );
     assert_eq!(
         core.working_set(high).unwrap().rule,
-        Some(SetRule::Recent { hours: 720 })
+        Some(SetRule::recent(720))
     );
 }
 
@@ -7332,7 +7370,7 @@ fn widening_the_hours_brings_back_quiet_sessions() {
             AppAction::SetRuleHours { set, hours: asked },
             Clock::at(2 * HOUR_MS),
         );
-        assert_eq!(hours(&core), Some(SetRule::Recent { hours: kept }));
+        assert_eq!(hours(&core), Some(SetRule::recent(kept)));
     }
     // A hand set has no hours to change.
     let hand = new_set(&mut core, 3);
@@ -7570,6 +7608,293 @@ fn undo_restores_a_dismissal() {
     assert!(members(&core, set).is_empty());
 }
 
+// --- rule set filters: Dispatch's unattended sessions and kinds
+
+fn sorted(mut ids: Vec<RecordId>) -> Vec<RecordId> {
+    ids.sort();
+    ids
+}
+
+fn mark(core: &mut AppCore, id: RecordId, role: Option<DispatchRole>) {
+    core.edit_session(id, &mut crate::core::action::Out::default(), |s| {
+        s.dispatch_role = role;
+    });
+}
+
+fn rule_of(core: &AppCore, set: SetId) -> SetRule {
+    core.working_set(set).unwrap().rule.unwrap()
+}
+
+/// Seven sessions in one window: an unattended stage agent, an
+/// unattended lane service, the runner (named only in settings), an
+/// attended held stage, an attended supervisor, the console and one
+/// made by hand. The held stage and the hand-made one carry a worker's
+/// op, which membership never reads.
+#[test]
+fn a_recent_set_hides_dispatchs_unattended_sessions_until_shown() {
+    let kinds = [
+        agent(),
+        SessionKind::Service,
+        SessionKind::Shell,
+        agent(),
+        agent(),
+        SessionKind::Shell,
+        SessionKind::Shell,
+    ];
+    let (mut core, _, ids) = with_records(&kinds, |_| None);
+    let [stage, service, runner, held, supervisor, console, by_hand] = ids[..] else {
+        unreachable!()
+    };
+    mark(&mut core, stage, Some(DispatchRole::Unattended));
+    mark(&mut core, service, Some(DispatchRole::Unattended));
+    mark(&mut core, held, Some(DispatchRole::Attended));
+    mark(&mut core, supervisor, Some(DispatchRole::Attended));
+    for id in [held, by_hand] {
+        core.edit_session(id, &mut crate::core::action::Out::default(), |s| {
+            s.op = Some("ab12cd34-0123456789".into());
+        });
+    }
+    core.settings.dispatch_runner = Some(runner);
+    core.settings.dispatch_console = Some(console);
+    let set = recent_set(&mut core, 24, 1_000);
+    assert_eq!(rule_of(&core, set), SetRule::DEFAULT);
+    tick(&mut core, 2_000);
+    assert_eq!(
+        sorted(members(&core, set)),
+        sorted(vec![held, supervisor, console, by_hand])
+    );
+    let tally = core.rule_tally(set);
+    assert_eq!(tally.unattended_hidden, 3);
+    assert_eq!((tally.agents, tally.shells, tally.services), (2, 2, 0));
+    let effects = core.dispatch(
+        AppAction::SetRuleShowUnattended { set, show: true },
+        Clock::at(3_000),
+    );
+    assert!(effects.iter().any(|e| matches!(e, Effect::SaveViews(_))));
+    assert_eq!(sorted(members(&core, set)), sorted(ids.clone()));
+    let tally = core.rule_tally(set);
+    assert_eq!(tally.unattended_hidden, 0);
+    assert_eq!(
+        (tally.agents, tally.shells, tally.services, tally.commands),
+        (3, 3, 1, 0)
+    );
+    core.dispatch(
+        AppAction::SetRuleShowUnattended { set, show: false },
+        Clock::at(4_000),
+    );
+    assert_eq!(members(&core, set).len(), 4);
+}
+
+#[test]
+fn each_kind_toggle_leaves_out_only_its_kind_and_brings_it_back() {
+    let kinds = [
+        agent(),
+        SessionKind::Shell,
+        SessionKind::Service,
+        SessionKind::Command,
+        SessionKind::Agent(AgentKind::Codex),
+    ];
+    let (mut core, _, ids) = with_records(&kinds, |_| None);
+    let set = recent_set(&mut core, 24, 1_000);
+    tick(&mut core, 2_000);
+    for (at, group) in (3_000..).step_by(1_000).zip(KindGroup::ALL) {
+        let effects = core.dispatch(
+            AppAction::SetRuleKindShown {
+                set,
+                kind: group,
+                show: false,
+            },
+            Clock::at(at),
+        );
+        assert!(effects.iter().any(|e| matches!(e, Effect::SaveViews(_))));
+        let SetRule::Recent { hidden, .. } = rule_of(&core, set);
+        assert!(hidden.hides(group));
+        let expected: Vec<RecordId> = ids
+            .iter()
+            .zip(kinds)
+            .filter(|(_, k)| KindGroup::of(*k) != group)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(sorted(members(&core, set)), sorted(expected), "{group:?}");
+        // The tally still counts the hidden kind, so its pill can say
+        // what lighting it would show.
+        let tally = core.rule_tally(set);
+        let want = if group == KindGroup::Agents { 2 } else { 1 };
+        assert_eq!(tally.count(group), want, "{group:?}");
+        core.dispatch(
+            AppAction::SetRuleKindShown {
+                set,
+                kind: group,
+                show: true,
+            },
+            Clock::at(at + 500),
+        );
+        assert_eq!(members(&core, set).len(), kinds.len(), "{group:?}");
+    }
+    // A kind's count follows the Dispatch filter.
+    mark(&mut core, ids[0], Some(DispatchRole::Unattended));
+    tick(&mut core, 10_000);
+    let tally = core.rule_tally(set);
+    assert_eq!((tally.agents, tally.unattended_hidden), (1, 1));
+    core.dispatch(
+        AppAction::SetRuleShowUnattended { set, show: true },
+        Clock::at(11_000),
+    );
+    assert_eq!(core.rule_tally(set).agents, 2);
+}
+
+#[test]
+fn the_filters_survive_a_new_set_the_hours_and_a_clone_and_a_hand_set_ignores_them() {
+    let (mut core, _, _) = with_records(&[SessionKind::Shell], |_| None);
+    let mut hidden = HiddenKinds::default();
+    hidden.set(KindGroup::Shells, true);
+    let asked = SetRule::Recent {
+        hours: 10_000,
+        show_unattended: true,
+        hidden,
+    };
+    core.dispatch(
+        AppAction::NewRuleSet {
+            name: None,
+            rule: asked,
+        },
+        Clock::at(1_000),
+    );
+    let set = core.working_sets().last().unwrap().id;
+    let SetRule::Recent {
+        hours,
+        show_unattended,
+        hidden: kept,
+    } = rule_of(&core, set);
+    assert!(hours < 10_000, "the hours are clamped");
+    assert!(show_unattended);
+    assert_eq!(kept, hidden);
+    core.dispatch(AppAction::SetRuleHours { set, hours: 2 }, Clock::at(2_000));
+    assert_eq!(
+        rule_of(&core, set),
+        SetRule::Recent {
+            hours: 2,
+            show_unattended: true,
+            hidden,
+        }
+    );
+    core.dispatch(
+        AppAction::NewWorkingSet {
+            name: None,
+            clone_of: Some(set),
+            with: None,
+            columns: 24,
+        },
+        Clock::at(3_000),
+    );
+    let clone = core.working_sets().last().unwrap().id;
+    assert_eq!(rule_of(&core, clone), rule_of(&core, set));
+    let hand = new_set(&mut core, 4_000);
+    let before = core.working_set(hand).unwrap().clone();
+    let a = core.dispatch(
+        AppAction::SetRuleShowUnattended {
+            set: hand,
+            show: true,
+        },
+        Clock::at(5_000),
+    );
+    let b = core.dispatch(
+        AppAction::SetRuleKindShown {
+            set: hand,
+            kind: KindGroup::Agents,
+            show: false,
+        },
+        Clock::at(6_000),
+    );
+    assert_eq!(core.working_set(hand).unwrap(), &before);
+    assert!(
+        !a.iter()
+            .chain(&b)
+            .any(|e| matches!(e, Effect::SaveViews(_)))
+    );
+}
+
+#[test]
+fn a_dismissal_outlives_a_kind_filter_and_new_activity_ends_it() {
+    let (mut core, _, ids) = with_records(&[agent()], |r| Some(running(r.id)));
+    let id = ids[0];
+    let set = recent_set(&mut core, 24, 1_000);
+    tick(&mut core, 2_000);
+    dismiss(&mut core, set, id, 3_000);
+    let shown = |show| AppAction::SetRuleKindShown {
+        set,
+        kind: KindGroup::Agents,
+        show,
+    };
+    core.dispatch(shown(false), Clock::at(4_000));
+    core.dispatch(shown(true), Clock::at(5_000));
+    assert!(members(&core, set).is_empty(), "still dismissed");
+    assert_eq!(core.working_set(set).unwrap().dismissed.len(), 1);
+    core.dispatch(
+        hook(id, EventKind::PromptSubmitted, 6_000),
+        Clock::at(6_000),
+    );
+    tick(&mut core, 7_000);
+    assert_eq!(members(&core, set), vec![id]);
+}
+
+#[test]
+fn a_filtered_out_waiting_session_leaves_the_set_but_not_the_waiting_count() {
+    let (mut core, _, ids) = with_records(&[agent(), SessionKind::Shell], |r| Some(running(r.id)));
+    let (worker, shell) = (ids[0], ids[1]);
+    mark(&mut core, worker, Some(DispatchRole::Unattended));
+    core.dispatch(
+        hook(
+            worker,
+            EventKind::PermissionRequested {
+                tool: Some("Bash".into()),
+            },
+            1_500,
+        ),
+        Clock::at(1_500),
+    );
+    assert!(core.counts_as_waiting(worker));
+    let set = recent_set(&mut core, 24, 2_000);
+    tick(&mut core, 3_000);
+    let ws = core.working_set(set).unwrap();
+    assert_eq!(core.set_card_count(ws), 1);
+    let cards = core.set_cards(ws, 24);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].target, PinTarget::Session(shell));
+    assert_eq!(core.waiting_count_in(SpaceId::DEFAULT), 1);
+}
+
+#[test]
+fn an_owners_clone_of_a_marked_session_is_unmarked() {
+    let (mut core, id) = resumable_agent();
+    mark(&mut core, id, Some(DispatchRole::Unattended));
+    core.dispatch(
+        AppAction::CloneSession {
+            id,
+            before: 1,
+            prompt: "p".into(),
+        },
+        Clock::at(1),
+    );
+    core.dispatch(
+        AppAction::TranscriptCloned {
+            source: id,
+            prompt: "p".into(),
+            result: Ok(claude_handle()),
+        },
+        Clock::at(2),
+    );
+    let project = core.session(id).unwrap().project;
+    let clone = core
+        .workspace(project)
+        .unwrap()
+        .sessions
+        .iter()
+        .find(|s| s.id != id)
+        .unwrap();
+    assert_eq!(clone.dispatch_role, None);
+}
+
 /// Six shells that printed at distinct times, on a rule set laid out
 /// at 30 columns: newest first, `ids[5]` is card 0.
 fn six_on_a_grid() -> (AppCore, SetId, Vec<RecordId>) {
@@ -7774,7 +8099,127 @@ mod control {
             env: BTreeMap::new(),
             env_sets: Vec::new(),
             replaces: None,
+            dispatch_role: None,
         }
+    }
+
+    fn role(core: &AppCore, id: RecordId) -> Option<DispatchRole> {
+        core.session(id).unwrap().dispatch_role
+    }
+
+    fn made_session(core: &mut AppCore, op: &str) -> RecordId {
+        let outcome = core.take_control_outcome(op).unwrap();
+        assert_eq!(outcome.error, None);
+        let made = outcome
+            .made
+            .iter()
+            .find(|m| m.kind == RecordKind::Session)
+            .unwrap();
+        RecordId(made.id.parse().unwrap())
+    }
+
+    #[test]
+    fn a_session_new_and_a_clone_keep_the_mark_they_were_sent() {
+        let (mut core, source) = resumable_agent();
+        let project = core.session(source).unwrap().project;
+        mark(&mut core, source, Some(DispatchRole::Unattended));
+        for (op, mark) in [
+            ("a", Some(DispatchRole::Unattended)),
+            ("b", Some(DispatchRole::Attended)),
+            ("c", None),
+        ] {
+            let mut action = new_session_op(project, None);
+            if let ControlAction::NewSession { dispatch_role, .. } = &mut action {
+                *dispatch_role = mark;
+            }
+            control(&mut core, op, action, 1);
+            let id = made_session(&mut core, op);
+            assert_eq!(role(&core, id), mark, "{op}");
+        }
+        for (op, mark) in [
+            ("d", Some(DispatchRole::Attended)),
+            // No mark asked: the source's is not copied.
+            ("e", None),
+        ] {
+            control(
+                &mut core,
+                op,
+                ControlAction::CloneSession {
+                    source,
+                    name: "fixer".into(),
+                    prompt: "Fix.".into(),
+                    notes: String::new(),
+                    env_sets: Vec::new(),
+                    dispatch_role: mark,
+                },
+                2,
+            );
+            let id = made_session(&mut core, op);
+            assert_eq!(role(&core, id), mark, "{op}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_start_marks_its_reviewer_run_and_later_planner() {
+        let (mut core, source) = resumable_agent();
+        let def = WorkflowDefinition {
+            name: "Dispatch: reviewer@abc".into(),
+            ..WorkflowDefinition::default()
+        };
+        control(&mut core, "def", ControlAction::InstallDefinition(def), 1);
+        control(
+            &mut core,
+            "run",
+            ControlAction::StartWorkflow {
+                source,
+                plan: "/dispatch/t1/review/1/repo/plan.md".into(),
+                definition: "Dispatch: reviewer@abc".into(),
+                reviewer_cwd: None,
+                reviewer_args: Vec::new(),
+                owner_round: None,
+                dispatch_role: Some(DispatchRole::Unattended),
+            },
+            2,
+        );
+        let run = core.workflows().next().unwrap().clone();
+        assert_eq!(run.dispatch_role, Some(DispatchRole::Unattended));
+        assert_eq!(role(&core, run.reviewer), Some(DispatchRole::Unattended));
+        assert_eq!(role(&core, source), None, "the source is left alone");
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run: run.id,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(3),
+        );
+        let planner = core.workflow(run.id).unwrap().planner.unwrap();
+        assert_eq!(role(&core, planner), Some(DispatchRole::Unattended));
+    }
+
+    #[test]
+    fn an_owners_workflow_from_a_marked_source_makes_unmarked_sessions() {
+        let (mut core, source) = resumable_agent();
+        mark(&mut core, source, Some(DispatchRole::Unattended));
+        core.dispatch(
+            AppAction::StartWorkflow {
+                source,
+                plan: "/tmp/proj/docs/plan.md".into(),
+                definition: crate::core::model::BUILTIN_WORKFLOW.into(),
+            },
+            Clock::at(1),
+        );
+        let run = core.workflows().next().unwrap().clone();
+        assert_eq!(run.dispatch_role, None);
+        assert_eq!(role(&core, run.reviewer), None);
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run: run.id,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(2),
+        );
+        let planner = core.workflow(run.id).unwrap().planner.unwrap();
+        assert_eq!(role(&core, planner), None, "never the source's mark");
     }
 
     fn at(x: u32) -> GridRect {
@@ -7815,7 +8260,7 @@ mod control {
         let [old, x] = [ids[0], ids[1]];
         let a = hand_set(SpaceId::DEFAULT, &[(old, at(0)), (x, at(10))]);
         let rule = WorkingSet {
-            rule: Some(SetRule::Recent { hours: 24 }),
+            rule: Some(SetRule::recent(24)),
             dismissed: vec![crate::core::Dismissal {
                 record: old,
                 at: SystemTime::UNIX_EPOCH,
@@ -7961,6 +8406,7 @@ mod control {
                 prompt: "Rebase.".into(),
                 notes: String::new(),
                 env_sets: Vec::new(),
+                dispatch_role: None,
             },
             12,
         );
@@ -7972,6 +8418,47 @@ mod control {
             .find(|s| s.name == "rebaser")
             .expect("the clone's record");
         assert!(clone.env.is_empty(), "{:?}", clone.env);
+    }
+
+    /// The port's run of a command launches it once; a second run while
+    /// the pane is live is refused and starts nothing.
+    #[test]
+    fn a_port_run_launches_a_runnable_command_once_and_not_while_live() {
+        let (mut core, _, ids) = with_records(&[SessionKind::Command], |_| None);
+        let id = ids[0];
+        let effects = control(&mut core, "op-1", ControlAction::Run(id), 2);
+        assert_eq!(super::spawns(&effects).len(), 1, "{effects:?}");
+        assert_eq!(core.take_control_outcome("op-1").unwrap().error, None);
+        core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(3));
+        let effects = control(&mut core, "op-2", ControlAction::Run(id), 4);
+        assert!(super::spawns(&effects).is_empty(), "{effects:?}");
+        let error = core.take_control_outcome("op-2").unwrap().error.unwrap();
+        assert!(error.starts_with("running"), "{error}");
+    }
+
+    /// An entry from the project file nobody approved is refused, and
+    /// so are an agent and a service: only a command is run this way.
+    #[test]
+    fn a_port_run_refuses_an_unapproved_entry_an_agent_and_a_service() {
+        let (mut core, pid, ids) = with_records(&[agent(), SessionKind::Service], |_| None);
+        read(
+            &mut core,
+            pid,
+            config(vec![entry("lint", SessionKind::Command, "cargo clippy")]),
+            1,
+        );
+        let lint = defined(&core, pid, "lint").id;
+        for (n, id, want) in [
+            (1, lint, "not approved"),
+            (2, ids[0], "not a command"),
+            (3, ids[1], "not a command"),
+        ] {
+            let op = format!("op-{n}");
+            let effects = control(&mut core, &op, ControlAction::Run(id), 2);
+            assert!(super::spawns(&effects).is_empty(), "{effects:?}");
+            let error = core.take_control_outcome(&op).unwrap().error.unwrap();
+            assert!(error.contains(want), "{error}");
+        }
     }
 
     /// The port's resume of a running pane leaves it as it is: the
@@ -8043,6 +8530,9 @@ mod control {
     #[test]
     fn a_session_cloned_by_the_port_exists_before_its_copy_and_launches_from_it() {
         let (mut core, source) = resumable_agent();
+        core.edit_session(source, &mut crate::core::action::Out::default(), |s| {
+            s.replaced = vec![Uuid::new_v4()];
+        });
         let pid = core.session(source).unwrap().project;
         let effects = control(
             &mut core,
@@ -8053,6 +8543,7 @@ mod control {
                 prompt: "Rebase onto main.".into(),
                 notes: "Dispatch ticket 1, rebase".into(),
                 env_sets: Vec::new(),
+                dispatch_role: None,
             },
             10,
         );
@@ -8073,6 +8564,7 @@ mod control {
         assert_eq!(record.notes, "Dispatch ticket 1, rebase");
         assert!(record.pending_launch);
         assert_eq!(record.resume, None, "no handle until the copy exists");
+        assert!(record.replaced.is_empty());
         assert_eq!(record.cwd, core.session(source).unwrap().cwd);
         assert!(
             effects
@@ -8106,6 +8598,7 @@ mod control {
                 prompt: "again".into(),
                 notes: String::new(),
                 env_sets: Vec::new(),
+                dispatch_role: None,
             },
             12,
         );
@@ -8388,6 +8881,7 @@ mod control {
             created: t,
             updated: t,
             op: None,
+            dispatch_role: None,
         });
     }
 
@@ -8547,6 +9041,7 @@ mod control {
                 reviewer_cwd: Some("/dispatch/t1/review/1/repo".into()),
                 reviewer_args: vec!["--allowedTools".into(), "Edit(//dispatch/**)".into()],
                 owner_round: None,
+                dispatch_role: None,
             },
             4,
         );
@@ -8598,6 +9093,7 @@ mod control {
                 reviewer_cwd: None,
                 reviewer_args: Vec::new(),
                 owner_round: None,
+                dispatch_role: None,
             },
             7,
         );
@@ -8834,6 +9330,29 @@ mod dispatch_page {
         );
     }
 
+    #[test]
+    fn a_ticket_source_is_its_number_or_else_its_key() {
+        use crate::core::dispatch::ticket_source;
+        let view = |kind: &str, number: Option<u64>, key: Option<&str>| TicketView {
+            kind: kind.into(),
+            number,
+            key: key.map(str::to_owned),
+            ..TicketView::default()
+        };
+        assert_eq!(ticket_source(&view("pull-request", Some(3), None)), "PR #3");
+        assert_eq!(ticket_source(&view("github", Some(104), None)), "#104");
+        assert_eq!(
+            ticket_source(&view("manual", None, Some("ABC-123"))),
+            "ABC-123"
+        );
+        assert_eq!(ticket_source(&view("manual", None, None)), "");
+        assert_eq!(
+            ticket_source(&view("github", Some(104), Some("ABC-123"))),
+            "#104",
+            "a numbered ticket never shows a key"
+        );
+    }
+
     /// A close can take several passes; the ticket stays findable under
     /// Parked meanwhile, and its standing is coloured as needing a look
     /// in the table and the header alike, as is an active ticket with
@@ -9010,6 +9529,7 @@ mod dispatch_page {
             decision: "d1".into(),
             answer: "frontend".into(),
             note: None,
+            by: None,
         };
         assert!(e.contains(&Effect::DispatchCall(body.clone())));
         let mut answered = core.ticket("t1").unwrap().decisions[0].clone();
@@ -9821,6 +10341,7 @@ mod dispatch_page {
         assert_eq!(agents[0].reason, "Claude asks whether to trust this folder");
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::SessionStart, 100)
             }]),
@@ -9830,6 +10351,7 @@ mod dispatch_page {
         // A permission request of its own, with its reason.
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 seq: 1,
                 ..event(
@@ -9898,6 +10420,7 @@ mod dispatch_page {
         );
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::SessionStart, 100)
             }]),
@@ -9943,6 +10466,7 @@ mod dispatch_page {
         assert!(!core.counts_as_waiting(id));
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::PermissionRequested { tool: None }, 100)
             }]),
@@ -9999,6 +10523,7 @@ mod dispatch_page {
         assert_eq!(core.waiting_count(), before + 1);
         let prompt = |at| {
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(EventKind::PromptSubmitted, at)
             }])
@@ -10010,6 +10535,7 @@ mod dispatch_page {
         );
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(
                     EventKind::Stopped {
@@ -10056,6 +10582,7 @@ mod dispatch_page {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -10438,6 +10965,7 @@ mod dispatch_page {
         let body = Body::Close {
             ticket: "t1".into(),
             reason: None,
+            by: None,
         };
         let e = core.dispatch(close, Clock::at(3));
         assert!(e.contains(&Effect::DispatchCall(body.clone())));
@@ -11653,6 +12181,7 @@ mod env_sets {
                 env: BTreeMap::new(),
                 env_sets: vec!["aws-dev".into()],
                 replaces: None,
+                dispatch_role: None,
             },
             10,
         );
@@ -11679,6 +12208,7 @@ mod env_sets {
                     prompt: "go".into(),
                     notes: String::new(),
                     env_sets: sets.clone(),
+                    dispatch_role: None,
                 },
                 11,
             );
@@ -11940,6 +12470,7 @@ mod answering {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) -> Vec<Effect> {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -12439,6 +12970,7 @@ mod prompting {
     fn hook(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) -> Vec<Effect> {
         core.dispatch(
             AppAction::Events(vec![SessionEvent {
+                source: None,
                 record_id: Some(id),
                 ..event(kind, at)
             }]),
@@ -12733,6 +13265,7 @@ mod remote {
             token_sha256: hash.into(),
             created: Clock::at(0).wall,
             last_seen: None,
+            agent: false,
         }
     }
 
@@ -12830,6 +13363,7 @@ mod remote {
             until: Duration::ZERO,
             code: "ABCD2345".into(),
             scope: Scope::Read,
+            agent: false,
             failures: 0,
             sources: Vec::new(),
         };
@@ -12885,6 +13419,7 @@ mod remote {
             AppAction::OpenPairing {
                 code: "ABCD2345".into(),
                 scope: Scope::Control,
+                agent: false,
             },
             Clock::at(1_000),
         );
@@ -12906,6 +13441,7 @@ mod remote {
             AppAction::OpenPairing {
                 code: "ABCD2345".into(),
                 scope: Scope::Read,
+                agent: false,
             },
             Clock::at(2_000),
         );
@@ -12929,6 +13465,7 @@ mod remote {
             AppAction::OpenPairing {
                 code: "ZZZZ2345".into(),
                 scope: Scope::Read,
+                agent: false,
             },
             Clock::at(3_000),
         );
@@ -12945,6 +13482,7 @@ mod remote {
             AppAction::OpenPairing {
                 code: "ABCD2345".into(),
                 scope: Scope::Read,
+                agent: false,
             },
             Clock::at(at),
         );
@@ -13123,6 +13661,7 @@ mod remote {
             AppAction::OpenPairing {
                 code: "ABCD2345".into(),
                 scope: Scope::Control,
+                agent: false,
             },
             Clock::at(1_000),
         );
@@ -13142,6 +13681,28 @@ mod remote {
             core.new_device("x", "h3".into(), Clock::at(0).wall).scope,
             Scope::Read
         );
+    }
+
+    /// The agent mark comes from the window the owner opened, and only
+    /// from it.
+    #[test]
+    fn a_window_opened_for_an_agent_makes_an_agent_device_and_one_without_makes_none() {
+        let mut core = loaded_core();
+        for agent in [true, false] {
+            core.dispatch(
+                AppAction::OpenPairing {
+                    code: "ABCD2345".into(),
+                    scope: Scope::Control,
+                    agent,
+                },
+                Clock::at(1_000),
+            );
+            assert_eq!(core.pairing().unwrap().agent, agent);
+            let made = core.new_device("laptop", "h".into(), Clock::at(1_001).wall);
+            assert_eq!(made.agent, agent);
+        }
+        core.dispatch(AppAction::ClosePairing, Clock::at(1_002));
+        assert!(!core.new_device("x", "h".into(), Clock::at(0).wall).agent);
     }
 
     #[test]
@@ -14279,4 +14840,1321 @@ mod window_fit {
             Some(frame(v.x, v.y, v.w, v.h - TITLE_BAR, "Built-in"))
         );
     }
+}
+
+// --- standing agents
+
+mod standing {
+    use super::*;
+    use crate::core::standing::{STANDING_PROJECT, launch_prompt};
+    use crate::core::{ControlAction, REPLACED_KEPT};
+    use crate::ports::standing::PreparedStanding;
+
+    const ROOT: &str = "/data/standing";
+
+    fn flags() -> Vec<String> {
+        vec!["--model".into(), "haiku".into()]
+    }
+
+    fn prepared(name: &str, hash: &str) -> PreparedStanding {
+        PreparedStanding {
+            dir: PathBuf::from(ROOT).join(name),
+            root: PathBuf::from(ROOT),
+            hash: hash.into(),
+        }
+    }
+
+    fn new_standing(name: &str, agent: AgentKind) -> AppAction {
+        AppAction::NewStanding {
+            name: name.into(),
+            agent,
+            instructions: None,
+            launch_flags: flags(),
+        }
+    }
+
+    fn standing_prepared(name: &str, agent: AgentKind, hash: &str) -> AppAction {
+        AppAction::StandingPrepared {
+            name: name.into(),
+            agent,
+            launch_flags: flags(),
+            result: Ok(prepared(name, hash)),
+        }
+    }
+
+    fn id_of(core: &AppCore, name: &str) -> RecordId {
+        core.workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.name == name)
+            .map(|s| s.id)
+            .expect("the standing record")
+    }
+
+    /// A core that made the standing agent `name` in `core`; the effects
+    /// of its `StandingPrepared`.
+    fn make(core: &mut AppCore, name: &str, agent: AgentKind, at: u64) -> (RecordId, Vec<Effect>) {
+        let effects = core.dispatch(new_standing(name, agent), Clock::at(at));
+        assert_eq!(
+            effects,
+            vec![Effect::PrepareStanding {
+                name: name.into(),
+                agent,
+                instructions: None,
+                launch_flags: flags(),
+            }]
+        );
+        let effects = core.dispatch(standing_prepared(name, agent, "h1"), Clock::at(at + 1));
+        (id_of(core, name), effects)
+    }
+
+    fn fresh() -> AppCore {
+        loaded(vec![], vec![]).0
+    }
+
+    /// The prepared launch of a Claude Code standing agent through to its
+    /// spawn, under a new session id, which is returned.
+    fn launch_claude(core: &mut AppCore, id: RecordId, at: u64) -> Uuid {
+        let sid = Uuid::new_v4();
+        core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: Some(ResumeHandle::ClaudeCode {
+                        session_id: sid,
+                        transcript: None,
+                    }),
+                }),
+            },
+            Clock::at(at),
+        );
+        core.dispatch(AppAction::Spawned { id, result: Ok(()) }, Clock::at(at + 1));
+        sid
+    }
+
+    fn start(core: &mut AppCore, id: RecordId, sid: Option<Uuid>, at: u64) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::Events(vec![SessionEvent {
+                source: None,
+                record_id: Some(id),
+                provider_session_id: sid.map(|s| s.to_string()),
+                ..event(EventKind::SessionStart, at)
+            }]),
+            Clock::at(at),
+        )
+    }
+
+    fn briefs(effects: &[Effect], agent: AgentKind) -> usize {
+        effects
+            .iter()
+            .filter(
+                |e| matches!(e, Effect::SendInput { text, .. } if *text == launch_prompt(agent)),
+            )
+            .count()
+    }
+
+    fn pending(core: &AppCore, id: RecordId) -> bool {
+        core.session(id)
+            .and_then(|s| s.standing.as_ref())
+            .expect("standing")
+            .brief_pending
+    }
+
+    #[test]
+    fn new_standing_makes_one_project_and_a_launched_record_for_each_kind() {
+        let mut core = fresh();
+        for (name, agent) in [("ops", AgentKind::ClaudeCode), ("rev", AgentKind::Codex)] {
+            let (id, effects) = make(&mut core, name, agent, 1_000);
+            let record = core.session(id).expect("record");
+            assert_eq!(record.kind, SessionKind::Agent(agent));
+            assert_eq!(record.cwd, PathBuf::from(ROOT).join(name));
+            assert_eq!(record.launch, Launch::Argv(flags()));
+            let standing = record.standing.clone().expect("standing");
+            assert_eq!(standing.seed_hash.as_deref(), Some("h1"));
+            assert_eq!(standing.restart_count, 0);
+            assert!(standing.brief_pending);
+            assert!(
+                effects.iter().any(|e| matches!(e, Effect::PrepareLaunch { id: i, kind, .. } if *i == id && *kind == agent)),
+                "{effects:?}"
+            );
+            assert!(!core.standing_stale(id));
+        }
+        let projects: Vec<_> = core
+            .workspaces()
+            .iter()
+            .filter(|w| w.project.root == std::path::Path::new(ROOT))
+            .collect();
+        assert_eq!(projects.len(), 1, "the second reuses the project");
+        assert_eq!(projects[0].project.name, STANDING_PROJECT);
+        assert_eq!(projects[0].sessions.len(), 2);
+    }
+
+    #[test]
+    fn a_duplicate_or_invalid_name_is_refused() {
+        let mut core = fresh();
+        make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        for name in ["ops", "../ops", "a/b", ".hidden", ""] {
+            let effects =
+                core.dispatch(new_standing(name, AgentKind::ClaudeCode), Clock::at(2_000));
+            assert!(effects.is_empty(), "{name:?}: {effects:?}");
+            assert!(core.notice().is_some_and(|n| n.is_error), "{name:?}");
+            core.dispatch(AppAction::DismissNotice, Clock::at(2_000));
+        }
+        let err = core.dispatch(
+            AppAction::StandingPrepared {
+                name: "new".into(),
+                agent: AgentKind::ClaudeCode,
+                launch_flags: vec![],
+                result: Err("disk full".into()),
+            },
+            Clock::at(3_000),
+        );
+        assert!(err.is_empty());
+        assert!(core.notice().is_some_and(|n| n.text.contains("disk full")));
+    }
+
+    #[test]
+    fn restart_kills_and_launches_fresh_with_a_new_session_and_the_brief_owed() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let first = launch_claude(&mut core, id, 2_000);
+        assert!(!start(&mut core, id, Some(first), 5_000).is_empty());
+        assert!(!pending(&core, id));
+        let effects = core.dispatch(AppAction::RestartSession(id), Clock::at(10_000));
+        let kill = effects.iter().position(|e| matches!(e, Effect::Kill(_)));
+        let prepare = effects
+            .iter()
+            .position(|e| matches!(e, Effect::PrepareLaunch { .. }));
+        assert!(kill.is_some() && kill < prepare, "{effects:?}");
+        let record = core.session(id).expect("record");
+        assert_eq!(record.resume, None, "the old conversation is not resumed");
+        assert_eq!(record.standing.as_ref().map(|s| s.restart_count), Some(1));
+        assert!(pending(&core, id));
+        assert!(!core.first_prompts.iter().any(|(r, _)| *r == id));
+        let second = launch_claude(&mut core, id, 11_000);
+        assert_ne!(first, second);
+        assert_eq!(
+            core.session(id)
+                .and_then(|s| s.resume.as_ref())
+                .map(ResumeHandle::provider_id),
+            Some(second.to_string())
+        );
+    }
+
+    #[test]
+    fn the_new_sessions_start_sends_the_brief_once() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let sid = launch_claude(&mut core, id, 2_000);
+        let effects = start(&mut core, id, Some(sid), 5_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+        assert!(!pending(&core, id));
+        let effects = start(&mut core, id, Some(sid), 6_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+    }
+
+    #[test]
+    fn an_old_session_or_no_id_does_not_release_the_brief() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let old = launch_claude(&mut core, id, 2_000);
+        start(&mut core, id, Some(old), 3_000);
+        core.dispatch(AppAction::RestartSession(id), Clock::at(4_000));
+        launch_claude(&mut core, id, 5_000);
+        let effects = start(&mut core, id, Some(old), 7_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+        let effects = start(&mut core, id, None, 8_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+        assert!(pending(&core, id));
+    }
+
+    #[test]
+    fn a_start_at_the_trust_question_waits_and_the_answer_sends_the_brief() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let sid = launch_claude(&mut core, id, 2_000);
+        core.dispatch(AppAction::PromptSeen { id, seen: true }, Clock::at(3_000));
+        let effects = start(&mut core, id, Some(sid), 4_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+        assert!(pending(&core, id), "owed still");
+
+        // The usual order: the question, its answer, then the hooks.
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let sid = launch_claude(&mut core, id, 2_000);
+        core.dispatch(AppAction::PromptSeen { id, seen: true }, Clock::at(3_000));
+        let effects = core.dispatch(AppAction::TrustFolder(id), Clock::at(4_000));
+        let keys = effects
+            .iter()
+            .position(|e| matches!(e, Effect::SendKeys { .. }));
+        let brief = effects
+            .iter()
+            .position(|e| matches!(e, Effect::SendInput { .. }));
+        assert!(keys.is_some() && keys < brief, "{effects:?}");
+        assert!(pending(&core, id), "owed until a prompt is seen submitted");
+        let effects = start(&mut core, id, Some(sid), 5_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+        assert!(pending(&core, id));
+        core.dispatch(
+            AppAction::Events(vec![SessionEvent {
+                source: None,
+                record_id: Some(id),
+                ..event(EventKind::PromptSubmitted, 6_000)
+            }]),
+            Clock::at(6_000),
+        );
+        assert!(!pending(&core, id));
+    }
+
+    #[test]
+    fn names_collide_without_case_and_across_the_undo_window() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let effects = core.dispatch(new_standing("Ops", AgentKind::ClaudeCode), Clock::at(2_000));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(core.notice().is_some_and(|n| n.is_error));
+        core.dispatch(AppAction::DismissNotice, Clock::at(2_000));
+        core.dispatch(AppAction::RemoveStanding(id), Clock::at(3_000));
+        let effects = core.dispatch(new_standing("ops", AgentKind::ClaudeCode), Clock::at(3_001));
+        assert!(effects.is_empty(), "{effects:?}");
+        // A second remove of the gone record is a quiet success.
+        core.notices.clear();
+        core.dispatch(AppAction::RemoveStanding(RecordId::new()), Clock::at(3_003));
+        assert!(!core.notice().is_some_and(|n| n.is_error));
+    }
+
+    #[test]
+    fn a_second_new_for_a_pending_name_is_refused() {
+        let mut core = fresh();
+        let new = |op: &str| AppAction::Control {
+            op: op.into(),
+            action: ControlAction::NewStanding {
+                name: "ops".into(),
+                agent: AgentKind::ClaudeCode,
+                instructions: None,
+                launch_flags: flags(),
+            },
+        };
+        core.dispatch(new("op-1"), Clock::at(1_000));
+        let effects = core.dispatch(new("op-2"), Clock::at(1_001));
+        assert!(effects.is_empty(), "{effects:?}");
+        core.dispatch(
+            standing_prepared("ops", AgentKind::ClaudeCode, "h1"),
+            Clock::at(1_002),
+        );
+        let first = core.take_control_outcome("op-1").expect("outcome");
+        assert_eq!(first.made.len(), 1);
+        let second = core.take_control_outcome("op-2").expect("outcome");
+        assert!(second.error.is_some());
+    }
+
+    #[test]
+    fn a_launch_before_the_first_poll_adopts_the_first_seen_hash() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        core.standing_hashes.clear();
+        core.dispatch(AppAction::RestartSession(id), Clock::at(2_000));
+        core.dispatch(
+            AppAction::StandingSeen {
+                id,
+                hash: Some("h1".into()),
+                handoff_at: None,
+            },
+            Clock::at(3_000),
+        );
+        assert!(!core.standing_stale(id));
+    }
+
+    #[test]
+    fn returning_by_resume_owes_no_brief() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let sid = launch_claude(&mut core, id, 2_000);
+        start(&mut core, id, Some(sid), 2_500);
+        core.dispatch(AppAction::ReturnToSession(id), Clock::at(3_000));
+        assert!(!pending(&core, id));
+    }
+
+    #[test]
+    fn a_codex_brief_rides_the_command_line_and_binding_clears_it() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "rev", AgentKind::Codex, 1_000);
+        assert!(
+            core.first_prompts
+                .iter()
+                .any(|(r, p)| *r == id && *p == launch_prompt(AgentKind::Codex))
+        );
+        let effects = core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    argv: vec!["codex".into()],
+                    env: vec![],
+                    resume: None,
+                }),
+            },
+            Clock::at(2_000),
+        );
+        let Some(Effect::Spawn { spec, .. }) = effects.first() else {
+            panic!("{effects:?}");
+        };
+        let argv = spec.command.clone().expect("argv");
+        assert_eq!(argv.last(), Some(&launch_prompt(AgentKind::Codex)));
+        assert!(argv.contains(&"haiku".to_owned()));
+        core.dispatch(AppAction::Spawned { id, result: Ok(()) }, Clock::at(3_000));
+        let effects = start(&mut core, id, None, 4_000);
+        assert_eq!(briefs(&effects, AgentKind::Codex), 0);
+        core.dispatch(
+            AppAction::Discovered {
+                id,
+                result: Ok(None),
+            },
+            Clock::at(5_000),
+        );
+        assert!(pending(&core, id));
+        assert!(core.standing_brief_unsent(id));
+
+        core.dispatch(AppAction::RestartSession(id), Clock::at(6_000));
+        core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    argv: vec!["codex".into()],
+                    env: vec![],
+                    resume: None,
+                }),
+            },
+            Clock::at(7_000),
+        );
+        core.dispatch(AppAction::Spawned { id, result: Ok(()) }, Clock::at(8_000));
+        core.dispatch(
+            AppAction::Discovered {
+                id,
+                result: Ok(Some(ResumeHandle::Codex {
+                    rollout_id: "r-1".into(),
+                    transcript: None,
+                })),
+            },
+            Clock::at(9_000),
+        );
+        assert!(!pending(&core, id));
+    }
+
+    #[test]
+    fn a_codex_standing_launch_waits_in_the_codex_queue() {
+        let mut core = fresh();
+        let (first, _) = make(&mut core, "one", AgentKind::Codex, 1_000);
+        let (second, effects) = make(&mut core, "two", AgentKind::Codex, 2_000);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::PrepareLaunch { .. })),
+            "the first is still unbound: {effects:?}"
+        );
+        let effects = core.dispatch(
+            AppAction::Discovered {
+                id: first,
+                result: Ok(None),
+            },
+            Clock::at(3_000),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::PrepareLaunch { id, .. } if *id == second))
+        );
+    }
+
+    #[test]
+    fn a_changed_file_is_stale_until_a_restart() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        launch_claude(&mut core, id, 2_000);
+        core.dispatch(
+            AppAction::StandingSeen {
+                id,
+                hash: Some("h1".into()),
+                handoff_at: None,
+            },
+            Clock::at(3_000),
+        );
+        assert!(!core.standing_stale(id));
+        let handoff = Clock::at(4_000).wall;
+        core.dispatch(
+            AppAction::StandingSeen {
+                id,
+                hash: Some("h2".into()),
+                handoff_at: Some(handoff),
+            },
+            Clock::at(4_000),
+        );
+        assert!(core.standing_stale(id));
+        assert_eq!(
+            core.session(id)
+                .and_then(|s| s.standing.as_ref())
+                .and_then(|s| s.handoff_at),
+            Some(handoff)
+        );
+        core.dispatch(AppAction::RestartSession(id), Clock::at(5_000));
+        assert!(!core.standing_stale(id));
+        assert_eq!(
+            core.session(id)
+                .and_then(|s| s.standing.as_ref())
+                .and_then(|s| s.seed_hash.clone()),
+            Some("h2".into())
+        );
+    }
+
+    #[test]
+    fn save_writes_the_file_and_marks_it_stale_at_once() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let effects = core.dispatch(
+            AppAction::SaveStandingInstructions {
+                id,
+                text: "Watch the builds.".into(),
+            },
+            Clock::at(2_000),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::WriteStandingInstructions {
+                id,
+                agent: AgentKind::ClaudeCode,
+                dir: PathBuf::from(ROOT).join("ops"),
+                text: "Watch the builds.".into(),
+            }]
+        );
+        core.dispatch(
+            AppAction::StandingInstructionsWritten {
+                id,
+                result: Ok("h2".into()),
+            },
+            Clock::at(3_000),
+        );
+        assert!(core.standing_stale(id));
+        core.dispatch(
+            AppAction::StandingInstructionsWritten {
+                id,
+                result: Err("read-only".into()),
+            },
+            Clock::at(4_000),
+        );
+        assert!(
+            core.notices
+                .iter()
+                .any(|n| n.is_error && n.text.contains("read-only"))
+        );
+    }
+
+    #[test]
+    fn remove_standing_kills_and_drops_only_a_standing_record() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        launch_claude(&mut core, id, 2_000);
+        let effects = core.dispatch(AppAction::RemoveStanding(id), Clock::at(3_000));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Kill(_))),
+            "{effects:?}"
+        );
+        assert!(core.session(id).is_none());
+
+        let (mut core, _, ids) = with_records(&[agent()], |_| None);
+        core.dispatch(AppAction::RemoveStanding(ids[0]), Clock::at(3_000));
+        assert!(core.session(ids[0]).is_some());
+        assert!(core.notice().is_some_and(|n| n.is_error));
+    }
+
+    #[test]
+    fn standing_new_on_the_control_port_reports_the_record_once_it_exists() {
+        let mut core = fresh();
+        let effects = core.dispatch(
+            AppAction::Control {
+                op: "op-1".into(),
+                action: ControlAction::NewStanding {
+                    name: "ops".into(),
+                    agent: AgentKind::ClaudeCode,
+                    instructions: Some("Watch.".into()),
+                    launch_flags: flags(),
+                },
+            },
+            Clock::at(1_000),
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::PrepareStanding { .. }]
+        ));
+        let effects = core.dispatch(
+            standing_prepared("ops", AgentKind::ClaudeCode, "h1"),
+            Clock::at(1_001),
+        );
+        let id = id_of(&core, "ops");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::LogOperation { kind, .. } if kind == "standing.new"))
+        );
+        let outcome = core.take_control_outcome("op-1").expect("outcome");
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.made.len(), 1);
+        assert_eq!(outcome.made[0].id, id.0.to_string());
+        assert_eq!(
+            core.session(id).and_then(|s| s.op.clone()).as_deref(),
+            Some("op-1")
+        );
+
+        // standing.restart refuses any other record.
+        let (mut core, _, ids) = with_records(&[agent()], |_| None);
+        core.dispatch(
+            AppAction::Control {
+                op: "op-2".into(),
+                action: ControlAction::RestartStanding(ids[0]),
+            },
+            Clock::at(1_000),
+        );
+        let outcome = core.take_control_outcome("op-2").expect("outcome");
+        assert!(
+            outcome
+                .error
+                .is_some_and(|e| e.contains("not a standing agent"))
+        );
+    }
+
+    /// One hook event from the pane of `id`, with a Claude Code session
+    /// id and, for a start, what began it.
+    fn hook_from(
+        core: &mut AppCore,
+        id: RecordId,
+        kind: EventKind,
+        sid: Uuid,
+        source: Option<&str>,
+        at: u64,
+    ) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::Events(vec![SessionEvent {
+                source: source.map(str::to_owned),
+                record_id: Some(id),
+                provider_session_id: Some(sid.to_string()),
+                ..event(kind, at)
+            }]),
+            Clock::at(at),
+        )
+    }
+
+    fn ended(reason: &str) -> EventKind {
+        EventKind::SessionEnded {
+            reason: Some(reason.into()),
+        }
+    }
+
+    fn stopped() -> EventKind {
+        EventKind::Stopped {
+            last_message: Some("done".into()),
+            pending: None,
+        }
+    }
+
+    fn resume_id(core: &AppCore, id: RecordId) -> Option<String> {
+        core.session(id)
+            .and_then(|s| s.resume.as_ref())
+            .map(ResumeHandle::provider_id)
+    }
+
+    fn new_conversation_noticed(core: &AppCore) -> bool {
+        core.notices()
+            .iter()
+            .any(|n| n.text.contains("new conversation"))
+    }
+
+    /// A standing agent that ran under `old`, was restarted, and has its
+    /// replacement spawned under the returned new id; nothing from the
+    /// new process yet.
+    fn restarted() -> (AppCore, RecordId, Uuid, Uuid) {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let old = launch_claude(&mut core, id, 2_000);
+        start(&mut core, id, Some(old), 3_000);
+        core.dispatch(AppAction::RestartSession(id), Clock::at(10_000));
+        let new = launch_claude(&mut core, id, 11_000);
+        (core, id, old, new)
+    }
+
+    /// The measured order (`spikes/28-restart-hooks`): the old process's
+    /// end lands after the replacement spawned and before its start.
+    /// `Clock::at` keeps whole seconds of wall time, and an event no
+    /// newer than the last is dropped, so the events are a second apart.
+    #[test]
+    fn a_restarted_agents_old_end_leaves_the_new_session_and_its_brief() {
+        let (mut core, id, old, new) = restarted();
+        let effects = hook_from(&mut core, id, ended("other"), old, None, 12_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(resume_id(&core, id), Some(new.to_string()));
+        assert!(pending(&core, id));
+        let effects = start(&mut core, id, Some(new), 13_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+        assert!(!pending(&core, id));
+        assert!(!new_conversation_noticed(&core));
+        let effects = start(&mut core, id, Some(new), 14_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0);
+    }
+
+    #[test]
+    fn a_replaced_conversations_events_after_the_new_start_change_nothing() {
+        let (mut core, id, old, new) = restarted();
+        start(&mut core, id, Some(new), 13_000);
+        let before = core.session(id).cloned().expect("record");
+        let kinds = [
+            (ended("other"), None),
+            (stopped(), None),
+            (
+                EventKind::Notification {
+                    kind: "idle_prompt".into(),
+                },
+                None,
+            ),
+            (EventKind::PromptSubmitted, None),
+            (EventKind::SessionStart, Some("startup")),
+            (EventKind::SessionStart, None),
+        ];
+        for (n, (kind, source)) in kinds.into_iter().enumerate() {
+            let at = 20_000 + n as u64 * 1_000;
+            let effects = hook_from(&mut core, id, kind.clone(), old, source, at);
+            assert!(effects.is_empty(), "{kind:?}: {effects:?}");
+            let after = core.session(id).expect("record");
+            assert_eq!(after.resume, before.resume, "{kind:?}");
+            assert_eq!(after.activity, before.activity, "{kind:?}");
+            assert_eq!(after.last_event_at, before.last_event_at, "{kind:?}");
+            assert_eq!(after.last_stop_at, before.last_stop_at, "{kind:?}");
+        }
+        assert!(!new_conversation_noticed(&core));
+    }
+
+    #[test]
+    fn an_old_stop_before_the_new_start_does_not_cost_the_brief() {
+        let (mut core, id, old, new) = restarted();
+        hook_from(&mut core, id, stopped(), old, None, 12_000);
+        let effects = start(&mut core, id, Some(new), 13_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+        assert_eq!(core.session(id).and_then(|s| s.last_stop_at), None);
+    }
+
+    #[test]
+    fn an_old_end_between_the_restart_and_the_launch_changes_nothing() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let old = launch_claude(&mut core, id, 2_000);
+        start(&mut core, id, Some(old), 3_000);
+        core.dispatch(AppAction::RestartSession(id), Clock::at(10_000));
+        let before = core.session(id).cloned().expect("record");
+        assert_eq!(before.replaced, vec![old]);
+        let effects = hook_from(&mut core, id, ended("other"), old, None, 11_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(core.session(id), Some(&before));
+        let new = launch_claude(&mut core, id, 12_000);
+        let effects = start(&mut core, id, Some(new), 13_000);
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 1, "{effects:?}");
+    }
+
+    #[test]
+    fn a_clear_after_a_restart_still_rebinds_and_says_so() {
+        let (mut core, id, _, new) = restarted();
+        start(&mut core, id, Some(new), 13_000);
+        let third = Uuid::new_v4();
+        hook_from(&mut core, id, ended("clear"), new, None, 20_000);
+        let effects = hook_from(
+            &mut core,
+            id,
+            EventKind::SessionStart,
+            third,
+            Some("clear"),
+            21_000,
+        );
+        assert_eq!(resume_id(&core, id), Some(third.to_string()));
+        assert!(new_conversation_noticed(&core));
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0, "{effects:?}");
+    }
+
+    #[test]
+    fn an_in_pane_resume_back_to_a_replaced_conversation_is_heard() {
+        let (mut core, id, old, new) = restarted();
+        start(&mut core, id, Some(new), 13_000);
+        let effects = hook_from(
+            &mut core,
+            id,
+            EventKind::SessionStart,
+            old,
+            Some("resume"),
+            20_000,
+        );
+        assert_eq!(briefs(&effects, AgentKind::ClaudeCode), 0, "{effects:?}");
+        let record = core.session(id).expect("record");
+        assert_eq!(resume_id(&core, id), Some(old.to_string()));
+        assert!(!record.replaced.contains(&old));
+        hook_from(&mut core, id, stopped(), old, None, 21_000);
+        assert_eq!(
+            core.session(id).and_then(|s| s.last_stop_at),
+            Some(Clock::at(21_000).wall)
+        );
+    }
+
+    #[test]
+    fn a_plain_agent_launched_fresh_ignores_its_old_conversations_end() {
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, agent(), 0);
+        r.resume = Some(claude_handle());
+        r.not_resumable = true;
+        let old = Uuid::parse_str(&r.resume.as_ref().unwrap().provider_id()).unwrap();
+        let id = r.id;
+        w.sessions.push(r);
+        let (mut core, _) = loaded(vec![w], vec![]);
+        core.dispatch(AppAction::ReturnToSession(id), Clock::at(5_000));
+        assert_eq!(core.session(id).unwrap().replaced, vec![old]);
+        let new = launch_claude(&mut core, id, 6_000);
+        let effects = hook_from(&mut core, id, ended("other"), old, None, 7_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(resume_id(&core, id), Some(new.to_string()));
+    }
+
+    #[test]
+    fn a_plain_agent_resumed_through_to_its_launch_lists_nothing() {
+        let (mut core, id) = resumable_agent();
+        let handle = core.session(id).unwrap().resume.clone().unwrap();
+        core.dispatch(AppAction::ReturnToSession(id), Clock::at(5));
+        core.dispatch(
+            AppAction::TranscriptChecked { id, exists: true },
+            Clock::at(6),
+        );
+        core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: Some(handle.clone()),
+                }),
+            },
+            Clock::at(7),
+        );
+        let record = core.session(id).unwrap();
+        assert_eq!(record.resume, Some(handle));
+        assert!(record.replaced.is_empty());
+    }
+
+    #[test]
+    fn a_discard_and_its_undo_ignore_the_conversation_they_left() {
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, agent(), 0);
+        let original = claude_handle();
+        let original_id = Uuid::parse_str(&original.provider_id()).unwrap();
+        r.resume = Some(original.clone());
+        let id = r.id;
+        w.sessions.push(r);
+        let (mut core, _) = loaded(vec![w], vec![running(id)]);
+        let cut_id = Uuid::new_v4();
+        let cut = ResumeHandle::ClaudeCode {
+            session_id: cut_id,
+            transcript: Some(PathBuf::from("/tmp/cut.jsonl")),
+        };
+        core.dispatch(
+            AppAction::TranscriptDiscarded {
+                id,
+                before: 1,
+                prompt: String::new(),
+                result: Ok(cut.clone()),
+            },
+            Clock::at(2),
+        );
+        hook_from(&mut core, id, ended("other"), original_id, None, 3_000);
+        let record = core.session(id).unwrap();
+        assert_eq!(record.resume, Some(cut.clone()));
+        assert!(record.discard.is_some());
+
+        core.dispatch(AppAction::UndoDiscard(id), Clock::at(4_000));
+        hook_from(&mut core, id, ended("other"), cut_id, None, 5_000);
+        let record = core.session(id).unwrap();
+        assert_eq!(record.resume, Some(original));
+        assert_eq!(record.discard, None);
+        assert!(record.replaced.contains(&cut_id));
+        assert!(!record.replaced.contains(&original_id));
+    }
+
+    #[test]
+    fn the_replaced_list_keeps_the_newest_and_no_duplicates() {
+        let p = project("p");
+        let mut r = record(p.id, agent(), 0);
+        let ids: Vec<Uuid> = (0..REPLACED_KEPT + 2).map(|_| Uuid::new_v4()).collect();
+        let handle = |id: Uuid| ResumeHandle::ClaudeCode {
+            session_id: id,
+            transcript: None,
+        };
+        for id in &ids {
+            r.replace_resume(Some(handle(*id)));
+        }
+        r.replace_resume(None);
+        assert_eq!(r.replaced, ids[ids.len() - REPLACED_KEPT..]);
+        // The same id again appends nothing; one back on comes off.
+        r.replace_resume(Some(handle(ids[3])));
+        r.replace_resume(Some(handle(ids[3])));
+        assert!(!r.replaced.contains(&ids[3]));
+        assert_eq!(r.replaced.len(), REPLACED_KEPT - 1);
+        // A Codex handle never enters it.
+        r.replace_resume(Some(ResumeHandle::Codex {
+            rollout_id: "r".into(),
+            transcript: None,
+        }));
+        r.replace_resume(None);
+        assert_eq!(r.replaced.len(), REPLACED_KEPT);
+    }
+
+    #[test]
+    fn a_plain_agent_still_gets_no_restart() {
+        let (mut core, id) = resumable_agent();
+        let effects = core.dispatch(AppAction::RestartSession(id), Clock::at(5));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Kill(_))));
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckTranscript { .. }]),
+            "{effects:?}"
+        );
+    }
+}
+
+// --- a standing agent's silent turns
+
+mod silent {
+    use super::*;
+    use crate::core::model::{SilentRun, Standing};
+    use crate::core::standing::SILENT_REPLY;
+
+    /// A running standing agent of `kind`, loaded with `activity`.
+    fn standing(kind: AgentKind, activity: Activity) -> (AppCore, RecordId) {
+        let p = project("p");
+        let pid = p.id;
+        let mut w = Workspace::new(p);
+        let mut r = record(pid, SessionKind::Agent(kind), 0);
+        r.standing = Some(Standing::default());
+        r.activity = activity;
+        let id = r.id;
+        w.sessions.push(r);
+        let (core, _) = loaded(vec![w], vec![running(id)]);
+        (core, id)
+    }
+
+    fn claude() -> (AppCore, RecordId) {
+        standing(AgentKind::ClaudeCode, Activity::Idle)
+    }
+
+    /// Hook stamps have a second's resolution, so the times in these
+    /// tests are seconds.
+    fn send(core: &mut AppCore, id: RecordId, kind: EventKind, at: u64) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::Events(vec![SessionEvent {
+                record_id: Some(id),
+                ..event(kind, at * 1000)
+            }]),
+            Clock::at(at * 1000),
+        )
+    }
+
+    fn stop(text: Option<&str>) -> EventKind {
+        EventKind::Stopped {
+            last_message: text.map(str::to_owned),
+            pending: None,
+        }
+    }
+
+    fn wake(core: &mut AppCore, id: RecordId, at: u64) {
+        send(core, id, EventKind::PromptInjected, at);
+    }
+
+    fn typed(core: &mut AppCore, id: RecordId, at: u64) {
+        send(core, id, EventKind::PromptSubmitted, at);
+    }
+
+    fn state(core: &AppCore, id: RecordId) -> Standing {
+        core.session(id)
+            .and_then(|s| s.standing.clone())
+            .expect("standing")
+    }
+
+    fn count(core: &AppCore, id: RecordId) -> u32 {
+        state(core, id).silent.map_or(0, |r| r.count)
+    }
+
+    fn wall(secs: u64) -> SystemTime {
+        Clock::at(secs * 1000).wall
+    }
+
+    fn epoch_ms(secs: u64) -> u64 {
+        (1_700_000_000 + secs) * 1000
+    }
+
+    #[test]
+    fn a_wake_answered_with_the_token_is_silent_and_counts() {
+        let (mut core, id) = claude();
+        // A shown reply first, so there is a time to hold.
+        typed(&mut core, id, 100);
+        send(&mut core, id, stop(Some("Done.")), 200);
+        assert_eq!(state(&core, id).replied_at, Some(wall(200)));
+        let waiting = core.waiting_count();
+
+        wake(&mut core, id, 300);
+        assert_eq!(core.card_state(id), CardState::Working);
+        let effects = send(
+            &mut core,
+            id,
+            stop(Some(&format!("  {SILENT_REPLY}\n"))),
+            400,
+        );
+        assert!(
+            effects.iter().all(|e| matches!(e, Effect::Save(_))),
+            "{effects:?}"
+        );
+        assert!(core.notice().is_none());
+        let record = core.session(id).expect("record");
+        assert_eq!(record.activity, Activity::Idle);
+        assert_eq!(record.asking, None);
+        assert_eq!(record.waiting_on, None);
+        assert_eq!(core.waiting_count(), waiting);
+        let st = state(&core, id);
+        assert_eq!(st.replied_at, Some(wall(200)));
+        assert_eq!(
+            st.silent,
+            Some(SilentRun {
+                count: 1,
+                last: Some(wall(400))
+            })
+        );
+        wake(&mut core, id, 500);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 600);
+        assert_eq!(count(&core, id), 2);
+        assert_eq!(state(&core, id).replied_at, Some(wall(200)));
+    }
+
+    #[test]
+    fn only_an_exact_token_on_a_claude_standing_wake_is_silent() {
+        // After a typed prompt.
+        let (mut core, id) = claude();
+        typed(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 0);
+        assert_eq!(state(&core, id).replied_at, Some(wall(200)));
+        // With other text, or no message.
+        for text in [Some("NO_UPDATE, nothing new"), None] {
+            let (mut core, id) = claude();
+            wake(&mut core, id, 100);
+            send(&mut core, id, stop(text), 200);
+            assert_eq!(count(&core, id), 0, "{text:?}");
+        }
+        // Codex.
+        let (mut core, id) = standing(AgentKind::Codex, Activity::Idle);
+        wake(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 0);
+        // Not a standing agent.
+        let (mut core, _, ids) = with_records(&[agent()], |s| Some(running(s.id)));
+        let id = ids[0];
+        send(
+            &mut core,
+            id,
+            EventKind::Stopped {
+                last_message: None,
+                pending: None,
+            },
+            50,
+        );
+        wake(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert!(core.turns.is_empty());
+        assert_eq!(core.listed_at(id), None);
+    }
+
+    #[test]
+    fn a_shown_reply_a_typed_prompt_and_a_restart_end_the_run() {
+        let (mut core, id) = claude();
+        wake(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 1);
+        wake(&mut core, id, 300);
+        send(&mut core, id, stop(Some("The build broke.")), 400);
+        assert_eq!(state(&core, id).silent, None);
+        assert_eq!(state(&core, id).replied_at, Some(wall(400)));
+
+        wake(&mut core, id, 500);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 600);
+        typed(&mut core, id, 700);
+        assert_eq!(state(&core, id).silent, None);
+
+        send(&mut core, id, stop(Some("ok")), 800);
+        wake(&mut core, id, 900);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 1_000);
+        assert_eq!(count(&core, id), 1);
+        core.dispatch(AppAction::RestartSession(id), Clock::at(1_100_000));
+        assert_eq!(state(&core, id).silent, None);
+    }
+
+    #[test]
+    fn a_person_typing_into_a_wake_makes_it_theirs() {
+        let (mut core, id) = claude();
+        wake(&mut core, id, 100);
+        typed(&mut core, id, 150);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 0);
+        // A notification inside a typed turn does not make it a wake.
+        typed(&mut core, id, 300);
+        wake(&mut core, id, 350);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 400);
+        assert_eq!(count(&core, id), 0);
+    }
+
+    #[test]
+    fn a_queued_message_owns_the_run_after_the_stop() {
+        let (mut core, id) = claude();
+        typed(&mut core, id, 100);
+        // Typed during the open turn, which then stops; the queued
+        // message runs as its own turn with no hook.
+        typed(&mut core, id, 150);
+        send(&mut core, id, stop(Some("first")), 200);
+        wake(&mut core, id, 250);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 300);
+        assert_eq!(count(&core, id), 0, "the person's queued turn");
+        // The wake after that is the agent's own.
+        wake(&mut core, id, 400);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 500);
+        assert_eq!(count(&core, id), 1);
+    }
+
+    #[test]
+    fn a_second_stop_with_no_prompt_is_not_silent() {
+        let (mut core, id) = claude();
+        wake(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 300);
+        assert_eq!(count(&core, id), 0);
+        assert_eq!(state(&core, id).replied_at, Some(wall(300)));
+    }
+
+    #[test]
+    fn after_a_load_only_an_idle_record_can_wake() {
+        let (mut core, id) = standing(AgentKind::ClaudeCode, Activity::Idle);
+        wake(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 1);
+        let (mut core, id) = standing(AgentKind::ClaudeCode, Activity::Working);
+        assert_eq!(
+            core.session(id).map(|s| s.activity),
+            Some(Activity::Working)
+        );
+        wake(&mut core, id, 100);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 0);
+    }
+
+    #[test]
+    fn a_start_inside_a_turn_keeps_the_turn() {
+        let (mut core, id) = claude();
+        typed(&mut core, id, 100);
+        // `/clear` or a compaction's start while the person's turn runs.
+        send(&mut core, id, EventKind::SessionStart, 150);
+        wake(&mut core, id, 175);
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(count(&core, id), 0);
+    }
+
+    #[test]
+    fn a_replayed_stop_counts_once() {
+        let (mut core, id) = claude();
+        wake(&mut core, id, 100);
+        let ev = |at| SessionEvent {
+            record_id: Some(id),
+            ..event(stop(Some(SILENT_REPLY)), at)
+        };
+        core.dispatch(AppAction::Events(vec![ev(200_000)]), Clock::at(200_000));
+        core.dispatch(AppAction::Events(vec![ev(200_000)]), Clock::at(201_000));
+        assert_eq!(count(&core, id), 1);
+    }
+
+    #[test]
+    fn the_listed_time_holds_through_a_wake_and_after_a_silent_reply() {
+        let (mut core, id) = claude();
+        typed(&mut core, id, 100);
+        send(&mut core, id, stop(Some("Done.")), 200);
+        assert_eq!(core.listed_at(id), None);
+        wake(&mut core, id, 300);
+        assert_eq!(core.listed_at(id), Some(wall(200)));
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 400);
+        assert_eq!(core.listed_at(id), Some(wall(200)));
+        let view = core.session_view(id, wall(450)).expect("view");
+        assert_eq!(view.listed_ms, Some(epoch_ms(200)));
+        assert_eq!(
+            view.silent,
+            Some(switchboard_control::SilentView {
+                count: 1,
+                last_ms: Some(epoch_ms(400))
+            })
+        );
+        // Waiting on the owner shows its own time.
+        send(
+            &mut core,
+            id,
+            EventKind::PermissionRequested {
+                tool: Some("Bash".into()),
+            },
+            450,
+        );
+        assert_eq!(core.listed_at(id), None);
+        assert_eq!(
+            core.session_view(id, wall(460)).expect("view").listed_ms,
+            None
+        );
+        // A wake ending in a real reply moves the row at its stop.
+        wake(&mut core, id, 500);
+        send(&mut core, id, stop(Some("Something changed.")), 600);
+        assert_eq!(core.listed_at(id), None);
+        assert_eq!(state(&core, id).replied_at, Some(wall(600)));
+        let view = core.session_view(id, wall(650)).expect("view");
+        assert_eq!((view.listed_ms, view.silent), (None, None));
+    }
+
+    #[test]
+    fn the_first_wake_after_an_upgrade_holds_the_last_stop() {
+        let p = project("p");
+        let pid = p.id;
+        let mut w = Workspace::new(p);
+        let mut r = record(pid, agent(), 0);
+        r.standing = Some(Standing::default());
+        r.activity = Activity::Idle;
+        r.last_stop_at = Some(wall(50));
+        let id = r.id;
+        w.sessions.push(r);
+        let (mut core, _) = loaded(vec![w], vec![running(id)]);
+        assert_eq!(state(&core, id).replied_at, None);
+        wake(&mut core, id, 100);
+        assert_eq!(core.listed_at(id), Some(wall(50)));
+        send(&mut core, id, stop(Some(SILENT_REPLY)), 200);
+        assert_eq!(core.listed_at(id), Some(wall(50)));
+    }
+
+    fn made(core: &mut AppCore) -> RecordId {
+        core.dispatch(
+            AppAction::NewStanding {
+                name: "ops".into(),
+                agent: AgentKind::ClaudeCode,
+                instructions: None,
+                launch_flags: vec![],
+            },
+            Clock::at(1_000),
+        );
+        let effects = core.dispatch(
+            AppAction::StandingPrepared {
+                name: "ops".into(),
+                agent: AgentKind::ClaudeCode,
+                launch_flags: vec![],
+                result: Ok(crate::ports::standing::PreparedStanding {
+                    dir: PathBuf::from("/data/standing/ops"),
+                    root: PathBuf::from("/data/standing"),
+                    hash: "h1".into(),
+                }),
+            },
+            Clock::at(1_001),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::RefreshStandingBase { .. })),
+            "a first launch has just written the file: {effects:?}"
+        );
+        let id = core
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.name == "ops")
+            .map(|s| s.id)
+            .expect("record");
+        // The first launch through to its spawn, so a restart may run.
+        core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: Some(ResumeHandle::ClaudeCode {
+                        session_id: Uuid::new_v4(),
+                        transcript: None,
+                    }),
+                }),
+            },
+            Clock::at(1_002),
+        );
+        core.dispatch(AppAction::Spawned { id, result: Ok(()) }, Clock::at(1_003));
+        id
+    }
+
+    #[test]
+    fn restart_refreshes_the_base_before_the_launch() {
+        let mut core = loaded(vec![], vec![]).0;
+        let id = made(&mut core);
+        let effects = core.dispatch(AppAction::RestartSession(id), Clock::at(2_000));
+        let refresh = effects.iter().position(|e| {
+            matches!(e, Effect::RefreshStandingBase { id: i, agent: AgentKind::ClaudeCode, dir }
+                if *i == id && *dir == std::path::Path::new("/data/standing/ops"))
+        });
+        let prepare = effects
+            .iter()
+            .position(|e| matches!(e, Effect::PrepareLaunch { .. }));
+        assert!(refresh.is_some() && refresh < prepare, "{effects:?}");
+
+        core.dispatch(
+            AppAction::StandingBaseRefreshed {
+                id,
+                result: Ok(Some("h2".into())),
+            },
+            Clock::at(2_001),
+        );
+        assert_eq!(state(&core, id).seed_hash.as_deref(), Some("h2"));
+        assert_eq!(core.standing_seen_hash(id), Some("h2"));
+        assert!(!core.standing_stale(id));
+    }
+
+    #[test]
+    fn a_failed_refresh_is_reported_and_the_launch_goes_on() {
+        let mut core = loaded(vec![], vec![]).0;
+        let id = made(&mut core);
+        let effects = core.dispatch(AppAction::RestartSession(id), Clock::at(2_000));
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::PrepareLaunch { .. }))
+        );
+        core.dispatch(
+            AppAction::StandingBaseRefreshed {
+                id,
+                result: Err("a symlink".into()),
+            },
+            Clock::at(2_001),
+        );
+        assert!(
+            core.notice()
+                .is_some_and(|n| n.is_error && n.text.contains("a symlink"))
+        );
+        assert_eq!(state(&core, id).seed_hash.as_deref(), Some("h1"));
+    }
+}
+
+#[test]
+fn a_new_project_lands_in_the_active_space_or_the_first_real_one() {
+    let (mut core, ..) = two_spaces();
+    let active = core.active_space();
+    assert_eq!(core.default_project_space(), Some(active));
+    core.dispatch(AppAction::ShowSpace(SpaceId::GLOBAL), Clock::at(1));
+    let first = core
+        .spaces()
+        .iter()
+        .map(|s| s.id)
+        .find(|id| !id.is_global());
+    assert!(first.is_some());
+    assert_eq!(core.default_project_space(), first);
 }

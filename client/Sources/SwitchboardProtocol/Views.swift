@@ -61,6 +61,10 @@ public struct SessionView: Decodable, Sendable, Equatable, Identifiable {
     public let pending: [String]
     public let wakeupAtMs: UInt64?
     public let heldUntilMs: UInt64?
+    /// When set, lists order and age the row by this instead of its
+    /// other times: a standing agent's last shown reply, held while a
+    /// wake runs or after a silent one. An older host omits it.
+    public let listedMs: UInt64?
     /// The fields the host cut to its string bound.
     public let truncated: [String]
 
@@ -76,6 +80,7 @@ public struct SessionView: Decodable, Sendable, Equatable, Identifiable {
         case resumeID = "resume_id"
         case wakeupAtMs = "wakeup_at_ms"
         case heldUntilMs = "held_until_ms"
+        case listedMs = "listed_ms"
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,6 +106,7 @@ public struct SessionView: Decodable, Sendable, Equatable, Identifiable {
         pending = try c.decodeIfPresent([String].self, forKey: .pending) ?? []
         wakeupAtMs = try c.decodeIfPresent(UInt64.self, forKey: .wakeupAtMs)
         heldUntilMs = try c.decodeIfPresent(UInt64.self, forKey: .heldUntilMs)
+        listedMs = try c.decodeIfPresent(UInt64.self, forKey: .listedMs)
         truncated = try c.decodeIfPresent([String].self, forKey: .truncated) ?? []
     }
 
@@ -109,7 +115,7 @@ public struct SessionView: Decodable, Sendable, Equatable, Identifiable {
         id: String, project: String, name: String, kind: SessionKind = .claude,
         cwd: String = "/", notes: String = "", liveness: Liveness = .missing,
         card: String = "not running", waiting: Bool = false, waitingReason: String? = nil,
-        lastStopAtMs: UInt64? = nil, resumeID: String? = nil
+        lastStopAtMs: UInt64? = nil, resumeID: String? = nil, listedMs: UInt64? = nil
     ) {
         self.id = id
         self.project = project
@@ -132,6 +138,7 @@ public struct SessionView: Decodable, Sendable, Equatable, Identifiable {
         self.pending = []
         self.wakeupAtMs = nil
         self.heldUntilMs = nil
+        self.listedMs = listedMs
         self.truncated = []
     }
 }

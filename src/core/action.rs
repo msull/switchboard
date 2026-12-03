@@ -26,11 +26,11 @@ use crate::core::control::{ControlAction, ControlOutcome};
 use crate::core::env::SecretScope;
 use crate::core::grid;
 use crate::core::model::{
-    Activity, AgentKind, CardState, Dismissal, EnvVar, FileRoot, GridRect, HandoffMode, Launch,
-    MonitorZoom, PinTarget, PinnedItem, Popout, Project, ProjectEnv, ProjectId, RecordId,
-    ResumeHandle, SavedView, SessionKind, SessionRecord, SetId, SetRule, Settings, SideTab, Space,
-    SpaceId, ThemeMode, VOICE_KEY_ACCOUNT, Views, VoiceSettings, WindowFrame, WorkflowDefinition,
-    WorkflowId, WorkingSet, Workspace,
+    Activity, AgentKind, CardState, Dismissal, DispatchRole, EnvVar, FileRoot, GridRect,
+    HandoffMode, KindGroup, Launch, MonitorZoom, PinTarget, PinnedItem, Popout, Project,
+    ProjectEnv, ProjectId, RecordId, ResumeHandle, SavedView, SessionKind, SessionRecord, SetId,
+    SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, VOICE_KEY_ACCOUNT, Views, VoiceSettings,
+    WindowFrame, WorkflowDefinition, WorkflowId, WorkingSet, Workspace,
 };
 use crate::ports::agent::AgentLaunch;
 use crate::ports::controller::{ControllerEvent, Direction};
@@ -39,6 +39,7 @@ use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
 use crate::ports::project_config::ProjectConfig;
 use crate::ports::remote::{Identity, PairedDevice, Scope};
 use crate::ports::round_files::Probed;
+use crate::ports::standing::PreparedStanding;
 use crate::ports::store::{Loaded, StoreError};
 
 /// The current time as the core sees it.
@@ -233,6 +234,19 @@ pub enum AppAction {
         set: SetId,
         scale: u32,
     },
+    /// List the sessions Dispatch marked unattended, and its runner, in
+    /// a rule set, or hide them again. A hand set changes nothing.
+    SetRuleShowUnattended {
+        set: SetId,
+        show: bool,
+    },
+    /// Show one group of session kinds in a rule set, or leave it out.
+    /// A hand set changes nothing.
+    SetRuleKindShown {
+        set: SetId,
+        kind: KindGroup,
+        show: bool,
+    },
     /// Take a session off a rule set until it is active again.
     DismissFromSet {
         set: SetId,
@@ -292,6 +306,11 @@ pub enum AppAction {
     OpenPairing {
         code: String,
         scope: Scope,
+        /// The device paired in this window is an orchestrating agent:
+        /// it may message supervisors, and its decisions are marked as
+        /// an agent's and held to the supervisor's table. The owner's
+        /// choice, never the device's.
+        agent: bool,
     },
     ClosePairing,
     /// A `/pair` whose code or key did not match, from no known
@@ -462,7 +481,8 @@ pub enum AppAction {
     /// current turn without leaving the conversation view.
     Interrupt(RecordId),
     KillSession(RecordId),
-    /// Stop a shell, command, or service if it runs, then start it again.
+    /// Stop a shell, command, or service if it runs, then start it again;
+    /// for a standing agent, a fresh session in its directory.
     RestartSession(RecordId),
     RemoveSession(RecordId),
     /// Fork an agent session at one of the user's prompts: a new record
@@ -605,6 +625,50 @@ pub enum AppAction {
     },
     /// Answer Claude's folder trust question in the pane with yes.
     TrustFolder(RecordId),
+    /// A standing agent: an agent of `agent` kind whose identity is the
+    /// directory `<data dir>/standing/<name>/`, launched there with
+    /// `launch_flags` as extra flags. `instructions` is the owner's text
+    /// for its instructions file; `None` keeps a file already there.
+    NewStanding {
+        name: String,
+        agent: AgentKind,
+        instructions: Option<String>,
+        launch_flags: Vec<String>,
+    },
+    /// The directory for `NewStanding` is ready (or could not be made).
+    StandingPrepared {
+        name: String,
+        agent: AgentKind,
+        launch_flags: Vec<String>,
+        result: Result<PreparedStanding, String>,
+    },
+    /// A poll of a standing agent's directory: its instructions file's
+    /// hash and `handoff.md`'s modified time.
+    StandingSeen {
+        id: RecordId,
+        hash: Option<String>,
+        handoff_at: Option<SystemTime>,
+    },
+    /// Replace the owner's part of a standing agent's instructions.
+    SaveStandingInstructions {
+        id: RecordId,
+        text: String,
+    },
+    /// The write for `SaveStandingInstructions` finished; `Ok` is the
+    /// file's new hash.
+    StandingInstructionsWritten {
+        id: RecordId,
+        result: Result<String, String>,
+    },
+    /// Kill a standing agent and remove its record; its directory stays.
+    RemoveStanding(RecordId),
+    /// The base text of a standing agent's instructions file was brought
+    /// up to date before a Restart: `Ok(Some(hash))` is the file's hash,
+    /// `Ok(None)` a file that was left alone.
+    StandingBaseRefreshed {
+        id: RecordId,
+        result: Result<Option<String>, String>,
+    },
     Tick,
     /// One command from the control port, run quietly under its
     /// operation id; the outcome is taken with `take_control_outcome`.
@@ -633,6 +697,10 @@ pub enum AppAction {
     },
     /// A parked ticket back to active, through the port.
     DispatchResume(String),
+    /// A call to Dispatch's port as built: what an agent's device asks
+    /// for (a decision or close stamped with its `by`, a park, a brief,
+    /// an owner-channel message), sent as it is.
+    DispatchBody(dispatch_control::Body),
     /// A new supervisor session for the project, replacing the current
     /// one, through the port.
     DispatchSupervisorFresh(String),
@@ -883,6 +951,30 @@ pub enum Effect {
         root: PathBuf,
         text: String,
     },
+    /// Make or find a standing agent's directory and its instructions
+    /// file (reports `StandingPrepared`).
+    PrepareStanding {
+        name: String,
+        agent: AgentKind,
+        instructions: Option<String>,
+        launch_flags: Vec<String>,
+    },
+    /// Replace the owner's part of a standing agent's instructions file
+    /// in `dir` (reports `StandingInstructionsWritten`).
+    WriteStandingInstructions {
+        id: RecordId,
+        agent: AgentKind,
+        dir: PathBuf,
+        text: String,
+    },
+    /// Rewrite the base text above the marker in a standing agent's
+    /// instructions file in `dir`, keeping the owner's part (reports
+    /// `StandingBaseRefreshed`).
+    RefreshStandingBase {
+        id: RecordId,
+        agent: AgentKind,
+        dir: PathBuf,
+    },
     /// Read `<root>/.switchboard/project.json`; answered with
     /// `ProjectConfigRead`.
     ReadProjectConfig {
@@ -1023,6 +1115,8 @@ pub struct PairingWindow {
     pub until: Duration,
     pub code: String,
     pub scope: Scope,
+    /// The device paired here is an agent (`PairedDevice::agent`).
+    pub agent: bool,
     pub failures: u32,
     pub sources: Vec<PairingSource>,
 }
@@ -1091,6 +1185,47 @@ pub struct ConfigStatus {
     pub error: Option<String>,
 }
 
+/// What a rule set's filters saw: how many sessions of each kind group
+/// passed every other filter (so a kind's count is what the set shows
+/// with that kind lit), and how many the Dispatch filter took out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleTally {
+    pub agents: usize,
+    pub shells: usize,
+    pub services: usize,
+    pub commands: usize,
+    pub unattended_hidden: usize,
+}
+
+impl RuleTally {
+    /// How many of `group` passed the other filters.
+    #[must_use]
+    pub fn count(self, group: KindGroup) -> usize {
+        match group {
+            KindGroup::Agents => self.agents,
+            KindGroup::Shells => self.shells,
+            KindGroup::Services => self.services,
+            KindGroup::Commands => self.commands,
+        }
+    }
+
+    /// Whether any session got as far as the filters. In a set with no
+    /// members, that means they took out every one that did.
+    #[must_use]
+    pub fn any_reached_filters(self) -> bool {
+        self != RuleTally::default()
+    }
+
+    fn add(&mut self, group: KindGroup) {
+        match group {
+            KindGroup::Agents => self.agents += 1,
+            KindGroup::Shells => self.shells += 1,
+            KindGroup::Services => self.services += 1,
+            KindGroup::Commands => self.commands += 1,
+        }
+    }
+}
+
 /// Top-level state. Plain data and pure methods only.
 ///
 /// Fields are `pub(super)` so the sibling transition modules can reach
@@ -1156,9 +1291,23 @@ pub struct AppCore {
     /// it was the prompt: the input box may hold text until `TYPED_HOLD`
     /// passes or a prompt is submitted. Transient; a restart loses it.
     pub(super) typed: Vec<(RecordId, SystemTime, bool)>,
+    /// The latest hash seen of each standing agent's instructions file,
+    /// set by the directory poll and by a save. Transient: the first poll
+    /// after a start fills it again.
+    pub(super) standing_hashes: Vec<(RecordId, String)>,
+    /// `standing.new` operations waiting for their directory, by name:
+    /// the record is made one action after the command. Transient.
+    pub(super) standing_ops: Vec<(String, String)>,
+    /// Standing agents whose launch prompt was typed with the answer to
+    /// the trust question and has not been seen submitted. Transient.
+    pub(super) brief_sent: Vec<RecordId>,
     /// Text to submit as the first prompt of a record's next launch,
     /// on its command line. Consumed by `launch_prepared`.
     pub(super) first_prompts: Vec<(RecordId, String)>,
+    /// Where each Claude Code standing agent is in its turn, as its hook
+    /// events say: whether a reply may be silent. Transient; after a
+    /// restart a record has none until its next event.
+    pub(super) turns: Vec<(RecordId, crate::core::standing::TurnState)>,
     /// How long each waiting run's file has looked the same.
     pub(super) probes: Vec<crate::core::workflow::Probe>,
     /// Waiting runs whose agent's pane has printed nothing for
@@ -1181,6 +1330,9 @@ pub struct AppCore {
     /// set, a dismissal, a move to another space, a load, the clock on a
     /// `Tick`) shows in the same frame.
     pub(super) rule_members: HashMap<SetId, Vec<RecordId>>,
+    /// What each rule set's filters saw, worked out with `rule_members`
+    /// and, like it, never saved.
+    pub(super) rule_tallies: HashMap<SetId, RuleTally>,
     /// How many grid units the working-set view last said it fits
     /// across; `None` until the first frame. Transient.
     pub(super) view_columns: Option<u32>,
@@ -1257,6 +1409,8 @@ impl AppCore {
             | AppAction::SetRuleHours { .. }
             | AppAction::SetRuleRunningOnly { .. }
             | AppAction::SetRuleCardScale { .. }
+            | AppAction::SetRuleShowUnattended { .. }
+            | AppAction::SetRuleKindShown { .. }
             | AppAction::DismissFromSet { .. }
             | AppAction::KillAndDismiss { .. } => self.working_set_action(action, now, &mut out),
             AppAction::ShowBoard(id) => self.show(View::Board(id), now, &mut out),
@@ -1310,6 +1464,13 @@ impl AppCore {
             AppAction::DismissNotice => self.dismiss_notice(),
             AppAction::PromptSeen { id, seen } => self.prompt_seen(id, seen),
             AppAction::TrustFolder(id) => self.trust_folder(id, &mut out),
+            AppAction::NewStanding { .. }
+            | AppAction::StandingPrepared { .. }
+            | AppAction::StandingSeen { .. }
+            | AppAction::SaveStandingInstructions { .. }
+            | AppAction::StandingInstructionsWritten { .. }
+            | AppAction::StandingBaseRefreshed { .. }
+            | AppAction::RemoveStanding(_) => self.standing_action(action, now, &mut out),
             AppAction::Tick => self.tick(now, &mut out),
             AppAction::SetEnvSetup { open } => {
                 self.env_setup_until = open.then_some(now.mono + ENV_SETUP_WINDOW);
@@ -1413,6 +1574,7 @@ impl AppCore {
             | AppAction::DispatchReadTicket { .. }
             | AppAction::DispatchReadUsage { .. }
             | AppAction::DispatchResume(_)
+            | AppAction::DispatchBody(_)
             | AppAction::DispatchSupervisorFresh(_)
             | AppAction::DispatchClose(_)
             | AppAction::DispatchWorktrees { .. }
@@ -1598,8 +1760,25 @@ impl AppCore {
             AppAction::SetRuleHours { set, hours } => {
                 let hours = clamp_hours(hours);
                 self.update_set(out, set, |s| {
-                    if let Some(SetRule::Recent { hours: h }) = &mut s.rule {
+                    if let Some(SetRule::Recent { hours: h, .. }) = &mut s.rule {
                         *h = hours;
+                    }
+                });
+            }
+            AppAction::SetRuleShowUnattended { set, show } => {
+                self.update_set(out, set, |s| {
+                    if let Some(SetRule::Recent {
+                        show_unattended, ..
+                    }) = &mut s.rule
+                    {
+                        *show_unattended = show;
+                    }
+                });
+            }
+            AppAction::SetRuleKindShown { set, kind, show } => {
+                self.update_set(out, set, |s| {
+                    if let Some(SetRule::Recent { hidden, .. }) = &mut s.rule {
+                        hidden.set(kind, !show);
                     }
                 });
             }
@@ -1742,7 +1921,7 @@ impl AppCore {
         self.show(View::WorkingSet(id), now, out);
     }
 
-    fn new_rule_set(&mut self, name: Option<String>, rule: SetRule, now: Clock, out: &mut Out) {
+    fn new_rule_set(&mut self, name: Option<String>, mut rule: SetRule, now: Clock, out: &mut Out) {
         let name = name
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
@@ -1756,12 +1935,12 @@ impl AppCore {
                     n => format!("Recent sessions {}", n + 1),
                 }
             });
-        let SetRule::Recent { hours } = rule;
+        // Only the hours are clamped; the filters come as asked.
+        let SetRule::Recent { hours, .. } = &mut rule;
+        *hours = clamp_hours(*hours);
         let mut set = WorkingSet::named(name);
         set.space = self.settings.space;
-        set.rule = Some(SetRule::Recent {
-            hours: clamp_hours(hours),
-        });
+        set.rule = Some(rule);
         let id = set.id;
         self.update_views(out, |v| v.sets.push(set));
         self.show(View::WorkingSet(id), now, out);
@@ -1806,36 +1985,74 @@ impl AppCore {
 
     /// Work out every rule set's members again as of `now`.
     pub(super) fn refresh_rule_members(&mut self, now: SystemTime) {
-        let members = self
-            .views
-            .sets
-            .iter()
-            .filter_map(|set| Some((set.id, self.members_at(set, set.rule?, now))))
-            .collect();
+        let mut members = HashMap::new();
+        let mut tallies = HashMap::new();
+        for set in &self.views.sets {
+            let Some(rule) = set.rule else { continue };
+            let (ids, tally) = self.members_at(set, rule, now);
+            members.insert(set.id, ids);
+            tallies.insert(set.id, tally);
+        }
         self.rule_members = members;
+        self.rule_tallies = tallies;
     }
 
     /// The sessions `rule` chooses for `set` at `now`, newest first,
-    /// ties by id so the order holds from tick to tick.
-    fn members_at(&self, set: &WorkingSet, rule: SetRule, now: SystemTime) -> Vec<RecordId> {
-        let SetRule::Recent { hours } = rule;
+    /// ties by id so the order holds from tick to tick, and what its
+    /// filters saw on the way.
+    fn members_at(
+        &self,
+        set: &WorkingSet,
+        rule: SetRule,
+        now: SystemTime,
+    ) -> (Vec<RecordId>, RuleTally) {
+        let SetRule::Recent {
+            hours,
+            show_unattended,
+            hidden,
+        } = rule;
         let since = now
             .checked_sub(Duration::from_secs(u64::from(hours) * 3600))
             .unwrap_or(UNIX_EPOCH);
+        let mut tally = RuleTally::default();
         let mut members: Vec<(SystemTime, RecordId)> = self
             .workspaces
             .iter()
             .flat_map(|w| &w.sessions)
-            .filter_map(|s| Some((self.last_active(s.id)?, s.id)))
-            .filter(|(at, id)| {
+            .filter_map(|s| Some((self.last_active(s.id)?, s)))
+            .filter(|(at, s)| {
                 *at > since
-                    && !set.dismissed.iter().any(|d| d.record == *id && *at <= d.at)
-                    && self.target_in(&PinTarget::Session(*id), set.space)
-                    && (!set.running_only || self.is_running(*id))
+                    && !set
+                        .dismissed
+                        .iter()
+                        .any(|d| d.record == s.id && *at <= d.at)
+                    && self.target_in(&PinTarget::Session(s.id), set.space)
+                    && (!set.running_only || self.is_running(s.id))
             })
+            .filter(|(_, s)| {
+                // The runner's record predates the mark; its stored id
+                // names it without guessing.
+                let unattended = s.dispatch_role == Some(DispatchRole::Unattended)
+                    || self.settings.dispatch_runner == Some(s.id);
+                if unattended && !show_unattended {
+                    tally.unattended_hidden += 1;
+                    return false;
+                }
+                let group = KindGroup::of(s.kind);
+                tally.add(group);
+                !hidden.hides(group)
+            })
+            .map(|(at, s)| (at, s.id))
             .collect();
         members.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        members.into_iter().map(|(_, id)| id).collect()
+        (members.into_iter().map(|(_, id)| id).collect(), tally)
+    }
+
+    /// What `set`'s filters saw as of the last action; all zero for a
+    /// hand set.
+    #[must_use]
+    pub fn rule_tally(&self, set: SetId) -> RuleTally {
+        self.rule_tallies.get(&set).copied().unwrap_or_default()
     }
 
     /// How many cards `set` shows: its pins, or its rule's members.
@@ -2373,6 +2590,8 @@ impl AppCore {
         self.started.retain(|r| !gone(*r));
         self.spawned_at.retain(|(r, _)| !gone(*r));
         self.typed.retain(|(r, ..)| !gone(*r));
+        self.standing_hashes.retain(|(r, _)| !gone(*r));
+        self.turns.retain(|(r, _)| !gone(*r));
         if self.codex_pending.is_some_and(gone) {
             self.codex_pending = None;
         }
@@ -2440,7 +2659,7 @@ impl AppCore {
     /// Removing takes the record off its board at once but keeps it,
     /// and its record on disk, until the undo window closes; the toast
     /// offers to put it back.
-    fn trash_session(&mut self, id: RecordId, now: Clock) {
+    pub(super) fn trash_session(&mut self, id: RecordId, now: Clock) {
         let mut taken = None;
         for w in &mut self.workspaces {
             if let Some(pos) = w.sessions.iter().position(|s| s.id == id) {
@@ -2520,6 +2739,11 @@ impl AppCore {
             });
         }
         self.notices.retain(|n| n.undo != Some(id));
+    }
+
+    /// The records removed within their undo window.
+    pub(super) fn trashed_sessions(&self) -> impl Iterator<Item = &SessionRecord> {
+        self.trash.iter().map(|t| &t.record)
     }
 
     /// The undo window closed: the record is dropped for good.
@@ -2920,6 +3144,21 @@ impl AppCore {
     pub fn active_space(&self) -> SpaceId {
         self.settings.space
     }
+    /// The space a new project lands in when its maker names none: the
+    /// one being worked in, or the first real space while the view is
+    /// the global one. `None` when only the global space exists.
+    #[must_use]
+    pub fn default_project_space(&self) -> Option<SpaceId> {
+        let active = self.active_space();
+        if active.is_global() {
+            self.spaces()
+                .iter()
+                .map(|s| s.id)
+                .find(|id| !id.is_global())
+        } else {
+            Some(active)
+        }
+    }
     #[must_use]
     pub fn project_space(&self, id: ProjectId) -> Option<SpaceId> {
         self.workspace(id).map(|w| w.project.space)
@@ -2986,6 +3225,11 @@ impl AppCore {
             host,
             bytes: TRUST_YES_KEYS.to_vec(),
         });
+        // A standing agent's launch prompt waits for the question to be
+        // answered, so the dialog cannot swallow it.
+        if self.claude_brief_pending(id) {
+            self.release_brief(id, true, out);
+        }
     }
 
     fn prompt_seen(&mut self, id: RecordId, seen: bool) {

@@ -14,7 +14,8 @@ use switchboard_control::{self as wire, Body, Reply, Request, RunState};
 
 use crate::UsageError;
 use crate::bitbucket::{Bitbucket, bitbucket_repo};
-use crate::git::{Adopted, Confine, Network, Push, Repo, yyyymmdd};
+use crate::clone::CloneState;
+use crate::git::{Adopted, Confine, Network, Push, Repo, is_clean_beside, yyyymmdd};
 use crate::github::{Checks, Gh, PullRequests, github_repo};
 use crate::health::Health;
 use crate::pipeline::{
@@ -33,12 +34,24 @@ use crate::store::{
 use crate::template::Vars;
 use crate::ticket::{
     Attempt, AttemptKind, AttemptState, CheckGroup, CloseProgress, Decision, DecisionKind,
-    DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS, Held, LaneRecord,
-    MergeWait, Operation, OrphanKill, ProjectState, PullRequestRecord, PullRequestSource, RELAUNCH,
-    RefreshConflict, Refreshed, Released, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK,
-    ServiceState, Settle, SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil,
-    held_polls_after,
+    DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS, HeadMove,
+    HeadReading, Held, LaneRecord, MergeWait, Operation, OrphanKill, ProjectState,
+    PullRequestRecord, PullRequestSource, RELAUNCH, RefreshConflict, Refreshed, Released,
+    RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK, ServiceState, Settle,
+    SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil, held_polls_after,
 };
+
+/// What a fetch of one pull request's lane did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advance {
+    /// The lane already stood where the remote does, or at a rewrite
+    /// the owner resumed past.
+    Same,
+    /// Fast-forwarded to the remote's new head.
+    Moved,
+    /// The ticket was parked instead.
+    Parked,
+}
 
 /// A day in ms: how often the evidence sweep runs, and the unit of
 /// `evidence_keep_days`.
@@ -434,6 +447,17 @@ pub const BY_RESUME: &str = "resume";
 /// Who answered, parked, resumed, closed or took when the command came
 /// from a project's supervisor session.
 pub const BY_SUPERVISOR: &str = "supervisor";
+/// The prefix of who acted when an orchestrating agent did, through
+/// Switchboard's remote port: `mcp:<device name>`.
+pub const BY_AGENT_PREFIX: &str = "mcp:";
+
+/// Whether `by` answers only what the project's `[supervisor]` table's
+/// `decides` lists: a supervisor session, or an orchestrating agent,
+/// which gets no wider a grant than the supervisor it talks to.
+#[must_use]
+pub fn bound_by_table(by: &str) -> bool {
+    by == BY_SUPERVISOR || by.starts_with(BY_AGENT_PREFIX)
+}
 
 /// The largest note `dispatch decide --file` reads, in bytes.
 pub const NOTE_FILE_MAX: u64 = 64 * 1024;
@@ -486,6 +510,15 @@ struct LaneCut {
     branch: String,
 }
 
+/// What `to_cut` finds.
+struct ToCut {
+    /// The ticket's tree, cut or not.
+    tree: PathBuf,
+    lanes: Vec<LaneCut>,
+    /// The contexts still to make.
+    todo: Vec<Uncut>,
+}
+
 /// A context the cut has yet to make: the ticket's tree or a lane with
 /// a repository of its own, with everything its clone and worktree
 /// need.
@@ -499,6 +532,10 @@ struct Uncut {
     start: String,
     pr: Option<PullRequestSource>,
     extra: Option<(String, String)>,
+    /// `start` is a commit the lane is pinned to, not a remote's branch:
+    /// read in the clone after the fetch, and the ticket parked naming it
+    /// when the clone does not have it.
+    commit_pin: bool,
 }
 
 /// What the cut does with a branch an earlier ticket left with commits,
@@ -621,15 +658,21 @@ impl Runner {
         project: &str,
         pipeline: &Pipeline,
         pipeline_text: &str,
-        source: SourceSnapshot,
+        mut source: SourceSnapshot,
         now_ms: u64,
     ) -> Result<Ticket> {
+        // A manual ticket taken without a key is known by its own id,
+        // drawn first so the id printed is the one its branch names.
+        let id = Ticket::new_id();
+        if source.is_manual() && source.key.is_none() {
+            source.identity.clone_from(&id);
+        }
         // Once per project, not per data directory: another project on
         // the same repository (a trial of the pipeline at another model,
         // say) may hold the same issue at the same time.
         for existing in self.tickets()? {
             if existing.project == project
-                && existing.source.identity == source.identity
+                && same_ticket(&existing.source, &source)
                 && !matches!(existing.state, TicketState::Closed { .. })
             {
                 bail!(
@@ -653,7 +696,6 @@ impl Runner {
         if pipeline.cuts_worktrees() && source.pull_requests.is_empty() {
             crate::branch::names(pipeline, &source)?;
         }
-        let id = Ticket::new_id();
         let dir = self.data.ticket_dir(&id);
         std::fs::create_dir_all(&dir)?;
         let pipeline_file = dir.join("pipeline.toml");
@@ -675,6 +717,7 @@ impl Runner {
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,
@@ -1123,11 +1166,11 @@ impl Runner {
         // Dispatch's clone on the ticket's branch, cut from what the
         // remote has now, and every lane inside it. The user's checkout
         // is never involved.
-        if p.cuts_worktrees() && (t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p)) {
+        if trees_uncut(t, p) {
             self.cut_trees(t, ps, p, now_ms)?;
             // A cut held by a question leaves the ticket active with its
             // trees not all there; no stage runs until they are.
-            if !t.active() || t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p) {
+            if !t.active() || trees_uncut(t, p) {
                 return Ok(());
             }
         }
@@ -1165,6 +1208,10 @@ impl Runner {
             return Ok(());
         }
         if self.refresh_lanes(t, ps, p, &stage, now_ms)? || !t.active() {
+            return Ok(());
+        }
+        self.sync_pull_requests(t, ps, p, &stage, now_ms)?;
+        if !t.active() {
             return Ok(());
         }
         if self.resolution_passes(t, ps, p, now_ms)? || !t.active() {
@@ -1953,13 +2000,13 @@ impl Runner {
     }
 
     /// Where a lane's base is read: its clone, the remote fetched there,
-    /// and the remote-tracking ref of its base.
+    /// and the remote-tracking ref of its base (or its pinned commit).
     fn lane_base_ref(&self, p: &Pipeline, lane: &Lane) -> (PathBuf, String, String) {
         if lane.repo.is_some() {
             (
                 self.data.lane_repo_dir(&p.project.name, &lane.name),
                 p.lane_remote(lane).to_owned(),
-                format!("{}/{}", p.lane_remote(lane), p.lane_base(lane)),
+                p.lane_start(lane),
             )
         } else {
             (
@@ -2055,6 +2102,7 @@ impl Runner {
             env: BTreeMap::new(),
             env_sets: env_sets(p.operators.get(operator), None),
             evidence: None,
+            role: wire::DispatchRole::Unattended,
         };
         self.launch_agent(t, ps, p, REFRESH, &name, &cwd, n, spec, now_ms)
     }
@@ -3403,6 +3451,37 @@ impl Runner {
         self.unmark(t, ps, now_ms)
     }
 
+    /// A fix commit that went outside the reviewed files, kept: the
+    /// attempt runs again from its last round, which reads as fixed at
+    /// the commit, so the checks run at it next. The files stay on the
+    /// round as the record of what was accepted.
+    fn accept_fix(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        attempt: Option<&(String, u32)>,
+        now_ms: u64,
+    ) -> Result<()> {
+        if let Some(a) =
+            attempt.and_then(|(s, n)| t.attempts.iter_mut().find(|a| &a.stage == s && a.n == *n))
+            && let Some(r) = a.rounds.last_mut().filter(|r| r.failed_at_scope())
+        {
+            r.state = RoundState::Fixed;
+            r.ended_ms = None;
+            a.state = AttemptState::Running;
+            a.gate = None;
+            a.ended_ms = None;
+            log::info!(
+                "ticket {} {}/{} fix outside the reviewed files accepted; checks next",
+                t.id,
+                a.stage,
+                a.context
+            );
+        }
+        self.save_ticket(t, now_ms)?;
+        self.unmark(t, ps, now_ms)
+    }
+
     /// Clear the waiting marks decisions put on sessions, once none is
     /// pending: every session still marked in the ledger, which need not
     /// be the ticket's current one (another lane may have launched since).
@@ -3589,13 +3668,16 @@ impl Runner {
                     self.check_again(t, ps, attempt.as_ref(), now_ms)?;
                 }
                 ("rerun", "keep") => self.keep_history(t, ps, p, attempt.as_ref(), now_ms)?,
+                ("rerun", "accept") => self.accept_fix(t, ps, attempt.as_ref(), now_ms)?,
                 ("pr", "recheck") => recheck_pr(t, attempt.as_ref()),
                 (REFRESH, "recheck") => t.refreshed_stage = None,
                 (_, "recheck") if watches_merge(p, attempt.as_ref()) => {
                     self.merge_recheck(t, ps, p, &name, attempt.as_ref(), now_ms)?;
                 }
                 ("review-code" | "review-cap" | RESOLUTION, "fix" | "accept" | "more") => {
-                    self.review_answer(t, ps, &name, &answer, attempt.as_ref(), now_ms)?;
+                    let note = answered_note(&t.decisions[i]);
+                    let note = note.as_deref();
+                    self.review_answer(t, ps, &name, &answer, note, attempt.as_ref(), now_ms)?;
                 }
                 ("message", "accept" | "rewrite") => {
                     self.message_answer(t, ps, &answer, attempt.as_ref(), now_ms)?;
@@ -3607,10 +3689,7 @@ impl Runner {
                     self.pass_human_gate(t, ps, p, attempt.as_ref(), now_ms)?;
                 }
                 (name, "rerun") if name != "rerun" => {
-                    let note = match &t.decisions[i].state {
-                        DecisionState::Answered { note, .. } => note.clone(),
-                        _ => None,
-                    };
+                    let note = answered_note(&t.decisions[i]);
                     if held {
                         self.rerun_held(t, ps, i, name, attempt.as_ref(), note, now_ms)?;
                     } else {
@@ -3723,23 +3802,15 @@ impl Runner {
         p: &Pipeline,
         now_ms: u64,
     ) -> Result<()> {
-        let Some(url) = p.project.repo.clone() else {
+        let Some(ToCut { tree, lanes, todo }) = self.to_cut(t, p)? else {
             return Ok(());
         };
-        // A question pending holds the cut whole, so a waiting ticket
-        // does not fetch every clone on every pass.
-        if t.decisions
-            .iter()
-            .any(|d| d.pending() && d.stage == CUT && d.name == "branch")
-        {
+        // Every clone is made before anything is fetched: were the clones
+        // made in `survey`, every context before the one cloning would be
+        // fetched each pass, under the lock, for the whole clone.
+        if !self.clone_uncut(t, ps, &todo, now_ms)? {
             return Ok(());
         }
-        let tree = t
-            .tree
-            .clone()
-            .unwrap_or_else(|| self.worktree_root(p).join(&t.id));
-        let lanes = lanes_to_cut(t, p)?;
-        let todo = self.uncut(t, p, &url, &tree, &lanes)?;
         let Some(moved) = self.survey(t, ps, &todo, now_ms)? else {
             return Ok(());
         };
@@ -3803,9 +3874,86 @@ impl Runner {
         Ok(())
     }
 
-    /// The contexts `cut_trees` has yet to make, in pipeline order: the
-    /// tree if it is not cut, then each of `lanes` with a repository of
-    /// its own.
+    /// The ticket's tree, its lanes to cut and the contexts `cut_trees`
+    /// has yet to make; `None` when its project has no repository or a
+    /// pending `branch` question holds the cut whole, so a waiting
+    /// ticket does not fetch every clone on every pass.
+    fn to_cut(&self, t: &Ticket, p: &Pipeline) -> Result<Option<ToCut>> {
+        let Some(url) = p.project.repo.clone() else {
+            return Ok(None);
+        };
+        if t.decisions
+            .iter()
+            .any(|d| d.pending() && d.stage == CUT && d.name == "branch")
+        {
+            return Ok(None);
+        }
+        let tree = t
+            .tree
+            .clone()
+            .unwrap_or_else(|| self.worktree_root(p).join(&t.id));
+        let lanes = lanes_to_cut(t, p)?;
+        let todo = self.uncut(t, p, &url, &tree, &lanes)?;
+        Ok(Some(ToCut { tree, lanes, todo }))
+    }
+
+    /// Each context's clone asked for in order, one at a time: true once
+    /// all are complete. A clone still running ends the call, and is
+    /// asked about again next pass; a clone that failed parks the
+    /// ticket (false, the ticket no longer active).
+    fn clone_uncut(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        todo: &[Uncut],
+        now_ms: u64,
+    ) -> Result<bool> {
+        for u in todo {
+            let job = self.data.clone_job_dir(&u.clone);
+            match self.git.ensure_clone(&u.url, &u.clone, &job) {
+                Ok(CloneState::Ready) => {}
+                Ok(CloneState::Waiting) => return Ok(false),
+                Err(e) => {
+                    self.park(
+                        t,
+                        ps,
+                        &format!("{}: could not clone {}: {e:#}", u.what, u.url),
+                        now_ms,
+                    )?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// A ticket with trees still to cut that cannot take a step keeps
+    /// its clones moving: one whose job directory is there is taken up,
+    /// the next context's clone started, a failure parked. Nothing is
+    /// fetched, surveyed or cut; the cut keeps today's limits.
+    fn poll_clones(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        now_ms: u64,
+    ) -> Result<()> {
+        if !trees_uncut(t, p) {
+            return Ok(());
+        }
+        let Some(ToCut { todo, .. }) = self.to_cut(t, p)? else {
+            return Ok(());
+        };
+        if todo
+            .iter()
+            .any(|u| self.data.clone_job_dir(&u.clone).exists())
+        {
+            self.clone_uncut(t, ps, &todo, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// What each of `cut_contexts` needs to be made, in its order.
     fn uncut(
         &self,
         t: &Ticket,
@@ -3814,40 +3962,41 @@ impl Runner {
         tree: &Path,
         lanes: &[LaneCut],
     ) -> Result<Vec<Uncut>> {
-        let mut todo = Vec::new();
-        if t.tree.is_none() {
-            let pr = tree_pr(t, p).cloned();
-            todo.push(Uncut {
-                what: "the tree".into(),
-                url: url.to_owned(),
-                clone: self.data.repo_dir(&p.project.name),
-                remote: p.project.remote.clone(),
-                dir: tree.to_path_buf(),
-                branch: tree_branch(t, p, pr.as_ref())?,
-                start: format!("{}/{}", p.project.remote, p.project.base),
-                extra: pr.as_ref().and_then(|pr| extra_remote(p, None, pr)),
-                pr,
-            });
-        }
-        for l in lanes {
-            let lane = &p.lanes[l.index];
-            let Some(url) = &lane.repo else {
-                continue;
-            };
-            let remote = p.lane_remote(lane).to_owned();
-            todo.push(Uncut {
-                what: format!("lane {}", lane.name),
-                url: url.clone(),
-                clone: self.data.lane_repo_dir(&p.project.name, &lane.name),
-                start: format!("{remote}/{}", p.lane_base(lane)),
-                remote,
-                dir: tree.join(&lane.path),
-                branch: l.branch.clone(),
-                extra: l.pr.as_ref().and_then(|pr| extra_remote(p, Some(lane), pr)),
-                pr: l.pr.clone(),
-            });
-        }
-        Ok(todo)
+        cut_contexts(&self.data, t, p, lanes)
+            .into_iter()
+            .map(|CutContext { what, clone, lane }| {
+                let Some((l, url)) = lane else {
+                    let pr = tree_pr(t, p).cloned();
+                    return Ok(Uncut {
+                        what,
+                        url: url.to_owned(),
+                        clone,
+                        remote: p.project.remote.clone(),
+                        dir: tree.to_path_buf(),
+                        branch: tree_branch(t, p, pr.as_ref())?,
+                        start: format!("{}/{}", p.project.remote, p.project.base),
+                        extra: pr.as_ref().and_then(|pr| extra_remote(p, None, pr)),
+                        pr,
+                        commit_pin: false,
+                    });
+                };
+                let lane = &p.lanes[l.index];
+                Ok(Uncut {
+                    what,
+                    url: url.to_owned(),
+                    clone,
+                    start: p.lane_start(lane),
+                    remote: p.lane_remote(lane).to_owned(),
+                    dir: tree.join(&lane.path),
+                    branch: l.branch.clone(),
+                    extra: l.pr.as_ref().and_then(|pr| extra_remote(p, Some(lane), pr)),
+                    pr: l.pr.clone(),
+                    // A lane under a pull request is cut at the request's
+                    // branch, so its `base` is not what it is cut from.
+                    commit_pin: l.pr.is_none() && p.lane_pin(lane).is_some(),
+                })
+            })
+            .collect()
     }
 
     /// Every context's clone fetched, then looked at for a branch of
@@ -4061,47 +4210,215 @@ impl Runner {
     /// The pull requests' branches brought up to what the remote has,
     /// before the user is asked about them. A branch that no longer
     /// fast-forwards (a force push) parks the ticket, since what was
-    /// looked at is gone.
+    /// looked at is gone. Every lane is fetched, so a sync a resume or a
+    /// rerun asked for is done.
     fn refresh_pull_requests(
         &mut self,
         t: &mut Ticket,
         ps: &mut ProjectState,
         p: &Pipeline,
+        stage: &str,
         now_ms: u64,
     ) -> Result<()> {
-        for pr in t.source.pull_requests.clone() {
-            let Some(lane) = p.lane(&pr.lane) else {
-                continue;
-            };
-            let Some(record) = t.lanes.iter().find(|l| l.name == pr.lane) else {
-                continue;
-            };
-            let clone = self.lane_clone(p, lane);
-            let extra = extra_remote(p, Some(lane), &pr);
-            let worktree = record.worktree.clone();
-            let refresh = self.fetch_pull_request(&clone, &pr, extra).and_then(|()| {
-                let argv = [
-                    "git",
-                    "merge",
-                    "--ff-only",
-                    &format!("{}/{}", pr.remote, pr.local()),
-                ]
-                .map(str::to_owned);
-                self.git.run(&worktree, &argv, &[])
-            });
-            if let Err(e) = refresh {
-                return self.park(
-                    t,
-                    ps,
-                    &format!(
-                        "lane {}: PR #{} branch {} no longer fast-forwards (a force push?): {e:#}",
-                        pr.lane, pr.number, pr.branch
-                    ),
-                    now_ms,
-                );
+        for i in 0..t.source.pull_requests.len() {
+            if self.advance_pull_request(t, ps, p, i, stage, now_ms)? == Advance::Parked {
+                return Ok(());
             }
         }
+        if t.pr_sync_due {
+            t.pr_sync_due = false;
+            self.save_ticket(t, now_ms)?;
+        }
         Ok(())
+    }
+
+    /// A pull-request ticket's branches brought up to their pull
+    /// requests before a stage starts, once after a resume, a `rerun`
+    /// answer or a restart (`Ticket::pr_sync_due`). A human gate does it
+    /// as it opens; an external gate reads the provider by number and a
+    /// merge watch may have lost its branch, so it only drops the flag.
+    /// A lane with an attempt open is left for a later pass: a command
+    /// gate fails, and a review round parks, when the tree moves under
+    /// it.
+    fn sync_pull_requests(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        stage: &Stage,
+        now_ms: u64,
+    ) -> Result<()> {
+        if !t.pr_sync_due {
+            return Ok(());
+        }
+        match &stage.gate {
+            // The gate's own opening refreshes, but only when it has no
+            // attempt open; one that is open has been through it.
+            Some(Gate::Human { .. }) if stage.kind() == StageKind::GateOnly => {
+                if t.attempts_of(&stage.name).any(Attempt::is_open) {
+                    t.pr_sync_due = false;
+                    return self.save_ticket(t, now_ms);
+                }
+                return Ok(());
+            }
+            Some(Gate::External { check, .. }) if check == "pr-checks" || check == "pr-merged" => {
+                t.pr_sync_due = false;
+                return self.save_ticket(t, now_ms);
+            }
+            _ => {}
+        }
+        let mut waiting = false;
+        for i in 0..t.source.pull_requests.len() {
+            let lane = &t.source.pull_requests[i].lane;
+            // An attempt in the root or the joined context spans every
+            // lane.
+            let busy = t.attempts.iter().any(|a| {
+                a.is_open() && (a.context == *lane || !t.lanes.iter().any(|l| l.name == a.context))
+            });
+            if busy {
+                waiting = true;
+                continue;
+            }
+            if self.advance_pull_request(t, ps, p, i, &stage.name, now_ms)? == Advance::Parked {
+                return Ok(());
+            }
+        }
+        if !waiting {
+            t.pr_sync_due = false;
+            self.save_ticket(t, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// One pull request's lane fetched and, when the remote has new
+    /// commits on top of it, fast-forwarded to them, the move recorded
+    /// before `stage` starts. What the fetch found is kept as `seen`.
+    /// A rewritten branch, or new commits over a tree that is not
+    /// clean, parks the ticket with both heads named; a rewrite already
+    /// seen by the fetch before it is one the owner resumed past, so
+    /// the lane stays where it is.
+    fn advance_pull_request(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        i: usize,
+        stage: &str,
+        now_ms: u64,
+    ) -> Result<Advance> {
+        let pr = t.source.pull_requests[i].clone();
+        let Some(lane) = p.lane(&pr.lane) else {
+            return Ok(Advance::Same);
+        };
+        let Some(record) = t.lanes.iter().find(|l| l.name == pr.lane) else {
+            return Ok(Advance::Same);
+        };
+        let clone = self.lane_clone(p, lane);
+        let extra = extra_remote(p, Some(lane), &pr);
+        let worktree = record.worktree.clone();
+        if let Err(e) = self.fetch_pull_request(&clone, &pr, extra) {
+            let why = format!(
+                "lane {}: could not fetch {} in {}: {e:#}",
+                pr.lane,
+                pr.remote,
+                clone.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        let target = format!("{}/{}", pr.remote, pr.local());
+        let to = match self.git.rev_parse(&worktree, &target) {
+            Ok(to) => to,
+            Err(e) => {
+                let why = format!(
+                    "lane {}: PR #{} branch {} is not on {} any more: {e:#}",
+                    pr.lane, pr.number, pr.branch, pr.remote
+                );
+                return self.park_lane(t, ps, &why, now_ms);
+            }
+        };
+        let from = self.git.head(&worktree)?;
+        let prior = t.source.pull_requests[i].seen.replace(HeadReading {
+            head: to.clone(),
+            at_ms: now_ms,
+        });
+        // `merge-base` is the older of two commits on one line of
+        // history: `from` when the remote is ahead, `to` when the lane
+        // is (a commit made here, not yet pushed). Unrelated histories
+        // have none, a rewrite neither.
+        let base = if from == to {
+            None
+        } else {
+            self.git.merge_base(&worktree, &from, &to).ok()
+        };
+        if from == to || base.as_deref() == Some(to.as_str()) {
+            self.save_ticket(t, now_ms)?;
+            return Ok(Advance::Same);
+        }
+        if base.as_deref() != Some(from.as_str()) {
+            if prior.is_some_and(|seen| seen.head == to) {
+                self.save_ticket(t, now_ms)?;
+                return Ok(Advance::Same);
+            }
+            let why = format!(
+                "lane {}: PR #{} branch {} was rewritten (a force push?): the ticket is at {from}, the remote is at {to}",
+                pr.lane, pr.number, pr.branch
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        if !self.tree_clean(t, p, &worktree, Some(&pr.lane))? {
+            let why = format!(
+                "lane {}: PR #{} has new commits ({from} to {to}) but the tree at {} is not clean, so the branch was not moved",
+                pr.lane,
+                pr.number,
+                worktree.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        let argv = ["git", "merge", "--ff-only", &target].map(str::to_owned);
+        if let Err(e) = self.git.run(&worktree, &argv, &[]) {
+            let why = format!(
+                "lane {}: PR #{} has new commits ({from} to {to}) but `git merge --ff-only {target}` failed in {}: {e:#}",
+                pr.lane,
+                pr.number,
+                worktree.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        if self.git.head(&worktree).ok().as_deref() != Some(to.as_str()) {
+            let why = format!(
+                "lane {}: PR #{} has new commits ({from} to {to}) but the branch at {} did not land on {to} after the merge",
+                pr.lane,
+                pr.number,
+                worktree.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        t.source.pull_requests[i].moves.push(HeadMove {
+            stage: stage.to_owned(),
+            from: from.clone(),
+            to: to.clone(),
+            at_ms: now_ms,
+        });
+        log::info!(
+            "ticket {} lane {}: PR #{} moved {from} to {to} before {stage}",
+            t.id,
+            pr.lane,
+            pr.number
+        );
+        self.save_ticket(t, now_ms)?;
+        Ok(Advance::Moved)
+    }
+
+    /// `park` for a lane's sync, which answers `Parked`; `seen` is
+    /// saved by the park, so a resume past a rewrite finds it.
+    fn park_lane(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<Advance> {
+        self.park(t, ps, why, now_ms).map(|()| Advance::Parked)
     }
 
     /// What the clone needs of a pull request: its remote pointed at
@@ -4123,9 +4440,9 @@ impl Runner {
         Ok(())
     }
 
-    /// A context's clone made if it is not there yet and fetched (with
-    /// a pull request, its branch fetched), so a cut starts from what
-    /// the remote has now. False when the ticket was parked instead.
+    /// A context's clone, already made by `clone_uncut`, fetched (with a
+    /// pull request, its branch fetched), so a cut starts from what the
+    /// remote has now. False when the ticket was parked instead.
     fn prepare(
         &mut self,
         t: &mut Ticket,
@@ -4135,22 +4452,14 @@ impl Runner {
     ) -> Result<bool> {
         let Uncut {
             what,
-            url,
             clone,
             remote,
             pr,
             extra,
+            start,
+            commit_pin,
             ..
         } = u;
-        if let Err(e) = self.git.ensure_clone(url, clone) {
-            self.park(
-                t,
-                ps,
-                &format!("{what}: could not clone {url}: {e:#}"),
-                now_ms,
-            )?;
-            return Ok(false);
-        }
         let fetched = match pr {
             Some(pr) => self.fetch_pull_request(clone, pr, extra.clone()),
             None => self.git.fetch(clone, remote),
@@ -4162,6 +4471,21 @@ impl Runner {
                 ps,
                 &format!(
                     "{what}: could not fetch {remote} in {}: {e:#}",
+                    clone.display()
+                ),
+                now_ms,
+            )?;
+            return Ok(false);
+        }
+        // A pinned commit comes with the plain fetch when a branch of
+        // the remote holds it; one the clone still cannot read is not
+        // guessed at.
+        if *commit_pin && self.git.rev_parse(clone, start).is_err() {
+            self.park(
+                t,
+                ps,
+                &format!(
+                    "{what}: base {start} is not a branch of {remote} and not a commit in {}",
                     clone.display()
                 ),
                 now_ms,
@@ -4239,6 +4563,24 @@ impl Runner {
             )?;
             return Ok(false);
         }
+        if let Some(pr) = pr
+            && let Ok(at) = self.git.head(dir)
+        {
+            let taken = t
+                .source
+                .pull_requests
+                .iter()
+                .find(|s| s.lane == pr.lane && s.number == pr.number)
+                .map(|s| s.ticket_head().to_owned());
+            // A branch force-pushed since the take is not a move the
+            // ticket can be said to have fast-forwarded over.
+            let descends = taken.is_some_and(|taken| {
+                self.git
+                    .merge_base(dir, &taken, &at)
+                    .is_ok_and(|base| base == taken)
+            });
+            cut_at(t, pr, &at, descends, now_ms);
+        }
         Ok(true)
     }
 
@@ -4262,14 +4604,127 @@ impl Runner {
                 );
             }
         }
+        // A lane with a repository of its own sits on its branch while
+        // chosen and detached at its base while not, so it can still be
+        // served for testing as the default branch has it. A repo-less
+        // lane is a path in the ticket's one tree and is left alone.
+        // The trees move before the choice is recorded, so a refusal
+        // leaves the lanes as they were and the answer is acted on again
+        // after the park is resumed.
+        for i in 0..t.lanes.len() {
+            let l = &t.lanes[i];
+            if !is_repo_lane(p, l) {
+                continue;
+            }
+            let moved = match (names.contains(&l.name), self.is_detached(l)) {
+                (true, Ok(true)) => self.attach_lane(t, i),
+                (false, Ok(false)) => self.detach_lane(t, p, i),
+                (_, Err(why)) => Err(why),
+                _ => Ok(()),
+            };
+            if let Err(why) = moved {
+                Self::leave_lanes_answer_unacted(t);
+                return self.park(t, ps, &why, now_ms);
+            }
+        }
         for l in &mut t.lanes {
             l.chosen = names.contains(&l.name);
         }
         self.save_ticket(t, now_ms)
     }
 
+    /// Marks the `lanes` answer unacted so a resume retries the choice.
+    fn leave_lanes_answer_unacted(t: &mut Ticket) {
+        for d in &mut t.decisions {
+            if let DecisionState::Answered { acted, .. } = &mut d.state
+                && d.name == "lanes"
+            {
+                *acted = false;
+            }
+        }
+    }
+
+    /// Every lane with a repository of its own that is off its branch
+    /// put back on it, as a restart across the `lanes` gate needs before
+    /// the lanes are chosen again. `Err` is the first lane git refused,
+    /// with git's message.
+    pub(crate) fn attach_lanes(&mut self, t: &Ticket, p: &Pipeline) -> Result<(), String> {
+        for (i, l) in t.lanes.iter().enumerate() {
+            if is_repo_lane(p, l) && self.is_detached(l)? {
+                self.attach_lane(t, i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the lane's tree is off its branch.
+    fn is_detached(&self, l: &LaneRecord) -> Result<bool, String> {
+        self.git
+            .branch_head(&l.worktree, &l.branch)
+            .map(|head| head.is_none())
+            .map_err(|e| format!("lane {}: could not read its tree: {e:#}", l.name))
+    }
+
+    /// Lane `i`'s tree checked out on its branch again.
+    fn attach_lane(&mut self, t: &Ticket, i: usize) -> Result<(), String> {
+        let l = &t.lanes[i];
+        self.git
+            .checkout_branch(&l.worktree, &l.branch)
+            .map_err(|e| {
+                format!(
+                    "lane {}: could not check out {} in {}: {e:#}",
+                    l.name,
+                    l.branch,
+                    l.worktree.display()
+                )
+            })?;
+        log::info!("ticket {} lane {}: back on {}", t.id, l.name, l.branch);
+        Ok(())
+    }
+
+    /// Lane `i`'s tree detached at its base as the remote has it now (a
+    /// failed fetch leaves the last one), or at its pinned commit. Its
+    /// branch stays, so the record's `branch` names a ref either way.
+    fn detach_lane(&mut self, t: &Ticket, p: &Pipeline, i: usize) -> Result<(), String> {
+        let l = &t.lanes[i];
+        let Some(lane) = p.lane(&l.name) else {
+            return Ok(());
+        };
+        let (clone, remote, start) = self.lane_base_ref(p, lane);
+        if let Err(e) = self.git.fetch(&clone, &remote) {
+            log::warn!(
+                "ticket {} lane {}: could not fetch {remote}, detaching at the last fetch: {e:#}",
+                t.id,
+                l.name
+            );
+        }
+        let at = |step: &str, e: anyhow::Error| {
+            format!(
+                "lane {}: could not detach {} at {start} ({step}): {e:#}",
+                l.name,
+                l.worktree.display()
+            )
+        };
+        let sha = self
+            .git
+            .rev_parse(&clone, &start)
+            .map_err(|e| at("reading the commit", e))?;
+        self.git
+            .worktree_detached(&clone, &l.worktree, &sha)
+            .map_err(|e| at("checking it out", e))?;
+        log::info!(
+            "ticket {} lane {}: not chosen; detached at {start} ({sha})",
+            t.id,
+            l.name
+        );
+        Ok(())
+    }
+
     /// A lane's setup, once, before its first agent; the ticket is
-    /// parked if it fails.
+    /// parked if it fails. A stage's own lanes are set up earlier, by
+    /// `ensure_stage_setup`; this is the backstop for the paths that
+    /// reach an agent outside a stage tick (a review agent and an
+    /// agent spawn), where no stage setup has run.
     pub(crate) fn ensure_setup(
         &mut self,
         t: &mut Ticket,
@@ -4287,10 +4742,81 @@ impl Runner {
         }
     }
 
+    /// Whether the stage's lane setup should run on this tick: setup
+    /// finishes before the stage serves or runs in a lane. Not while an
+    /// agent of the stage is running, which is watched and never
+    /// interrupted by a setup in its worktree. Nor while every context
+    /// that has not finished waits on an answer and nothing is served:
+    /// the answer's own path runs the setup (`check` fails its checks on
+    /// a setup failure rather than parking).
+    fn setup_due(t: &Ticket, stage: &Stage, contexts: &Contexts) -> bool {
+        let running = contexts
+            .iter()
+            .any(|(ctx, _, _)| latest_attempt(t, &stage.name, ctx).is_some_and(Attempt::is_open));
+        let starting = !stage.services.is_empty()
+            || contexts
+                .iter()
+                .any(|(ctx, _, _)| latest_attempt(t, &stage.name, ctx).is_none());
+        !running && starting
+    }
+
+    /// The setup of each lane the stage needs, before any of its
+    /// services or agents starts; the ticket is parked if one fails, so
+    /// no `before` or `serve` runs in a lane whose setup has not
+    /// finished. The lanes: each lane the stage serves (`served_lane`,
+    /// chosen or with a tree of its own), each lane
+    /// a context runs in, and for a context with no lane (`root`,
+    /// `joined`) every chosen lane, or every cut lane before the lanes
+    /// decision has chosen any.
+    pub(crate) fn ensure_stage_setup(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        stage: &Stage,
+        contexts: &Contexts,
+        now_ms: u64,
+    ) -> Result<bool> {
+        // Pipeline validation refuses a serve cycle at load, so the
+        // fallback is never taken; it names the same lanes unordered.
+        let serve_lanes = p
+            .serve_order(stage)
+            .unwrap_or_else(|_| stage.services.clone());
+        let any_chosen = t.lanes.iter().any(|l| l.chosen);
+        let rootless = contexts.iter().any(|(_, _, lane)| lane.is_none());
+        let wanted: Vec<String> = t
+            .lanes
+            .iter()
+            .filter(|l| !l.removed)
+            .filter(|l| {
+                // A lane not chosen is served too when it has a tree of
+                // its own (`served_lane`), and is set up there first.
+                let serves = serve_lanes.contains(&l.name)
+                    && crate::services::served_lane(t, p, &l.name).is_some();
+                // A `<lane>@base` context runs in the base tree, not the
+                // lane's worktree, so it sets nothing up there.
+                let runs_in = contexts.iter().any(|(_, cwd, lane)| {
+                    lane.as_deref() == Some(l.name.as_str()) && *cwd == l.worktree
+                });
+                let under_root = rootless && (l.chosen || !any_chosen);
+                serves || runs_in || under_root
+            })
+            .map(|l| l.name.clone())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(true);
+        }
+        match self.run_setup_where(t, p, now_ms, |l| wanted.contains(&l.name))? {
+            Some(reason) => {
+                self.park(t, ps, &reason, now_ms)?;
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
     /// The setup of each lane at `cwd` not yet run (or changed by a
-    /// restart), each marked done and saved as it passes. The first
-    /// failure stops the rest and is returned as the reason, with that
-    /// lane's setup still pending; the caller decides what it costs.
+    /// restart); `run_setup_where` filtered to that worktree.
     pub(crate) fn run_setup(
         &mut self,
         t: &mut Ticket,
@@ -4298,11 +4824,26 @@ impl Runner {
         cwd: &Path,
         now_ms: u64,
     ) -> Result<Option<String>> {
+        self.run_setup_where(t, p, now_ms, |l| l.worktree == cwd)
+    }
+
+    /// The setup of each lane `keep` accepts and not yet run (or changed
+    /// by a restart), each in its own worktree under its own confine,
+    /// marked done and saved as it passes. The first failure stops the
+    /// rest and is returned as the reason, with that lane's setup still
+    /// pending; the caller decides what it costs.
+    pub(crate) fn run_setup_where(
+        &mut self,
+        t: &mut Ticket,
+        p: &Pipeline,
+        now_ms: u64,
+        keep: impl Fn(&LaneRecord) -> bool,
+    ) -> Result<Option<String>> {
         let pending: Vec<(usize, Vec<String>, String)> = t
             .lanes
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.worktree == cwd && !l.setup_done)
+            .filter(|(_, l)| keep(l) && !l.setup_done)
             .filter_map(|(i, l)| {
                 p.lane(&l.name)
                     .filter(|lane| !lane.setup.is_empty())
@@ -4311,15 +4852,17 @@ impl Runner {
             .collect();
         for (i, setup, branch) in pending {
             let name = t.lanes[i].name.clone();
+            let cwd = t.lanes[i].worktree.clone();
             let env = env_for(t, Some(&name), Some(&branch));
             let ran = match confine_for(t, p, Some(&name), &[], None) {
-                Some(confine) => self
-                    .git
-                    .run_confined(cwd, &setup, &env, &confine)
-                    .map(|header| {
-                        log::info!("ticket {} lane {name}: setup done; {header}", t.id);
-                    }),
-                None => self.git.run(cwd, &setup, &env),
+                Some(confine) => {
+                    self.git
+                        .run_confined(&cwd, &setup, &env, &confine)
+                        .map(|header| {
+                            log::info!("ticket {} lane {name}: setup done; {header}", t.id);
+                        })
+                }
+                None => self.git.run(&cwd, &setup, &env),
             };
             if let Err(e) = ran {
                 let reason = format!("lane {name}: setup failed: {e:#}");
@@ -4368,8 +4911,8 @@ impl Runner {
                 let all: Vec<&str> = p.lanes.iter().map(|l| l.name.as_str()).collect();
                 let notes = lane_input(t, p, None, "notes").map(|(_, n)| n.display().to_string());
                 let question = format!(
-                    "Which lanes does #{} need? Lanes: {}.{}",
-                    t.source.number.unwrap_or(0),
+                    "Which lanes does {} need? Lanes: {}.{}",
+                    t.source.reference(),
                     all.join(", "),
                     notes.map_or(String::new(), |n| format!(" The investigator's notes: {n}"))
                 );
@@ -4700,6 +5243,9 @@ impl Runner {
             Some(_) => Pushed::Overdue,
         };
         let reading = self.read_pr(&target, none_expected);
+        if let Ok(Some((pr, _))) = &reading {
+            note_reported(t, &a.context, pr, now_ms);
+        }
         let question = match reading {
             Err(e) => match self.record_pr_error(t, a, &target, &head, &e, now_ms)? {
                 None => return Ok(()),
@@ -4836,7 +5382,7 @@ impl Runner {
         // Someone else's branches are read as they are now, once per
         // opening of the gate.
         if t.source.is_pull_request() && !t.attempts_of(&stage.name).any(Attempt::is_open) {
-            self.refresh_pull_requests(t, ps, p, now_ms)?;
+            self.refresh_pull_requests(t, ps, p, &stage.name, now_ms)?;
             if !t.active() {
                 return Ok(());
             }
@@ -4980,10 +5526,9 @@ impl Runner {
             let pr = t.source.pull_requests.iter().find(|pr| pr.lane == l.name);
             let base = match pr {
                 Some(pr) if !pr.base.is_empty() => format!("{}/{}", pr.remote, pr.base),
-                _ => p.lane(&l.name).map_or_else(
-                    || p.project.base.clone(),
-                    |lane| format!("{}/{}", p.lane_remote(lane), p.lane_base(lane)),
-                ),
+                _ => p
+                    .lane(&l.name)
+                    .map_or_else(|| p.project.base.clone(), |lane| p.lane_start(lane)),
             };
             let at = |what: &str| format!("ticket {} lane {}: {what}", t.id, l.name);
             if let Some(head) = left_out(self.git.head(cwd), &at("the branch")) {
@@ -5261,6 +5806,7 @@ impl Runner {
                 if pr.state == "merged" && pr.merge_commit.is_none() {
                     pr.merge_commit = self.merge_commit_by_number(&target, pr.number);
                 }
+                note_reported(t, &a.context, &pr, now_ms);
                 record_of(t, &a.stage, a.n).pr = Some(PullRequestRecord {
                     number: pr.number,
                     url: pr.url.clone(),
@@ -5719,7 +6265,7 @@ impl Runner {
         }
         let mut dirty = Vec::new();
         for (lane, tree) in &trees {
-            if !self.git.is_clean(tree)? {
+            if !self.tree_clean(t, p, tree, lane.as_deref())? {
                 dirty.push(match lane {
                     Some(lane) => {
                         format!("the tree of lane {lane} at {} is not clean", tree.display())
@@ -6160,6 +6706,24 @@ impl Runner {
         Ok(BaseRefresh::Ready)
     }
 
+    /// Whether `cwd` is clean. In the root or joined context (`lane`
+    /// is `None`) each lane of `t` with a repository of its own that is
+    /// nested in `cwd` is read on its own terms: the ticket's tree holds
+    /// every lane, chosen or not, and a clean one is untracked content
+    /// there. A lane's own context keeps the plain check, since a lane
+    /// at `.` shares its path with the ticket's tree and another lane's
+    /// work is not its business. A lane without a repository is a
+    /// directory of the tree and stays in its status.
+    pub(crate) fn tree_clean(
+        &self,
+        t: &Ticket,
+        p: &Pipeline,
+        cwd: &Path,
+        lane: Option<&str>,
+    ) -> Result<bool> {
+        is_clean_beside(&*self.git, cwd, &nested_lanes(&t.lanes, p, cwd, lane))
+    }
+
     /// What has changed in the base tree, said as a failure's reason;
     /// `None` when it is clean or not made yet. The lanes nested in it
     /// are read on their own terms, as a close's preflight does.
@@ -6269,7 +6833,7 @@ impl Runner {
         }
         let root = primary_tree(t, p).ok_or_else(|| anyhow!("the ticket has no tree yet"))?;
         let space = self.ensure_space(t, ps, p, now_ms)?;
-        let name = format!("#{} {}", t.source.number.unwrap_or(0), t.source.title);
+        let name = format!("{} {}", t.source.reference(), t.source.title);
         let reply = self.send(
             t,
             ps,
@@ -6307,6 +6871,13 @@ impl Runner {
         let Some(contexts) = self.contexts_or_park(t, ps, p, stage, now_ms)? else {
             return Ok(());
         };
+        // Each served lane is set up before its service is, chosen or
+        // not; a failure parks the ticket, as an agent's setup does.
+        if Self::setup_due(t, stage, &contexts)
+            && !self.ensure_stage_setup(t, ps, p, stage, &contexts, now_ms)?
+        {
+            return Ok(());
+        }
         // The stage's services come up before any of its agents starts;
         // an agent already running is watched either way.
         let served = stage.services.is_empty() || self.ensure_services(t, ps, p, stage, now_ms)?;
@@ -6459,6 +7030,11 @@ impl Runner {
             env,
             env_sets,
             evidence,
+            role: if stage.held() {
+                wire::DispatchRole::Attended
+            } else {
+                wire::DispatchRole::Unattended
+            },
         };
         self.launch_agent(t, ps, p, &stage.name, ctx, cwd, n, spec, now_ms)
     }
@@ -6609,6 +7185,7 @@ impl Runner {
                 prompt,
                 notes,
                 env_sets: spec.env_sets,
+                dispatch_role: Some(spec.role),
             }
         } else {
             let text = SessionText {
@@ -6617,6 +7194,7 @@ impl Runner {
                 notes,
                 env: spec.env,
                 env_sets: spec.env_sets,
+                role: spec.role,
             };
             fresh_session(operator, project, cwd, &dir, text)
         };
@@ -6754,10 +7332,9 @@ impl Runner {
         let dir = self.attempt_dir(t, &a.stage, n, &a.context)?;
         let notes = dir.join("notes.md");
         let lane_record = lane.and_then(|l| t.lanes.iter().find(|x| x.name == l));
-        let base = lane_record.and_then(|l| p.lane(&l.name)).map_or_else(
-            || p.project.base.clone(),
-            |l| format!("{}/{}", p.lane_remote(l), p.lane_base(l)),
-        );
+        let base = lane_record
+            .and_then(|l| p.lane(&l.name))
+            .map_or_else(|| p.project.base.clone(), |l| p.lane_start(l));
         let mut vars = vars_for(t, p, lane);
         vars.set("notes", notes.display().to_string());
         let mut prompt = match guidance_prelude(&p.operators[&operator].guidance, &vars) {
@@ -6838,6 +7415,7 @@ impl Runner {
             env: BTreeMap::new(),
             env_sets,
             evidence: None,
+            role: wire::DispatchRole::Unattended,
         };
         let (stage_name, ctx) = (a.stage.clone(), a.context.clone());
         self.launch_agent(t, ps, p, &stage_name, &ctx, cwd, n, spec, now_ms)
@@ -6932,8 +7510,10 @@ impl Runner {
         list_attempt_evidence(attempt, p);
         let gated = matches!(stage.gate, Some(Gate::Command { .. }));
         // Before the kill: a dirty tree may yet be committed by the
-        // agent in the same session, once told.
-        if gated && !self.git.is_clean(cwd)? {
+        // agent in the same session, once told. `t.lanes` is a field
+        // apart from the attempt borrowed above, so it can be read
+        // while that borrow lives; `tree_clean(t, ..)` could not.
+        if gated && !is_clean_beside(&*self.git, cwd, &nested_lanes(&t.lanes, p, cwd, lane))? {
             return self.dirty_after_agent(t, ps, a, stage, idx, session, running, cwd, now_ms);
         }
         if gated {
@@ -7176,7 +7756,7 @@ impl Runner {
         };
         let missing = missing_artifacts(&a);
         let why = if missing.is_empty() {
-            (!self.git.is_clean(&cwd)?).then(|| format!(
+            (!self.tree_clean(t, p, &cwd, lane.as_deref())?).then(|| format!(
                 "the tree {} is not clean; have the session commit its work or revert what is not part of it, then answer proceed again. Dispatch commits nothing for you.",
                 cwd.display()
             ))
@@ -7428,6 +8008,8 @@ impl Runner {
             notes: session_notes(t, &a.stage, a.n, ", relaunched"),
             env,
             env_sets,
+            // Only a held stage relaunches.
+            role: wire::DispatchRole::Attended,
         };
         Ok(Ok(fresh_session(operator, project, cwd, &dir, text)))
     }
@@ -7637,7 +8219,7 @@ impl Runner {
         if let Some(reason) = self.run_setup(t, p, cwd, now_ms)? {
             return self.fail_gate(t, ps, a, &reason, now_ms);
         }
-        if !self.git.is_clean(cwd)? {
+        if !self.tree_clean(t, p, cwd, lane)? {
             let reason = if a.kind == AttemptKind::GateOnly {
                 format!("the tree at {} is not clean", cwd.display())
             } else {
@@ -7762,7 +8344,7 @@ impl Runner {
                 return self.start_gate(t, ps, p, a, stage, cwd, lane, now_ms);
             }
         };
-        let clean = self.git.is_clean(cwd)?;
+        let clean = self.tree_clean(t, p, cwd, lane)?;
         let head = self.git.head(cwd)?;
         if let Some(attempt) = find_attempt_mut(t, &a.stage, a.n)
             && let Some(g) = &mut attempt.gate
@@ -7886,6 +8468,44 @@ impl Runner {
         now_ms: u64,
     ) -> Result<()> {
         self.fail_attempt_with(t, ps, stage, n, reason, &["rerun", "keep", "park"], now_ms)
+    }
+
+    /// A pull request's fix commit touched files outside the reviewed
+    /// diff and the fix note's scope: the round fails with every file
+    /// named, and the owner may keep the commit (`accept`) as well as
+    /// rerun or park. Nothing is reset.
+    pub(crate) fn fail_scope(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        key: &(String, u32),
+        round_n: u32,
+        files: &[String],
+        now_ms: u64,
+    ) -> Result<()> {
+        let reason = format!(
+            "round {round_n}: the fix commit touched {} file(s) {}: {}",
+            files.len(),
+            crate::ticket::ReviewRound::SCOPE_REASON,
+            files.join(", ")
+        );
+        if let Some(r) = find_attempt_mut(t, &key.0, key.1)
+            .and_then(|a| a.rounds.iter_mut().find(|r| r.n == round_n))
+        {
+            r.state = RoundState::Failed {
+                reason: reason.clone(),
+            };
+            r.ended_ms = Some(now_ms);
+        }
+        self.fail_attempt_with(
+            t,
+            ps,
+            &key.0,
+            key.1,
+            &reason,
+            &["rerun", "accept", "park"],
+            now_ms,
+        )
     }
 
     /// The attempt fails and the user is asked what next, unless the
@@ -8226,6 +8846,7 @@ impl Runner {
                 reviewer_cwd: Some(reviewer_cwd),
                 reviewer_args,
                 owner_round: source.owner.as_ref().map(|o| o.text.clone()),
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -8838,6 +9459,17 @@ impl Runner {
                 && pending < policy.waiting_on_me
                 && !self.disk_hold(policy, free_gb));
         if !may_start {
+            // A clone running off the pass is taken up, and the next one
+            // started, without a slot: nothing else would poll it.
+            if let Err(e) = self.poll_clones(t, ps, &p, now_ms) {
+                log_step_error(&t.id, &e);
+            }
+            if !t.active() {
+                return Ok(Some(Stepped {
+                    took_slot: false,
+                    asked: 0,
+                }));
+            }
             // Letting go of what the ticket has left behind starts
             // nothing, so it does not wait for a slot either.
             if let Err(e) = self.release_left(t, ps, &p, now_ms) {
@@ -8958,7 +9590,7 @@ impl Runner {
             }
             // A supervisor answers only what the live table lets it; a
             // refusal is saved on the decision, which still waits.
-            if by == BY_SUPERVISOR
+            if bound_by_table(by)
                 && !crate::supervisor::decides(&self.data, &t.project).contains(&d.name)
             {
                 let name = d.name.clone();
@@ -8968,6 +9600,13 @@ impl Runner {
                     at_ms: now_ms,
                 });
                 write_ticket_stamped(&self.data, &mut t, now_ms)?;
+                if by != BY_SUPERVISOR {
+                    bail!(
+                        "{by} may not answer `{name}`: the project's supervisor table does not \
+                         list it; the owner does, {}",
+                        crate::supervisor::OWNER_ROUTES
+                    );
+                }
                 bail!(
                     "the supervisor may not answer `{name}`; the owner does, {}; a command \
                      typed in the supervisor's pane is the supervisor's",
@@ -8982,6 +9621,11 @@ impl Runner {
                 acted: false,
             };
             let d = d.clone();
+            // A rerun starts its stage again, so a pull request's
+            // branches are brought up to their remote first.
+            if answer == "rerun" && t.source.is_pull_request() {
+                t.pr_sync_due = true;
+            }
             write_ticket_stamped(&self.data, &mut t, now_ms)?;
             Ok(d)
         })
@@ -9132,6 +9776,11 @@ impl Runner {
             }
             t.state = TicketState::Active;
             t.state_by.clone_from(&self.actor);
+            // Whatever starts next starts on what the pull requests
+            // have now.
+            if t.source.is_pull_request() {
+                t.pr_sync_due = true;
+            }
             write_ticket_stamped(&self.data, &mut t, now_ms)?;
             Ok(Resumed {
                 ticket: t,
@@ -9479,6 +10128,28 @@ fn removes_lane(p: &Pipeline, lane: &LaneRecord) -> bool {
     !lane.removed && p.lane(&lane.name).is_some_and(|l| l.repo.is_some())
 }
 
+/// The worktrees of the lanes in `lanes` that have a repository of
+/// their own and sit strictly inside `cwd`, for the root or joined
+/// context; none for a lane's own (`lane` is `Some`). What `tree_clean`
+/// reads on their own terms. It takes the lanes alone so a caller
+/// holding one of the ticket's attempts mutably can still borrow them.
+fn nested_lanes(
+    lanes: &[LaneRecord],
+    p: &Pipeline,
+    cwd: &Path,
+    lane: Option<&str>,
+) -> Vec<PathBuf> {
+    if lane.is_some() {
+        return Vec::new();
+    }
+    lanes
+        .iter()
+        .filter(|l| removes_lane(p, l))
+        .map(|l| l.worktree.clone())
+        .filter(|w| w != cwd && w.starts_with(cwd))
+        .collect()
+}
+
 /// The paths a close of `t` would remove, in the order `remove_trees`
 /// removes them: lanes of their own repositories, then the ticket's
 /// tree. Nothing for a pipeline that works in place.
@@ -9538,6 +10209,55 @@ pub(crate) fn tree_branch(
         Some(pr) => Ok(pr.local().to_owned()),
         None => crate::branch::tree(p, &t.source),
     }
+}
+
+/// A context the cut has yet to make, as far as its clone goes.
+struct CutContext<'a> {
+    /// `the tree` or `lane <name>`.
+    what: String,
+    /// The directory of the clone it is cut from.
+    clone: PathBuf,
+    /// For a lane, its cut and its repository's URL; `None` for the
+    /// tree.
+    lane: Option<(&'a LaneCut, &'a str)>,
+}
+
+/// The contexts still to make, in the order they are cloned and cut: the
+/// tree if it is not cut, then each of `lanes` with a repository of its
+/// own.
+fn cut_contexts<'a>(
+    data: &DataDir,
+    t: &Ticket,
+    p: &'a Pipeline,
+    lanes: &'a [LaneCut],
+) -> Vec<CutContext<'a>> {
+    let tree = t.tree.is_none().then(|| CutContext {
+        what: "the tree".to_owned(),
+        clone: data.repo_dir(&p.project.name),
+        lane: None,
+    });
+    let own = lanes.iter().filter_map(|l| {
+        let lane = &p.lanes[l.index];
+        Some(CutContext {
+            what: format!("lane {}", lane.name),
+            clone: data.lane_repo_dir(&p.project.name, &lane.name),
+            lane: Some((l, lane.repo.as_deref()?)),
+        })
+    });
+    tree.into_iter().chain(own).collect()
+}
+
+/// `cut_contexts` of `t`, each as its name and clone directory.
+pub(crate) fn clone_contexts(
+    data: &DataDir,
+    t: &Ticket,
+    p: &Pipeline,
+) -> Result<Vec<(String, PathBuf)>> {
+    let lanes = lanes_to_cut(t, p)?;
+    Ok(cut_contexts(data, t, p, &lanes)
+        .into_iter()
+        .map(|c| (c.what, c.clone))
+        .collect())
 }
 
 /// The lanes the cut has yet to record, in pipeline order. A ticket
@@ -10233,6 +10953,8 @@ fn rerun_ask(t: &Ticket, a: &Attempt) -> Option<(String, &'static [&'static str]
                 &["rerun", "check", "park"]
             } else if a.failed_at_rewrite || offered("keep") {
                 &["rerun", "keep", "park"]
+            } else if failed_at_scope(a) {
+                &["rerun", "accept", "park"]
             } else {
                 &["rerun", "park"]
             };
@@ -10297,6 +11019,9 @@ pub(crate) fn rework_key(stage: &str, ctx: &str) -> String {
 /// What each answer to a failed rewrite does, when the question offers
 /// `keep`; nothing otherwise.
 fn rewrite_choices(a: &Attempt, options: &[&str]) -> String {
+    if options.contains(&"accept") && failed_at_scope(a) {
+        return " The commit stays on the branch. `accept` keeps it and runs the checks at its head; `rerun` reviews the branch as it is, so reset the commit by hand first to undo it, and a note on the rerun is the next fix pass's scope; `park` stops. Dispatch resets nothing.".into();
+    }
     match &a.rewrite {
         Some(r) if options.contains(&"keep") => format!(
             " `rerun` reviews the branch again and rewrites it the same way; `keep` completes the stage at {} with the history as it is, once the tree is clean; `park` stops.",
@@ -10304,6 +11029,22 @@ fn rewrite_choices(a: &Attempt, options: &[&str]) -> String {
         ),
         _ => String::new(),
     }
+}
+
+/// The note an answered decision was given, if any.
+fn answered_note(d: &Decision) -> Option<String> {
+    match &d.state {
+        DecisionState::Answered { note, .. } => note.clone(),
+        _ => None,
+    }
+}
+
+/// Whether the attempt failed at its last round's file check: a fix
+/// commit outside the reviewed diff.
+fn failed_at_scope(a: &Attempt) -> bool {
+    a.rounds
+        .last()
+        .is_some_and(crate::ticket::ReviewRound::failed_at_scope)
 }
 
 /// The tree a context runs in: the lane's worktree, or the ticket's.
@@ -10387,6 +11128,9 @@ struct AgentSpec {
     env_sets: Vec<String>,
     /// The stage's evidence directory, already made.
     evidence: Option<Evidence>,
+    /// Whether the owner works in the session (a held stage) or it runs
+    /// without them; Switchboard's Recent sessions sets hide the latter.
+    role: wire::DispatchRole,
 }
 
 /// One context's poll of a PR-reading stage.
@@ -10486,6 +11230,59 @@ fn pr_target(
         branch: lane_record.branch.clone(),
         number: None,
     })
+}
+
+/// A pull request's lane as the cut checked it out, kept as what the
+/// fetch found. A push between the take and the cut puts the lane past
+/// the head taken; that is recorded as a move before the first stage,
+/// so the ticket's head is where the lane is, not where it was taken.
+/// With `descends` false (the branch was rewritten) only `seen` is kept.
+fn cut_at(t: &mut Ticket, pr: &PullRequestSource, at: &str, descends: bool, now_ms: u64) {
+    let stage = crate::events::stage_names(t)
+        .get(t.stage)
+        .cloned()
+        .unwrap_or_default();
+    let Some(source) = t
+        .source
+        .pull_requests
+        .iter_mut()
+        .find(|s| s.lane == pr.lane && s.number == pr.number)
+    else {
+        return;
+    };
+    source.seen = Some(HeadReading {
+        head: at.to_owned(),
+        at_ms: now_ms,
+    });
+    if descends && source.ticket_head() != at {
+        source.moves.push(HeadMove {
+            stage,
+            from: source.ticket_head().to_owned(),
+            to: at.to_owned(),
+            at_ms: now_ms,
+        });
+    }
+}
+
+/// A provider's reading of a pull request, kept on the source it was
+/// taken from as what the provider reports, but only while it calls the
+/// pull request open: a merged or closed one is on the attempt already,
+/// and on Bitbucket a force push can close it with no new head.
+fn note_reported(t: &mut Ticket, lane: &str, pr: &crate::github::PullRequest, now_ms: u64) {
+    if pr.state != "open" {
+        return;
+    }
+    if let Some(source) = t
+        .source
+        .pull_requests
+        .iter_mut()
+        .find(|s| s.lane == lane && s.number == pr.number)
+    {
+        source.reported = Some(HeadReading {
+            head: pr.head.clone(),
+            at_ms: now_ms,
+        });
+    }
 }
 
 /// The remote a pull request is fetched from when it is not the
@@ -10673,6 +11470,13 @@ fn remedy_reason(
     }
 }
 
+/// Whether a lane record is a lane with a repository of its own, whose
+/// tree is its own worktree to move between its branch and a detached
+/// head.
+pub(crate) fn is_repo_lane(p: &Pipeline, l: &LaneRecord) -> bool {
+    !l.removed && p.lane(&l.name).is_some_and(|d| d.repo.is_some())
+}
+
 /// A `lanes` answer's names, comma-separated.
 fn lane_names(answer: &str) -> Vec<String> {
     answer
@@ -10706,6 +11510,11 @@ pub(crate) fn guess_provider(remote: &str) -> &'static str {
     } else {
         "unknown"
     }
+}
+
+/// Whether `t` has a tree or a lane still to cut.
+fn trees_uncut(t: &Ticket, p: &Pipeline) -> bool {
+    p.cuts_worktrees() && (t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p))
 }
 
 /// How many lanes a ticket cuts: every lane of the pipeline, or for a
@@ -11025,6 +11834,8 @@ struct SessionText {
     notes: String,
     env: BTreeMap<String, String>,
     env_sets: Vec<String>,
+    /// The caller's call: `fresh_session` serves held and unheld stages.
+    role: wire::DispatchRole,
 }
 
 /// The `session.new` for an agent started fresh in `cwd`: the artifacts
@@ -11056,15 +11867,16 @@ fn fresh_session(
         env: text.env,
         env_sets: text.env_sets,
         replaces: None,
+        dispatch_role: Some(text.role),
     }
 }
 
 /// The notes line on a session an attempt starts, `suffix` after it.
 fn session_notes(t: &Ticket, stage: &str, n: u32, suffix: &str) -> String {
     format!(
-        "Dispatch ticket {} · #{} {} · stage {stage} attempt {n}{suffix}",
+        "Dispatch ticket {} · {} {} · stage {stage} attempt {n}{suffix}",
         t.id,
-        t.source.number.unwrap_or(0),
+        t.source.reference(),
         t.source.title,
     )
 }
@@ -11924,12 +12736,19 @@ fn authorises_unlaunched_rerun(t: &Ticket, d: &Decision) -> bool {
         .any(|a| &a.stage == stage && &a.context == context && a.n > *n)
 }
 
-/// The lanes the issue's labels suggest, per the source's hints.
+/// The lanes the issue's labels suggest, per the source's hints. A
+/// manual ticket names its lanes itself, as `lane:<name>` labels from
+/// `take --lane`.
 fn lane_hints(p: &Pipeline, labels: &[String]) -> Vec<String> {
     match &p.source {
         crate::pipeline::Source::Github { lane_hints, .. } => labels
             .iter()
             .filter_map(|l| lane_hints.get(l).cloned())
+            .collect(),
+        crate::pipeline::Source::Manual => labels
+            .iter()
+            .filter_map(|l| l.strip_prefix(crate::ticket::MANUAL_LANE_LABEL))
+            .map(str::to_owned)
             .collect(),
         _ => Vec::new(),
     }
@@ -11963,6 +12782,23 @@ fn merge_after_text(p: &Pipeline, chosen: &[&str], lane: &str) -> String {
     )
 }
 
+/// Whether two sources are the same ticket. Manual keys compare as the
+/// branch names them, so `ABC/1` and `ABC-1` cannot both be open and
+/// cut to one branch.
+fn same_ticket(a: &SourceSnapshot, b: &SourceSnapshot) -> bool {
+    match (a.manual_name(), b.manual_name()) {
+        (Some(x), Some(y)) => crate::branch::manual_slug(x) == crate::branch::manual_slug(y),
+        _ => a.identity == b.identity,
+    }
+}
+
+/// `{issue.key}`: a manual ticket's key, or its id when taken without
+/// one, and empty for any other source, as `{issue.url}` is without a
+/// URL.
+fn issue_key(t: &Ticket) -> String {
+    t.source.manual_name().unwrap_or_default().to_owned()
+}
+
 /// The prompt's fields for a ticket in a context.
 pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
     let mut vars = Vars::default();
@@ -11971,6 +12807,7 @@ pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
         .set("issue.title", t.source.title.clone())
         .set("issue.body", t.source.body.clone())
         .set("issue.url", t.source.url.clone().unwrap_or_default())
+        .set("issue.key", issue_key(t))
         .set("task.text", t.source.title.clone())
         .set("task.context", t.source.body.clone())
         .set(
@@ -12046,10 +12883,10 @@ pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
     }
     if let Some(stage) = p.stages.get(t.stage) {
         for lane in &stage.services {
-            let chosen = t.lanes.iter().any(|l| &l.name == lane && l.chosen);
+            let served = crate::services::served_lane(t, p, lane).is_some();
             if let Some(url) = crate::services::lane_url(t, p, &stage.name, lane) {
                 vars.set(format!("services.{lane}"), url);
-            } else if !chosen {
+            } else if !served {
                 vars.set(
                     format!("services.{lane}"),
                     format!("not served (no {lane} lane)"),
@@ -12913,6 +13750,7 @@ network = "deny"
                 labels: vec![],
                 taken_at_ms: 0,
                 taken_by: None,
+                key: None,
             },
             pipeline_fingerprint: String::new(),
             pipeline_file: PathBuf::new(),
@@ -12926,6 +13764,7 @@ network = "deny"
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,
@@ -13053,6 +13892,7 @@ gate = { kind = "human", decision = "inspect" }
                 labels: vec![],
                 taken_at_ms: 0,
                 taken_by: None,
+                key: None,
             },
             pipeline_fingerprint: String::new(),
             pipeline_file: PathBuf::new(),
@@ -13078,6 +13918,7 @@ gate = { kind = "human", decision = "inspect" }
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Parked {
                 reason: "parked".into(),
@@ -13478,6 +14319,7 @@ gate = { kind = "human", decision = "each" }
                 taken_at_ms: 0,
                 pull_requests: vec![],
                 taken_by: None,
+                key: None,
             },
             pipeline_fingerprint: String::new(),
             pipeline_file: PathBuf::new(),
@@ -13491,6 +14333,7 @@ gate = { kind = "human", decision = "each" }
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,
@@ -13989,6 +14832,68 @@ prompt = "Write {notes}."
 
     fn field(v: &Vars, key: &str) -> Option<String> {
         v.0.get(key).cloned()
+    }
+
+    /// A ticket typed in with `take --title`, with `key` or without.
+    fn manual_ticket(key: Option<&str>) -> Ticket {
+        let mut t = crate::ticket::blank();
+        t.id = "9f8e7d6c".into();
+        t.source.identity = key.unwrap_or("9f8e7d6c").into();
+        t.source.key = key.map(str::to_owned);
+        t.source.title = "Fix the thing".into();
+        t.source.labels = vec!["lane:B".into()];
+        t
+    }
+
+    #[test]
+    fn a_manual_ticket_hints_the_lanes_it_was_taken_with() {
+        let mut manual = lanes_pipeline();
+        manual.source = crate::pipeline::Source::Manual;
+        let labels = vec!["lane:B".to_owned(), "bug".to_owned(), "lane:A".to_owned()];
+        assert_eq!(lane_hints(&manual, &labels), ["B", "A"]);
+        // A GitHub pipeline reads only its own hints, never `lane:`.
+        assert!(lane_hints(&lanes_pipeline(), &labels).is_empty());
+    }
+
+    #[test]
+    fn issue_key_is_the_key_the_id_or_nothing() {
+        let p = lanes_pipeline();
+        let keyed = manual_ticket(Some("ABC-123"));
+        assert_eq!(
+            field(&vars_for(&keyed, &p, None), "issue.key").as_deref(),
+            Some("ABC-123")
+        );
+        let keyless = manual_ticket(None);
+        assert_eq!(
+            field(&vars_for(&keyless, &p, None), "issue.key").as_deref(),
+            Some("9f8e7d6c")
+        );
+        let mut issue = crate::ticket::blank();
+        issue.source.kind = "github".into();
+        issue.source.number = Some(42);
+        assert_eq!(
+            field(&vars_for(&issue, &p, None), "issue.key").as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn session_notes_name_a_manual_ticket_by_its_label_not_hash_zero() {
+        let keyed = manual_ticket(Some("ABC-123"));
+        assert_eq!(
+            session_notes(&keyed, "plan", 1, ""),
+            "Dispatch ticket 9f8e7d6c · ABC-123 Fix the thing · stage plan attempt 1"
+        );
+        let keyless = manual_ticket(None);
+        assert_eq!(
+            session_notes(&keyless, "plan", 2, ""),
+            "Dispatch ticket 9f8e7d6c · 9f8e7d6c Fix the thing · stage plan attempt 2"
+        );
+        let mut issue = crate::ticket::blank();
+        issue.source.kind = "github".into();
+        issue.source.number = Some(42);
+        issue.source.title = "Crash".into();
+        assert!(session_notes(&issue, "plan", 1, "").contains(" · #42 Crash · "));
     }
 
     #[test]

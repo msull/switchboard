@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 30;
+pub const RECORD_VERSION: u32 = 34;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -152,6 +152,16 @@ impl DataDir {
     #[must_use]
     pub fn repo_dir(&self, project: &str) -> PathBuf {
         self.root.join("repos").join(project)
+    }
+
+    /// The job directory of the clone that makes `repo_dir` (a
+    /// [`Self::repo_dir`] or [`Self::lane_repo_dir`]): one per directory,
+    /// so tickets of one project share it. A status directory, not a
+    /// record.
+    #[must_use]
+    pub fn clone_job_dir(&self, repo_dir: &Path) -> PathBuf {
+        let name = repo_dir.file_name().unwrap_or_default();
+        self.root.join(crate::clone::CLONES_DIR).join(name)
     }
 
     /// Dispatch's own clone of a lane's repository, for a lane with a
@@ -621,6 +631,28 @@ pub fn migrate(mut value: Value) -> Value {
         // would drop them must refuse the record, or a restart would
         // forget which process of a lane's `serve` list a record runs,
         // and the process group its stop must find empty.
+        //
+        // 30 to 31: a ticket's source gains `key`, absent from its serde
+        // default, which is what every ticket taken before was: one with
+        // no tracker key. Nothing is transformed.
+        //
+        // 31 to 32: a project's supervision gains `asks` and its
+        // delivery gains `ask`, empty and absent from their serde
+        // defaults. Nothing is transformed. A build that would drop them
+        // must refuse the record, or a queued owner message would be
+        // lost, or one already typed typed again.
+        //
+        // 32 to 33: a review round gains `fix_note` and `out_of_scope`,
+        // absent and empty from their serde defaults. Nothing is
+        // transformed. A build that would drop them must refuse the
+        // record, or a restart would lose the scope a fix pass was told
+        // and the files a failed round named.
+        //
+        // 33 to 34: a pull request source gains `seen`, `reported` and
+        // `moves`, and a ticket `pr_sync_due`, all from their serde
+        // defaults; no existing field changes meaning. A build that
+        // would drop them must refuse the record, or a lane's moves to
+        // a new head would be forgotten and `head` read as where it is.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1041,6 +1073,60 @@ mod tests {
         assert_eq!(ps.supervisor.delivery, None);
         assert_eq!(ps.supervisor.delivery_waits, None);
         assert_eq!(ps.supervisor.current.unwrap().session, "s-1");
+    }
+
+    #[test]
+    fn a_version_thirty_one_project_reads_with_no_asks_and_a_newer_one_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p.json");
+        let text = PROJECT_V0.replacen(
+            '{',
+            r#"{"version": 31, "supervisor": {"current": {"session": "s-1", "seed_hash": "h", "created_ms": 1}, "delivery": {"op": "o", "session": "s-1", "text": "x", "through": [], "closes": [], "parks": [], "at_ms": 2}},"#,
+            1,
+        );
+        fs::write(&project, text).unwrap();
+        let mut ps = read_project(&project).unwrap();
+        assert_eq!(ps.version, RECORD_VERSION);
+        assert!(ps.supervisor.asks.is_empty());
+        assert_eq!(ps.supervisor.delivery.as_ref().unwrap().ask, None);
+        write_project(&project, &ps).unwrap();
+        let value: Value = read_json(&project).unwrap();
+        assert!(value["supervisor"].get("asks").is_none());
+        ps.version = RECORD_VERSION + 1;
+        assert!(write_project(&project, &ps).is_err(), "never written back");
+    }
+
+    #[test]
+    fn a_version_thirty_three_pull_request_ticket_reads_with_no_head_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = dir.path().join("t.json");
+        let pr = r#""pull_requests": [{"lane": "backend", "provider": "github", "repo": "o/r", "number": 7, "url": "u", "branch": "their-work", "base": "main", "remote": "origin", "local": "pr/7", "head": "pr000007", "title": "t"}]"#;
+        let text = TICKET_V0.replacen('{', "{\"version\": 33,", 1).replacen(
+            r#""pull_requests": []"#,
+            pr,
+            1,
+        );
+        fs::write(&ticket, text).unwrap();
+        let mut t = read_ticket(&ticket).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        assert!(!t.pr_sync_due);
+        let source = &t.source.pull_requests[0];
+        assert_eq!(
+            (source.seen.as_ref(), source.reported.as_ref()),
+            (None, None)
+        );
+        assert!(source.moves.is_empty());
+        assert_eq!(source.ticket_head(), "pr000007");
+        write_ticket(&ticket, &t).unwrap();
+        let value: Value = read_json(&ticket).unwrap();
+        assert_eq!(value["version"], RECORD_VERSION);
+        assert_eq!(value["pr_sync_due"], false);
+        assert_eq!(
+            value["source"]["pull_requests"][0]["moves"],
+            serde_json::json!([])
+        );
+        t.version = RECORD_VERSION + 1;
+        assert!(write_ticket(&ticket, &t).is_err(), "never written back");
     }
 
     #[test]
@@ -1821,6 +1907,28 @@ mod tests {
     }
 
     #[test]
+    fn a_version_thirty_record_migrates_with_no_key_and_is_otherwise_unchanged() {
+        let mut value: Value = serde_json::from_str(TICKET_V0).unwrap();
+        value["version"] = 30.into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, value.to_string()).unwrap();
+        let mut t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        assert_eq!(t.source.key, None);
+        assert_eq!(t.source.identity, "example-org/orchard#42");
+        assert_eq!(t.source.number, Some(42));
+        write_ticket(&path, &t).unwrap();
+        let written: Value = read_json(&path).unwrap();
+        assert!(written["source"].get("key").is_none());
+        t.source.key = Some("ABC-123".into());
+        write_ticket(&path, &t).unwrap();
+        let written: Value = read_json(&path).unwrap();
+        assert_eq!(written["source"]["key"], "ABC-123");
+        assert_eq!(read_ticket(&path).unwrap(), t);
+    }
+
+    #[test]
     fn a_record_from_a_newer_dispatch_is_refused_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.json");
@@ -1980,6 +2088,8 @@ mod tests {
             dirty_polls: 0,
             dirty_since_ms: None,
             nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
             started_ms: 1,
             ended_ms: None,
         });

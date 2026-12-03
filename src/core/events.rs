@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 use crate::core::action::{AppCore, Clock, Out};
-use crate::core::model::{Activity, RecordId, ResumeHandle};
+use crate::core::model::{Activity, RecordId, ResumeHandle, SessionRecord};
 use crate::ports::events::{EventKind, SessionEvent};
 
 impl AppCore {
@@ -40,6 +40,9 @@ impl AppCore {
     /// id, and the record must follow it or keep reading (and resuming)
     /// the old one. Only an event tied to the pane by record id counts;
     /// a provider id alone could be another process in the same cwd.
+    /// `passed_over` has already dropped a replaced id's events, all but
+    /// the `source=resume` `SessionStart` of an in-pane `/resume` back
+    /// to it, which rebinds here.
     fn rebound_session(
         record_id: RecordId,
         event: &SessionEvent,
@@ -53,6 +56,28 @@ impl AppCore {
             Some(ResumeHandle::ClaudeCode { session_id, .. }) if *session_id != new => Some(new),
             _ => None,
         }
+    }
+
+    /// An event the record has moved past: no newer than the last one
+    /// applied (a replay), or from a conversation a launch, a discard or
+    /// its undo took the record off. That one's dying process still
+    /// reports, before or after the new one starts: its end would end the
+    /// new session and its id would pull the record back. Only an in-pane
+    /// `/resume` to it is heard (`docs/design.md`, "Following /clear").
+    fn passed_over(record: &SessionRecord, event: &SessionEvent) -> bool {
+        if record.last_event_at.is_some_and(|last| event.at <= last) {
+            return true;
+        }
+        let Some(id) = event
+            .provider_session_id
+            .as_deref()
+            .and_then(|p| Uuid::parse_str(p).ok())
+        else {
+            return false;
+        };
+        let resumed =
+            event.kind == EventKind::SessionStart && event.source.as_deref() == Some("resume");
+        record.replaced.contains(&id) && !resumed
     }
 
     fn match_event(&self, event: &SessionEvent) -> Option<RecordId> {
@@ -77,7 +102,7 @@ impl AppCore {
         let Some(record) = self.session(id) else {
             return;
         };
-        if record.last_event_at.is_some_and(|last| event.at <= last) {
+        if Self::passed_over(record, &event) {
             return;
         }
         let change = interpret(&event.kind);
@@ -91,7 +116,12 @@ impl AppCore {
             .filter(|a| a.at < event.at)
             .and_then(|a| a.answer.clone());
         let name = record.name.clone();
+        // Read before an event rebinds the record's session id.
+        let brief = self.brief_due(id, &event);
         if let Some(new) = Self::rebound_session(id, &event, record.resume.as_ref()) {
+            // Not `replace_resume`: the process moved in its own pane, so
+            // the id it left must stay unlisted. Listing it would treat
+            // its events like a replaced process's and ignore them.
             self.edit_session(id, out, |s| {
                 s.resume = Some(ResumeHandle::ClaudeCode {
                     session_id: new,
@@ -99,6 +129,8 @@ impl AppCore {
                 });
                 // The cut conversation is gone from the process too.
                 s.discard = None;
+                // A `/resume` back to a replaced one is heard from again.
+                s.replaced.retain(|r| *r != new);
             });
             self.info_about(
                 id,
@@ -138,6 +170,7 @@ impl AppCore {
         // that after it would be a second, stale reply.
         let dropped = pending.filter(|_| answers);
         let stopped = matches!(event.kind, EventKind::Stopped { .. });
+        self.track_silence(id, &event, turn_open, out);
         self.edit_session(id, out, |s| {
             s.last_event_at = Some(event.at);
             s.last_seen = s.last_seen.max(event.at);
@@ -182,6 +215,12 @@ impl AppCore {
         }
         if stopped {
             self.deliver_answer(id, out);
+        }
+        if brief {
+            self.release_brief(id, false, out);
+        }
+        if typed {
+            self.brief_confirmed(id, out);
         }
     }
 

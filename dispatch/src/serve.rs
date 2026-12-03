@@ -91,50 +91,17 @@ impl Handler {
                 ticket,
                 *since,
             )?),
-            Body::Artifact { ticket, path } => {
-                let dir = self.runner.data.ticket_dir(ticket);
-                let (dir, file) = (
-                    dir.canonicalize().unwrap_or(dir),
-                    path.canonicalize().unwrap_or_else(|_| path.clone()),
-                );
-                if !file.starts_with(&dir) {
-                    bail!("{} is not a file of ticket {ticket}", path.display());
-                }
-                let t = self.runner.load_ticket(ticket)?;
-                if let Some(name) = t.secret_at(&file) {
-                    bail!("{name} is secret; Dispatch never reads it");
-                }
-                // An agent fills its directories with whatever it likes,
-                // so every file is read only up to the bound, and no more
-                // than one byte past it is ever held. `Read::take(&f, ..)`
-                // borrows the file, so `f` is still ours to ask its length.
-                let f =
-                    fs::File::open(&file).with_context(|| format!("read {}", file.display()))?;
-                let mut buf = Vec::new();
-                Read::take(&f, FILE_TEXT_MAX + 1)
-                    .read_to_end(&mut buf)
-                    .with_context(|| format!("read {}", file.display()))?;
-                let read = buf.len() as u64;
-                if read > FILE_TEXT_MAX {
-                    // Report the real size; the file may have grown since the read.
-                    let len = f.metadata().map_or(read, |m| m.len().max(read));
-                    bail!("{}", too_large_reason(path, len));
-                }
-                // The length is checked first, so a character cut at the
-                // bound never reaches this conversion.
-                let text =
-                    String::from_utf8(buf).with_context(|| format!("read {}", file.display()))?;
-                Reply::Artifact { text }
-            }
+            Body::Artifact { ticket, path } => self.artifact(ticket, path)?,
             Body::Decide {
                 ticket,
                 decision,
                 answer,
                 note,
+                by,
             } => {
-                let d = self
-                    .runner
-                    .decide(ticket, decision, answer, note.as_deref(), now_ms)?;
+                let d = self.as_by(by.as_deref(), |r| {
+                    r.decide(ticket, decision, answer, note.as_deref(), now_ms)
+                })?;
                 let t = self.runner.load_ticket(ticket)?;
                 Reply::Decided(decision_view(&t, &d))
             }
@@ -154,11 +121,37 @@ impl Handler {
                 let t = self.runner.resume(ticket, now_ms)?.ticket;
                 Reply::Ticket(self.view(&t))
             }
-            Body::Close { ticket, reason } => {
-                let t = self
-                    .runner
-                    .request_close(ticket, reason.as_deref(), false, now_ms)?;
+            Body::Close { ticket, reason, by } => {
+                let t = self.as_by(by.as_deref(), |r| {
+                    r.request_close(ticket, reason.as_deref(), false, now_ms)
+                })?;
                 Reply::Ticket(self.view(&t))
+            }
+            Body::Park { ticket, reason, by } => {
+                let t = self.as_by(by.as_deref(), |r| {
+                    r.request_park(ticket, reason.as_deref(), now_ms)
+                })?;
+                Reply::Ticket(self.view(&t))
+            }
+            Body::Brief { project } => Reply::Brief(crate::brief::build(
+                &self.runner,
+                project,
+                "dispatch decide",
+                now_ms,
+            )?),
+            Body::SupervisorAsk { project, text, by } => {
+                agent_by(by)?;
+                let ask = self.runner.supervisor_ask(project, text, by, now_ms)?;
+                Reply::Ask(crate::brief::ask_view(project, &ask))
+            }
+            Body::SupervisorAskStatus { project, id } => {
+                let ask = self.runner.ask_status(project, id)?;
+                Reply::Ask(crate::brief::ask_view(project, &ask))
+            }
+            Body::Report { ticket } => {
+                let t = self.runner.load_ticket(ticket)?;
+                let r = crate::brief::report_of(&self.runner, &t, now_ms);
+                Reply::Report(serde_json::to_value(&r)?)
             }
             Body::Take { project, issue } => {
                 let t = take_issue(&mut self.runner, &*self.issues, project, issue, now_ms)?;
@@ -171,8 +164,73 @@ impl Handler {
         })
     }
 
+    /// The text of a file under a ticket's directory, bounded.
+    fn artifact(&self, ticket: &str, path: &Path) -> Result<Reply> {
+        let dir = self.runner.data.ticket_dir(ticket);
+        let (dir, file) = (
+            dir.canonicalize().unwrap_or(dir),
+            path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        );
+        if !file.starts_with(&dir) {
+            bail!("{} is not a file of ticket {ticket}", path.display());
+        }
+        let t = self.runner.load_ticket(ticket)?;
+        if let Some(name) = t.secret_at(&file) {
+            bail!("{name} is secret; Dispatch never reads it");
+        }
+        // An agent fills its directories with whatever it likes,
+        // so every file is read only up to the bound, and no more
+        // than one byte past it is ever held. `Read::take(&f, ..)`
+        // borrows the file, so `f` is still ours to ask its length.
+        let f = fs::File::open(&file).with_context(|| format!("read {}", file.display()))?;
+        let mut buf = Vec::new();
+        Read::take(&f, FILE_TEXT_MAX + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("read {}", file.display()))?;
+        let read = buf.len() as u64;
+        if read > FILE_TEXT_MAX {
+            // Report the real size; the file may have grown since the read.
+            let len = f.metadata().map_or(read, |m| m.len().max(read));
+            bail!("{}", too_large_reason(path, len));
+        }
+        // The length is checked first, so a character cut at the
+        // bound never reaches this conversion.
+        let text = String::from_utf8(buf).with_context(|| format!("read {}", file.display()))?;
+        Ok(Reply::Artifact { text })
+    }
+
+    /// Run `f` with the runner stamping `by` as who acted, when one is
+    /// given; the runner's own actor is back afterwards whatever `f`
+    /// returned. Only an agent's name is taken: anything else would let
+    /// a caller pass for the supervisor.
+    fn as_by<T>(
+        &mut self,
+        by: Option<&str>,
+        f: impl FnOnce(&mut Runner) -> Result<T>,
+    ) -> Result<T> {
+        let Some(by) = by else {
+            return f(&mut self.runner);
+        };
+        agent_by(by)?;
+        let before = self.runner.actor.replace(by.to_owned());
+        let out = f(&mut self.runner);
+        self.runner.actor = before;
+        out
+    }
+
     fn view(&self, t: &Ticket) -> TicketView {
         ticket_view(t, self.runner.pipeline_of(t).ok().as_ref())
+    }
+}
+
+/// A `by` the port takes: an agent's `mcp:<name>` with a name.
+fn agent_by(by: &str) -> Result<()> {
+    match by.strip_prefix(crate::scheduler::BY_AGENT_PREFIX) {
+        Some(name) if !name.trim().is_empty() => Ok(()),
+        _ => bail!(
+            "by must name an agent as {}<name>",
+            crate::scheduler::BY_AGENT_PREFIX
+        ),
     }
 }
 
@@ -196,6 +254,100 @@ pub fn take_issue(
         .parse()
         .context("an issue number")?;
     let source = issues.fetch(repo, number, now_ms)?;
+    runner.take(project, &text, source, now_ms)
+}
+
+/// What `take --title` was given: a title and body, the tracker key the
+/// ticket is known by (`ABC-123`), and the lanes it names, each kept as
+/// a `lane:<name>` label the `lanes` decision reads as a hint.
+#[derive(Debug, Clone, Copy)]
+pub struct ManualTicket<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub key: Option<&'a str>,
+    pub lanes: &'a [&'a str],
+}
+
+/// The snapshot of a ticket typed on the command line, for a project
+/// whose pipeline takes from `[source] kind = "manual"`. Without a key
+/// its identity is left for take to fill with the ticket's own id.
+pub fn manual_source(
+    pipeline: &Pipeline,
+    ticket: &ManualTicket,
+    now_ms: u64,
+) -> Result<SourceSnapshot> {
+    let ManualTicket {
+        title,
+        body,
+        key,
+        lanes,
+    } = *ticket;
+    let title = title.trim();
+    if title.is_empty() {
+        bail!("--title is empty");
+    }
+    if body.trim().is_empty() {
+        bail!("the body is empty");
+    }
+    let key = key.map(str::trim);
+    if let Some(key) = key {
+        if key.is_empty() {
+            bail!("--key is empty");
+        }
+        if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("--key {key:?} holds a space or a control character");
+        }
+    }
+    let mut labels = Vec::new();
+    for lane in lanes {
+        if pipeline.lane(lane).is_none() {
+            let names: Vec<&str> = pipeline.lanes.iter().map(|l| l.name.as_str()).collect();
+            bail!(
+                "--lane {lane}: the pipeline has no such lane; its lanes are {}",
+                names.join(", ")
+            );
+        }
+        let label = format!("{}{lane}", crate::ticket::MANUAL_LANE_LABEL);
+        if labels.contains(&label) {
+            bail!("lane {lane} is named twice");
+        }
+        labels.push(label);
+    }
+    Ok(SourceSnapshot {
+        kind: "manual".into(),
+        identity: key.unwrap_or_default().to_owned(),
+        number: None,
+        title: title.to_owned(),
+        body: body.to_owned(),
+        url: None,
+        labels,
+        taken_at_ms: now_ms,
+        pull_requests: Vec::new(),
+        taken_by: None,
+        key: key.map(str::to_owned),
+    })
+}
+
+/// Make a ticket typed on the command line, as `dispatch take <project>
+/// --title ...` does, on a project whose pipeline has a manual source.
+/// Nothing is fetched: the ticket is what `manual_source` builds.
+pub fn take_manual(
+    runner: &mut Runner,
+    project: &str,
+    ticket: &ManualTicket,
+    now_ms: u64,
+) -> Result<Ticket> {
+    let path = runner.data.pipeline(project);
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("no pipeline for {project} at {}", path.display()))?;
+    let pipeline = Pipeline::parse(&text)?;
+    if pipeline.source != Source::Manual {
+        let kind = pipeline.source.kind_name();
+        bail!(
+            "{project}'s pipeline takes from kind = \"{kind}\", not \"manual\": a ticket is typed in only for a manual source"
+        );
+    }
+    let source = manual_source(&pipeline, ticket, now_ms)?;
     runner.take(project, &text, source, now_ms)
 }
 
@@ -265,6 +417,7 @@ pub fn take_pull_requests(
         labels: Vec::new(),
         taken_at_ms: now_ms,
         taken_by: None,
+        key: None,
         pull_requests: prs,
     };
     runner.take(project, &text, source, now_ms)
@@ -339,6 +492,9 @@ fn pull_request_source(
         local,
         head: pr.head,
         title: pr.title,
+        seen: None,
+        reported: None,
+        moves: Vec::new(),
     })
 }
 
@@ -427,9 +583,11 @@ pub fn status(runner: &Runner) -> Result<Status> {
     for t in &records {
         let p = runner.pipeline_of(t).ok();
         let mut view = ticket_view(t, p.as_ref());
-        view.waiting_for = p
-            .as_ref()
-            .and_then(|p| crate::services::waiting_for(t, p, &records));
+        // The cut comes before any stage, so a clone is named first.
+        view.waiting_for = p.as_ref().and_then(|p| {
+            crate::clone::waiting_for(&runner.data, t, p)
+                .or_else(|| crate::services::waiting_for(t, p, &records))
+        });
         tickets.push(view);
     }
     tickets.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
@@ -649,6 +807,7 @@ fn lane_head(t: &Ticket, lane: &str) -> Option<String> {
 
 fn lane_view(t: &Ticket, p: Option<&Pipeline>, l: &crate::ticket::LaneRecord) -> LaneView {
     let spec = p.and_then(|p| p.lane(&l.name));
+    let pr = t.source.pull_requests.iter().find(|pr| pr.lane == l.name);
     LaneView {
         name: l.name.clone(),
         worktree: l.worktree.clone(),
@@ -682,6 +841,22 @@ fn lane_view(t: &Ticket, p: Option<&Pipeline>, l: &crate::ticket::LaneRecord) ->
             DeployWait::Step(step) => Some(step.to_owned()),
             DeployWait::Merge | DeployWait::Run => None,
         }),
+        pr_ticket_head: pr.map(|pr| pr.ticket_head().to_owned()),
+        pr_seen_head: pr.and_then(|pr| pr.seen.as_ref()).map(|r| r.head.clone()),
+        pr_reported_head: pr
+            .and_then(|pr| pr.reported.as_ref())
+            .map(|r| r.head.clone()),
+        pr_moves: pr.map_or_else(Vec::new, |pr| {
+            pr.moves
+                .iter()
+                .map(|m| dispatch_control::HeadMoveView {
+                    stage: m.stage.clone(),
+                    from: m.from.clone(),
+                    to: m.to.clone(),
+                    at_ms: m.at_ms,
+                })
+                .collect()
+        }),
     }
 }
 
@@ -702,6 +877,7 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
         project: t.project.clone(),
         kind: t.source.kind.clone(),
         number: t.source.number,
+        key: t.source.manual_name().map(str::to_owned),
         title: t.source.title.clone(),
         body: t.source.body.clone(),
         url: t.source.url.clone(),
@@ -728,7 +904,16 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
         trees_retryable: t.trees_retryable(),
         removes: p.map_or_else(Vec::new, |p| crate::scheduler::close_removes(t, p)),
         lanes: t.lanes.iter().map(|l| lane_view(t, p, l)).collect(),
-        attempts: t.attempts.iter().map(attempt_view).collect(),
+        attempts: t
+            .attempts
+            .iter()
+            .map(|a| AttemptView {
+                made_at_head: t
+                    .head_when(&a.context, a.ended_ms.unwrap_or(a.started_ms))
+                    .map(str::to_owned),
+                ..attempt_view(a)
+            })
+            .collect(),
         decisions: t.decisions.iter().map(|d| decision_view(t, d)).collect(),
         root_project: t.root_project.clone(),
         current_session: t.current_session().cloned(),
@@ -766,6 +951,7 @@ fn attempt_view(a: &crate::ticket::Attempt) -> AttemptView {
         stage: a.stage.clone(),
         n: a.n,
         context: a.context.clone(),
+        made_at_head: None,
         kind: match a.kind {
             AttemptKind::Agent => "agent",
             AttemptKind::Workflow => "workflow",
@@ -875,6 +1061,18 @@ fn service_views(t: &Ticket) -> Vec<dispatch_control::ServiceView> {
         .collect()
 }
 
+/// The head an answered decision was given at, when the lane of the
+/// attempt it is about moved since.
+#[must_use]
+pub fn decision_made_at(t: &Ticket, d: &Decision) -> Option<String> {
+    let DecisionState::Answered { at_ms, .. } = &d.state else {
+        return None;
+    };
+    let (stage, n) = d.attempt.as_ref()?;
+    let a = t.attempts.iter().find(|a| &a.stage == stage && a.n == *n)?;
+    t.head_when(&a.context, *at_ms).map(str::to_owned)
+}
+
 /// A pending decision the ticket no longer waits on (it is closing)
 /// reads as `cancelling`, so no view offers to answer it or counts it.
 fn decision_view(t: &Ticket, d: &Decision) -> DecisionView {
@@ -919,6 +1117,7 @@ fn decision_view(t: &Ticket, d: &Decision) -> DecisionView {
             .filter(|o| crate::needs_note(&d.name, o))
             .cloned()
             .collect(),
+        made_at_head: decision_made_at(t, d),
     }
 }
 
@@ -1024,6 +1223,8 @@ fn serve_connection(stream: UnixStream, handler: &Mutex<Handler>) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use dispatch_control::Client;
 
     use super::*;
@@ -1076,6 +1277,115 @@ slots = 1
                 issues: vec![("o/r".into(), 7, "Seven".into(), "body".into())],
             }),
         }
+    }
+
+    const MANUAL_SOURCE: &str = "[source]\nkind = \"manual\"\n";
+
+    fn manual_pipeline() -> Pipeline {
+        Pipeline::parse(&PIPELINE.replace(
+            "[source]\nkind = \"github\"\nrepo = \"o/r\"\nlabel = \"dispatch\"\n",
+            MANUAL_SOURCE,
+        ))
+        .unwrap()
+    }
+
+    fn typed<'a>(title: &'a str, key: Option<&'a str>) -> ManualTicket<'a> {
+        ManualTicket {
+            title,
+            body: "b",
+            key,
+            lanes: &[],
+        }
+    }
+
+    #[test]
+    fn a_manual_source_refuses_what_cannot_name_a_ticket() {
+        let p = manual_pipeline();
+        let refused = |title: &str, body: &str, key: Option<&str>, lanes: &[&str], why: &str| {
+            let ticket = ManualTicket {
+                title,
+                body,
+                key,
+                lanes,
+            };
+            let e = manual_source(&p, &ticket, 5).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+        };
+        refused(" ", "b", None, &[], "--title is empty");
+        refused("t", "\n", None, &[], "the body is empty");
+        refused("t", "b", Some("  "), &[], "--key is empty");
+        refused("t", "b", Some("ABC 1"), &[], "a space or a control");
+        refused("t", "b", Some("ABC\u{1}1"), &[], "a space or a control");
+        refused("t", "b", None, &["web"], "no such lane; its lanes are repo");
+        refused("t", "b", None, &["repo", "repo"], "named twice");
+    }
+
+    #[test]
+    fn a_manual_source_keeps_its_key_and_its_lanes_as_labels() {
+        let p = manual_pipeline();
+        let s = manual_source(
+            &p,
+            &ManualTicket {
+                title: " Fix it ",
+                body: "why",
+                key: Some(" ABC-123 "),
+                lanes: &["repo"],
+            },
+            5,
+        )
+        .unwrap();
+        assert_eq!(s.kind, "manual");
+        assert_eq!((s.number, s.url.as_deref()), (None, None));
+        assert_eq!(s.title, "Fix it");
+        assert_eq!(s.key.as_deref(), Some("ABC-123"));
+        assert_eq!(s.identity, "ABC-123");
+        assert_eq!(s.labels, ["lane:repo"]);
+        assert_eq!(s.taken_at_ms, 5);
+        let s = manual_source(&p, &typed("Fix it", None), 5).unwrap();
+        assert_eq!(s.key, None);
+        assert!(s.labels.is_empty());
+    }
+
+    #[test]
+    fn a_manual_take_is_refused_on_a_github_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let e = take_manual(&mut h.runner, "P", &typed("t", None), 5).unwrap_err();
+        assert!(e.to_string().contains("kind = \"github\""), "{e}");
+    }
+
+    #[test]
+    fn a_manual_ticket_shows_its_key_or_its_id_and_status_carries_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let manual = PIPELINE.replace(
+            "[source]\nkind = \"github\"\nrepo = \"o/r\"\nlabel = \"dispatch\"\n",
+            MANUAL_SOURCE,
+        );
+        fs::write(h.runner.data.pipeline("P"), manual).unwrap();
+        let keyed = take_manual(&mut h.runner, "P", &typed("Fix it", Some("ABC-123")), 5).unwrap();
+        assert_eq!(ticket_view(&keyed, None).key.as_deref(), Some("ABC-123"));
+        let keyless = take_manual(&mut h.runner, "P", &typed("Other", None), 6).unwrap();
+        assert_eq!(keyless.source.identity, keyless.id);
+        assert_eq!(
+            ticket_view(&keyless, None).key.as_deref(),
+            Some(keyless.id.as_str())
+        );
+        let json = serde_json::to_value(status(&h.runner).unwrap()).unwrap();
+        let keys: BTreeSet<String> = json["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["key"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["ABC-123".to_owned(), keyless.id.clone()])
+        );
+        let mut issue = crate::ticket::blank();
+        issue.source.kind = "github".into();
+        issue.source.number = Some(7);
+        assert_eq!(ticket_view(&issue, None).key, None);
     }
 
     #[test]
@@ -1148,6 +1458,7 @@ slots = 1
                     decision: "d9".into(),
                     answer: "yes".into(),
                     note: None,
+                    by: None,
                 },
             ),
             5_000,
@@ -1289,6 +1600,7 @@ slots = 1
         let close = Body::Close {
             ticket: view.id.clone(),
             reason: Some("done elsewhere".into()),
+            by: None,
         };
         let reply = h.handle(&Request::new("2", close.clone()), 2_000);
         let Reply::Ticket(closing) = reply else {
@@ -1315,6 +1627,140 @@ slots = 1
             matches!(&again, Reply::Failed { reason } if reason.contains("already closed")),
             "{again:?}"
         );
+    }
+
+    fn ask(h: &mut Handler, by: &str) -> Reply {
+        h.handle(
+            &Request::new(
+                "a",
+                Body::SupervisorAsk {
+                    project: "P".into(),
+                    text: "Where does #7 stand?".into(),
+                    by: by.into(),
+                },
+            ),
+            2_000,
+        )
+    }
+
+    #[test]
+    fn an_ask_with_no_supervisor_is_refused_and_with_one_is_queued_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        take(&mut h);
+        let refused = ask(&mut h, "mcp:laptop");
+        assert!(
+            matches!(&refused, Reply::Failed { reason } if reason.starts_with(dispatch_control::NO_SUPERVISOR)),
+            "{refused:?}"
+        );
+        let mut ps = h.runner.load_project("P").unwrap();
+        ps.supervisor.current = Some(crate::ticket::SupervisorRecord {
+            session: "s-1".into(),
+            seed_hash: "h".into(),
+            created_ms: 1,
+            model: None,
+        });
+        h.runner.save_project(&ps).unwrap();
+        let not_agent = ask(&mut h, "supervisor");
+        assert!(matches!(not_agent, Reply::Failed { .. }), "{not_agent:?}");
+        let Reply::Ask(a) = ask(&mut h, "mcp:laptop") else {
+            panic!("an ask")
+        };
+        assert!(a.id.starts_with("ask-") && a.id.len() == 16, "{}", a.id);
+        assert_eq!((a.state.as_str(), a.by.as_str()), ("queued", "mcp:laptop"));
+        // Saved before anything is typed: this test has no Switchboard.
+        let saved = h.runner.load_project("P").unwrap().supervisor.asks;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].state, crate::ticket::AskState::Queued);
+        let status = h.handle(
+            &Request::new(
+                "s",
+                Body::SupervisorAskStatus {
+                    project: "P".into(),
+                    id: a.id.clone(),
+                },
+            ),
+            3_000,
+        );
+        assert_eq!(status, Reply::Ask(a));
+        let Reply::Brief(b) = h.handle(
+            &Request::new(
+                "b",
+                Body::Brief {
+                    project: "P".into(),
+                },
+            ),
+            3_000,
+        ) else {
+            panic!("a brief")
+        };
+        assert_eq!(b.asks.len(), 1);
+        assert!(crate::brief::render(&b).contains("owner messages not typed yet:"));
+    }
+
+    #[test]
+    fn the_port_parks_a_ticket_as_the_agent_and_reports_like_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let t = take(&mut h);
+        let reply = h.handle(
+            &Request::new(
+                "p",
+                Body::Park {
+                    ticket: t.id.clone(),
+                    reason: Some("waits on a release".into()),
+                    by: Some("mcp:laptop".into()),
+                },
+            ),
+            2_000,
+        );
+        let Reply::Ticket(parked) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(parked.state, "parking");
+        let rec = h.runner.load_ticket(&t.id).unwrap();
+        assert_eq!(rec.state_by.as_deref(), Some("mcp:laptop"));
+        assert_eq!(h.runner.actor, None, "the runner's own actor is back");
+        let Reply::Report(json) = h.handle(
+            &Request::new(
+                "r",
+                Body::Report {
+                    ticket: t.id.clone(),
+                },
+            ),
+            3_000,
+        ) else {
+            panic!("a report")
+        };
+        let want = crate::brief::report_of(&h.runner, &rec, 3_000);
+        assert_eq!(json, serde_json::to_value(&want).unwrap());
+    }
+
+    #[test]
+    fn the_brief_renders_as_the_command_line_printed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let t = take(&mut h);
+        let b = crate::brief::build(&h.runner, "P", "dispatch decide", 5_000).unwrap();
+        let handoff = h.runner.data.supervisor_dir("P").join("handoff.md");
+        assert_eq!(b.events.len(), 1);
+        // What `dispatch brief` printed before it was built as a view.
+        let want = format!(
+            "supervisor: none (no [supervisor] table in pipelines/P.toml)\n{}\n\n\
+             tickets:\n  {id} #7 Seven · stage investigate · active\n\n\
+             waiting on you:\n  nothing\n\n\
+             last events:\n  {}\n  follow from seq 1\n\n\
+             subscriptions (the runner types these into your pane when you are idle):\n  \
+             {id} from seq 1: 0 undelivered\n\n\
+             open worktrees:\n  none\n\n\
+             hand-off ({}):\n(no hand-off yet)",
+            b.build,
+            b.events[0],
+            handoff.display(),
+            id = t.id,
+        );
+        assert_eq!(crate::brief::render(&b), want);
+        assert!(b.events[0].ends_with("investigate  taken  #7 Seven"));
     }
 
     fn take(h: &mut Handler) -> TicketView {

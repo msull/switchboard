@@ -11,6 +11,10 @@ use switchboard_control::{Body, Class, Reply};
 use crate::events::short;
 use crate::history::Commits;
 
+/// The prefix of a manual ticket's label for each `take --lane`: the
+/// lanes it names, which the `lanes` decision takes as hints.
+pub const MANUAL_LANE_LABEL: &str = "lane:";
+
 /// Where a ticket came from, as it was when taken.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSnapshot {
@@ -33,6 +37,11 @@ pub struct SourceSnapshot {
     /// Who took it: `supervisor`, or `None` for the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_by: Option<String>,
+    /// The tracker's key for a manual ticket (`ABC-123`), as `--key`
+    /// gave it; `None` for a manual ticket taken without one and for
+    /// every other source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 impl SourceSnapshot {
@@ -43,9 +52,26 @@ impl SourceSnapshot {
         !self.pull_requests.is_empty()
     }
 
-    /// How a listing names the source: `#12` for an issue, and for pull
+    /// Whether the ticket was typed in with `take --title`, not read
+    /// from a tracker.
+    #[must_use]
+    pub fn is_manual(&self) -> bool {
+        self.kind == "manual"
+    }
+
+    /// What names a manual ticket: the key it was taken with or, without
+    /// one, its own id, which take copies into `identity`. `None` for any
+    /// other source.
+    #[must_use]
+    pub fn manual_name(&self) -> Option<&str> {
+        self.is_manual()
+            .then(|| self.key.as_deref().unwrap_or(&self.identity))
+    }
+
+    /// How a listing names the source: `#12` for an issue, for pull
     /// requests `pr <lane>/<n>` joined by `+`, as `take` spells them, so
-    /// a PR and an issue with the same number never read alike.
+    /// a PR and an issue with the same number never read alike, and for
+    /// a manual ticket its key or, without one, its id.
     #[must_use]
     pub fn label(&self) -> String {
         if self.is_pull_request() {
@@ -55,6 +81,20 @@ impl SourceSnapshot {
                 .map(|pr| format!("{}/{}", pr.lane, pr.number))
                 .collect();
             format!("pr {}", prs.join("+"))
+        } else if self.is_manual() {
+            self.manual_name().unwrap_or_default().to_owned()
+        } else {
+            format!("#{}", self.number.unwrap_or(0))
+        }
+    }
+
+    /// How prose names the ticket: `#12` for anything with a number, as
+    /// a pull request's title and notes always have, and the label for a
+    /// manual ticket, which has none.
+    #[must_use]
+    pub fn reference(&self) -> String {
+        if self.is_manual() {
+            self.label()
         } else {
             format!("#{}", self.number.unwrap_or(0))
         }
@@ -83,12 +123,64 @@ pub struct PullRequestSource {
     /// ref (so a fork's PR works), the PR's own branch elsewhere.
     #[serde(default)]
     pub local: String,
-    /// Its head when taken.
+    /// Its head when taken; never rewritten, the moves since are in
+    /// `moves`.
     pub head: String,
     pub title: String,
+    /// What the last git fetch of the remote found the branch at, and
+    /// nothing else: never a provider's reading.
+    #[serde(default)]
+    pub seen: Option<HeadReading>,
+    /// What the provider last said the head was, for a pull request it
+    /// called open. Kept apart from `seen` because on a mirror the
+    /// provider's head and the fetched branch need not agree.
+    #[serde(default)]
+    pub reported: Option<HeadReading>,
+    /// Every fast-forward of the lane to a new head, oldest first.
+    #[serde(default)]
+    pub moves: Vec<HeadMove>,
+}
+
+/// A head as read at a moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadReading {
+    pub head: String,
+    /// When it was read, in milliseconds.
+    pub at_ms: u64,
+}
+
+/// A pull request's lane fast-forwarded to a new head, before a stage
+/// started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadMove {
+    /// The stage whose start it came before.
+    pub stage: String,
+    /// The head before the move.
+    pub from: String,
+    /// The head after it.
+    pub to: String,
+    /// When it moved, in milliseconds.
+    pub at_ms: u64,
 }
 
 impl PullRequestSource {
+    /// The head the ticket's lane stands at: the last move's, else the
+    /// head when taken.
+    #[must_use]
+    pub fn ticket_head(&self) -> &str {
+        self.moves.last().map_or(&self.head, |m| &m.to)
+    }
+
+    /// Whether the last fetch found the branch somewhere other than the
+    /// ticket's head. Only `seen` is compared: a provider's head is not
+    /// a git head on every provider.
+    #[must_use]
+    pub fn moved_on(&self) -> bool {
+        self.seen
+            .as_ref()
+            .is_some_and(|s| s.head != self.ticket_head())
+    }
+
     /// The branch the lane is on.
     #[must_use]
     pub fn local(&self) -> &str {
@@ -111,7 +203,8 @@ pub struct LaneRecord {
     /// `lanes` decision says which ones the stages use.
     #[serde(default = "yes")]
     pub chosen: bool,
-    /// The lane's setup ran, once, before its first agent.
+    /// The lane's setup ran, once, before the first stage that serves
+    /// the lane or runs in it.
     #[serde(default)]
     pub setup_done: bool,
     /// The commit the lane was cut from, or the base it was last
@@ -751,8 +844,34 @@ pub struct ReviewRound {
     /// stopped with a dirty tree, in ms; each round starts at none.
     #[serde(default)]
     pub nudges: Vec<u64>,
+    /// The owner's note on the answer that authorised this round's fix
+    /// pass (`fix`, or `more` at the cap), trimmed; `None` when there
+    /// was none. It is the fix pass's scope: it opens the fixer's
+    /// prompt, and the points it names are the only ones passed.
+    #[serde(default)]
+    pub fix_note: Option<String>,
+    /// The files a pull request's fix commit touched outside the
+    /// reviewed diff and the note's scope; empty when the check passed
+    /// or did not run. Kept after `accept` as the record of what was
+    /// accepted.
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
+}
+
+impl ReviewRound {
+    /// Words in a round's failure reason that mark it a file-check
+    /// failure; `out_of_scope` alone outlives `accept`, so it cannot.
+    pub const SCOPE_REASON: &'static str = "outside the reviewed diff";
+
+    /// Whether the round failed at the file check: a fix commit outside
+    /// the reviewed diff, and not a later failure of the same round.
+    #[must_use]
+    pub fn failed_at_scope(&self) -> bool {
+        !self.out_of_scope.is_empty()
+            && matches!(&self.state, RoundState::Failed { reason } if reason.contains(Self::SCOPE_REASON))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1211,6 +1330,12 @@ pub struct Ticket {
     /// a refresh runs once per stage entry.
     #[serde(default)]
     pub refreshed_stage: Option<usize>,
+    /// A pull-request ticket's branches are to be fetched and brought up
+    /// to the pull request before its stage starts: set by a resume, a
+    /// `rerun` answer or a restart, cleared once every lane is fetched.
+    /// On the record so a runner restarted in between still fetches.
+    #[serde(default)]
+    pub pr_sync_due: bool,
     #[serde(flatten)]
     pub state: TicketState,
     /// Who made the last park, resume or close: `supervisor`, or `None`
@@ -1492,6 +1617,23 @@ impl ServiceRecord {
 }
 
 impl Ticket {
+    /// The head something made in `lane` at `ms` was made at, when the
+    /// lane's pull request has moved since: the `from` of the first
+    /// move at or after `ms`. A move on the very millisecond something
+    /// ended counts as after it: a stage's end and the next pass's
+    /// sync can share a tick, and the stage ended first. `None` means it is current.
+    #[must_use]
+    pub fn head_when(&self, lane: &str, ms: u64) -> Option<&str> {
+        self.source
+            .pull_requests
+            .iter()
+            .filter(|pr| pr.lane == lane)
+            .flat_map(|pr| &pr.moves)
+            .filter(|m| m.at_ms >= ms)
+            .min_by_key(|m| m.at_ms)
+            .map(|m| m.from.as_str())
+    }
+
     /// The name of the secret artifact at `file`, already canonical,
     /// when it is one of any attempt's: what Dispatch never reads.
     #[must_use]
@@ -1776,6 +1918,50 @@ pub struct Supervision {
     /// When `delivery_waits` last changed, or the app last refused
     /// `session.prompt` as unknown, in Unix ms.
     pub delivery_waits_ms: u64,
+    /// Messages an orchestrating agent sent the supervisor through the
+    /// owner channel, newest last; only the last `ASKS_KEPT`. A queued
+    /// one is typed before any subscription burst.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<Ask>,
+}
+
+/// How many owner-channel messages a project's supervision keeps.
+pub const ASKS_KEPT: usize = 20;
+
+/// One message to the supervisor through the owner channel: written
+/// when it is accepted, typed into the pane when the supervisor is
+/// ready, and final once typed. The reply is not kept here: the
+/// supervisor's transcript is its durable copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    /// `ask-` and 12 hex digits; the pane sees it in the header.
+    pub id: String,
+    /// What the agent asked.
+    pub text: String,
+    /// Who sent it: `mcp:<device name>`.
+    pub by: String,
+    pub state: AskState,
+    /// The supervisor session it was typed into, once typed.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// The delivery op it was typed under, once a delivery carries it.
+    #[serde(default)]
+    pub op: Option<String>,
+    /// When it was accepted, in Unix ms.
+    pub created_ms: u64,
+    /// When it was typed, in Unix ms.
+    #[serde(default)]
+    pub delivered_ms: Option<u64>,
+}
+
+/// Where an owner-channel message stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskState {
+    /// Accepted, not typed yet.
+    Queued,
+    /// Typed into the supervisor's pane; never typed again.
+    Delivered,
 }
 
 /// One ticket a supervisor follows: the runner types its settled bursts
@@ -1819,6 +2005,10 @@ pub struct Delivery {
     pub parks: Vec<String>,
     /// When it was written, in Unix ms.
     pub at_ms: u64,
+    /// The owner-channel message this delivery types, instead of
+    /// subscription lines; its settle marks the ask delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
 }
 
 /// How many refused commands a project's supervision keeps.
@@ -1900,6 +2090,7 @@ pub(crate) fn blank() -> Ticket {
             labels: vec![],
             taken_at_ms: 0,
             taken_by: None,
+            key: None,
         },
         pipeline_fingerprint: String::new(),
         pipeline_file: PathBuf::new(),
@@ -1913,6 +2104,7 @@ pub(crate) fn blank() -> Ticket {
         root_project: None,
         rework: BTreeMap::new(),
         refreshed_stage: None,
+        pr_sync_due: false,
         tree_refreshed: None,
         state: TicketState::Active,
         state_by: None,
@@ -1950,6 +2142,155 @@ pub(crate) fn chosen_lane(name: &str) -> LaneRecord {
 mod tests {
     use super::*;
     use crate::scheduler::new_attempt;
+
+    fn manual(key: Option<&str>) -> SourceSnapshot {
+        SourceSnapshot {
+            identity: key.unwrap_or("9f8e7d6c").into(),
+            key: key.map(str::to_owned),
+            ..blank().source
+        }
+    }
+
+    fn github(number: u64) -> SourceSnapshot {
+        SourceSnapshot {
+            kind: "github".into(),
+            identity: format!("o/r#{number}"),
+            number: Some(number),
+            ..blank().source
+        }
+    }
+
+    #[test]
+    fn a_key_round_trips_and_a_snapshot_without_one_reads_none() {
+        let keyed = manual(Some("ABC-123"));
+        let json = serde_json::to_value(&keyed).unwrap();
+        assert_eq!(json["key"], "ABC-123");
+        let back: SourceSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back, keyed);
+
+        let keyless = manual(None);
+        let json = serde_json::to_value(&keyless).unwrap();
+        assert!(json.get("key").is_none(), "an absent key is not written");
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("key");
+        let back: SourceSnapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(back.key, None);
+        assert_eq!(back, keyless);
+    }
+
+    #[test]
+    fn a_manual_ticket_is_named_by_its_key_or_its_id_and_never_hash_zero() {
+        let keyed = manual(Some("ABC-123"));
+        assert_eq!(keyed.manual_name(), Some("ABC-123"));
+        assert_eq!(keyed.label(), "ABC-123");
+        assert_eq!(keyed.reference(), "ABC-123");
+
+        let keyless = manual(None);
+        assert_eq!(keyless.manual_name(), Some("9f8e7d6c"));
+        assert_eq!(keyless.label(), "9f8e7d6c");
+        assert_eq!(keyless.reference(), "9f8e7d6c");
+
+        let issue = github(42);
+        assert_eq!(issue.manual_name(), None);
+        assert_eq!(issue.label(), "#42");
+        assert_eq!(issue.reference(), "#42");
+
+        let pr = SourceSnapshot {
+            pull_requests: vec![PullRequestSource {
+                lane: "api".into(),
+                provider: "github".into(),
+                repo: "o/r".into(),
+                number: 7,
+                url: "u".into(),
+                branch: "feature".into(),
+                base: "main".into(),
+                remote: String::new(),
+                local: String::new(),
+                head: "abc".into(),
+                title: "t".into(),
+                seen: None,
+                reported: None,
+                moves: Vec::new(),
+            }],
+            ..github(7)
+        };
+        assert_eq!(pr.manual_name(), None);
+        assert_eq!(pr.label(), "pr api/7");
+        assert_eq!(pr.reference(), "#7");
+    }
+
+    fn pr_source(lane: &str, moves: Vec<HeadMove>, seen: Option<&str>) -> PullRequestSource {
+        PullRequestSource {
+            lane: lane.into(),
+            provider: "github".into(),
+            repo: "o/r".into(),
+            number: 7,
+            url: "u".into(),
+            branch: "feature".into(),
+            base: "main".into(),
+            remote: "origin".into(),
+            local: "pr/7".into(),
+            head: "aaa".into(),
+            title: "t".into(),
+            seen: seen.map(|h| HeadReading {
+                head: h.into(),
+                at_ms: 5,
+            }),
+            reported: None,
+            moves,
+        }
+    }
+
+    fn head_move(from: &str, to: &str, at_ms: u64) -> HeadMove {
+        HeadMove {
+            stage: "review".into(),
+            from: from.into(),
+            to: to.into(),
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn a_pull_requests_ticket_head_is_its_last_move_and_moved_on_compares_the_fetch() {
+        let taken = pr_source("api", Vec::new(), None);
+        assert_eq!(taken.ticket_head(), "aaa");
+        assert!(!taken.moved_on(), "nothing fetched yet");
+        assert!(!pr_source("api", Vec::new(), Some("aaa")).moved_on());
+        assert!(pr_source("api", Vec::new(), Some("bbb")).moved_on());
+        let moved = pr_source("api", vec![head_move("aaa", "bbb", 10)], Some("bbb"));
+        assert_eq!(moved.ticket_head(), "bbb");
+        assert!(!moved.moved_on());
+        // A provider's reading is never compared with the ticket's head.
+        let mut reported = pr_source("api", Vec::new(), Some("aaa"));
+        reported.reported = Some(HeadReading {
+            head: "ccc".into(),
+            at_ms: 6,
+        });
+        assert!(!reported.moved_on());
+    }
+
+    #[test]
+    fn head_when_names_the_head_before_the_first_move_after_the_moment() {
+        let mut t = blank();
+        t.source.pull_requests = vec![
+            pr_source(
+                "api",
+                vec![head_move("aaa", "bbb", 10), head_move("bbb", "ccc", 20)],
+                None,
+            ),
+            pr_source("web", vec![head_move("xxx", "yyy", 15)], None),
+        ];
+        assert_eq!(t.head_when("api", 5), Some("aaa"));
+        assert_eq!(
+            t.head_when("api", 10),
+            Some("aaa"),
+            "made on the move's tick: before it"
+        );
+        assert_eq!(t.head_when("api", 12), Some("bbb"));
+        assert_eq!(t.head_when("api", 25), None, "current");
+        assert_eq!(t.head_when("web", 12), Some("xxx"));
+        assert_eq!(t.head_when("root", 1), None, "no pull request in that lane");
+    }
 
     #[test]
     fn inputs_come_from_the_latest_completed_attempt_that_wrote_them() {

@@ -20,7 +20,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use switchboard::SwitchboardApp;
 use switchboard::adapters::fakes::{
     self, FakeAdvertiser, FakeDispatch, FakeHost, FakeOperations, FakeRemoteStore, FakeSecrets,
-    FakeTranscripts, MemoryStore,
+    FakeTranscripts, FakeWorking, MemoryStore,
 };
 use switchboard::adapters::remote::{
     self, MAX_UNAUTHENTICATED, MAX_UNAUTHENTICATED_PER_SOURCE, pinned_client,
@@ -109,6 +109,17 @@ fn port_built(
     remote: FakeRemoteStore,
     dispatch: FakeDispatch,
 ) -> Port {
+    port_working(host, secrets, remote, dispatch, FakeWorking::default())
+}
+
+/// A port whose working copy reads as `working` says.
+fn port_working(
+    host: FakeHost,
+    secrets: FakeSecrets,
+    remote: FakeRemoteStore,
+    dispatch: FakeDispatch,
+    working: FakeWorking,
+) -> Port {
     let advertiser = FakeAdvertiser::default();
     let transcripts = FakeTranscripts::default();
     let services = Services {
@@ -119,6 +130,7 @@ fn port_built(
         operations: Box::new(FakeOperations::default()),
         transcripts: Arc::new(transcripts.clone()),
         dispatch: Some(Box::new(dispatch)),
+        working: Arc::new(working),
         ..fakes::services()
     };
     let mut app = SwitchboardApp::with_services(services);
@@ -229,6 +241,7 @@ fn new_command(port: &mut Port, project: &str, name: &str) -> String {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -450,6 +463,7 @@ fn seed(port: &mut Port, notes: &str) -> (String, String, String) {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -476,6 +490,7 @@ fn add_session(port: &mut Port, project: &str, name: &str, kind: SessionKind) ->
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -487,6 +502,7 @@ fn pair(port: &mut Port, code: &str, scope: Scope, name: &str) -> String {
     port.app.dispatch(AppAction::OpenPairing {
         code: code.into(),
         scope,
+        agent: false,
     });
     let spki = port
         .remote
@@ -664,6 +680,7 @@ fn a_pairing_with_another_hosts_key_or_the_wrong_code_counts_and_three_lock_the_
     port.app.dispatch(AppAction::OpenPairing {
         code: "ABCD2345".into(),
         scope: Scope::Read,
+        agent: false,
     });
     let spki = port
         .remote
@@ -726,6 +743,7 @@ fn a_pair_body_with_no_key_is_refused_and_not_counted() {
     port.app.dispatch(AppAction::OpenPairing {
         code: "ABCD2345".into(),
         scope: Scope::Read,
+        agent: false,
     });
     for body in [
         serde_json::json!({}),
@@ -749,6 +767,7 @@ fn reopening_pairing_lets_a_locked_address_pair() {
         port.app.dispatch(AppAction::OpenPairing {
             code: "ABCD2345".into(),
             scope: Scope::Read,
+            agent: false,
         });
     };
     open(&mut port);
@@ -832,7 +851,7 @@ fn the_allowlist_refuses_everything_else_with_no_side_effect() {
         ("POST", format!("/api/v1/sessions/{session}/notes")),
         ("GET", format!("/api/v1/sessions/{session}/env")),
         ("GET", "/api/v1/env/resolve".into()),
-        ("POST", "/api/v1/projects".into()),
+        ("DELETE", format!("/api/v1/projects/{project}")),
         ("DELETE", format!("/api/v1/sessions/{session}")),
         ("GET", "/api/v2/projects".into()),
     ] {
@@ -851,6 +870,7 @@ fn the_allowlist_refuses_everything_else_with_no_side_effect() {
         t,
     );
     assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    port.app.settle_host();
     assert!(
         port.host.state().written.is_empty(),
         "nothing reached a pane"
@@ -1004,6 +1024,7 @@ fn a_draft_is_the_sessions_editor_fed_by_dictation_and_worked_by_its_tools() {
         r#"{"action":"send","op":"d1"}"#,
     );
     assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    port.app.settle_host();
     assert!(port.host.state().written.is_empty());
     let (_, reply) = get(&mut port, &draft, t);
     assert_eq!(reply["body"]["draft"]["text"], "ship it");
@@ -1017,6 +1038,7 @@ fn a_draft_is_the_sessions_editor_fed_by_dictation_and_worked_by_its_tools() {
     );
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["body"]["draft"]["text"], "");
+    port.app.settle_host();
     assert_eq!(port.host.state().written.len(), 1);
     let (status, _) = call(
         &mut port,
@@ -1026,6 +1048,7 @@ fn a_draft_is_the_sessions_editor_fed_by_dictation_and_worked_by_its_tools() {
         r#"{"action":"send","op":"d2"}"#,
     );
     assert_eq!(status, 200);
+    port.app.settle_host();
     assert_eq!(port.host.state().written.len(), 1, "the op is the key");
 
     // Only an agent session has a prompt.
@@ -1035,6 +1058,157 @@ fn a_draft_is_the_sessions_editor_fed_by_dictation_and_worked_by_its_tools() {
 }
 
 /// A project with a root of its own on disk, for the file reads.
+/// One drawn frame, as the app has while its window is on screen.
+fn drawn_frame(port: &mut Port) {
+    let ctx = egui::Context::default();
+    switchboard::ui::theme::install(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        eframe::App::ui(&mut port.app, ui, &mut frame);
+    });
+    output.textures_delta.clear();
+}
+
+/// eframe calls only `logic` while the window is occluded or minimized,
+/// as it is on a locked Mac, so a device's spoken send has to reach the
+/// pane with no frame drawn after it. Otherwise the editor clears the
+/// draft on the strength of a queued send and the prompt is gone.
+#[test]
+fn a_spoken_send_reaches_the_pane_while_the_window_is_hidden() {
+    spoken_send_while_hidden(true);
+}
+
+/// The same for an editor first made while hidden, which no frame has
+/// ever told that its pane is running.
+#[test]
+fn a_spoken_send_reaches_the_pane_from_an_editor_made_while_hidden() {
+    spoken_send_while_hidden(false);
+}
+
+fn spoken_send_while_hidden(drawn_before: bool) {
+    let mut port = port();
+    let (_, _, session) = seed(&mut port, "");
+    running(&mut port, &session, "\u{276f} ");
+    let token = pair(&mut port, "ABCD2345", Scope::Control, "Vision Pro");
+    let t = Some(token.as_str());
+    let (status, reply) = get(&mut port, &format!("/api/v1/sessions/{session}/draft"), t);
+    assert_eq!(status, 200, "{reply}");
+    // The window was last drawn with the editor already open; now it is
+    // hidden, and the words and the command arrive.
+    if drawn_before {
+        drawn_frame(&mut port);
+    }
+    let mut settings = port.app.core().settings().voice.clone();
+    settings.trigger = "Computer".into();
+    port.app.dispatch(AppAction::SetVoiceSettings(settings));
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        &format!("/api/v1/sessions/{session}/dictation"),
+        t,
+        r#"{"session":7,"events":[
+            {"sequence":1,"kind":"started"},
+            {"sequence":2,"kind":"voice_started","utterance":1},
+            {"sequence":3,"kind":"final","utterance":1,"text":"Fix the test."},
+            {"sequence":4,"kind":"voice_started","utterance":2},
+            {"sequence":5,"kind":"final","utterance":2,"text":"Computer, send."},
+            {"sequence":6,"kind":"stopped"}]}"#,
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["draft"]["text"], "", "the command took it");
+
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    eframe::App::logic(&mut port.app, &ctx, &mut frame);
+    eframe::App::logic(&mut port.app, &ctx, &mut frame);
+    port.app.settle_host();
+    let written = port.host.state().written.clone();
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(written[0].1, "Fix the test.");
+}
+
+/// One chunk spoken from a device while the window is hidden, sent
+/// `times` over as a device resending a batch would: what stays in the
+/// draft and what reached the pane.
+fn spoken_chunk(text: &str, times: usize) -> (String, Vec<String>) {
+    let mut port = port();
+    let (_, _, session) = seed(&mut port, "");
+    running(&mut port, &session, "\u{276f} ");
+    let token = pair(&mut port, "ABCD2345", Scope::Control, "Vision Pro");
+    let t = Some(token.as_str());
+    let (status, reply) = get(&mut port, &format!("/api/v1/sessions/{session}/draft"), t);
+    assert_eq!(status, 200, "{reply}");
+    let mut settings = port.app.core().settings().voice.clone();
+    settings.trigger = "Computer".into();
+    port.app.dispatch(AppAction::SetVoiceSettings(settings));
+    let body = serde_json::json!({"session": 7, "events": [
+        {"sequence": 1, "kind": "started"},
+        {"sequence": 2, "kind": "voice_started", "utterance": 1},
+        {"sequence": 3, "kind": "final", "utterance": 1, "text": text},
+    ]})
+    .to_string();
+    let path = format!("/api/v1/sessions/{session}/dictation");
+    let mut draft = String::new();
+    for sent in (0..times).map(|n| n == 0) {
+        let (status, reply) = call(&mut port, "POST", &path, t, &body);
+        assert_eq!(status, 200, "{reply}");
+        reply["body"]["draft"]["text"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut draft);
+        // The device stops listening on this, as its Send button does; a
+        // draft left alone says nothing, nor does a batch resent.
+        let says = reply["body"]["draft"].get("sent").is_some();
+        assert_eq!(says, sent && draft.is_empty(), "{reply}");
+    }
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    eframe::App::logic(&mut port.app, &ctx, &mut frame);
+    eframe::App::logic(&mut port.app, &ctx, &mut frame);
+    // The send runs on the host worker; wait for it as the other tests do.
+    port.app.settle_host();
+    let written = port.host.state().written.clone();
+    (draft, written.into_iter().map(|w| w.1).collect())
+}
+
+/// The recognizer decides where a chunk ends, so the phrase can land on
+/// the end of the sentence before it.
+#[test]
+fn a_chunk_closing_on_the_spoken_send_sends_its_words_without_the_phrase() {
+    for spoken in [
+        "Fix the test computer send",
+        "Fix the test computer. Send.",
+        "Fix the test, Computer, send.",
+    ] {
+        let (draft, written) = spoken_chunk(spoken, 1);
+        assert_eq!(draft, "", "{spoken}");
+        assert_eq!(written, ["Fix the test"], "{spoken}");
+    }
+}
+
+#[test]
+fn a_resent_chunk_closing_on_the_spoken_send_sends_once() {
+    let (_, written) = spoken_chunk("Fix the test computer send", 2);
+    assert_eq!(written, ["Fix the test"]);
+}
+
+/// Only the very last words, and only the send: anything else with the
+/// trigger inside a chunk stays what was said.
+#[test]
+fn the_trigger_inside_a_chunk_stays_dictation() {
+    for spoken in [
+        "Say computer send to me later",
+        "The computer send button is broken",
+        "Fix the test computer delete",
+        "Fix the test computer please send",
+        "Send it to the computer",
+    ] {
+        let (draft, written) = spoken_chunk(spoken, 1);
+        assert_eq!(draft, spoken);
+        assert!(written.is_empty(), "{spoken}: {written:?}");
+    }
+}
+
 fn project_with_root(port: &mut Port, space: &str, root: &std::path::Path) -> String {
     let reply = control(
         port,
@@ -1340,6 +1514,7 @@ fn the_control_scope_sends_with_the_op_as_the_key_and_a_read_device_is_refused()
     let hello = r#"{"op":"tx1","text":"hello"}"#;
     let (status, reply) = call(&mut port, "POST", &send, t, hello);
     assert_eq!((status, code(&reply)), (403, "scope"), "{reply}");
+    port.app.settle_host();
     assert!(port.host.state().written.is_empty());
 
     let id = port.app.core().devices()[0].id;
@@ -1362,11 +1537,13 @@ fn the_control_scope_sends_with_the_op_as_the_key_and_a_read_device_is_refused()
     let (status, reply) = call(&mut port, "POST", &send, t, hello);
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["body"]["made"], serde_json::json!([]));
+    port.app.settle_host();
     let written = port.host.state().written.clone();
     assert_eq!(written.len(), 1, "{written:?}");
     assert_eq!(written[0].1, "hello");
     let (status, again) = call(&mut port, "POST", &send, t, hello);
     assert_eq!(status, 200, "{again}");
+    port.app.settle_host();
     assert_eq!(
         port.host.state().written.len(),
         1,
@@ -1388,6 +1565,7 @@ fn the_control_scope_sends_with_the_op_as_the_key_and_a_read_device_is_refused()
             "{body}: {reply}"
         );
     }
+    port.app.settle_host();
     assert_eq!(port.host.state().written.len(), 1);
 
     // A resume while running is accepted and launches nothing; trust
@@ -1399,6 +1577,7 @@ fn the_control_scope_sends_with_the_op_as_the_key_and_a_read_device_is_refused()
     let trust = format!("/api/v1/sessions/{session}/trust");
     let (status, reply) = call(&mut port, "POST", &trust, t, r#"{"op":"tr1"}"#);
     assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    port.app.settle_host();
     assert_eq!(port.host.state().written.len(), 1);
     let (status, reply) = call(
         &mut port,
@@ -1434,6 +1613,7 @@ fn seed_ask(port: &mut Port, id: RecordId) {
 /// One hook event for `id`, as the helper would log it.
 fn hook(port: &mut Port, id: RecordId, kind: EventKind) {
     port.app.dispatch(AppAction::Events(vec![SessionEvent {
+        source: None,
         at: SystemTime::now(),
         seq: 0,
         record_id: Some(id),
@@ -1475,6 +1655,7 @@ fn a_devices_send_answers_the_ask_and_a_socket_send_does_not() {
     assert!(!asking(&port), "the device's send answered");
     let (status, _) = call(&mut port, "POST", &send, t, body);
     assert_eq!(status, 200);
+    port.app.settle_host();
     assert_eq!(
         port.host.state().written.len(),
         1,
@@ -1509,6 +1690,7 @@ fn a_devices_send_answers_the_ask_and_a_socket_send_does_not() {
         r#"{"action":"send","op":"d1"}"#,
     );
     assert_eq!(status, 200);
+    port.app.settle_host();
     assert_eq!(
         port.host.state().written.len(),
         2,
@@ -1528,6 +1710,7 @@ fn a_devices_send_answers_the_ask_and_a_socket_send_does_not() {
         ),
     );
     assert!(!matches!(reply, Reply::Failed { .. }), "{reply:?}");
+    port.app.settle_host();
     assert_eq!(port.host.state().written.len(), 3);
     hook(&mut port, id, EventKind::PromptSubmitted);
     assert!(asking(&port), "a tool's send is not the owner's answer");
@@ -1552,10 +1735,12 @@ fn trust_answers_the_folder_question_the_session_view_carries() {
     let trust = format!("/api/v1/sessions/{session}/trust");
     let (status, reply) = call(&mut port, "POST", &trust, t, r#"{"op":"tr1"}"#);
     assert_eq!(status, 200, "{reply}");
+    port.app.settle_host();
     let keys = port.host.state().keys.len();
     assert!(keys >= 1, "the answer reached the pane");
     let (status, _) = call(&mut port, "POST", &trust, t, r#"{"op":"tr1"}"#);
     assert_eq!(status, 200);
+    port.app.settle_host();
     assert_eq!(port.host.state().keys.len(), keys, "once");
 }
 
@@ -1689,6 +1874,7 @@ fn a_missing_key_at_start_remakes_the_identity_and_clears_the_devices() {
                 token_sha256: "ab".repeat(32),
                 created: std::time::SystemTime::UNIX_EPOCH,
                 last_seen: None,
+                agent: false,
             });
     }
     let secrets = FakeSecrets::default();
@@ -1887,6 +2073,7 @@ fn write_fixtures(dir: &std::path::Path) {
     port.app.dispatch(AppAction::OpenPairing {
         code: "ABCD2345".into(),
         scope: Scope::Read,
+        agent: false,
     });
     let body = serde_json::json!({
         "code": "ABCD2345", "device_name": "Vision Pro", "spki_sha256": identity.spki_sha256
@@ -2450,6 +2637,7 @@ fn session_under_op(port: &mut Port, op: &str, project: &str, name: &str) -> Str
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -2487,7 +2675,15 @@ fn tickets_status() -> switchboard::ports::dispatch::Status {
         Status, SupervisorView, TicketView,
     };
     std::fs::create_dir_all("/tmp/switchboard-remote-tests").unwrap();
-    std::fs::write(SHOT_PATH, SHOT_BYTES).unwrap();
+    // Tests share this path and `fs::write` empties the file first, so a
+    // test reading it could see no bytes; a rename is all or nothing.
+    let unique = format!(
+        "{SHOT_PATH}.{}.{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    );
+    std::fs::write(&unique, SHOT_BYTES).unwrap();
+    std::fs::rename(&unique, SHOT_PATH).unwrap();
     let evidence = |rel: &str, path: &str, bytes: u64| EvidenceView {
         path: path.into(),
         rel: rel.into(),
@@ -3103,6 +3299,7 @@ fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up(
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             })
             .unwrap(),
         });
@@ -3219,6 +3416,7 @@ fn the_fingerprint_pass_over_three_hundred_sessions_is_measured() {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             })
             .unwrap(),
         });
@@ -3424,6 +3622,7 @@ fn the_watch_set_is_capped_and_a_read_of_an_evicted_key_puts_it_back() {
                     env: std::collections::BTreeMap::new(),
                     env_sets: Vec::new(),
                     replaces: None,
+                    dispatch_role: None,
                 },
             ),
         );
@@ -3763,6 +3962,76 @@ fn a_page_carries_the_head_of_a_tool_result_and_the_turn_alone_carries_it_whole(
     assert_eq!(status, 400);
 }
 
+/// A standing agent's conversation is read folded and an ordinary one
+/// is not; the turn carries its run of silent replies only when it has
+/// one, and the session view carries the run and the held list time.
+#[test]
+fn a_standing_agents_conversation_is_folded_and_its_view_holds_its_time() {
+    let mut port = port();
+    port.transcripts.set(Some(conversation(2)));
+    let mut folded = conversation(2);
+    folded.turns[1].final_text = "the answer before the wakes".into();
+    folded.turns[1].silent = Some(switchboard::core::SilentRun {
+        count: 4,
+        last: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_060)),
+    });
+    port.transcripts.set_folded(Some(folded));
+    let (_, project, standing) = seed(&mut port, "");
+    let ordinary = add_session(&mut port, &project, "plain", SessionKind::Claude);
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    let id = launched(&mut port, &standing);
+    launched(&mut port, &ordinary);
+    let replied = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut workspaces = port.app.core().workspaces().to_vec();
+    for s in workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        if s.id == id {
+            s.standing = Some(switchboard::core::Standing {
+                silent: Some(switchboard::core::SilentRun {
+                    count: 4,
+                    last: Some(replied + Duration::from_secs(60)),
+                }),
+                replied_at: Some(replied),
+                ..Default::default()
+            });
+        }
+    }
+    port.app.core_mut_for_seeding().seed(workspaces, Vec::new());
+    port.app.poll_now();
+
+    let (_, page) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{standing}/conversation?from=1"),
+        t,
+    );
+    let last = &page["body"]["turns"][1];
+    assert_eq!(last["final_text"], "the answer before the wakes", "{page}");
+    assert_eq!(last["silent"]["count"], 4);
+    assert_eq!(last["silent"]["last_ms"], 1_700_000_060_000_u64);
+    assert!(page["body"]["turns"][0].get("silent").is_none());
+    let (_, page) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{ordinary}/conversation?from=1"),
+        t,
+    );
+    assert_eq!(
+        page["body"]["turns"][1]["final_text"],
+        conversation(2).turns[1].final_text,
+        "{page}"
+    );
+    assert!(page["body"]["turns"][1].get("silent").is_none(), "{page}");
+
+    let (_, view) = get(&mut port, &format!("/api/v1/sessions/{standing}"), t);
+    let session = &view["body"]["session"];
+    assert_eq!(session["silent"]["count"], 4, "{view}");
+    assert_eq!(session["listed_ms"], 1_700_000_000_000_u64);
+    let (_, view) = get(&mut port, &format!("/api/v1/sessions/{ordinary}"), t);
+    let session = &view["body"]["session"];
+    assert_eq!(session["id"], ordinary, "{view}");
+    assert!(session.get("silent").is_none(), "{view}");
+    assert!(session.get("listed_ms").is_none());
+}
+
 #[test]
 fn a_conversation_page_anchored_before_a_held_turn_ends_there() {
     let mut port = port();
@@ -3879,6 +4148,7 @@ fn a_conversation_pages_by_turn_and_its_last_response_shares_the_revision() {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -3887,6 +4157,170 @@ fn a_conversation_pages_by_turn_and_its_last_response_shares_the_revision() {
         let (status, reply) = get(&mut port, &format!("/api/v1/sessions/{shell}/{route}"), t);
         assert_eq!(status, 400, "{route}");
         assert_eq!(code(&reply), "no_conversation", "{route}");
+    }
+}
+
+/// One tool call that writes `path`, failed or not.
+fn writes(name: &str, path: &str, error: bool) -> switchboard::ports::transcript::Activity {
+    switchboard::ports::transcript::Activity {
+        kind: switchboard::ports::transcript::ActivityKind::Tool,
+        line: format!("{name} {path}"),
+        at: None,
+        error,
+        detail: Some(switchboard::ports::transcript::ToolDetail {
+            name: name.into(),
+            input: String::new(),
+            result: String::new(),
+            path: Some(PathBuf::from(path)),
+        }),
+        text: None,
+    }
+}
+
+/// A working copy on a branch at `/tmp` where `src/a.rs` changed, its
+/// diff naming a secret.
+fn edited_working() -> FakeWorking {
+    use switchboard::ports::changes::{DiffBody, DiffLine, FileDiff, FileStat, Hunk, LineKind};
+    let mut working = FakeWorking::at(std::path::Path::new("/tmp"), "abc123");
+    working.stats = vec![FileStat {
+        path: "src/a.rs".into(),
+        added: 3,
+        removed: 1,
+        ..FileStat::default()
+    }];
+    let line = |kind, text: &str| DiffLine {
+        kind,
+        text: text.into(),
+        marks: std::iter::once(0..3).collect(),
+        ..DiffLine::default()
+    };
+    working.diffs.insert(
+        "src/a.rs".into(),
+        FileDiff {
+            body: DiffBody::Hunks(vec![Hunk {
+                old_start: 1,
+                new_start: 1,
+                lines: vec![
+                    line(LineKind::Removed, "let t = 1;"),
+                    line(LineKind::Added, "let t = \"tok-5e3cr3t\";"),
+                ],
+            }]),
+            ..FileDiff::default()
+        },
+    );
+    working
+}
+
+/// A conversation that wrote a file under `/tmp`, one outside it, and
+/// one whose write failed.
+fn edited_conversation() -> Conversation {
+    Conversation {
+        turns: vec![
+            Turn {
+                n: 1,
+                activity: vec![
+                    writes("Write", "/tmp/src/a.rs", false),
+                    writes("Write", "/elsewhere/x.rs", false),
+                ],
+                ..Turn::default()
+            },
+            Turn {
+                n: 2,
+                activity: vec![
+                    writes("Edit", "/tmp/notes.md", false),
+                    writes("Edit", "/tmp/b.rs", true),
+                ],
+                ..Turn::default()
+            },
+        ],
+        ..Conversation::default()
+    }
+}
+
+/// The files a session wrote under the project root come newest first
+/// with their counts against the branch point, a failed write and a
+/// file outside the root left out; one file's diff comes as hunks,
+/// masked; a base or path that is not one is refused.
+#[test]
+fn a_sessions_edited_files_list_with_counts_and_each_reads_as_a_masked_diff() {
+    let working = edited_working();
+    let mut port = port_working(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        FakeDispatch::default(),
+        working,
+    );
+    port.transcripts.set(Some(edited_conversation()));
+    let (_, project, session) = seed(&mut port, "");
+    let pid = switchboard::core::ProjectId(uuid::Uuid::parse_str(&project).unwrap());
+    port.secrets.state().insert(
+        switchboard::core::SecretScope::Project(pid).account("API_TOKEN"),
+        "tok-5e3cr3t".into(),
+    );
+    port.app.dispatch(AppAction::SetProjectEnv(
+        pid,
+        switchboard::core::ProjectEnv {
+            vars: vec![switchboard::core::EnvVar {
+                name: "API_TOKEN".into(),
+                value: String::new(),
+                secret: true,
+            }],
+            ..Default::default()
+        },
+    ));
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    launched(&mut port, &session);
+
+    let (status, files) = get(&mut port, &format!("/api/v1/sessions/{session}/files"), t);
+    assert_eq!(status, 200, "{files}");
+    let body = &files["body"];
+    assert_eq!(body["base"]["sha"], "abc123");
+    assert_eq!(body["base"]["kind"], "branch");
+    assert_eq!(body["base"]["onto"], "origin/main");
+    let listed: Vec<(&str, bool, u64, u64)> = body["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap(),
+                f["changed"].as_bool().unwrap(),
+                f["added"].as_u64().unwrap(),
+                f["removed"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![("notes.md", false, 0, 0), ("src/a.rs", true, 3, 1)]
+    );
+
+    let (status, diff) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{session}/diff/abc123/src/a.rs"),
+        t,
+    );
+    assert_eq!(status, 200, "{diff}");
+    assert_eq!(diff["body"]["status"], "modified");
+    let lines = &diff["body"]["body"]["hunks"][0]["lines"];
+    assert_eq!(lines[0]["kind"], "removed");
+    assert_eq!(lines[0]["marks"], serde_json::json!([[0, 3]]));
+    assert_eq!(lines[1]["text"], "let t = \"<API_TOKEN>\";");
+    assert_eq!(
+        lines[1]["marks"],
+        serde_json::json!([]),
+        "a masked line's marks named the unmasked bytes"
+    );
+
+    for route in [
+        "diff/zz/src/a.rs",
+        "diff/abc123/../etc/passwd",
+        "diff/abc123",
+    ] {
+        let (status, reply) = get(&mut port, &format!("/api/v1/sessions/{session}/{route}"), t);
+        assert!(status == 400 || status == 404, "{route}: {status} {reply}");
     }
 }
 
@@ -4167,6 +4601,7 @@ fn pair_cookie(port: &mut Port, code: &str, scope: Scope) -> (String, serde_json
     port.app.dispatch(AppAction::OpenPairing {
         code: code.into(),
         scope,
+        agent: false,
     });
     let spki = port
         .remote
@@ -4332,6 +4767,7 @@ fn a_browser_pairs_into_a_cookie_named_for_the_host() {
     port.app.dispatch(AppAction::OpenPairing {
         code: "WXYZ6789".into(),
         scope: Scope::Read,
+        agent: false,
     });
     let spki = info["body"]["spki_sha256"].as_str().unwrap();
     let body = serde_json::json!({ "code": "WXYZ6789", "device_name": "Pad", "spki_sha256": spki });
@@ -4627,6 +5063,7 @@ fn browser_step(
         port.app.dispatch(AppAction::OpenPairing {
             code: code.into(),
             scope: Scope::Control,
+            agent: false,
         });
         let identity = port.remote.state().identity.clone().unwrap();
         let window = port.app.core().pairing().unwrap().clone();
@@ -4686,6 +5123,7 @@ fn browser_step(
             "go".into()
         }
         "sent" => {
+            port.app.settle_host();
             let written = port.host.state().written.clone();
             let sent = written.iter().filter(|(_, text)| text == "second").count();
             assert_eq!(sent, 1, "{written:?}");
@@ -4803,6 +5241,7 @@ fn port_with_ticket_text(checks: String, body: String) -> (Port, String) {
                 env: std::collections::BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         ),
     );
@@ -5118,4 +5557,563 @@ fn an_evidence_image_at_the_limit_is_served_and_one_byte_over_is_refused() {
     let bytes = shot_bytes(700 * 1024 + 1);
     let (status, reply) = shot_read(&bytes, "shot-over-limit");
     assert_eq!((status, code(&reply)), (413, "too_large"), "{reply}");
+}
+
+// --- the agent routes: brief, owner channel, runs, new projects
+
+/// A port whose Dispatch answers `tickets_status` and a brief of
+/// Orchard naming a secret, with the fake's shared owner-channel
+/// messages and calls.
+struct AgentPort {
+    port: Port,
+    asks: Arc<std::sync::Mutex<Vec<dispatch_control::AskView>>>,
+    calls: Arc<std::sync::Mutex<Vec<dispatch_control::Body>>>,
+}
+
+fn agent_port() -> AgentPort {
+    let dispatch = FakeDispatch {
+        status: Some(tickets_status()),
+        briefs: [(
+            "Orchard".to_owned(),
+            dispatch_control::BriefView {
+                project: "Orchard".into(),
+                supervisor: "supervisor: session sup-session-id, 2m00s old".into(),
+                handoff: Some("deploy key tok-5e3cr3t is in the vault".into()),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..FakeDispatch::default()
+    };
+    let (asks, calls) = (Arc::clone(&dispatch.asks), Arc::clone(&dispatch.calls));
+    let mut port = port_built(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        dispatch,
+    );
+    port.app
+        .dispatch(AppAction::DispatchStatus(Some(tickets_status())));
+    AgentPort { port, asks, calls }
+}
+
+/// Open a window of `scope`, for an agent or not, and pair as `name`
+/// with `extra` fields in the body: the token.
+fn pair_as(
+    port: &mut Port,
+    scope: Scope,
+    agent: bool,
+    name: &str,
+    extra: &serde_json::Value,
+) -> String {
+    port.app.dispatch(AppAction::OpenPairing {
+        code: "ABCD2345".into(),
+        scope,
+        agent,
+    });
+    let spki = port.remote.state().identity.clone().unwrap().spki_sha256;
+    let mut body = serde_json::json!({
+        "code": "ABCD2345", "device_name": name, "spki_sha256": spki,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    let (status, reply) = call(port, "POST", "/api/v1/pair", None, &body.to_string());
+    assert_eq!(status, 200, "{reply}");
+    reply["body"]["token"].as_str().unwrap().to_owned()
+}
+
+/// A project secret `API_TOKEN` = `tok-5e3cr3t` on `project`.
+fn project_secret(port: &mut Port, project: &str) {
+    let pid = switchboard::core::ProjectId(uuid::Uuid::parse_str(project).unwrap());
+    port.secrets.state().insert(
+        switchboard::core::SecretScope::Project(pid).account("API_TOKEN"),
+        "tok-5e3cr3t".into(),
+    );
+    port.app.dispatch(AppAction::SetProjectEnv(
+        pid,
+        switchboard::core::ProjectEnv {
+            vars: vec![switchboard::core::EnvVar {
+                name: "API_TOKEN".into(),
+                value: String::new(),
+                secret: true,
+            }],
+            ..Default::default()
+        },
+    ));
+}
+
+#[test]
+fn info_names_the_owner_channel_and_me_says_whether_the_device_is_an_agent() {
+    let AgentPort { mut port, .. } = agent_port();
+    let (_, info) = get(&mut port, "/api/v1/info", None);
+    let caps = info["body"]["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c == "owner_channel"), "{info}");
+    let token = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let (status, me) = get(&mut port, "/api/v1/me", Some(&token));
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["body"]["agent"], true);
+}
+
+#[test]
+fn a_brief_is_read_masked_with_the_projects_secrets() {
+    let AgentPort { mut port, .. } = agent_port();
+    let (_, project, _) = seed(&mut port, "");
+    project_secret(&mut port, &project);
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Pad");
+    let (status, reply) = get(
+        &mut port,
+        "/api/v1/dispatch/projects/Orchard/brief",
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        reply["body"]["brief"]["handoff"],
+        "deploy key <API_TOKEN> is in the vault"
+    );
+    assert!(!reply.to_string().contains("tok-5e3cr3t"), "{reply}");
+    let (status, reply) = get(
+        &mut port,
+        "/api/v1/dispatch/projects/Grove/brief",
+        Some(&token),
+    );
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+}
+
+#[test]
+fn only_a_control_device_the_owner_paired_as_an_agent_messages_a_supervisor() {
+    let AgentPort { mut port, asks, .. } = agent_port();
+    let ask = "/api/v1/dispatch/projects/Orchard/supervisor/ask";
+    let body = r#"{"op":"a-1","text":"Where does t1 stand?"}"#;
+    // A device that claims to be an agent when it pairs is not one.
+    let claimed = pair_as(
+        &mut port,
+        Scope::Control,
+        false,
+        "Vision Pro",
+        &serde_json::json!({ "client": "mcp", "agent": true }),
+    );
+    assert!(!port.app.core().devices()[0].agent, "the claim is ignored");
+    let (status, reply) = call(&mut port, "POST", ask, Some(&claimed), body);
+    assert_eq!((status, code(&reply)), (403, "agent_only"), "{reply}");
+    let read = pair_as(
+        &mut port,
+        Scope::Read,
+        true,
+        "reader",
+        &serde_json::json!({}),
+    );
+    let (status, reply) = call(&mut port, "POST", ask, Some(&read), body);
+    assert_eq!((status, code(&reply)), (403, "scope"), "{reply}");
+    assert!(asks.lock().unwrap().is_empty(), "nothing reached Dispatch");
+
+    let agent = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let t = Some(agent.as_str());
+    let grove = "/api/v1/dispatch/projects/Grove/supervisor/ask";
+    let (status, reply) = call(&mut port, "POST", grove, t, body);
+    assert_eq!((status, code(&reply)), (409, "no_supervisor"), "{reply}");
+    let (status, reply) = call(&mut port, "POST", ask, t, body);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["state"], "queued");
+    assert_eq!(
+        reply["body"]["ask"]["by"], "mcp:laptop",
+        "the device's own name"
+    );
+    let id = reply["body"]["id"].as_str().unwrap().to_owned();
+    // A repeat of the op is answered with the message it made.
+    let (status, again) = call(&mut port, "POST", ask, t, body);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["body"]["id"], id.as_str());
+    assert_eq!(asks.lock().unwrap().len(), 1, "asked once");
+    port.app.dispatch(AppAction::DispatchStatus(None));
+    let other = r#"{"op":"a-2","text":"And t2?"}"#;
+    let (status, reply) = call(&mut port, "POST", ask, t, other);
+    assert_eq!((status, code(&reply)), (503, "dispatch_off"), "{reply}");
+}
+
+#[test]
+fn an_ask_reads_queued_then_delivered_then_answered_with_the_reply_masked() {
+    let AgentPort { mut port, asks, .. } = agent_port();
+    let (_, project, session) = seed(&mut port, "");
+    project_secret(&mut port, &project);
+    launched(&mut port, &session);
+    let agent = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let t = Some(agent.as_str());
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/dispatch/projects/Orchard/supervisor/ask",
+        t,
+        r#"{"op":"a-1","text":"Where does t1 stand?"}"#,
+    );
+    assert_eq!(status, 200, "{reply}");
+    let id = reply["body"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/dispatch/projects/Orchard/supervisor/ask/{id}");
+    let (status, reply) = get(&mut port, &path, t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["state"], "queued");
+
+    // Typed into the pane; the transcript has the turn, still running.
+    {
+        let mut asks = asks.lock().unwrap();
+        asks[0].state = "delivered".into();
+        asks[0].session = Some(session.clone());
+    }
+    let turn = |end: bool| Turn {
+        n: 2,
+        user: format!(
+            "Owner message {id} (from mcp:laptop):\nAn orchestrating session, not the owner, \
+             asks; answer in your next response.\nWhere does t1 stand?"
+        ),
+        final_text: if end {
+            "t1 waits on tok-5e3cr3t".into()
+        } else {
+            String::new()
+        },
+        end: end.then(SystemTime::now),
+        ..Turn::default()
+    };
+    let mut c = conversation(1);
+    c.turns.push(turn(false));
+    port.transcripts.set(Some(c.clone()));
+    let (status, reply) = get(&mut port, &path, t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["state"], "delivered");
+    assert_eq!(reply["body"]["reply"], serde_json::Value::Null);
+
+    c.turns[1] = turn(true);
+    port.transcripts.set(Some(c));
+    let (status, reply) = get(&mut port, &path, t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["state"], "answered");
+    assert_eq!(reply["body"]["reply"], "t1 waits on <API_TOKEN>");
+    assert!(!reply.to_string().contains("tok-5e3cr3t"), "{reply}");
+}
+
+#[test]
+fn an_agents_decision_and_park_reach_dispatch_with_its_name() {
+    let AgentPort {
+        mut port, calls, ..
+    } = agent_port();
+    let agent = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let t = Some(agent.as_str());
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/dispatch/tickets/t1/decide",
+        t,
+        r#"{"decision":"d1","answer":"frontend","by":"supervisor"}"#,
+    );
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/dispatch/tickets/t1/park",
+        t,
+        r#"{"reason":"waits on a release"}"#,
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["ticket"]["state"], "parking");
+    let (status, reply) = get(&mut port, "/api/v1/dispatch/tickets/t1/report", t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["report"]["id"], "t1");
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/dispatch/tickets/t3/park",
+        t,
+        "{}",
+    );
+    assert_eq!((status, code(&reply)), (409, "not_active"), "{reply}");
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls.iter().any(|c| matches!(c,
+            dispatch_control::Body::Decide { ticket, by: Some(by), .. }
+                if ticket == "t1" && by == "mcp:laptop")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| matches!(c,
+            dispatch_control::Body::Park { ticket, reason: Some(r), by: Some(by) }
+                if ticket == "t1" && r == "waits on a release" && by == "mcp:laptop")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_run_starts_only_an_approved_command_that_is_not_running() {
+    let mut port = port();
+    let (_, project, agent_session) = seed(&mut port, "");
+    project_secret(&mut port, &project);
+    let token = pair(&mut port, "ABCD2345", Scope::Control, "laptop");
+    let t = Some(token.as_str());
+    let run = |s: &str| format!("/api/v1/sessions/{s}/run");
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        &run(&agent_session),
+        t,
+        r#"{"op":"r-0"}"#,
+    );
+    assert_eq!((status, code(&reply)), (409, "not_a_command"), "{reply}");
+    let live = running_command(&mut port, &project, "building\n");
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        &run(&live.0.to_string()),
+        t,
+        r#"{"op":"r-1"}"#,
+    );
+    assert_eq!((status, code(&reply)), (409, "running"), "{reply}");
+
+    // A project file's entry is listed, not run, until approved.
+    let pid = switchboard::core::ProjectId(uuid::Uuid::parse_str(&project).unwrap());
+    port.app.dispatch(AppAction::ProjectConfigRead {
+        project: pid,
+        result: Ok(Some(switchboard::ports::project_config::ProjectConfig {
+            entries: vec![switchboard::ports::project_config::DefinedEntry {
+                name: "lint".into(),
+                kind: switchboard::core::SessionKind::Command,
+                command: "make lint".into(),
+                cwd: None,
+                env: Vec::new(),
+                autostart: false,
+                outputs: Vec::new(),
+            }],
+            warnings: vec![],
+            shell: "/bin/sh".into(),
+            show: vec![],
+        })),
+    });
+    let lint = port
+        .app
+        .core()
+        .workspace(pid)
+        .unwrap()
+        .sessions
+        .iter()
+        .find(|s| s.name == "lint")
+        .unwrap()
+        .id;
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        &run(&lint.0.to_string()),
+        t,
+        r#"{"op":"r-2"}"#,
+    );
+    assert_eq!((status, code(&reply)), (409, "not_approved"), "{reply}");
+
+    let (session, id) = command_with_run(&mut port, &project, "first\n");
+    exited(&mut port, id, 0);
+    port.app.poll_now();
+    let (status, reply) = call(&mut port, "POST", &run(&session), t, r#"{"op":"r-3"}"#);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["run"], 2);
+    write_last_log(&port, id, "API_TOKEN=tok-5e3cr3t\nok\n");
+    exited(&mut port, id, 0);
+    port.app.poll_now();
+    let (_, runs) = get(&mut port, &format!("/api/v1/sessions/{session}/runs"), t);
+    let listed = runs["body"]["runs"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{runs}");
+    assert_eq!(listed[1]["exit"], 0);
+    let (status, out) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{session}/runs/2/output"),
+        t,
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["body"]["text"], "API_TOKEN=<API_TOKEN>\nok");
+    // The same op again is answered from the log, and starts nothing.
+    let (status, again) = call(&mut port, "POST", &run(&session), t, r#"{"op":"r-3"}"#);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(port.app.core().session(id).unwrap().runs.len(), 2);
+}
+
+#[test]
+fn a_device_adds_a_project_only_below_a_folder_of_the_home_directory() {
+    let mut port = port();
+    let (space, _, _) = seed(&mut port, "");
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    for dir in ["code_repos/x", "Documents", ".config/x"] {
+        std::fs::create_dir_all(h.join(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink("/tmp", h.join("code_repos/out")).unwrap();
+    port.app.set_remote_home(Some(h.to_path_buf()));
+    let token = pair(&mut port, "ABCD2345", Scope::Control, "laptop");
+    let t = Some(token.as_str());
+    let add = |op: &str, root: &std::path::Path| {
+        serde_json::json!({ "op": op, "name": "x", "root": root, "space": space }).to_string()
+    };
+    for (n, root) in [
+        PathBuf::from("/"),
+        h.to_path_buf(),
+        h.join("Documents"),
+        h.join(".config/x"),
+        h.join("code_repos/out"),
+        h.join("code_repos/missing"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (status, reply) = call(
+            &mut port,
+            "POST",
+            "/api/v1/projects",
+            t,
+            &add(&format!("p-{n}"), root),
+        );
+        assert_eq!(
+            (status, code(&reply)),
+            (400, "bad_root"),
+            "{}: {reply}",
+            root.display()
+        );
+    }
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/projects",
+        t,
+        &add("p-ok", &h.join("code_repos/x")),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let root = h.join("code_repos/x").canonicalize().unwrap();
+    assert!(
+        port.app
+            .core()
+            .workspaces()
+            .iter()
+            .any(|w| w.project.root == root),
+        "the project was made at the canonical root"
+    );
+}
+
+/// A file a session wrote or named under another project's root is
+/// listed and linked with that project's id, a search over every
+/// project finds it by name, and the file route of its own project
+/// reads it; a query that is missing or badly escaped is refused.
+#[test]
+fn a_file_in_another_project_is_listed_linked_found_and_read_there() {
+    // Not the system's temporary directory: on Linux that is under
+    // `/tmp`, the root of the project `seed` makes, and a file under a
+    // session's own root is its own project's.
+    let other_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let decisions = other_root.path().join("zq-decisions.md");
+    std::fs::write(&decisions, "# Open decisions\n").unwrap();
+    let mut port = port_working(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        FakeDispatch::default(),
+        edited_working(),
+    );
+    let (space, _, session) = seed(&mut port, "");
+    let reply = control(
+        &mut port,
+        Request::new(
+            "pj2",
+            Body::ProjectAdd {
+                space,
+                name: "#2".into(),
+                root: other_root.path().to_path_buf(),
+            },
+        ),
+    );
+    let other = made_id(&reply, RecordKind::Project);
+    port.transcripts.set(Some(Conversation {
+        turns: vec![Turn {
+            n: 1,
+            activity: vec![
+                writes("Write", "/tmp/src/a.rs", false),
+                writes("Edit", &decisions.to_string_lossy(), false),
+            ],
+            final_text: format!("Updated {}.", decisions.display()),
+            ..Turn::default()
+        }],
+        ..Conversation::default()
+    }));
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    launched(&mut port, &session);
+
+    let (status, files) = get(&mut port, &format!("/api/v1/sessions/{session}/files"), t);
+    assert_eq!(status, 200, "{files}");
+    let listed: Vec<(&str, Option<&str>)> = files["body"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["project"].as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("zq-decisions.md", Some(other.as_str())),
+            ("src/a.rs", None)
+        ]
+    );
+
+    let (status, last) = get(
+        &mut port,
+        &format!("/api/v1/sessions/{session}/last-response"),
+        t,
+    );
+    assert_eq!(status, 200, "{last}");
+    let link = &last["body"]["links"][0];
+    assert_eq!(link["path"], "zq-decisions.md", "{last}");
+    assert_eq!(link["project"], other.as_str());
+
+    let (status, found) = get(&mut port, "/api/v1/files/find?q=zq-dec%69sions", t);
+    assert_eq!(status, 200, "{found}");
+    let hits = found["body"]["hits"].as_array().unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h["project"] == other.as_str() && h["path"] == "zq-decisions.md"),
+        "{found}"
+    );
+
+    let (status, file) = get(
+        &mut port,
+        &format!("/api/v1/projects/{other}/files/zq-decisions.md"),
+        t,
+    );
+    assert_eq!(status, 200, "{file}");
+    assert_eq!(file["body"]["text"], "# Open decisions\n");
+
+    for bad in [
+        "/api/v1/files/find",
+        "/api/v1/files/find?q=",
+        "/api/v1/files/find?q=%zz",
+    ] {
+        let (status, refused) = get(&mut port, bad, t);
+        assert_eq!(status, 400, "{bad}: {refused}");
+    }
+    let (status, _) = get(&mut port, "/api/v1/files/find?q=zq", None);
+    assert_eq!(status, 401);
 }

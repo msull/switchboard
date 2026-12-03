@@ -80,6 +80,9 @@ struct LogLine {
     /// The `Stop` payload's `session_crons`, schedules only.
     #[serde(default)]
     crons: Option<Vec<CronLine>>,
+    /// What began a `SessionStart`; absent from an older helper.
+    #[serde(default)]
+    source: Option<String>,
 }
 
 /// One background task as the helper keeps it (`spikes/20-stop-pending`).
@@ -216,6 +219,7 @@ impl LogLine {
             cwd: self.cwd,
             transcript_path: self.transcript_path,
             kind,
+            source: self.source,
         })
     }
 }
@@ -675,6 +679,20 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_start_line_carries_what_began_it_and_an_older_one_reads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = line(1, "SessionStart", ",\"source\":\"resume\"");
+        text.push_str(&line(2, "SessionStart", ""));
+        fs::write(dir.path().join(LOG_FILE), text).unwrap();
+        let sources: Vec<Option<String>> = HookLog::new(dir.path())
+            .poll()
+            .into_iter()
+            .map(|e| e.source)
+            .collect();
+        assert_eq!(sources, vec![Some("resume".to_string()), None]);
     }
 
     #[test]

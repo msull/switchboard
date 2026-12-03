@@ -32,7 +32,8 @@ use switchboard::ports::events::{EventKind, SessionEvent};
 use switchboard::ports::host::{HostId, HostStatus, Liveness};
 use switchboard::ports::store::Store;
 use switchboard::ports::transcript::{
-    Activity as TranscriptActivity, ActivityKind, Conversation, ToolDetail, Turn, Usage,
+    Activity as TranscriptActivity, ActivityKind, Conversation, ToolDetail, TranscriptReader, Turn,
+    Usage,
 };
 use switchboard::ui::working_set;
 
@@ -105,6 +106,9 @@ fn record(project: ProjectId, name: &str, kind: SessionKind, order: u32) -> Sess
         env: Vec::new(),
         env_sets: Vec::new(),
         token_hash: None,
+        standing: None,
+        replaced: Vec::new(),
+        dispatch_role: None,
         asking: None,
     }
 }
@@ -2117,6 +2121,26 @@ fn session_meta_names_each_model_when_there_are_several() {
 }
 
 #[test]
+fn a_turn_shows_its_run_of_silent_replies_under_the_answer() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(id, two_turns());
+    showing(&mut harness, View::Session(id));
+    assert!(harness.query_by_label_contains("no update").is_none());
+
+    let last = at(600);
+    let mut conversation = two_turns();
+    conversation.turns[1].silent = Some(switchboard::core::SilentRun {
+        count: 4,
+        last: Some(last),
+    });
+    harness.state_mut().conversations.seed(id, conversation);
+    harness.run_steps(2);
+    let time = chrono::DateTime::<chrono::Local>::from(last).format("%H:%M");
+    harness.get_by_label(&format!("no update ×4, last {time}"));
+}
+
+#[test]
 fn claude_session_shows_the_conversation_and_message_box() {
     let (mut harness, ids) = harness();
     plain_message_box(&mut harness);
@@ -2439,6 +2463,7 @@ fn message_box_is_multiline_and_enter_sends() {
         text: "first line\nsecond line".into(),
         from: Composer::Line,
     }));
+    harness.state_mut().settle_host();
     // The fake pane took it, so the draft is gone (the box re-creates an
     // empty one on the next frame).
     assert_eq!(
@@ -2468,6 +2493,8 @@ fn a_failed_send_keeps_the_draft() {
         text: "do not lose me".into(),
         from: Composer::Line,
     }));
+    harness.state_mut().settle_host();
+    harness.run_steps(2);
     assert_eq!(
         harness
             .state()
@@ -2481,6 +2508,112 @@ fn a_failed_send_keeps_the_draft() {
     assert_eq!(
         harness.get_by_label("Message").value().as_deref(),
         Some("do not lose me")
+    );
+}
+
+/// The issue's acceptance: tmux taking its time costs the frame nothing.
+/// A line is two writes, so a frame that waited on it would take at least
+/// twice the delay; the bound is one delay, which is generous for a frame.
+#[test]
+fn a_send_on_a_slow_host_does_not_stall_the_frame() {
+    let host = FakeHost::default();
+    let (mut harness, ids) =
+        harness_build(FakeOpener::default(), FakeSecrets::default(), host.clone());
+    plain_message_box(&mut harness);
+    let id = seed_claude(&mut harness, &ids);
+    showing(&mut harness, View::Session(id));
+    type_into(&mut harness, "Message", "while tmux thinks");
+    let delay = Duration::from_millis(300);
+    host.state().delay = delay;
+    let started = std::time::Instant::now();
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert!(started.elapsed() < delay, "{:?}", started.elapsed());
+    // On its way: the draft stays until the pane has it.
+    assert!(harness.state().ui_state.sending.contains(&id));
+    assert_eq!(draft(&harness, id).as_deref(), Some("while tmux thinks"));
+    harness.state_mut().settle_host();
+    assert_eq!(written(&host), vec!["while tmux thinks"]);
+    assert_eq!(draft(&harness, id), None);
+    assert!(harness.state().ui_state.sending.is_empty());
+}
+
+#[test]
+fn a_failed_send_on_a_slow_host_keeps_the_draft_and_says_so() {
+    let host = FakeHost::default();
+    let (mut harness, ids) =
+        harness_build(FakeOpener::default(), FakeSecrets::default(), host.clone());
+    plain_message_box(&mut harness);
+    let id = seed_claude(&mut harness, &ids);
+    showing(&mut harness, View::Session(id));
+    type_into(&mut harness, "Message", "do not lose me");
+    let delay = Duration::from_millis(300);
+    {
+        let mut state = host.state();
+        state.delay = delay;
+        state.fail_write = Some("pane is dead".into());
+    }
+    let started = std::time::Instant::now();
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert!(started.elapsed() < delay, "{:?}", started.elapsed());
+    harness.state_mut().settle_host();
+    harness.run_steps(2);
+    assert_eq!(draft(&harness, id).as_deref(), Some("do not lose me"));
+    assert!(harness.state().ui_state.sending.is_empty());
+    harness.get_by_label_contains("send a message to");
+}
+
+/// The draft stays in the box while the write is out, so a second press
+/// would send it twice.
+#[test]
+fn send_is_inert_while_the_last_message_is_on_its_way() {
+    let host = FakeHost::default();
+    let (mut harness, ids) =
+        harness_build(FakeOpener::default(), FakeSecrets::default(), host.clone());
+    plain_message_box(&mut harness);
+    let id = seed_claude(&mut harness, &ids);
+    showing(&mut harness, View::Session(id));
+    type_into(&mut harness, "Message", "only once");
+    host.state().delay = Duration::from_millis(200);
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    harness.get_by_label("Message").focus();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    let sends = actions(&harness)
+        .iter()
+        .filter(|a| matches!(a, AppAction::SendMessage { .. }))
+        .count();
+    assert_eq!(sends, 1);
+    harness.state_mut().settle_host();
+    assert_eq!(written(&host), vec!["only once"]);
+}
+
+/// The card's line box holds its draft the same way.
+#[test]
+fn the_card_line_is_inert_while_its_message_is_on_its_way() {
+    let host = FakeHost::default();
+    let (mut harness, ids) =
+        harness_build(FakeOpener::default(), FakeSecrets::default(), host.clone());
+    let (id, _) = working_set_of_two(&mut harness, &ids);
+    harness.get_by_label("Line to send").focus();
+    harness.run_steps(2);
+    harness.get_by_label("Line to send").type_text("ls -la");
+    harness.step();
+    harness.state_mut().ui_state.sending.insert(id);
+    harness.state_mut().dispatched.clear();
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(
+        !actions(&harness)
+            .iter()
+            .any(|a| matches!(a, AppAction::SendMessage { .. })),
+        "{:?}",
+        actions(&harness)
     );
 }
 
@@ -2522,6 +2655,7 @@ fn a_delivery_leaves_the_message_box_draft() {
     harness
         .state_mut()
         .dispatch(AppAction::Events(vec![SessionEvent {
+            source: None,
             at: SystemTime::now(),
             seq: 0,
             record_id: Some(id),
@@ -2540,6 +2674,7 @@ fn a_delivery_leaves_the_message_box_draft() {
         .unwrap();
     assert_eq!(view.prompt_refusal, None);
     deliver(&mut harness, id);
+    harness.state_mut().settle_host();
     assert_eq!(written(&host), vec!["Dispatch subscription: events"]);
     assert_eq!(draft(&harness, id).as_deref(), Some("half typed"));
     assert_eq!(
@@ -2551,6 +2686,7 @@ fn a_delivery_leaves_the_message_box_draft() {
     harness.run_steps(2);
     harness.key_press(egui::Key::Enter);
     harness.run_steps(2);
+    harness.state_mut().settle_host();
     assert_eq!(
         written(&host).last().map(String::as_str),
         Some("half typed")
@@ -2573,6 +2709,7 @@ fn a_session_send_leaves_the_card_line_draft() {
         },
     });
     harness.run_steps(2);
+    harness.state_mut().settle_host();
     assert_eq!(written(&host), vec!["from the port"]);
     assert_eq!(draft(&harness, id).as_deref(), Some("not yet"));
 }
@@ -3035,6 +3172,317 @@ fn polling_reads_the_transcript_into_the_ui_state() {
     harness.run_steps(2);
     harness.get_by_label("The crate is called switchboard.");
     assert!(harness.query_by_label_contains("/clear to save").is_none());
+}
+
+/// `count` turns, `prompt n` and `answer n`, far taller than the harness
+/// of [`long_session`].
+fn long_conversation(count: usize) -> Conversation {
+    Conversation {
+        turns: (1..=count)
+            .map(|n| Turn {
+                n,
+                user: format!("prompt {n}"),
+                final_text: format!("answer {n}"),
+                ..Turn::default()
+            })
+            .collect(),
+        ..Conversation::default()
+    }
+}
+
+/// A running agent session reading `transcripts`, not yet shown, with the
+/// plain message box, in a window short enough that the turns scroll.
+fn long_session(
+    transcripts: &FakeTranscripts,
+) -> (Harness<'static, SwitchboardApp>, Seeded, RecordId) {
+    let services = Services {
+        transcripts: Arc::new(transcripts.clone()),
+        ..fakes::services()
+    };
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1200.0, 900.0))
+        .build_eframe(move |cc| {
+            switchboard::ui::theme::install(&cc.egui_ctx);
+            test_app(services)
+        });
+    let ids = seed(harness.state_mut());
+    plain_message_box(&mut harness);
+    let id = seed_claude(&mut harness, &ids);
+    (harness, ids, id)
+}
+
+/// Whether the answer of turn `n` is on screen in the conversation: a
+/// label scrolled away keeps its node, at a rect outside the area, which
+/// runs from the meta line down to the message box.
+fn answer_in_view(harness: &Harness<'static, SwitchboardApp>, n: usize) -> bool {
+    let top = harness.get_by_label_contains(" turns").rect().bottom();
+    let bottom = harness.get_by_label("Message").rect().top();
+    harness
+        .query_by_label(&format!("answer {n}"))
+        .is_some_and(|node| node.rect().bottom() > top && node.rect().top() < bottom)
+}
+
+/// The session's pane as running again, after a poll of the fake host,
+/// which lists none, marked it gone: the message box takes input only
+/// while it runs.
+fn mark_running(harness: &mut Harness<'static, SwitchboardApp>, id: RecordId) {
+    let core = harness.state_mut().core_mut_for_seeding();
+    let workspaces = core.workspaces().to_vec();
+    core.seed(
+        workspaces,
+        vec![HostStatus {
+            id: HostId(id.host_name()),
+            liveness: Liveness::Running {
+                pid: 43,
+                command: "claude".into(),
+            },
+            cwd: None,
+            last_activity: None,
+            title: None,
+        }],
+    );
+    harness.run_steps(2);
+}
+
+/// Roll the wheel up over the conversation, by more than a screen.
+fn scroll_up(harness: &mut Harness<'static, SwitchboardApp>) {
+    let over = harness.get_by_label("Message").rect().center_top();
+    harness.event(egui::Event::PointerMoved(over - egui::vec2(0.0, 100.0)));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 1000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    harness.run_steps(SCROLLED);
+}
+
+/// Open the session and wait for its transcript.
+fn open_at_end(harness: &mut Harness<'static, SwitchboardApp>, id: RecordId, last: usize) {
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(answer_in_view(harness, last), "opens at the end");
+    assert!(!answer_in_view(harness, 1), "not at the start");
+}
+
+#[test]
+fn returning_to_a_session_whose_transcript_changed_while_away_shows_the_new_end() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+    harness.run_steps(2);
+    transcripts.hold();
+    transcripts.set(Some(long_conversation(31)));
+    // Only a return, no poll: coming back is what starts the read.
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    harness.run_steps(2);
+    harness.get_by_label("Updating…");
+    assert!(answer_in_view(&harness, 30), "the old copy stays up");
+    assert!(harness.query_by_label("answer 31").is_none());
+    transcripts.release();
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(answer_in_view(&harness, 31), "the new end");
+    assert!(!answer_in_view(&harness, 1));
+    assert!(harness.query_by_label("Updating…").is_none());
+}
+
+#[test]
+fn the_first_frame_after_a_return_is_already_at_the_end() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+    harness.run_steps(2);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    // One frame only: a jump measured far from the origin would leave
+    // this one with every turn below the view and the area blank.
+    harness.run_steps(1);
+    assert!(answer_in_view(&harness, 30), "not blank, and at the end");
+    assert!(!answer_in_view(&harness, 1));
+    // And it stays stuck, so a wheel now is a scroll from the end.
+    transcripts.set(Some(long_conversation(31)));
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(answer_in_view(&harness, 31), "follows what arrives");
+}
+
+#[test]
+fn an_unchanged_transcript_is_not_read_again_on_return() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+    harness.run_steps(2);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    harness.run_steps(2);
+    assert!(!harness.state().conversations.is_reading(id));
+    assert!(harness.query_by_label("Updating…").is_none());
+    assert!(answer_in_view(&harness, 30));
+}
+
+#[test]
+fn a_conversation_that_arrives_after_the_first_frame_opens_at_its_end() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    transcripts.hold();
+    let (mut harness, _, id) = long_session(&transcripts);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    // A snapshot taller than the view, so the wheel below has something
+    // to move and unsticks the area.
+    harness
+        .state_mut()
+        .ui_state
+        .snapshots
+        .insert(id, "a line of output\n".repeat(200));
+    harness.run_steps(2);
+    harness.get_by_label("Loading the conversation…");
+    assert!(harness.query_by_label_contains("runs in Ghostty").is_none());
+    // Scrolling the loading view does not cost the jump to the end.
+    scroll_up(&mut harness);
+    transcripts.release();
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Loading the conversation…")
+            .is_none()
+    );
+    assert!(answer_in_view(&harness, 30), "the end");
+    assert!(!answer_in_view(&harness, 1));
+}
+
+#[test]
+fn a_session_with_a_failed_read_keeps_the_pointer_and_says_why() {
+    let transcripts = FakeTranscripts::default();
+    let (mut harness, _, id) = long_session(&transcripts);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Loading the conversation…")
+            .is_none()
+    );
+    harness.get_by_label_contains("runs in Ghostty");
+    harness.get_by_label_contains("no transcript");
+}
+
+#[test]
+fn scrolling_during_a_load_is_kept() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+    harness.run_steps(2);
+    transcripts.hold();
+    transcripts.set(Some(long_conversation(32)));
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    harness.run_steps(2);
+    harness.get_by_label("Updating…");
+    assert!(answer_in_view(&harness, 30));
+    scroll_up(&mut harness);
+    assert!(!answer_in_view(&harness, 30), "scrolled away from the end");
+    transcripts.release();
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Updating…").is_none(), "landed");
+    assert!(!answer_in_view(&harness, 32), "not pulled back to the end");
+}
+
+#[test]
+fn each_session_keeps_its_own_scroll() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, a) = long_session(&transcripts);
+    open_at_end(&mut harness, a, 30);
+    scroll_up(&mut harness);
+    assert!(!answer_in_view(&harness, 30), "A is off its end");
+    let count = |harness: &Harness<'static, SwitchboardApp>| {
+        harness
+            .ctx
+            .data(egui::util::IdTypeMap::count::<egui::scroll_area::State>)
+    };
+    let before = count(&harness);
+    let b = seed_claude(&mut harness, &ids);
+    open_at_end(&mut harness, b, 30);
+    // B's message box and B's conversation: a shared conversation area
+    // would add only the first.
+    assert_eq!(count(&harness), before + 2, "B has an area of its own");
+    open_at_end(&mut harness, a, 30);
+    assert_eq!(count(&harness), before + 2, "A's is still the one it had");
+}
+
+#[test]
+fn sending_goes_to_the_end_and_follows_the_reply() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, _, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    scroll_up(&mut harness);
+    assert!(!answer_in_view(&harness, 30), "scrolled up");
+    mark_running(&mut harness, id);
+    type_into(&mut harness, "Message", "go on");
+    harness.get_by_role_and_label(Role::Button, "Send").click();
+    harness.run_steps(2);
+    assert!(actions(&harness).iter().any(|a| matches!(
+        a,
+        AppAction::SendMessage { text, .. } if text == "go on"
+    )));
+    assert!(answer_in_view(&harness, 30), "at the end after the send");
+    transcripts.set(Some(long_conversation(31)));
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(answer_in_view(&harness, 31), "follows the reply");
+    scroll_up(&mut harness);
+    transcripts.set(Some(long_conversation(32)));
+    harness.state_mut().poll_now();
+    harness.run_steps(2);
+    assert!(!answer_in_view(&harness, 32), "scrolled up stays up");
+}
+
+#[test]
+fn a_read_answering_for_a_handle_the_session_left_is_dropped() {
+    let transcripts = FakeTranscripts::with(long_conversation(3));
+    transcripts.hold();
+    let (mut harness, _, id) = long_session(&transcripts);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    assert!(harness.state().conversations.is_reading(id));
+    // A `/clear` moves the handle while the old file is being read.
+    let moved = ResumeHandle::ClaudeCode {
+        session_id: uuid::Uuid::new_v4(),
+        transcript: Some(PathBuf::from("/nowhere/y.jsonl")),
+    };
+    let core = harness.state_mut().core_mut_for_seeding();
+    let mut workspaces = core.workspaces().to_vec();
+    let session = workspaces
+        .iter_mut()
+        .flat_map(|w| w.sessions.iter_mut())
+        .find(|s| s.id == id)
+        .unwrap();
+    let old = session.resume.replace(moved.clone()).unwrap();
+    core.seed(workspaces, Vec::new());
+    transcripts.release();
+    harness.state_mut().poll_now();
+    let app = harness.state();
+    let modified = transcripts.version(&moved).and_then(|v| v.modified);
+    assert!(
+        app.conversations.is_current(id, &moved, modified),
+        "read again"
+    );
+    assert!(!app.conversations.is_current(id, &old, modified));
+    assert!(!app.conversations.is_reading(id));
+}
+
+#[test]
+fn a_session_in_its_own_window_is_read_whatever_the_main_window_shows() {
+    let transcripts = FakeTranscripts::with(long_conversation(3));
+    let (mut harness, _, id) = long_session(&transcripts);
+    harness.state_mut().dispatch(AppAction::PopOut(id));
+    let app = harness.state_mut();
+    app.core_mut_for_seeding().seed_view(View::Dispatch);
+    app.poll_now();
+    assert!(app.conversations.contains(id));
 }
 
 #[test]
@@ -3511,7 +3959,7 @@ fn recent_set_of_one(
     core.dispatch(
         AppAction::NewRuleSet {
             name: None,
-            rule: switchboard::core::SetRule::Recent { hours: 24 },
+            rule: switchboard::core::SetRule::recent(24),
         },
         switchboard::core::Clock::at(1),
     );
@@ -3536,6 +3984,73 @@ fn a_rule_set_card_is_dismissed_from_its_corner() {
     );
     assert!(harness.state().core().rule_members(set).is_empty());
     harness.get_by_label("No session active in the last 24 h");
+}
+
+/// A kind's pill hides that kind; the set then says the filters hid
+/// everything, and the pill stays to bring it back.
+#[test]
+fn a_rule_sets_kind_pill_hides_its_kind_and_stays_to_bring_it_back() {
+    use switchboard::core::{KindGroup, SetRule};
+    let (mut harness, ids) = harness();
+    let (set, id) = recent_set_of_one(&mut harness, &ids);
+    harness.get_by_label("Agents 1").click();
+    harness.run_steps(2);
+    assert_eq!(
+        actions(&harness),
+        vec![AppAction::SetRuleKindShown {
+            set,
+            kind: KindGroup::Agents,
+            show: false,
+        }]
+    );
+    assert!(harness.state().core().rule_members(set).is_empty());
+    let Some(SetRule::Recent { hidden, .. }) =
+        harness.state().core().working_set(set).unwrap().rule
+    else {
+        panic!("a rule set");
+    };
+    assert!(hidden.hides(KindGroup::Agents));
+    harness.get_by_label("The filters hide every session active in the last 24 h");
+    harness.get_by_label("Agents 1").click();
+    harness.run_steps(2);
+    assert_eq!(
+        actions(&harness).last(),
+        Some(&AppAction::SetRuleKindShown {
+            set,
+            kind: KindGroup::Agents,
+            show: true,
+        })
+    );
+    assert_eq!(harness.state().core().rule_members(set), &[id]);
+}
+
+/// A session Dispatch marked unattended is hidden until the Hide pill
+/// is turned off.
+#[test]
+fn the_hide_pill_lets_dispatchs_unattended_sessions_back_in() {
+    let (mut harness, ids) = harness();
+    let (set, id) = recent_set_of_one(&mut harness, &ids);
+    let core = harness.state_mut().core_mut_for_seeding();
+    let mut workspaces = core.workspaces().to_vec();
+    for s in workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        if s.id == id {
+            s.dispatch_role = Some(switchboard::core::DispatchRole::Unattended);
+        }
+    }
+    let host = core.host_status(id).cloned().into_iter().collect();
+    core.seed(workspaces, host);
+    core.dispatch(AppAction::Tick, switchboard::core::Clock::at(2));
+    harness.run_steps(2);
+    assert!(harness.state().core().rule_members(set).is_empty());
+    harness.get_by_label("The filters hide every session active in the last 24 h");
+    harness.get_by_label("Hide Dispatch's unattended").click();
+    harness.run_steps(2);
+    assert_eq!(
+        actions(&harness),
+        vec![AppAction::SetRuleShowUnattended { set, show: true }]
+    );
+    assert_eq!(harness.state().core().rule_members(set), &[id]);
+    harness.get_by_label("claude-agent");
 }
 
 /// A set card blocked at a permission prompt still shows the question.
@@ -3602,7 +4117,7 @@ fn a_rule_sets_hours_are_typed_in_its_header_and_it_cannot_be_arranged() {
     );
     assert_eq!(
         harness.state().core().working_set(set).unwrap().rule,
-        Some(switchboard::core::SetRule::Recent { hours: 48 })
+        Some(switchboard::core::SetRule::recent(48))
     );
 }
 
@@ -3643,7 +4158,7 @@ fn a_rule_sets_running_only_and_card_size_are_set_in_its_header() {
 fn an_off_grid_card_size_is_not_saved_by_showing_its_set() {
     // A hand-edited `views.json` can hold a scale the slider would snap.
     let ws = switchboard::core::WorkingSet {
-        rule: Some(switchboard::core::SetRule::Recent { hours: 24 }),
+        rule: Some(switchboard::core::SetRule::recent(24)),
         card_scale: 95,
         ..switchboard::core::WorkingSet::named("Recent")
     };
@@ -3689,10 +4204,7 @@ fn the_rail_makes_a_recent_sessions_set() {
     let set = first_set(&harness);
     let made = harness.state().core().working_set(set).unwrap().clone();
     assert_eq!(made.name, "Recent sessions");
-    assert_eq!(
-        made.rule,
-        Some(switchboard::core::SetRule::Recent { hours: 24 })
-    );
+    assert_eq!(made.rule, Some(switchboard::core::SetRule::recent(24)));
     assert_eq!(harness.state().core().view(), View::WorkingSet(set));
 }
 
@@ -4148,6 +4660,8 @@ fn a_failed_editor_write_gives_the_prompt_back() {
     harness.run_steps(2);
     harness.get_by_label("Send →").click();
     harness.run_steps(3);
+    harness.state_mut().settle_host();
+    harness.run_steps(2);
     let notice = harness.state().core().notice().map(|n| n.text.clone());
     assert!(
         notice
@@ -4228,6 +4742,7 @@ fn an_editor_send_leaves_the_card_line_draft() {
     harness.run_steps(2);
     harness.get_by_label("Send →").click();
     harness.run_steps(3);
+    harness.state_mut().settle_host();
     assert_eq!(written(&host), vec!["from the editor"]);
     assert_eq!(draft(&harness, id).as_deref(), Some("card line"));
 }
@@ -4603,6 +5118,7 @@ fn seed_review(
         created: at(200),
         updated: at(200),
         op: None,
+        dispatch_role: None,
     };
     let id = run.id;
     let core = harness.state_mut().core_mut_for_seeding();
@@ -5495,6 +6011,7 @@ fn ticket_page_built(
     let services = Services {
         dispatch: Some(Box::new(dispatch)),
         changes: Arc::new(changes),
+        working: Arc::new(switchboard::adapters::fakes::FakeWorking::default()),
         ..fake_services(
             FakeOpener::default(),
             FakeSecrets::default(),
@@ -7710,6 +8227,7 @@ fn remote_devices_dialog_opens_pairing_and_revokes_a_device() {
         token_sha256: "ab".repeat(32),
         created: at(0),
         last_seen: None,
+        agent: true,
     };
     harness.state_mut().dispatch(AppAction::IdentityLoaded {
         identity: Identity {
@@ -7729,13 +8247,20 @@ fn remote_devices_dialog_opens_pairing_and_revokes_a_device() {
     click(&mut harness, "Remote devices…");
     harness.get_by_label("Remote devices");
     harness.get_by_label("Vision Pro");
+    // Paired as an agent, the device carries the tag.
+    harness.get_by_label("agent");
     assert!(harness.query_by_label("Stop pairing").is_none());
+    click(
+        &mut harness,
+        "Agent (may message supervisors, decisions marked as an agent's)",
+    );
     click(&mut harness, "Allow pairing for 5 minutes");
     let code = actions(&harness)
         .into_iter()
         .find_map(|a| match a {
-            AppAction::OpenPairing { code, scope } => {
+            AppAction::OpenPairing { code, scope, agent } => {
                 assert_eq!(scope, Scope::Read);
+                assert!(agent, "the window pairs an agent");
                 Some(code)
             }
             _ => None,
@@ -7811,6 +8336,7 @@ fn remote_devices_dialog_lists_the_addresses_locked_out_of_pairing() {
     harness.state_mut().dispatch(AppAction::OpenPairing {
         code: "ABCD2345".into(),
         scope: Scope::Read,
+        agent: false,
     });
     let locked = "Locked out: 192.168.1.9 (3 failed attempts)";
     click(&mut harness, "Settings");
@@ -7837,4 +8363,99 @@ fn remote_devices_dialog_lists_the_addresses_locked_out_of_pairing() {
             .is_none(),
         "one failure is not a lockout"
     );
+}
+
+/// A harness showing one standing Claude Code agent, `ops`, whose
+/// instructions file the fake holds as `text`, launched with
+/// `seed_hash`.
+fn standing_harness(
+    text: &str,
+    seed_hash: Option<&str>,
+) -> (
+    Harness<'static, SwitchboardApp>,
+    RecordId,
+    fakes::FakeStanding,
+) {
+    let standing = fakes::FakeStanding::default();
+    let dir = PathBuf::from(fakes::FakeStanding::ROOT).join("ops");
+    standing
+        .files
+        .lock()
+        .unwrap()
+        .insert(dir.clone(), text.to_owned());
+    let services = Services {
+        standing: Box::new(standing.clone()),
+        ..fakes::services()
+    };
+    let (mut harness, _) = harness_on(services);
+    let mut p = project("Standing agents", at(100));
+    p.root = PathBuf::from(fakes::FakeStanding::ROOT);
+    let mut r = record(p.id, "ops", SessionKind::Agent(AgentKind::ClaudeCode), 0);
+    r.cwd = dir;
+    r.standing = Some(switchboard::core::Standing {
+        seed_hash: seed_hash.map(str::to_owned),
+        restart_count: 2,
+        handoff_at: None,
+        brief_pending: false,
+        ..Default::default()
+    });
+    let id = r.id;
+    let mut ws = Workspace::new(p);
+    ws.sessions = vec![r];
+    harness
+        .state_mut()
+        .core_mut_for_seeding()
+        .seed(vec![ws], Vec::new());
+    showing(&mut harness, View::Session(id));
+    harness.state_mut().dispatched.clear();
+    (harness, id, standing)
+}
+
+#[test]
+fn a_standing_agent_has_restart_and_its_restart_count() {
+    let (mut harness, id, _) = standing_harness("Watch.", Some("hash-6"));
+    harness.get_by_label_contains("restarted 2×");
+    click(&mut harness, "Restart");
+    assert!(actions(&harness).contains(&AppAction::RestartSession(id)));
+}
+
+#[test]
+fn the_stale_chip_shows_only_when_the_instructions_changed() {
+    let (mut harness, id, standing) = standing_harness("Watch.", Some("hash-6"));
+    // The fake's hash is the text's length; the poll and the seen hash
+    // agree, whenever the poll runs.
+    harness.state_mut().dispatch(AppAction::StandingSeen {
+        id,
+        hash: Some("hash-6".into()),
+        handoff_at: None,
+    });
+    harness.run_steps(2);
+    assert!(harness.query_by_label("STALE").is_none());
+    standing.files.lock().unwrap().insert(
+        PathBuf::from(fakes::FakeStanding::ROOT).join("ops"),
+        "Watch the builds.".into(),
+    );
+    harness.state_mut().dispatch(AppAction::StandingSeen {
+        id,
+        hash: Some("hash-17".into()),
+        handoff_at: None,
+    });
+    harness.run_steps(2);
+    harness.get_by_label("STALE");
+}
+
+#[test]
+fn the_instructions_editor_saves_the_owners_text() {
+    let (mut harness, id, _) = standing_harness("Watch.", Some("hash-6"));
+    click(&mut harness, "Instructions");
+    let field = harness.get_by_label("Your instructions");
+    field.focus();
+    field.type_text(" Then report.");
+    harness.run_steps(2);
+    click(&mut harness, "Save");
+    assert!(harness.state().ui_state.standing_dialog.is_none());
+    assert!(actions(&harness).iter().any(|a| matches!(
+        a,
+        AppAction::SaveStandingInstructions { id: i, text } if *i == id && text.contains("Then report.")
+    )), "{:?}", actions(&harness));
 }

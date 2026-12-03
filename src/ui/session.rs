@@ -21,7 +21,7 @@ use crate::adapters::files::existing_file;
 use crate::core::file_refs;
 use crate::core::{
     AgentKind, AppAction, CardState, Composer, PinTarget, RecordId, ResumeHandle, SessionKind,
-    SessionRecord, View,
+    SessionRecord, Standing, View,
 };
 use crate::ports::host::HostId;
 use crate::ports::transcript::{
@@ -158,6 +158,9 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(theme::meta_text(ui, kind_label(record.kind)).color(p.n700));
         ui.label(theme::meta_text(ui, "·"));
+        if let Some(standing) = &record.standing {
+            standing_line(cx, ui, record.id, standing);
+        }
         let path = record.cwd.display().to_string();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -224,6 +227,30 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
         });
     });
     super::runbar::show(cx, ui, record.project, true);
+}
+
+/// A standing agent's part of the meta line: how often it restarted,
+/// how old its hand-off is, and the chips that say a Restart is due or
+/// its launch prompt never went in.
+fn standing_line(cx: &DrawCtx<'_>, ui: &mut Ui, id: RecordId, standing: &Standing) {
+    let p = theme::palette(ui);
+    let mut text = format!("standing · restarted {}×", standing.restart_count);
+    if let Some(at) = standing.handoff_at {
+        text.push_str(" · hand-off ");
+        text.push_str(&super::cards::ago_text(at, SystemTime::now()));
+    }
+    ui.label(theme::meta_text(ui, text).color(p.n700));
+    if cx.core.standing_stale(id) {
+        theme::kicker(ui, "stale", p.accent_2_text)
+            .on_hover_text("Its instructions changed since it started; Restart to use them");
+    }
+    if cx.core.standing_brief_unsent(id) {
+        theme::kicker(ui, "brief not sent", p.accent_2_text).on_hover_text(
+            "Its launch prompt did not go in; Restart, or tell it to read its notes",
+        );
+    }
+    // The separator before the next meta item, which the caller draws.
+    ui.label(theme::meta_text(ui, "·"));
 }
 
 /// What waits on the owner above the title: Claude's folder trust
@@ -334,6 +361,7 @@ fn title_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, state: &
 
 /// Open in terminal (or Return), Restart, Kill, Back. `reversed` draws
 /// them last to first, for a right-to-left row.
+#[allow(clippy::too_many_lines)] // one arm per button
 fn header_actions(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
@@ -349,9 +377,15 @@ fn header_actions(
         "Return"
     };
     let entry = matches!(record.kind, SessionKind::Command | SessionKind::Service);
+    let standing = record.standing.is_some();
     let mut order = vec![open, "Restart", "Kill", "Working sets", "Back"];
-    if agent {
+    // An agent's Restart would lose its conversation; a standing agent's
+    // memory is its directory, so it keeps one, and its instructions.
+    if agent && !standing {
         order.retain(|b| *b != "Restart");
+    }
+    if standing {
+        order.insert(2, "Instructions");
     }
     // A command's page speaks the card's language: ▶ Run (or Start) and
     // Stop, never Return or Restart, which read as something else.
@@ -400,9 +434,14 @@ fn header_actions(
     }
     for button in order {
         let response = match button {
+            "Restart" if standing => theme::ghost(ui, button).on_hover_text(
+                "Kill it if it runs, then start a fresh session that reads its instructions and notes",
+            ),
             "Restart" => {
                 theme::ghost(ui, button).on_hover_text("Stop it if it runs, then start it again")
             }
+            "Instructions" => theme::ghost_muted(ui, button)
+                .on_hover_text("Edit this standing agent's instructions; Restart to use them"),
             "Working sets" => {
                 let response = theme::ghost_muted(ui, button)
                     .on_hover_text("Which working sets show this session");
@@ -436,6 +475,10 @@ fn header_actions(
         match button {
             "Restart" | "▶ Run" | "▶ Start" => {
                 cx.dispatch(AppAction::RestartSession(record.id));
+            }
+            "Instructions" => {
+                cx.state.standing_dialog =
+                    super::config::StandingDraft::read(cx.core, cx.services, record.id);
             }
             "Review plan" => {
                 let draft = super::workflow::ReviewDraft::open(cx, record.id);
@@ -612,20 +655,21 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
         jump_to_turn,
         ..
     } = &mut *cx.state;
-    // Just opened in this window: the end is what the user came for.
     let window = *in_popout;
-    let opened = conversation_was.get(&window) != Some(&record.id);
     let (nudge, jump) = if window.is_none() && cx.core.view() == View::Session(record.id) {
         (super::stick_delta(ui, cx.core.stick()), jump_to_turn.take())
     } else {
         (None, None)
     };
-    conversation_now.insert(window, record.id);
     let snapshot = snapshots.get(&record.id);
     let Some(conversation) = conversations.get(record.id) else {
-        no_conversation(ui, conversations.error(record.id), snapshot);
+        no_conversation(ui, record, conversations.error(record.id), snapshot);
         return;
     };
+    // Just opened in this window, or a message just sent (which forgets
+    // the session was drawn): the end is what the user came for.
+    let opened = conversation_was.get(&window) != Some(&record.id);
+    conversation_now.insert(window, record.id);
     conversation_view(
         ui,
         &record.name,
@@ -634,6 +678,7 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
             expand: expand_activity,
             expand_applied,
             opened,
+            updating: conversations.is_reading(record.id),
             nudge,
             jump,
         },
@@ -687,9 +732,19 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
     }
 }
 
-/// What shows when the transcript cannot be read: the pointer to the
-/// terminal, why, and the pane snapshot.
-fn no_conversation(ui: &mut Ui, error: Option<&str>, snapshot: Option<&String>) {
+/// What shows with no conversation to draw: the loading view while a
+/// first read is due, or, when the transcript cannot be read or there is
+/// none to read, the pointer to the terminal, why, and the pane snapshot.
+fn no_conversation(
+    ui: &mut Ui,
+    record: &SessionRecord,
+    error: Option<&str>,
+    snapshot: Option<&String>,
+) {
+    if error.is_none() && record.resume.is_some() {
+        loading_conversation(ui, record.id, snapshot);
+        return;
+    }
     let p = theme::palette(ui);
     ui.label(
         RichText::new("This session runs in Ghostty. Use Open in terminal to bring its window up.")
@@ -703,6 +758,23 @@ fn no_conversation(ui: &mut Ui, error: Option<&str>, snapshot: Option<&String>) 
             .auto_shrink([false, false])
             .show(ui, |ui| code_block(ui, text));
     }
+}
+
+/// What shows while a session's first read runs: the conversation's own
+/// scroll area, there from the first frame so a wheel event always lands
+/// on it, holding a line that says so and the pane snapshot.
+fn loading_conversation(ui: &mut Ui, record: RecordId, snapshot: Option<&String>) {
+    let p = theme::palette(ui);
+    egui::ScrollArea::vertical()
+        .id_salt(conversation_salt(record))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Loading the conversation…").color(p.n700));
+            if let Some(text) = snapshot {
+                code_block(ui, text);
+            }
+        });
 }
 
 /// Rows the message box shows before it scrolls.
@@ -723,6 +795,7 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             .map(|f| f.path().to_path_buf())
             .collect()
     });
+    let sending = cx.state.sending.contains(&record.id);
     let draft = cx.state.input_drafts.entry(record.id).or_default();
     for path in dropped {
         append_path(draft, &path);
@@ -799,7 +872,7 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     // The draft stays in the box until the pane has this message, and
     // only this Send clears it. A delivery or any other write leaves it
     // alone.
-    if send && !draft.trim().is_empty() {
+    if send && !sending && !draft.trim().is_empty() {
         let text = draft.clone();
         cx.dispatch(AppAction::SendMessage {
             id: record.id,
@@ -852,10 +925,35 @@ pub fn jump_message(cx: &mut DrawCtx<'_>, id: RecordId, back: bool) {
     cx.state.jump_to_turn = Some(next);
 }
 
+/// The salt of a session's conversation area, whether it holds the
+/// conversation or the loading line. One per session: a shared one would
+/// carry its offset and its stuck flag from one conversation to the next.
+fn conversation_salt(record: RecordId) -> (&'static str, RecordId) {
+    ("conversation", record)
+}
+
+/// Send the session's conversation area to its end, from before it is
+/// drawn: a fresh scroll state sticks to the end, and the pass is
+/// discarded so the next is the one painted. An offset past the end does
+/// not work in egui 0.37; docs/design.md ("Session views open at the end
+/// of the current conversation") has the account.
+fn jump_to_end(ui: &Ui, record: RecordId) {
+    // `ScrollArea::id_salt` makes an `IdSalt` of what it is given first, so
+    // the stored state's id goes through one here as well.
+    let id = ui.make_persistent_id(egui::IdSalt::new(conversation_salt(record)));
+    ui.ctx()
+        .data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+    ui.ctx()
+        .request_discard("the conversation jumped to its end");
+}
+
 struct Toggles<'a> {
     /// The first frame of this conversation in its window: scroll to
     /// the end, whatever the scroll of the one shown before.
     opened: bool,
+    /// A read of this transcript is running, so the copy shown may be
+    /// behind the file.
+    updating: bool,
     /// How far the controller's stick scrolls the conversation this
     /// frame, in the main window only: the controller has no window.
     nudge: Option<egui::Vec2>,
@@ -885,6 +983,7 @@ fn conversation_view(
         expand,
         expand_applied,
         opened,
+        updating,
         nudge,
         jump,
     } = toggles;
@@ -905,19 +1004,23 @@ fn conversation_view(
                  changes only Switchboard's name for the session",
                 );
         }
+        if updating {
+            ui.label(theme::meta_text(ui, "·"));
+            ui.label(theme::meta_text(ui, "Updating…"));
+        }
     });
     ui.add_space(2.0);
     // Push the toggle into every section only on the frame it changes,
     // so single sections can still be opened and closed by hand.
     let open = (*expand_applied != Some(*expand)).then_some(*expand);
     *expand_applied = Some(*expand);
-    let mut scroll = egui::ScrollArea::vertical()
+    if opened || jump == Some(conversation.turns.len()) {
+        jump_to_end(ui, prose.record);
+    }
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt(conversation_salt(prose.record))
         .auto_shrink([false, false])
         .stick_to_bottom(true);
-    if opened || jump == Some(conversation.turns.len()) {
-        // Larger than any conversation; egui clamps it to the end.
-        scroll = scroll.vertical_scroll_offset(1.0e9);
-    }
     scroll.show(ui, |ui| {
         if let Some(delta) = nudge {
             ui.scroll_with_delta(delta);
@@ -1118,7 +1221,30 @@ fn turn_block(
             menus.without_clone(),
         );
     }
+    silent_note(ui, turn);
     ui.add_space(6.0);
+}
+
+/// One small muted line under the answer for a run of silent replies.
+fn silent_note(ui: &mut Ui, turn: &Turn) {
+    if let Some(run) = &turn.silent {
+        let muted = theme::palette(ui).n600;
+        ui.label(RichText::new(silent_line(run)).small().color(muted));
+    }
+}
+
+/// The line under an answer a standing agent's silent wakes left in
+/// place: `no update ×4, last 17:56`, the time local.
+#[must_use]
+fn silent_line(run: &crate::core::SilentRun) -> String {
+    match run.last {
+        Some(t) => format!(
+            "no update ×{}, last {}",
+            run.count,
+            chrono::DateTime::<chrono::Local>::from(t).format("%H:%M")
+        ),
+        None => format!("no update ×{}", run.count),
+    }
 }
 
 /// One folded list of activity rows. The first group of a turn shows

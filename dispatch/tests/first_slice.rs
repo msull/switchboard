@@ -27,7 +27,7 @@ use dispatch::ticket::{
     ServiceState, SourceSnapshot, Ticket, TicketState,
 };
 use support::{FakeSwitchboard, SharedPort, events_of};
-use switchboard_control::{Body, Liveness, RunState, SessionKind};
+use switchboard_control::{Body, DispatchRole, Liveness, RunState, SessionKind};
 
 const PROJECT: &str = "Switchboard";
 
@@ -371,6 +371,7 @@ fn take_issue(
             labels: vec!["dispatch".into()],
             taken_at_ms: now,
             taken_by: None,
+            key: None,
             pull_requests: Vec::new(),
         },
         now,
@@ -659,6 +660,11 @@ fn an_issue_becomes_one_project_four_sessions_one_run_and_a_finalize_decision() 
     assert_eq!(sb.sessions.len(), 5);
     let implementer = &sb.sessions_named("implementer")[0];
     assert_eq!(implementer.cwd, t.lanes[0].worktree);
+    assert_eq!(
+        sb.roles[&implementer.id],
+        Some(DispatchRole::Unattended),
+        "a stage that is not held runs unattended"
+    );
     let prompt = sb
         .calls
         .iter()
@@ -936,6 +942,17 @@ fn setup_under_confine_runs_through_run_confined_and_the_merge_does_not() {
     let t =
         dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
             .unwrap();
+    // Both branches gained a commit on the remote since they were
+    // taken, so the sign-off's fetch fast-forwards them.
+    {
+        let tree = worktrees.join(&t.id);
+        let mut repo = env.repo.lock().unwrap();
+        for (dir, n) in [(tree.clone(), 9), (tree.join("docs"), 3)] {
+            repo.fork_points.insert(dir, "theirs00".into());
+            repo.upstream_tips
+                .insert(format!("origin/pr/{n}"), format!("new0000{n}"));
+        }
+    }
     env.steps_until(&t.id, "the sign-off question", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "inspect")
     });
@@ -1421,6 +1438,7 @@ fn a_conflicting_pr_is_rebased_by_a_clone_of_the_implementer() {
         vec![(implementer.clone(), rebaser.clone())],
         "cloned from the implementer"
     );
+    assert_eq!(env.sb().roles[&rebaser], Some(DispatchRole::Unattended));
     let prompt = env
         .sb()
         .calls
@@ -1642,6 +1660,7 @@ fn red_checks_are_fixed_by_a_clone_of_the_implementer() {
     );
     let fixer = fix.session.clone().unwrap();
     assert_eq!(env.sb().cloned, vec![(implementer, fixer.clone())]);
+    assert_eq!(env.sb().roles[&fixer], Some(DispatchRole::Unattended));
     let prompt = env
         .sb()
         .calls
@@ -3076,12 +3095,13 @@ fn a_ticket_from_pull_requests_checks_out_their_branches_and_watches_the_merges(
             "{pulls:?}"
         );
         assert!(repo.worktrees.is_empty(), "no branch of Dispatch's own");
-        let refreshed = repo
-            .ran
-            .iter()
-            .filter(|(_, argv)| argv.join(" ").starts_with("git merge --ff-only origin/pr/"))
-            .count();
-        assert_eq!(refreshed, 2, "each branch was brought up to date first");
+        // Fetched first; the remote had nothing new, so nothing merged.
+        assert!(
+            !repo
+                .ran
+                .iter()
+                .any(|(_, argv)| argv[..2] == ["git", "merge"])
+        );
     }
     assert!(t.attempts.iter().all(|a| a.kind == AttemptKind::GateOnly));
     let pending = env.pending(&id);
@@ -3364,6 +3384,12 @@ fn a_claude_reviewer_runs_in_the_tree_with_its_flags_and_an_allow_rule_for_the_a
         ]
     );
     let run = &sb.runs[0];
+    assert_eq!(sb.roles[&run.reviewer], Some(DispatchRole::Unattended));
+    assert_eq!(
+        sb.roles[run.planner.as_ref().unwrap()],
+        Some(DispatchRole::Unattended),
+        "the workflow.start carried the mark"
+    );
     let reviewer = sb.sessions.iter().find(|s| s.id == run.reviewer).unwrap();
     assert_eq!(reviewer.kind, SessionKind::Claude);
     assert_eq!(reviewer.cwd, start.0);
@@ -5474,8 +5500,9 @@ fn a_directory_in_the_way_that_is_not_the_worktree_parks_the_ticket() {
 
 // --- a workspace of several repositories: the ticket's tree is the
 // workspace, each lane a worktree of its own repository inside it, the
-// lanes decision chooses where the work runs, and a lane's setup waits
-// for its first agent.
+// lanes decision chooses where the work runs, and a lane's setup runs
+// before the first stage that serves or runs in it: every cut lane's at
+// a root stage before the lanes decision, only the chosen ones after.
 
 const WORKSPACE: &str = r#"
 version = 1
@@ -5606,6 +5633,7 @@ fn the_worktree_root_is_a_setting_a_tilde_is_the_home_and_a_space_is_refused() {
                 labels: vec![],
                 taken_at_ms: now,
                 taken_by: None,
+                key: None,
                 pull_requests: Vec::new(),
             },
             now,
@@ -5884,6 +5912,7 @@ fn prompts_for(env: &Env, name: &str) -> Vec<String> {
 fn a_held_build_asks_at_its_first_stop_and_never_ends_on_its_own() {
     let mut env = Env::new();
     let (id, session, note) = at_build(&mut env);
+    assert_eq!(env.sb().roles[&session], Some(DispatchRole::Attended));
     let prompt = &prompts_for(&env, "builder")[0];
     assert!(prompt.contains("held open for the owner"), "{prompt}");
     assert!(prompt.contains(&note.display().to_string()), "{prompt}");
@@ -6063,6 +6092,189 @@ fn proceed_is_refused_and_asked_again_until_the_note_and_the_tree_are_right() {
     assert_eq!(build_attempt(&env, &id).state, AttemptState::Complete);
 }
 
+/// A workspace whose `build` is held open for the owner in the joined
+/// context: the ticket's tree holds a lane of a repository of its own
+/// (`backend`) and a lane that is a directory of the tree (`docs`).
+const HELD_JOINED: &str = r#"
+version = 1
+
+[project]
+name = "Orchard"
+repo = "git@example.com:example-org/orchard-workspace.git"
+worktrees = "{worktrees}"
+space = "Dispatch · Orchard"
+
+[source]
+kind = "github"
+repo = "example-org/orchard-workspace"
+label = "dispatch"
+
+[[lanes]]
+name = "backend"
+path = "orchard-backend"
+repo = "git@example.com:example-org/orchard-backend.git"
+base = "main"
+
+[[lanes]]
+name = "docs"
+path = "docs"
+
+[operators.builder]
+kind = "claude"
+
+[[stages]]
+name = "build"
+operator = "builder"
+context = "joined"
+writes = ["notes"]
+prompt = "Build with the owner on {branch}; notes to {notes}."
+gate = { kind = "human", decision = "built", question = "Built as the issue asks?" }
+
+[[stages]]
+name = "inspect"
+context = "joined"
+gate = { kind = "human", decision = "inspect" }
+
+[policy]
+slots = 2
+waiting_on_me = 3
+trust_folders = true
+"#;
+
+/// A joined held build asked, its note written. The fake repository is
+/// seeded so the ticket's tree reports the backend lane as a change
+/// while the lane's own tree is clean, as `git status` shows a nested
+/// repository. Returns the ticket id, the open decision, the ticket's
+/// tree and the backend lane's tree.
+fn joined_held_asked(env: &mut Env) -> (String, Decision, PathBuf, PathBuf) {
+    let text = HELD_JOINED.replace("{worktrees}", &env.worktrees.display().to_string());
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(env, 42, &[]);
+    // The fake checks out no files, so the `docs` lane, a directory of
+    // the workspace's checkout, is missing until the test makes it.
+    env.steps_until(&id, "the cut parked on docs", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    std::fs::create_dir_all(env.worktrees.join(&id).join("docs")).unwrap();
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the build session", |t, _| {
+        t.attempts_of("build").any(|a| a.session.is_some())
+    });
+    let t = env.ticket(&id);
+    let tree = t.tree.clone().expect("the ticket's tree");
+    let lane = t
+        .lanes
+        .iter()
+        .find(|l| l.name == "backend")
+        .unwrap()
+        .worktree
+        .clone();
+    assert!(
+        lane.starts_with(&tree),
+        "{} in {}",
+        lane.display(),
+        tree.display()
+    );
+    assert!(lane.is_dir() && tree.join("docs").is_dir());
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.changes_dirty = true;
+        repo.changes
+            .insert(tree.clone(), vec![PathBuf::from("orchard-backend")]);
+    }
+    let session = session_of(&t, "build");
+    std::fs::write(artifact_of(&t, "build", "notes"), "# built").unwrap();
+    let now = env.now;
+    env.sb().stop(&session, now);
+    env.step();
+    let d = asked(env, &id, "built");
+    (id, d, tree, lane)
+}
+
+/// `proceed` on a joined held stage whose only change in the ticket's
+/// tree is a clean lane of its own repository: the lane is read on its
+/// own terms, so the attempt completes at the tree's head.
+#[test]
+fn proceed_on_a_joined_stage_reads_a_nested_lane_repository_on_its_own() {
+    let mut env = Env::new();
+    let (id, d, tree, _) = joined_held_asked(&mut env);
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "joined0001".into());
+    answer(&mut env, &id, &d, "proceed");
+    env.step();
+    let a = build_attempt(&env, &id);
+    assert_eq!(a.state, AttemptState::Complete, "{a:?}");
+    assert_eq!(a.head.as_deref(), Some("joined0001"));
+}
+
+/// The nested lane with work of its own, or a stray change beside it in
+/// the ticket's tree, still refuses `proceed`.
+#[test]
+fn proceed_on_a_joined_stage_is_refused_for_a_dirty_lane_or_a_change_beside_it() {
+    let mut env = Env::new();
+    let (id, d, tree, lane) = joined_held_asked(&mut env);
+    env.repo.lock().unwrap().dirty.push(lane.clone());
+    answer(&mut env, &id, &d, "proceed");
+    env.step();
+    let again = asked(&env, &id, "built");
+    assert!(
+        again.question.contains("is not clean"),
+        "{}",
+        again.question
+    );
+    assert!(build_attempt(&env, &id).is_open());
+    env.repo.lock().unwrap().dirty.clear();
+    env.repo
+        .lock()
+        .unwrap()
+        .changes
+        .get_mut(&tree)
+        .unwrap()
+        .push(PathBuf::from("stray.txt"));
+    answer(&mut env, &id, &again, "proceed");
+    env.step();
+    let third = asked(&env, &id, "built");
+    assert!(
+        third.question.contains("is not clean"),
+        "{}",
+        third.question
+    );
+    assert!(
+        third.question.contains(&tree.display().to_string()),
+        "{}",
+        third.question
+    );
+    assert!(build_attempt(&env, &id).is_open());
+}
+
+/// A lane without a repository of its own is a directory of the
+/// ticket's tree: a change in it is the tree's, and refuses `proceed`.
+#[test]
+fn proceed_on_a_joined_stage_counts_a_repositoryless_lane_as_the_trees() {
+    let mut env = Env::new();
+    let (id, d, tree, _) = joined_held_asked(&mut env);
+    env.repo
+        .lock()
+        .unwrap()
+        .changes
+        .get_mut(&tree)
+        .unwrap()
+        .push(PathBuf::from("docs/todo.md"));
+    answer(&mut env, &id, &d, "proceed");
+    env.step();
+    let again = asked(&env, &id, "built");
+    assert!(
+        again.question.contains("is not clean"),
+        "{}",
+        again.question
+    );
+    assert!(build_attempt(&env, &id).is_open());
+}
+
 /// The session gone with `proceed` given: the note and the tree are on
 /// disk, so it completes and sends no kill, with nothing left pending.
 #[test]
@@ -6166,6 +6378,11 @@ fn relaunch_replaces_the_session_on_the_same_attempt_and_note() {
     assert!(a.is_open(), "{a:?}");
     let fresh = a.session.clone().unwrap();
     assert_ne!(fresh, session);
+    assert_eq!(
+        env.sb().roles[&fresh],
+        Some(DispatchRole::Attended),
+        "a held stage's relaunch stays attended"
+    );
     assert!(env.sb().killed.contains(&session));
     assert_eq!(a.stop_at_ms, None);
     assert_eq!(a.polls_since_stop, 0);
@@ -6594,6 +6811,7 @@ fn workspace_env_with(text: &str, labels: &[&str]) -> (Env, String) {
                 labels: labels.iter().map(|l| (*l).to_owned()).collect(),
                 taken_at_ms: now,
                 taken_by: None,
+                key: None,
                 pull_requests: Vec::new(),
             },
             now,
@@ -6620,8 +6838,8 @@ fn a_workspace_ticket_gets_the_workspace_tree_with_every_lane_inside_it() {
             .all(|l| l.branch == "dispatch/42-asset-report-column-missing")
     );
     assert!(
-        t.lanes.iter().all(|l| !l.setup_done),
-        "setups wait for an agent"
+        t.lanes.iter().all(|l| l.setup_done),
+        "the root stage set up every cut lane"
     );
     for name in ["Orchard", "Orchard@backend", "Orchard@frontend"] {
         assert!(env.data.repo_dir(name).exists(), "clone {name}");
@@ -6683,9 +6901,85 @@ fn the_label_hints_choose_the_lanes_and_only_those_get_a_planner() {
         planner.project, sb.projects[0].id,
         "one project, the lane's cwd"
     );
-    // The backend setup ran once, in the lane, before its planner; the
-    // frontend's never did.
+    // Each lane's setup ran once, in the lane, at `investigate`; the
+    // planner ran none again.
+    assert!(t.lanes.iter().all(|l| l.setup_done));
+    let repo = env.repo.lock().unwrap();
+    let ran_in = |dir: &std::path::Path, argv: &[&str]| {
+        repo.ran
+            .iter()
+            .filter(|(d, a)| d == dir && a == argv)
+            .count()
+    };
+    assert_eq!(ran_in(&t.lanes[0].worktree, &["uv", "sync"]), 1);
+    assert_eq!(ran_in(&t.lanes[1].worktree, &["npm", "ci"]), 1);
+}
+
+/// `investigate`, a root stage before the lanes decision, sets up every
+/// cut lane in its own tree before its investigator starts, though no
+/// lane is chosen yet.
+#[test]
+fn a_root_stage_before_the_lanes_decision_sets_up_every_lane_first() {
+    let (mut env, id) = workspace_env(&["area:backend"]);
+    env.repo.lock().unwrap().fail_run = Some("npm: lockfile out of date".into());
+    let now = env.tick();
+    env.runner.step_project("Orchard", now).unwrap();
+    let t = env.ticket(&id);
+    assert!(t.lanes.iter().all(|l| !l.chosen), "{t:#?}");
+    // The backend's setup failed first; nothing started after it.
+    assert!(
+        matches!(&t.state, TicketState::Parked { reason } if reason.contains("lane backend: setup failed")),
+        "{:?}",
+        t.state
+    );
+    assert!(t.lanes.iter().all(|l| !l.setup_done));
+    assert!(env.sb().sessions_named("investigator").is_empty());
+    assert!(t.attempts_of("investigate").next().is_none());
+
+    let (mut env, id) = workspace_env(&["area:backend"]);
+    let now = env.tick();
+    env.runner.step_project("Orchard", now).unwrap();
+    let t = env.ticket(&id);
+    assert!(t.lanes.iter().all(|l| !l.chosen && l.setup_done), "{t:#?}");
+    let ran = env.repo.lock().unwrap().ran.clone();
+    assert!(ran.contains(&(
+        t.lanes[0].worktree.clone(),
+        vec!["uv".into(), "sync".into()]
+    )));
+    assert!(ran.contains(&(t.lanes[1].worktree.clone(), vec!["npm".into(), "ci".into()])));
+    assert_eq!(env.sb().sessions_named("investigator").len(), 1);
+}
+
+/// After the lanes decision chose one lane, a root stage sets up that
+/// lane alone.
+#[test]
+fn a_root_stage_after_the_lanes_decision_sets_up_only_the_chosen_lanes() {
+    let investigate = "[[stages]]\nname = \"investigate\"";
+    let lanes =
+        "[[stages]]\nname = \"lanes\"\ngate = { kind = \"human\", decision = \"lanes\" }\n\n";
+    assert!(WORKSPACE.contains(investigate) && WORKSPACE.contains(lanes));
+    let text =
+        WORKSPACE
+            .replacen(lanes, "", 1)
+            .replacen(investigate, &format!("{lanes}{investigate}"), 1);
+    let (mut env, id) = workspace_env_with(&text, &["area:backend"]);
+    for _ in 0..6 {
+        let now = env.tick();
+        env.runner.step_project("Orchard", now).unwrap();
+        if env.ticket(&id).attempts_of("investigate").next().is_some() {
+            break;
+        }
+    }
+    let t = env.ticket(&id);
+    assert_eq!(t.attempts_of("investigate").count(), 1, "{t:#?}");
+    let chosen: Vec<(&str, bool)> = t
+        .lanes
+        .iter()
+        .map(|l| (l.name.as_str(), l.chosen))
+        .collect();
+    assert_eq!(chosen, [("backend", true), ("frontend", false)]);
     assert!(t.lanes[0].setup_done && !t.lanes[1].setup_done);
+    assert_eq!(setups_run(&env, &["npm", "ci"]), 0);
 }
 
 /// The workspace with a third lane, and investigate and plan prompts
@@ -8650,6 +8944,7 @@ fn a_reviewer_held_by_its_stop_writes_later_and_completes_the_round() {
     let mut env = Env::new();
     let id = at_review(&mut env);
     let style = reviewer(&env.ticket(&id), 1, "style").session.unwrap();
+    assert_eq!(env.sb().roles[&style], Some(DispatchRole::Unattended));
     let now = env.now;
     env.sb().stop(&style, now);
     env.sb().held(
@@ -8734,6 +9029,7 @@ fn an_implementer_held_by_its_stop_keeps_its_round() {
     let t = env.ticket(&id);
     let round = &review_attempt(&t).rounds[0];
     let fixer = round.implementer.clone().unwrap();
+    assert_eq!(env.sb().roles[&fixer], Some(DispatchRole::Unattended));
     let response = round.response.clone().unwrap();
     let now = env.now;
     env.sb().stop(&fixer, now);
@@ -9398,7 +9694,12 @@ fn a_rerun_noted_start_over_reviews_the_whole_branch() {
         review_attempt(t).rounds[0].implementer.is_some()
     });
     let prompt = last_prompt_of(&env, "implementer");
-    assert!(prompt.ends_with("start over please"), "{prompt}");
+    assert!(
+        prompt.starts_with(
+            "The user looked at the previous attempt and sent it back: start over please"
+        ),
+        "{prompt}"
+    );
 }
 
 /// A note given to an attempt that failed before any fixer saw it is
@@ -9425,7 +9726,10 @@ fn a_note_survives_a_review_that_fails_before_its_fix_pass() {
         review_attempt(t).rounds[0].implementer.is_some()
     });
     let prompt = last_prompt_of(&env, "implementer");
-    assert!(prompt.ends_with("rename tmp"), "{prompt}");
+    assert!(
+        prompt.starts_with("The user looked at the previous attempt and sent it back: rename tmp"),
+        "{prompt}"
+    );
     fix_pass(
         &mut env,
         &id,
@@ -10251,6 +10555,7 @@ fn a_conflicting_refresh_is_rebased_by_a_clone_of_the_lanes_last_agent() {
         vec![(planner, rebaser.clone())],
         "cloned from the planner, the lane's last finished agent"
     );
+    assert_eq!(env.sb().roles[&rebaser], Some(DispatchRole::Unattended));
     let prompt = env
         .sb()
         .calls
@@ -12205,6 +12510,7 @@ fn close_and_retake(env: &mut Env, id: &str, edit: impl FnOnce(&mut FakeRepo)) -
                 labels: vec!["area:backend".into()],
                 taken_at_ms: now,
                 taken_by: None,
+                key: None,
                 pull_requests: Vec::new(),
             },
             now,
@@ -15694,6 +16000,7 @@ fn a_folded_message_whose_names_all_exist_completes() {
 fn rewrite_rewords_the_folded_commit_and_keeps_the_tree() {
     let mut env = Env::new();
     let (id, tree, session, out) = a_rewriter_running(&mut env);
+    assert_eq!(env.sb().roles[&session], Some(DispatchRole::Unattended));
     let t = env.ticket(&id);
     let dir = out.parent().unwrap().to_path_buf();
     assert!(dir.ends_with("message"), "{}", dir.display());
@@ -17905,6 +18212,95 @@ fn a_restart_is_refused_when_the_live_file_drops_a_lane() {
     assert!(e.contains("changes lane docs"), "{e}");
 }
 
+/// Bitbucket moves Git over SSH to `ssh.bitbucket.org`: a lane `repo`
+/// rewritten to the new host names the repository already cloned, so
+/// the restart goes ahead, while another repository is still refused.
+#[test]
+fn a_restart_accepts_a_lane_repo_on_another_host_of_the_same_repository() {
+    let mut env = Env::new();
+    let text = two_lane_pipeline(&env.worktrees).replace(
+        "git@github.com:msull/docs.git",
+        "git@bitbucket.org:example-org/docs.git",
+    );
+    let id = two_lanes(&mut env, &text);
+    let lanes = env.ticket(&id).lanes;
+    live_edit(
+        &env,
+        "git@bitbucket.org:example-org/docs.git",
+        "git@ssh.bitbucket.org:example-org/docs.git",
+    );
+    let t = restart_at(&mut env, &id, None);
+    assert_eq!(t.lanes, lanes);
+    env.steps_until(&id, "the restart applied", |t, _| t.restarts.len() == 1);
+    let t = env.ticket(&id);
+    assert!(
+        t.pipeline_file.ends_with("pipeline.2.toml"),
+        "{:?}",
+        t.pipeline_file
+    );
+    let copy = std::fs::read_to_string(&t.pipeline_file).unwrap();
+    assert!(
+        copy.contains("git@ssh.bitbucket.org:example-org/docs.git"),
+        "{copy}"
+    );
+    assert_eq!(t.lanes, lanes);
+    live_edit(
+        &env,
+        "git@ssh.bitbucket.org:example-org/docs.git",
+        "git@ssh.bitbucket.org:example-org/other.git",
+    );
+    let e = restart_refused(&mut env, &id, None);
+    assert!(e.contains("changes lane docs: repo"), "{e}");
+}
+
+/// A refusal names what differs and both values, with any credentials
+/// in a URL left out, since a refusal at apply is stored as the reason
+/// the ticket is parked.
+#[test]
+fn a_restart_refusal_names_the_field_and_both_values() {
+    let mut env = Env::new();
+    let text = two_lane_pipeline(&env.worktrees).replace(
+        "git@github.com:msull/docs.git",
+        "git@bitbucket.org:example-org/docs.git",
+    );
+    let id = two_lanes(&mut env, &text);
+    live_edit(&env, "path = \"docs\"", "path = \"documentation\"");
+    let e = restart_refused(&mut env, &id, None);
+    assert!(
+        e.contains("changes lane docs: path docs to documentation"),
+        "{e}"
+    );
+    std::fs::write(
+        env.data.pipeline(PROJECT),
+        text.replace(
+            "git@bitbucket.org:example-org/docs.git",
+            "git@github.com:example-org/docs.git",
+        ),
+    )
+    .unwrap();
+    let e = restart_refused(&mut env, &id, None);
+    assert!(
+        e.contains(
+            "changes lane docs: repo bitbucket.org:example-org/docs.git to github.com:example-org/docs.git"
+        ),
+        "{e}"
+    );
+    std::fs::write(
+        env.data.pipeline(PROJECT),
+        text.replace(
+            "git@bitbucket.org:example-org/docs.git",
+            "https://user:token@bitbucket.org/example-org/other.git",
+        ),
+    )
+    .unwrap();
+    let e = restart_refused(&mut env, &id, None);
+    assert!(
+        e.contains("to https://bitbucket.org/example-org/other.git"),
+        "{e}"
+    );
+    assert!(!e.contains("user") && !e.contains("token"), "{e}");
+}
+
 /// Someone else's branches are never reset: a ticket from pull requests
 /// restarts at an earlier stage only when no branch moved since it
 /// entered that stage, so nothing is moved back.
@@ -18217,6 +18613,7 @@ fn take_orchard(env: &mut Env, number: u64, labels: &[&str]) -> String {
                 taken_at_ms: now,
                 pull_requests: Vec::new(),
                 taken_by: None,
+                key: None,
             },
             now,
         )
@@ -18338,6 +18735,18 @@ fn serving(env: &mut Env, id: &str, n: u32) {
     env.steps_until(id, "the service launched", |t, _| {
         t.services.iter().any(|s| s.n == n && s.session.is_some())
     });
+    let session = env
+        .ticket(id)
+        .services
+        .iter()
+        .find(|s| s.n == n)
+        .and_then(|s| s.session.clone())
+        .unwrap();
+    assert_eq!(
+        env.sb().roles[&session],
+        Some(DispatchRole::Unattended),
+        "a lane service runs unattended"
+    );
     let port = env
         .ticket(id)
         .services
@@ -18530,6 +18939,20 @@ fn base_backend(env: &Env) -> PathBuf {
     base_tree(env).join("orchard-backend")
 }
 
+/// The detached moves made in the base tree, in order: a ticket's own
+/// lane it did not choose is detached in its own tree, which is not one.
+fn base_tree_moves(env: &Env) -> Vec<(PathBuf, PathBuf, String)> {
+    let base = base_tree(env);
+    env.repo
+        .lock()
+        .unwrap()
+        .detached_trees
+        .iter()
+        .filter(|(_, dir, _)| dir.starts_with(&base))
+        .cloned()
+        .collect()
+}
+
 /// How often the backend's setup ran in the base tree.
 fn base_setups(env: &Env) -> usize {
     let dir = base_backend(env);
@@ -18563,23 +18986,23 @@ fn a_frontend_only_deploy_deploys_the_backend_base_and_the_tester_reads_its_comm
     let deploys: Vec<&Attempt> = t.attempts_of("deploy").collect();
     assert_eq!(deploys.len(), 1, "{t:#?}");
     assert_eq!(deploys[0].context, "backend@base");
+    assert_eq!(
+        base_tree_moves(&env),
+        [
+            (
+                env.data.repo_dir("Orchard"),
+                base.clone(),
+                "proj0001".to_owned()
+            ),
+            (
+                env.data.lane_repo_dir("Orchard", "backend"),
+                backend.clone(),
+                "back0001".to_owned()
+            ),
+        ]
+    );
     {
         let repo = env.repo.lock().unwrap();
-        assert_eq!(
-            repo.detached_trees,
-            [
-                (
-                    env.data.repo_dir("Orchard"),
-                    base.clone(),
-                    "proj0001".to_owned()
-                ),
-                (
-                    env.data.lane_repo_dir("Orchard", "backend"),
-                    backend.clone(),
-                    "back0001".to_owned()
-                ),
-            ]
-        );
         let setup: Vec<_> = repo
             .ran_confined
             .iter()
@@ -18668,8 +19091,8 @@ fn a_second_base_deploy_reuses_the_tree_at_the_moved_base() {
                 "back0002".to_owned()
             )
         );
-        assert_eq!(repo.detached_trees.len(), 4, "both trees moved again");
     }
+    assert_eq!(base_tree_moves(&env).len(), 4, "both trees moved again");
     assert_eq!(base_setups(&env), 2, "set up again at the new base");
     exits(&env, &deploy_key(&b, 1), 0);
     at_stage(&mut env, &b, "try");
@@ -18698,7 +19121,7 @@ fn a_base_tree_with_changes_fails_the_deploy_with_a_rerun_question() {
             env.repo.lock().unwrap().dirty.push(backend.clone());
             (base_tree(&env), backend)
         };
-        let moves = env.repo.lock().unwrap().detached_trees.len();
+        let moves = base_tree_moves(&env).len();
         let b = take_orchard(&mut env, 43, &["area:frontend"]);
         env.steps_until(&b, "the rerun question", |t, _| {
             t.pending_decisions()
@@ -18716,11 +19139,7 @@ fn a_base_tree_with_changes_fails_the_deploy_with_a_rerun_question() {
         );
         assert!(reason.contains(&named.display().to_string()), "{reason}");
         assert_eq!(started(&env, &deploy_key(&b, 1)), 0, "no check started");
-        assert_eq!(
-            env.repo.lock().unwrap().detached_trees.len(),
-            moves,
-            "nothing moved"
-        );
+        assert_eq!(base_tree_moves(&env).len(), moves, "nothing moved");
     }
 }
 
@@ -18728,7 +19147,7 @@ fn a_base_tree_with_changes_fails_the_deploy_with_a_rerun_question() {
 fn a_base_deploy_waits_while_another_tickets_runs_in_the_tree() {
     let (mut env, a) = base_env(two_devs);
     deploying(&mut env, &a);
-    let moves = env.repo.lock().unwrap().detached_trees.len();
+    let moves = base_tree_moves(&env).len();
     let b = take_orchard(&mut env, 43, &["area:frontend"]);
     for _ in 0..8 {
         env.step();
@@ -18740,10 +19159,10 @@ fn a_base_deploy_waits_while_another_tickets_runs_in_the_tree() {
     assert!(deploy.is_open() && deploy.gate.is_none(), "{deploy:#?}");
     assert!(t.pending_decisions().is_empty(), "no failure asked about");
     assert_eq!(started(&env, &deploy_key(&b, 1)), 0);
-    assert_eq!(env.repo.lock().unwrap().detached_trees.len(), moves);
+    assert_eq!(base_tree_moves(&env).len(), moves);
     exits(&env, &deploy_key(&a, 1), 0);
     deploying(&mut env, &b);
-    assert_eq!(env.repo.lock().unwrap().detached_trees.len(), moves + 2);
+    assert_eq!(base_tree_moves(&env).len(), moves + 2);
 }
 
 #[test]
@@ -20620,9 +21039,50 @@ fn services_start_after_before_on_a_free_port_and_the_tester_is_told_the_url() {
     );
 }
 
+/// A backend-only ticket still serves the frontend the stage lists, for
+/// testing, from the frontend's own tree detached at its base.
 #[test]
-fn a_lane_not_cut_is_not_served_and_reads_so() {
+fn a_lane_not_chosen_is_served_from_its_own_tree_and_the_tester_is_given_its_url() {
     let (mut env, id) = back_half_env(&["area:backend"]);
+    deployed(&mut env, &id);
+    let frontend = lane_tree(&env, &id, "frontend");
+    let t = env.ticket(&id);
+    let lane = t.lanes.iter().find(|l| l.name == "frontend").unwrap();
+    assert!(!lane.chosen);
+    assert_eq!(lane.worktree, frontend);
+    served(&mut env, &id);
+    let launches = service_launches(&env);
+    assert_eq!(launches.len(), 1);
+    let Body::SessionNew { cwd, .. } = &launches[0].body else {
+        unreachable!()
+    };
+    assert_eq!(cwd, &frontend);
+    let t = env.ticket(&id);
+    assert_eq!(t.services.len(), 1, "{t:#?}");
+    assert_eq!(t.services[0].lane, "frontend");
+    let prompt = last_prompt_of(&env, "tester");
+    assert!(
+        prompt.contains("the frontend is at http://localhost:3100"),
+        "{prompt}"
+    );
+}
+
+/// `BACK_HALF` with the frontend a path in the ticket's one tree, not a
+/// repository of its own.
+fn repo_less_frontend(text: &str) -> String {
+    text.replace(
+        "path = \"orchard-frontend\"\nrepo = \"git@example.com:example-org/orchard-frontend.git\"\nbase = \"dev\"\n",
+        "path = \".\"\n",
+    )
+}
+
+#[test]
+fn a_repo_less_lane_not_chosen_is_not_served_and_reads_so() {
+    let mut env = Env::new();
+    let text =
+        repo_less_frontend(&BACK_HALF.replace("{worktrees}", &env.worktrees.display().to_string()));
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, &["area:backend"]);
     deployed(&mut env, &id);
     env.steps_until(&id, "the tester", |t, _| {
         t.attempts_of("try").next().is_some()
@@ -20633,6 +21093,305 @@ fn a_lane_not_cut_is_not_served_and_reads_so() {
     assert!(
         prompt.contains("the frontend is at not served (no frontend lane)"),
         "{prompt}"
+    );
+}
+
+/// The detached trees of `lane` in ticket `id`, in order: its clone,
+/// its tree, the commit.
+fn lane_detaches(env: &Env, id: &str, lane: &str) -> Vec<(PathBuf, PathBuf, String)> {
+    let tree = lane_tree(env, id, lane);
+    env.repo
+        .lock()
+        .unwrap()
+        .detached_trees
+        .iter()
+        .filter(|(_, d, _)| *d == tree)
+        .cloned()
+        .collect()
+}
+
+/// How often `argv` ran in `dir`, confined or not.
+fn ran_in(env: &Env, dir: &std::path::Path, argv: &[&str]) -> usize {
+    let repo = env.repo.lock().unwrap();
+    let plain = repo
+        .ran
+        .iter()
+        .filter(|(d, a)| d == dir && a == argv)
+        .count();
+    let confined = repo
+        .ran_confined
+        .iter()
+        .filter(|(d, a, _)| d == dir && a == argv)
+        .count();
+    plain + confined
+}
+
+#[test]
+fn an_unchosen_repo_lane_is_detached_at_its_base_and_keeps_its_branch() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    let clone = env.data.lane_repo_dir("Orchard", "frontend");
+    env.repo
+        .lock()
+        .unwrap()
+        .bases
+        .insert(clone.clone(), "front0001".into());
+    at_stage(&mut env, &id, "deploy");
+    let frontend = lane_tree(&env, &id, "frontend");
+    assert_eq!(
+        lane_detaches(&env, &id, "frontend"),
+        [(clone.clone(), frontend.clone(), "front0001".to_owned())]
+    );
+    assert!(lane_detaches(&env, &id, "backend").is_empty(), "chosen");
+    let t = env.ticket(&id);
+    let lane = t.lanes.iter().find(|l| l.name == "frontend").unwrap();
+    let repo = env.repo.lock().unwrap();
+    assert!(repo.detached.contains(&frontend));
+    assert!(
+        repo.branches.contains_key(&(clone, lane.branch.clone())),
+        "the branch stays"
+    );
+    assert!(
+        repo.fetched
+            .iter()
+            .any(|(d, r)| d.ends_with("Orchard@frontend") && r == "origin")
+    );
+}
+
+/// `BACK_HALF` with the lanes asked rather than read from the labels.
+fn asked_lanes_env() -> (Env, String) {
+    let mut env = Env::new();
+    let text = BACK_HALF
+        .replace("{worktrees}", &env.worktrees.display().to_string())
+        .replace(
+            "decisions = { lanes = \"auto\" }",
+            "decisions = { lanes = \"ask\" }",
+        );
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, &[]);
+    env.steps_until(&id, "the lanes question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "lanes")
+    });
+    (env, id)
+}
+
+#[test]
+fn a_lane_chosen_while_detached_is_checked_out_on_its_branch_again() {
+    let (mut env, id) = asked_lanes_env();
+    let frontend = lane_tree(&env, &id, "frontend");
+    env.repo.lock().unwrap().detached.push(frontend.clone());
+    answer_named(&mut env, &id, "lanes", "backend,frontend");
+    at_stage(&mut env, &id, "deploy");
+    let t = env.ticket(&id);
+    let branch = t
+        .lanes
+        .iter()
+        .find(|l| l.name == "frontend")
+        .unwrap()
+        .branch
+        .clone();
+    let repo = env.repo.lock().unwrap();
+    assert_eq!(repo.checked_out, [(frontend.clone(), branch)]);
+    assert!(!repo.detached.contains(&frontend));
+    assert!(repo.detached_trees.is_empty(), "nothing detached");
+}
+
+#[test]
+fn a_lane_git_will_not_detach_or_check_out_parks_the_ticket_with_gits_message() {
+    let (mut env, id) = asked_lanes_env();
+    let frontend = lane_tree(&env, &id, "frontend");
+    env.repo.lock().unwrap().dirty.push(frontend.clone());
+    answer_named(&mut env, &id, "lanes", "backend");
+    env.steps_until(&id, "parked", |t, _| is_parked(t));
+    let TicketState::Parked { reason } = env.ticket(&id).state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("lane frontend: could not detach")
+            && reason.contains("would be overwritten by checkout"),
+        "{reason}"
+    );
+
+    let (mut env, id) = asked_lanes_env();
+    let frontend = lane_tree(&env, &id, "frontend");
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.detached.push(frontend.clone());
+        repo.fail_checkout = Some("error: pathspec did not match".into());
+    }
+    answer_named(&mut env, &id, "lanes", "backend,frontend");
+    env.steps_until(&id, "parked", |t, _| is_parked(t));
+    let TicketState::Parked { reason } = env.ticket(&id).state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("lane frontend: could not check out")
+            && reason.contains("error: pathspec did not match"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_served_unchosen_lane_runs_its_setup_before_its_before_once() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    deployed(&mut env, &id);
+    let frontend = lane_tree(&env, &id, "frontend");
+    let key = before_key(&id, 1);
+    for _ in 0..6 {
+        if started(&env, &key) > 0 {
+            break;
+        }
+        env.step();
+    }
+    assert_eq!(started(&env, &key), 1);
+    assert_eq!(ran_in(&env, &frontend, &["npm", "ci"]), 1, "set up first");
+    served(&mut env, &id);
+    for _ in 0..3 {
+        env.step();
+    }
+    assert_eq!(ran_in(&env, &frontend, &["npm", "ci"]), 1, "once");
+    assert!(
+        env.ticket(&id)
+            .lanes
+            .iter()
+            .find(|l| l.name == "frontend")
+            .unwrap()
+            .setup_done
+    );
+}
+
+#[test]
+fn a_served_unchosen_lane_whose_setup_fails_parks_the_ticket_with_the_setup_reason() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    deploying(&mut env, &id);
+    env.repo.lock().unwrap().fail_run = Some("npm ci exited 1".into());
+    exits(&env, &deploy_key(&id, 1), 0);
+    env.steps_until(&id, "parked", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("lane frontend: setup failed: npm ci exited 1"),
+        "{reason}"
+    );
+    assert!(pending_named(&env, &id, "service").is_none());
+    assert!(t.services.is_empty());
+    assert!(service_launches(&env).is_empty());
+    assert_eq!(started(&env, &before_key(&id, 1)), 0);
+}
+
+#[test]
+fn a_commit_pin_is_cut_from_the_sha_and_never_as_remote_slash_sha() {
+    let mut env = Env::new();
+    let text = BACK_HALF
+        .replace("{worktrees}", &env.worktrees.display().to_string())
+        .replace("base = \"dev\"", "base = \"commit:abc1234\"");
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, &["area:backend"]);
+    at_stage(&mut env, &id, "deploy");
+    let frontend = lane_tree(&env, &id, "frontend");
+    let repo = env.repo.lock().unwrap();
+    let cut: Vec<&str> = repo
+        .worktrees
+        .iter()
+        .filter(|(_, d, ..)| *d == frontend)
+        .map(|(.., start)| start.as_str())
+        .collect();
+    assert_eq!(cut, ["abc1234"]);
+    assert!(
+        repo.worktrees
+            .iter()
+            .all(|(.., start)| !start.ends_with("/abc1234")),
+        "{:?}",
+        repo.worktrees
+    );
+}
+
+#[test]
+fn an_unreadable_pin_parks_naming_it() {
+    let mut env = Env::new();
+    let text = BACK_HALF
+        .replace("{worktrees}", &env.worktrees.display().to_string())
+        .replace("base = \"dev\"", "base = \"commit:abc1234\"");
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    env.repo.lock().unwrap().unreadable.push("abc1234".into());
+    let id = take_orchard(&mut env, 42, BOTH);
+    env.steps_until(&id, "parked", |t, _| is_parked(t));
+    let TicketState::Parked { reason } = env.ticket(&id).state else {
+        unreachable!()
+    };
+    assert!(
+        reason
+            .contains("lane frontend: base abc1234 is not a branch of origin and not a commit in"),
+        "{reason}"
+    );
+    assert!(
+        !env.repo
+            .lock()
+            .unwrap()
+            .worktrees
+            .iter()
+            .any(|(_, d, ..)| *d == lane_tree(&env, &id, "frontend")),
+        "nothing cut"
+    );
+}
+
+#[test]
+fn a_ticket_with_a_detached_unchosen_lane_can_be_restarted_to_an_earlier_stage() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    deployed(&mut env, &id);
+    served(&mut env, &id);
+    tester_done(&mut env, &id);
+    let t = restart_at(&mut env, &id, Some("deploy"));
+    assert!(t.active(), "{:?}", t.state);
+    assert_eq!(t.restarts.len(), 1);
+    assert!(
+        t.restarts[0].reset.iter().all(|h| h.key != "frontend"),
+        "{:?}",
+        t.restarts[0].reset
+    );
+    let frontend = lane_tree(&env, &id, "frontend");
+    assert!(env.repo.lock().unwrap().detached.contains(&frontend));
+}
+
+#[test]
+fn a_restart_across_the_lanes_gate_attaches_every_detached_lane_before_they_are_chosen_again() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    deployed(&mut env, &id);
+    served(&mut env, &id);
+    tester_done(&mut env, &id);
+    let frontend = lane_tree(&env, &id, "frontend");
+    assert_eq!(lane_detaches(&env, &id, "frontend").len(), 1);
+    let t = restart_at(&mut env, &id, Some("lanes"));
+    assert!(t.active(), "{:?}", t.state);
+    assert!(t.lanes.iter().all(|l| l.chosen));
+    {
+        let repo = env.repo.lock().unwrap();
+        assert!(!repo.detached.contains(&frontend));
+        assert!(repo.checked_out.iter().any(|(d, _)| *d == frontend));
+        for l in &t.lanes {
+            assert!(
+                dispatch::git::Repo::branch_head(&*repo, &l.worktree, &l.branch)
+                    .unwrap()
+                    .is_some(),
+                "{} is on its branch",
+                l.name
+            );
+        }
+    }
+    at_stage(&mut env, &id, "deploy");
+    let t = env.ticket(&id);
+    assert!(
+        !t.lanes
+            .iter()
+            .find(|l| l.name == "frontend")
+            .unwrap()
+            .chosen
+    );
+    assert_eq!(
+        lane_detaches(&env, &id, "frontend").len(),
+        2,
+        "detached again once the question is answered"
     );
 }
 
@@ -20967,6 +21726,109 @@ fn two_served_env() -> (Env, String) {
     (env, id)
 }
 
+/// Steps until `done`, asserting on every pass that no service record
+/// of `lane` was made, and no `before` started, while the lane's setup
+/// had not finished.
+fn steps_setup_first(env: &mut Env, id: &str, lane: &str, done: impl Fn(&Ticket) -> bool) {
+    for _ in 0..12 {
+        env.step();
+        let t = env.ticket(id);
+        let set_up = t.lanes.iter().any(|l| l.name == lane && l.setup_done);
+        let serving = !services_of(&t, lane).is_empty() || started(env, &before_key(id, 1)) > 0;
+        assert!(set_up || !serving, "{lane} served before its setup: {t:#?}");
+        if done(&t) {
+            return;
+        }
+    }
+    panic!("never done: {:#?}", env.ticket(id));
+}
+
+/// `try` serves the frontend, whose setup no stage has run yet: it
+/// runs, in the lane, before the `before` and the service, which then
+/// come up as ever.
+#[test]
+fn a_services_stage_runs_the_lanes_setup_before_its_before_and_serve() {
+    let (mut env, id) = back_half_env(BOTH);
+    deploying(&mut env, &id);
+    let t = env.ticket(&id);
+    assert!(!t.lanes[1].setup_done, "{t:#?}");
+    exits(&env, &deploy_key(&id, 1), 0);
+    steps_setup_first(&mut env, &id, "frontend", |t| {
+        !services_of(t, "frontend").is_empty()
+    });
+    frontend_ready(&mut env, &id, 1);
+    let t = env.ticket(&id);
+    assert!(t.lanes.iter().all(|l| l.setup_done));
+    let tree = lane_tree(&env, &id, "frontend");
+    let repo = env.repo.lock().unwrap();
+    let ran: Vec<&Vec<String>> = repo
+        .ran
+        .iter()
+        .filter(|(d, _)| *d == tree)
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(ran, [&vec!["npm".to_owned(), "ci".to_owned()]]);
+}
+
+/// The frontend's setup fails at `try`: the ticket parks with the
+/// setup's reason, no service record is made, no `before` starts, and
+/// nothing asks a `service` question.
+#[test]
+fn a_services_stage_whose_lane_setup_fails_parks_before_serving() {
+    let (mut env, id) = back_half_env(BOTH);
+    deploying(&mut env, &id);
+    env.repo.lock().unwrap().fail_run = Some("npm: lockfile out of date".into());
+    exits(&env, &deploy_key(&id, 1), 0);
+    env.steps_until(&id, "the park", |t, _| !t.active());
+    let t = env.ticket(&id);
+    assert!(
+        matches!(&t.state, TicketState::Parked { reason } if reason.contains("lane frontend: setup failed")),
+        "{:?}",
+        t.state
+    );
+    assert!(!t.lanes[1].setup_done);
+    assert!(t.services.is_empty(), "{:#?}", t.services);
+    assert_eq!(started(&env, &before_key(&id, 1)), 0);
+    assert!(service_launches(&env).is_empty());
+    assert!(
+        !t.decisions.iter().any(|d| d.name == "service"),
+        "{:#?}",
+        t.decisions
+    );
+}
+
+/// A restart that changes the frontend's setup while `try` serves it:
+/// the new setup runs before the frontend is served again.
+#[test]
+fn a_restart_that_changes_a_served_lanes_setup_runs_it_before_the_service() {
+    let (mut env, id) = back_half_env(BOTH);
+    deployed(&mut env, &id);
+    served(&mut env, &id);
+    let path = env.data.pipeline("Orchard");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let from = "setup = [\"npm\", \"ci\"]";
+    assert!(text.contains(from));
+    std::fs::write(
+        &path,
+        text.replacen(from, "setup = [\"npm\", \"install\"]", 1),
+    )
+    .unwrap();
+    let records = services_of(&env.ticket(&id), "frontend").len();
+    let t = restart_at(&mut env, &id, None);
+    assert!(t.active(), "{:?}", t.state);
+    assert!(!t.lanes[1].setup_done, "{t:#?}");
+    assert_eq!(setups_run(&env, &["npm", "install"]), 0);
+    env.steps_until(&id, "the frontend served again", |t, _| {
+        let again = services_of(t, "frontend").len() > records;
+        assert!(
+            !again || t.lanes[1].setup_done,
+            "served before its new setup: {t:#?}"
+        );
+        again
+    });
+    assert_eq!(setups_run(&env, &["npm", "install"]), 1);
+}
+
 fn services_of<'a>(t: &'a Ticket, lane: &str) -> Vec<&'a dispatch::ticket::ServiceRecord> {
     t.services.iter().filter(|s| s.lane == lane).collect()
 }
@@ -20982,7 +21844,15 @@ const BACKEND_SERVE: &str = "serve = { argv = [\"uv\", \"run\", \"serve\"], env 
 /// `pointed_env` with the backend's `serve` given as `serve`.
 fn pointed_env_serving(labels: &[&str], serve: &str) -> (Env, String) {
     let mut env = Env::new();
-    let text = BACK_HALF
+    let text = pointed_text(&env, serve);
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, labels);
+    (env, id)
+}
+
+/// The pipeline text of `pointed_env_serving`.
+fn pointed_text(env: &Env, serve: &str) -> String {
+    BACK_HALF
         .replace("{worktrees}", &env.worktrees.display().to_string())
         .replace(
             "env = { BROWSER = \"none\", PORT = \"{port}\" }",
@@ -20995,10 +21865,7 @@ fn pointed_env_serving(labels: &[&str], serve: &str) -> (Env, String) {
         .replace(
             "services = [\"frontend\"]",
             "services = [\"frontend\", \"backend\"]",
-        );
-    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
-    let id = take_orchard(&mut env, 42, labels);
-    (env, id)
+        )
 }
 
 /// The argv of each service launch for `lane`, in order.
@@ -21243,7 +22110,15 @@ fn a_resent_lane_waits_for_a_named_lane_that_is_not_ready() {
 
 #[test]
 fn a_lane_naming_one_the_ticket_does_not_serve_is_a_service_question() {
-    let (mut env, id) = pointed_env(&["area:frontend"]);
+    // The backend is a path in the ticket's one tree, so not chosen it
+    // has no tree to be served from.
+    let mut env = Env::new();
+    let text = pointed_text(&env, BACKEND_SERVE).replace(
+        "path = \"orchard-backend\"\nrepo = \"git@example.com:example-org/orchard-backend.git\"\nbase = \"main\"\n",
+        "path = \".\"\n",
+    );
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, &["area:frontend"]);
     at_stage(&mut env, &id, "try");
     env.steps_until(&id, "the service question", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "service")
@@ -21252,7 +22127,7 @@ fn a_lane_naming_one_the_ticket_does_not_serve_is_a_service_question() {
     let frontends = services_of(&t, "frontend");
     assert!(
         matches!(&frontends[0].state, ServiceState::Failed { reason }
-            if reason == "{services.backend} is not served (the ticket did not choose backend)"),
+            if reason == "{services.backend} is not served (the ticket did not choose backend, which has no tree of its own)"),
         "{t:#?}"
     );
     assert!(services_of(&t, "backend").is_empty());
@@ -21263,6 +22138,81 @@ fn a_lane_naming_one_the_ticket_does_not_serve_is_a_service_question() {
         d.question.contains("{services.backend} is not served"),
         "{}",
         d.question
+    );
+}
+
+/// Three lanes with only the frontend chosen: the backend and the worker
+/// it names are each served once from their own trees, in dependency
+/// order, and the frontend is given the backend's address. Nothing is
+/// started beside them.
+#[test]
+fn a_frontend_only_ticket_reaches_the_backend_by_its_address() {
+    let mut env = Env::new();
+    let worker = "[[lanes]]\nname = \"worker\"\npath = \"orchard-worker\"\nrepo = \"git@example.com:example-org/orchard-worker.git\"\nbase = \"main\"\nserve = { argv = [\"uv\", \"run\", \"worker\"], env = { PORT = \"{port}\" }, url = \"http://127.0.0.1:{port}\", ready = { http = \"/\", within_secs = 120 } }\n\n[[resources]]";
+    let text = pointed_text(&env, BACKEND_SERVE)
+        .replace(
+            "env = { PORT = \"{port}\" }, url = \"http://127.0.0.1:{port}\"",
+            "env = { PORT = \"{port}\", QUEUE = \"{services.worker}\" }, url = \"http://127.0.0.1:{port}\"",
+        )
+        .replacen("[[resources]]", worker, 1)
+        .replace(
+            "services = [\"frontend\", \"backend\"]",
+            "services = [\"frontend\", \"backend\", \"worker\"]",
+        )
+        .replace("ports = [3100, 3101]", "ports = [3100, 3103]");
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, &["area:frontend"]);
+    at_stage(&mut env, &id, "try");
+    lane_ready(&mut env, &id, "worker");
+    lane_ready(&mut env, &id, "backend");
+    exits(&env, &before_key(&id, 1), 0);
+    lane_ready(&mut env, &id, "frontend");
+    env.steps_until(&id, "the tester", |t, _| {
+        t.attempts_of("try").next().is_some()
+    });
+    let t = env.ticket(&id);
+    let chosen: Vec<&str> = t
+        .lanes
+        .iter()
+        .filter(|l| l.chosen)
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(chosen, ["frontend"]);
+    let launched: Vec<(String, PathBuf)> = service_launches(&env)
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Body::SessionNew { name, cwd, .. } => {
+                Some((name.split(' ').next().unwrap().to_owned(), cwd))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        launched,
+        [
+            ("worker".to_owned(), lane_tree(&env, &id, "worker")),
+            ("backend".to_owned(), lane_tree(&env, &id, "backend")),
+            ("frontend".to_owned(), lane_tree(&env, &id, "frontend")),
+        ],
+        "each once, from its own tree, in dependency order"
+    );
+    assert_eq!(t.services.len(), 3, "{t:#?}");
+    assert!(
+        t.services
+            .iter()
+            .all(|s| s.port.is_some_and(|p| (3100..=3103).contains(&p))),
+        "{t:#?}"
+    );
+    let url_of = |lane: &str| services_of(&t, lane)[0].url.clone().unwrap();
+    let backend = launch_argvs(&env, "backend");
+    assert!(
+        backend[0].contains(&format!("QUEUE={}", url_of("worker"))),
+        "{backend:?}"
+    );
+    let frontend = launch_argvs(&env, "frontend");
+    assert!(
+        frontend[0].contains(&format!("PROXY={}", url_of("backend"))),
+        "{frontend:?}"
     );
 }
 
@@ -24326,6 +25276,7 @@ fn an_issue_is_taken_once_per_project() {
         labels: vec!["dispatch".into()],
         taken_at_ms: env.now,
         taken_by: None,
+        key: None,
         pull_requests: Vec::new(),
     };
     let second = env
@@ -24749,6 +25700,7 @@ fn take_titled_with(
             labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             taken_at_ms: now,
             taken_by: None,
+            key: None,
             pull_requests,
         },
         now,
@@ -24996,6 +25948,9 @@ fn a_pull_request_ticket_under_a_template_keeps_the_pull_requests_branch() {
         local: "pr/5".into(),
         head: "pr000005".into(),
         title: KEYED_TITLE.into(),
+        seen: None,
+        reported: None,
+        moves: Vec::new(),
     };
     let id = take_titled_with(&mut env, KEYED_TITLE, &[], vec![pr])
         .unwrap()
@@ -25306,4 +26261,1388 @@ fn a_restart_with_two_processes_starting_sends_neither_launch_again() {
     let t = env.ticket(&id);
     assert_eq!(record(&t, "web", 1).state, ServiceState::Ready);
     assert_eq!(record(&t, "worker", 1).state, ServiceState::Ready);
+}
+
+/// The test pipeline with a manual source and `branch`, written as the
+/// project's pipeline: a ticket is typed in, not fetched.
+fn manual_env(branch: &str) -> Env {
+    let env = Env::new();
+    let text = pipeline(&env.worktrees)
+        .replace(
+            "[source]\nkind = \"github\"\nrepo = \"msull/switchboard\"\nlabel = \"dispatch\"\n",
+            "[source]\nkind = \"manual\"\n",
+        )
+        .replace(
+            "space = \"Dispatch · Switchboard\"\n",
+            &format!("space = \"Dispatch · Switchboard\"\nbranch = \"{branch}\"\n"),
+        );
+    assert!(text.contains("kind = \"manual\""), "{text}");
+    std::fs::write(env.data.pipeline(PROJECT), text).unwrap();
+    env
+}
+
+#[test]
+fn a_manual_take_writes_the_ticket_with_its_key_and_no_switchboard() {
+    let mut env = manual_env("feat/{key}-{slug}");
+    let now = env.tick();
+    let t = dispatch::serve::take_manual(
+        &mut env.runner,
+        PROJECT,
+        &dispatch::serve::ManualTicket {
+            title: "Escape leaves the field",
+            body: "It should leave the set.",
+            key: Some("ABC-123"),
+            lanes: &["repo"],
+        },
+        now,
+    )
+    .unwrap();
+    let path = env.data.ticket_file(&t.id);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["source"]["kind"], "manual");
+    assert_eq!(record["source"]["number"], serde_json::Value::Null);
+    assert_eq!(record["source"]["key"], "ABC-123");
+    assert_eq!(record["source"]["identity"], "ABC-123");
+    assert_eq!(record["source"]["labels"], serde_json::json!(["lane:repo"]));
+    let copy = std::fs::read_to_string(&t.pipeline_file).unwrap();
+    assert!(copy.contains("kind = \"manual\""), "{copy}");
+    assert_eq!(
+        env.runner.load_project(PROJECT).unwrap().queue,
+        [t.id.as_str()]
+    );
+    assert!(
+        env.sb().calls.is_empty(),
+        "take asks nothing of Switchboard"
+    );
+    assert_eq!(t.source.label(), "ABC-123");
+
+    // The same key is refused while the first is open, and taken again
+    // once it is closed.
+    let again_as = |env: &mut Env, key: &'static str| {
+        let now = env.tick();
+        dispatch::serve::take_manual(
+            &mut env.runner,
+            PROJECT,
+            &dispatch::serve::ManualTicket {
+                title: "Again",
+                body: "b",
+                key: Some(key),
+                lanes: &[],
+            },
+            now,
+        )
+    };
+    let again = |env: &mut Env| again_as(env, "ABC-123");
+    let err = format!("{:#}", again(&mut env).unwrap_err());
+    assert!(err.contains("is already ticket"), "{err}");
+    // A key the branch spells the same would cut to the same branch.
+    let err = format!("{:#}", again_as(&mut env, "ABC/123").unwrap_err());
+    assert!(err.contains("is already ticket"), "{err}");
+    let now = env.tick();
+    env.runner.close_by_hand(&t.id, None, false, now).unwrap();
+    let second = again(&mut env).unwrap();
+    assert_ne!(second.id, t.id);
+}
+
+#[test]
+fn a_keyless_manual_take_is_known_by_its_own_id_in_its_branch() {
+    let mut env = manual_env("feat/{key}-{slug}");
+    let now = env.tick();
+    let t = dispatch::serve::take_manual(
+        &mut env.runner,
+        PROJECT,
+        &dispatch::serve::ManualTicket {
+            title: "Escape leaves the field",
+            body: "It should leave the set.",
+            key: None,
+            lanes: &[],
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(t.source.identity, t.id);
+    assert_eq!(t.source.key, None);
+    assert_eq!(t.source.label(), t.id);
+    let p = env.runner.pipeline_of(&t).unwrap();
+    let names = dispatch::branch::names(&p, &t.source).unwrap();
+    assert_eq!(names[0].1, format!("dispatch/manual-{}", t.id));
+}
+
+// --- a first clone off the pass
+
+/// The back half's clone directories: the tree's, then each lane's.
+fn orchard_clones(env: &Env) -> [PathBuf; 3] {
+    [
+        env.data.repo_dir("Orchard"),
+        env.data.lane_repo_dir("Orchard", "backend"),
+        env.data.lane_repo_dir("Orchard", "frontend"),
+    ]
+}
+
+fn hold_clone(env: &Env, dir: &std::path::Path) {
+    env.repo
+        .lock()
+        .unwrap()
+        .hold_clones
+        .insert(dir.to_path_buf());
+}
+
+fn release_clone(env: &Env, dir: &std::path::Path) {
+    env.repo.lock().unwrap().hold_clones.remove(dir);
+}
+
+fn clone_asks(env: &Env, dir: &std::path::Path) -> usize {
+    env.repo
+        .lock()
+        .unwrap()
+        .clone_asks
+        .iter()
+        .filter(|d| *d == dir)
+        .count()
+}
+
+fn waiting_for(env: &Env, id: &str) -> Option<String> {
+    dispatch::serve::status(&env.runner)
+        .unwrap()
+        .tickets
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap()
+        .waiting_for
+}
+
+/// The Orchard pipeline file with `slots` set, as the owner edits it.
+fn orchard_slots(env: &Env, slots: u32) {
+    let path = env.data.pipeline("Orchard");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("slots = ") {
+                format!("slots = {slots}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    std::fs::write(&path, lines.join("\n")).unwrap();
+}
+
+fn parked_reason(t: &Ticket) -> Option<&str> {
+    match &t.state {
+        TicketState::Parked { reason } | TicketState::Parking { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_lane_clone_in_progress_holds_only_its_ticket_and_fetches_nothing() {
+    let (mut env, id) = back_half_env(BOTH);
+    let [tree, backend, frontend] = orchard_clones(&env);
+    hold_clone(&env, &backend);
+    let other = env.take(5).id;
+    for _ in 0..4 {
+        env.step();
+    }
+    let t = env.ticket(&id);
+    assert_eq!(t.state, TicketState::Active);
+    assert!(t.attempts.is_empty(), "{:#?}", t.attempts);
+    assert!(t.decisions.is_empty(), "{:#?}", t.decisions);
+    assert!(t.tree.is_none());
+    assert!(clone_asks(&env, &tree) > 0, "the tree's clone comes first");
+    assert!(clone_asks(&env, &backend) >= 4, "polled every pass");
+    assert_eq!(clone_asks(&env, &frontend), 0, "one clone at a time");
+    {
+        let repo = env.repo.lock().unwrap();
+        assert!(
+            !repo
+                .fetched
+                .iter()
+                .any(|(d, _)| [&tree, &backend, &frontend].contains(&d)),
+            "nothing fetched while a clone runs: {:?}",
+            repo.fetched
+        );
+    }
+    assert!(
+        !env.ticket(&other).attempts.is_empty(),
+        "another project's ticket goes on"
+    );
+    assert_eq!(
+        waiting_for(&env, &id).as_deref(),
+        Some("the clone of lane backend")
+    );
+    release_clone(&env, &backend);
+    env.steps_until(&id, "the cut and the first stage", |t, _| {
+        t.lanes.len() == 2 && !t.attempts.is_empty()
+    });
+    assert_eq!(waiting_for(&env, &id), None);
+    assert!(!env.data.clone_job_dir(&backend).exists());
+}
+
+#[test]
+fn the_trees_clone_in_progress_is_named_on_the_card() {
+    let (mut env, id) = back_half_env(BOTH);
+    let [tree, ..] = orchard_clones(&env);
+    hold_clone(&env, &tree);
+    env.step();
+    assert_eq!(
+        waiting_for(&env, &id).as_deref(),
+        Some("the clone of the tree")
+    );
+    release_clone(&env, &tree);
+    env.steps_until(&id, "the tree cut", |t, _| t.tree.is_some());
+}
+
+/// Ticket B cut and holding a slot, then ticket A admitted with its
+/// lane clones held and its first clone started; the live pipeline then
+/// down to one slot, so A takes no more steps. The first stage is an
+/// agent's: a gate-only one (or one skipped) is stepped whatever the
+/// slots.
+fn a_behind_a_full_slot() -> (Env, String, String) {
+    let mut env = Env::new();
+    let text = BACK_HALF
+        .replace("{worktrees}", &env.worktrees.display().to_string())
+        .replace(
+            "[[stages]]\nname = \"lanes\"\ngate = { kind = \"human\", decision = \"lanes\" }\n",
+            "[[stages]]\nname = \"look\"\noperator = \"implementer\"\ncontext = \"root\"\nwrites = [\"notes\"]\nprompt = \"Look; notes to {notes}.\"\n",
+        );
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let b = take_orchard(&mut env, 42, BOTH);
+    env.steps_until(&b, "B holds a slot", |t, _| {
+        dispatch::scheduler::ticket_costs_slot(t)
+    });
+    let [_, backend, frontend] = orchard_clones(&env);
+    hold_clone(&env, &backend);
+    hold_clone(&env, &frontend);
+    let a = take_orchard(&mut env, 43, BOTH);
+    env.step();
+    assert!(env.data.clone_job_dir(&backend).exists(), "A was admitted");
+    orchard_slots(&env, 1);
+    (env, a, b)
+}
+
+#[test]
+fn a_ticket_behind_a_full_slot_keeps_its_clones_moving_but_cuts_nothing() {
+    let (mut env, a, _b) = a_behind_a_full_slot();
+    let [_, backend, frontend] = orchard_clones(&env);
+    let fetched = env.repo.lock().unwrap().fetched.len();
+    release_clone(&env, &backend);
+    env.step();
+    env.step();
+    assert!(clone_asks(&env, &frontend) > 0, "the next clone is started");
+    assert!(env.data.clone_job_dir(&frontend).exists());
+    release_clone(&env, &frontend);
+    env.step();
+    env.step();
+    assert!(!env.data.clone_job_dir(&frontend).exists(), "taken up");
+    let t = env.ticket(&a);
+    assert_eq!(t.state, TicketState::Active);
+    assert!(t.tree.is_none() && t.lanes.is_empty() && t.attempts.is_empty());
+    assert_eq!(
+        env.repo.lock().unwrap().fetched.len(),
+        fetched,
+        "nothing fetched for A"
+    );
+    orchard_slots(&env, 2);
+    env.steps_until(&a, "A cut and started", |t, _| {
+        t.lanes.len() == 2 && !t.attempts.is_empty()
+    });
+}
+
+#[test]
+fn a_clone_failing_behind_a_full_slot_parks_its_ticket() {
+    let (mut env, a, _b) = a_behind_a_full_slot();
+    env.repo.lock().unwrap().fail_clone = Some("no route to host".into());
+    env.step();
+    let t = env.ticket(&a);
+    let reason = parked_reason(&t).unwrap_or_else(|| panic!("{:?}", t.state));
+    assert!(reason.contains("could not clone"), "{reason}");
+    assert!(reason.contains("no route to host"), "{reason}");
+}
+
+#[test]
+fn a_restarted_runner_polls_a_held_clone_from_its_job() {
+    let (mut env, a, _b) = a_behind_a_full_slot();
+    let [_, backend, frontend] = orchard_clones(&env);
+    env.restart();
+    release_clone(&env, &backend);
+    env.step();
+    env.step();
+    assert!(
+        clone_asks(&env, &frontend) > 0,
+        "{a}: the next clone is started"
+    );
+}
+
+#[test]
+fn a_failed_clone_parks_and_a_resume_tries_again() {
+    let (mut env, id) = back_half_env(BOTH);
+    env.repo.lock().unwrap().fail_clone = Some("Permission denied (publickey)".into());
+    env.step();
+    let t = env.ticket(&id);
+    let reason = parked_reason(&t).unwrap_or_else(|| panic!("{:?}", t.state));
+    assert!(reason.contains("the tree: could not clone"), "{reason}");
+    assert!(reason.contains("Permission denied"), "{reason}");
+    env.steps_until(&id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the cut", |t, _| t.lanes.len() == 2);
+}
+
+#[test]
+fn two_tickets_of_one_project_share_one_clone() {
+    let (mut env, a) = back_half_env(BOTH);
+    let [_, backend, _] = orchard_clones(&env);
+    hold_clone(&env, &backend);
+    let b = take_orchard(&mut env, 43, BOTH);
+    env.step();
+    env.step();
+    for id in [&a, &b] {
+        assert!(env.ticket(id).tree.is_none());
+        assert_eq!(
+            waiting_for(&env, id).as_deref(),
+            Some("the clone of lane backend")
+        );
+    }
+    release_clone(&env, &backend);
+    env.steps_until(&a, "A cut", |t, _| t.lanes.len() == 2);
+    env.steps_until(&b, "B cut", |t, _| t.lanes.len() == 2);
+}
+
+/// Five points over two reviewers, three from lint and two from style,
+/// with the round question pending. The points' lines in the order the
+/// round file numbers them.
+fn five_points_asked(env: &mut Env) -> (String, Vec<String>) {
+    let id = at_review(env);
+    lint_exits(
+        env,
+        &id,
+        1,
+        1,
+        "- src/a.rs:1: alpha\n- src/a.rs:2: bravo\n- src/a.rs:3: charlie\n",
+    );
+    style_says(env, &id, 1, "- src/x.rs: delta\n- docs: echo\n");
+    env.steps_until(&id, "the round question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|d| d.name == "review-code")
+    });
+    let t = env.ticket(&id);
+    let feedback =
+        std::fs::read_to_string(review_attempt(&t).rounds[0].feedback.clone().unwrap()).unwrap();
+    let points: Vec<String> = feedback
+        .lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .filter(|l| l.starts_with("r1/"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(points.len(), 5, "{feedback}");
+    (id, points)
+}
+
+/// The round question answered `fix` with `note`.
+fn fix_noted(env: &mut Env, id: &str, note: Option<&str>) {
+    let d = env
+        .pending(id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    let now = env.tick();
+    env.runner.decide(id, &d.id, "fix", note, now).unwrap();
+}
+
+/// A point line's id: `r1/lint-2` of `r1/lint-2 (lint): text`.
+fn id_of(line: &str) -> &str {
+    line.split(' ').next().unwrap()
+}
+
+/// A point line's text after its id and reviewer.
+fn text_of(line: &str) -> &str {
+    line.split_once(": ").unwrap().1
+}
+
+/// The owner's `fix` note naming points 1, 3 and 5 is the fixer's
+/// scope: it opens the prompt ahead of everything, the fixer is given a
+/// file with only those points, and the two left out appear nowhere it
+/// reads. A restart between the answer and the launch loses none of it.
+#[test]
+fn a_fix_note_naming_points_passes_only_those_and_opens_the_prompt() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    for (k, line) in points.iter().enumerate() {
+        let listed = format!("\n{} {}", k + 1, id_of(line));
+        assert!(d.question.contains(&listed), "{}", d.question);
+    }
+    assert!(d.question.contains("fix --note"), "{}", d.question);
+    let note = "take points 1, 3 and 5; skip the rest; do not touch the changelog";
+    fix_noted(&mut env, &id, Some(note));
+    env.steps_until(&id, "the note on the round", |t, _| {
+        review_attempt(t).rounds[0].fix_note.is_some()
+    });
+    env.restart();
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    let round = &a.rounds[0];
+    assert_eq!(round.fix_note.as_deref(), Some(note));
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.starts_with(note), "{prompt}");
+    let feedback = round.feedback.clone().unwrap();
+    let chosen = feedback.parent().unwrap().join("fix-points.md");
+    assert_eq!(a.artifacts["r1/fix-points"], chosen);
+    assert!(prompt.contains(&chosen.display().to_string()), "{prompt}");
+    assert!(
+        !prompt.contains(&feedback.display().to_string()),
+        "{prompt}"
+    );
+    let given = std::fs::read_to_string(&chosen).unwrap();
+    for n in [1, 3, 5] {
+        let line = &points[n - 1];
+        assert!(given.contains(&format!("{n}. {line}")), "{given}");
+    }
+    for n in [2, 4] {
+        let line = &points[n - 1];
+        for text in [id_of(line), text_of(line)] {
+            assert!(!given.contains(text), "{text}: {given}");
+            assert!(!prompt.contains(text), "{text}: {prompt}");
+        }
+    }
+    assert!(prompt.contains("Only points 1, 3 and 5"), "{prompt}");
+    // An issue's ticket is no one else's branch.
+    assert!(!prompt.contains("someone else's branch"), "{prompt}");
+}
+
+/// A note that names no point, or names them in doubt, passes the whole
+/// round file; it still opens the prompt as the scope.
+#[test]
+fn a_fix_note_without_a_clear_selection_passes_the_whole_file() {
+    for note in ["keep the public API as it is", "take 1 and 3 or maybe 2"] {
+        let mut env = Env::new();
+        let (id, points) = five_points_asked(&mut env);
+        fix_noted(&mut env, &id, Some(note));
+        env.steps_until(&id, "the implementer", |t, _| {
+            review_attempt(t).rounds[0].implementer.is_some()
+        });
+        let t = env.ticket(&id);
+        let a = review_attempt(&t);
+        let feedback = a.rounds[0].feedback.clone().unwrap();
+        let prompt = last_prompt_of(&env, "implementer");
+        assert!(prompt.starts_with(note), "{prompt}");
+        assert!(prompt.contains(&feedback.display().to_string()), "{prompt}");
+        assert!(!a.artifacts.contains_key("r1/fix-points"));
+        assert!(!feedback.parent().unwrap().join("fix-points.md").exists());
+        assert!(!prompt.contains("Only points"), "{prompt}");
+        assert_eq!(points.len(), 5);
+    }
+}
+
+/// The points a fix note left out are closed: the next round lists them
+/// under their own heading, counts them in neither its open points nor
+/// its scan of them, and does not carry them.
+#[test]
+fn the_points_a_fix_note_left_out_are_listed_apart_and_not_carried() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some("take points 1, 3 and 5"));
+    let response = [1, 3, 5]
+        .iter()
+        .map(|n| format!("- {}: fixed it", id_of(&points[n - 1])))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fix_pass(&mut env, &id, 1, "fix00001", &response, 0);
+    round_started(&mut env, &id, 2);
+    lint_exits(&mut env, &id, 2, 0, "");
+    style_says(&mut env, &id, 2, "No findings.");
+    env.steps_until(&id, "round two gathered", |t, _| {
+        review_attempt(t).rounds[1].feedback.is_some()
+    });
+    let t = env.ticket(&id);
+    let round2 = &review_attempt(&t).rounds[1];
+    assert_eq!(round2.open_points, 0);
+    let text = std::fs::read_to_string(round2.feedback.clone().unwrap()).unwrap();
+    let heading = text.find("## Left out by the fix note").unwrap();
+    for n in [2, 4] {
+        let at = text.find(id_of(&points[n - 1])).unwrap();
+        assert!(heading < at, "{text}");
+    }
+    assert!(!text.contains("## Still open"), "{text}");
+    for n in [1, 3, 5] {
+        assert!(!text.contains(id_of(&points[n - 1])), "{text}");
+    }
+}
+
+/// The ticket's source made a pull request's, as one taken with
+/// `take_pull_requests` reads.
+fn as_pull_request(env: &mut Env, id: &str) {
+    let mut t = env.ticket(id);
+    t.source
+        .pull_requests
+        .push(dispatch::ticket::PullRequestSource {
+            lane: t.lanes[0].name.clone(),
+            provider: "github".into(),
+            repo: "repo".into(),
+            number: 9,
+            url: "https://example.invalid/repo/pull/9".into(),
+            branch: t.lanes[0].branch.clone(),
+            base: "main".into(),
+            remote: String::new(),
+            local: String::new(),
+            head: "base0000".into(),
+            title: "a pull request".into(),
+            seen: None,
+            reported: None,
+            moves: Vec::new(),
+        });
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+}
+
+/// A pull request's round with points, answered `fix` with `note`, and
+/// the fake's file lists: the reviewed diff holds `a.rs` and `b.rs`, the
+/// fix commit `fix00001` touches `a.rs` and `c.rs` (when `lists`). The
+/// implementer commits and answers.
+fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    as_pull_request(&mut env, &id);
+    fix_noted(&mut env, &id, note);
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let t = env.ticket(&id);
+    let round = review_attempt(&t).rounds[0].clone();
+    let tree = t.lanes[0].worktree.clone();
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.contains("someone else's branch"), "{prompt}");
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.heads.insert(tree.clone(), "fix00001".into());
+        if lists {
+            let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+            repo.changed.insert(
+                (tree.clone(), round.base.clone(), round.head.clone()),
+                s(&["a.rs", "b.rs"]),
+            );
+            repo.changed.insert(
+                (tree, round.head.clone(), "fix00001".into()),
+                s(&["a.rs", "c.rs"]),
+            );
+        }
+    }
+    env.finish(
+        &round.implementer.unwrap(),
+        &round.response.unwrap(),
+        "- r1/lint-1: fixed it\n",
+    );
+    (env, id)
+}
+
+/// On a pull request, a fix commit that touches a file outside the
+/// reviewed diff fails the round with the file named, and the owner may
+/// accept it, rerun or park; no checks start.
+#[test]
+fn a_pull_requests_fix_outside_the_reviewed_files_fails_the_round() {
+    let (mut env, id) = pull_request_fixed(None, true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    assert!(
+        matches!(&a.rounds[0].state, RoundState::Failed { reason } if reason.contains("c.rs")),
+        "{:?}",
+        a.rounds[0].state
+    );
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+    assert_eq!(a.rounds[0].head_after.as_deref(), Some("fix00001"));
+    assert!(a.gate.is_none(), "no checks");
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_eq!(d.options, vec!["rerun", "accept", "park"]);
+    assert!(d.question.contains("c.rs"), "{}", d.question);
+    assert!(d.question.contains("resets nothing"), "{}", d.question);
+    assert!(!d.question.contains("b.rs"), "{}", d.question);
+}
+
+/// The file check never passes by failing to run: a listing error fails
+/// the round.
+#[test]
+fn a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round() {
+    let (mut env, id) = pull_request_fixed(None, false);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert!(
+        matches!(&a.rounds[0].state, RoundState::Failed { reason } if reason.contains("could not be listed")),
+        "{:?}",
+        a.rounds[0].state
+    );
+    assert!(a.rounds[0].out_of_scope.is_empty());
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_eq!(d.options, vec!["rerun", "park"]);
+}
+
+/// A fix note that names the extra file lets it through, and the checks
+/// start; one that forbids it does not.
+#[test]
+fn a_fix_note_naming_the_extra_file_lets_it_through() {
+    let (mut env, id) = pull_request_fixed(Some("also update c.rs"), true);
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.rounds[0].state, RoundState::Fixed);
+    assert!(a.rounds[0].out_of_scope.is_empty());
+    assert_eq!(a.gate.as_ref().unwrap().head, "fix00001");
+
+    let (mut env, id) = pull_request_fixed(Some("do not touch c.rs"), true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+}
+
+/// `accept` keeps the commit outside the reviewed files: the attempt
+/// runs on, the round reads as fixed and the checks run at the commit.
+/// A resume after a park asks again with `accept` offered.
+#[test]
+fn accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it() {
+    let (mut env, id) = pull_request_fixed(None, true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let first = env.pending(&id).remove(0);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &first.id, "park", None, now)
+        .unwrap();
+    env.steps_until(&id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the question again", |t, _| {
+        !t.pending_decisions().is_empty()
+    });
+    let again = env.pending(&id).remove(0);
+    assert_ne!(again.id, first.id);
+    assert_eq!(again.options, vec!["rerun", "accept", "park"]);
+    assert!(again.question.contains("c.rs"), "{}", again.question);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &again.id, "accept", None, now)
+        .unwrap();
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    assert_eq!(a.state, AttemptState::Running);
+    assert_eq!(a.rounds[0].state, RoundState::Fixed);
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+    assert_eq!(a.gate.as_ref().unwrap().head, "fix00001");
+    assert_eq!(t.attempts_of("review-code").count(), 1);
+}
+
+// --- a pull request that moves on: a resume, a rerun or a restart
+// starts its stage on the pull request's new head.
+
+/// `pr_pipeline` with a deploy in the repo lane, an agent that looks at
+/// each branch and a second sign-off between the first and the merge
+/// watch.
+fn moving_pr_pipeline(worktrees: &std::path::Path) -> String {
+    pr_pipeline(worktrees)
+        .replacen(
+            "[[stages]]\nname = \"merge\"",
+            "[[stages]]\nname = \"deploy\"\ncontext = \"lane:repo\"\ngate = { kind = \"command\", in = \"lane:repo\", argv = [\"sh\", \"-c\", \"inv deploy\"] }\n\n[[stages]]\nname = \"review-code\"\noperator = \"implementer\"\ncontext = \"each\"\nwrites = [\"notes\"]\nprompt = \"Look at {branch}; notes to {notes}.\"\n\n[[stages]]\nname = \"signoff\"\ncontext = \"each\"\ngate = { kind = \"human\", decision = \"signoff\" }\n\n[[stages]]\nname = \"merge\"",
+            1,
+        )
+        .replacen(
+            "[[stages]]",
+            "[operators.implementer]\nkind = \"claude\"\n\n[[stages]]",
+            1,
+        )
+}
+
+/// A ticket from `repo/9` and `docs/3` under `moving_pr_pipeline`,
+/// signed off, deployed and with its review-code agents launched.
+fn at_moving_review(env: &mut Env) -> String {
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(
+        env.data.pr_pipeline(PROJECT),
+        moving_pr_pipeline(&worktrees),
+    )
+    .unwrap();
+    open_pr(env, "msull/switchboard", 9, "feature/escape", "Escape");
+    open_pr(env, "msull/docs", 3, "feature/escape-docs", "Docs");
+    seed_pr_bases(env);
+    let now = env.tick();
+    let id =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap()
+            .id;
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    env.steps_until(&id, "the deploy", |t, _| {
+        t.attempts_of("deploy").any(|a| a.gate.is_some())
+    });
+    exits(env, &deploy_key(&id, 1), 0);
+    env.steps_until(&id, "review-code's agents", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.session.is_some())
+            .count()
+            == 2
+    });
+    id
+}
+
+/// The repo lane's worktree.
+fn repo_tree(env: &Env, id: &str) -> PathBuf {
+    env.ticket(id).lanes[0].worktree.clone()
+}
+
+/// `origin/pr/9` gains a commit on top of the head the repo lane is at.
+fn pr9_pushed(env: &Env, id: &str, tip: &str) {
+    let tree = repo_tree(env, id);
+    let mut repo = env.repo.lock().unwrap();
+    let head = repo.heads[&tree].clone();
+    repo.fork_points.insert(tree, head);
+    repo.upstream_tips.insert("origin/pr/9".into(), tip.into());
+}
+
+/// `origin/pr/9` rewritten: a tip the repo lane's head is not under.
+fn pr9_force_pushed(env: &Env, id: &str, tip: &str) {
+    let tree = repo_tree(env, id);
+    let mut repo = env.repo.lock().unwrap();
+    repo.fork_points.insert(tree, "elsewhere".into());
+    repo.upstream_tips.insert("origin/pr/9".into(), tip.into());
+}
+
+fn parked_by_hand(env: &mut Env, id: &str) {
+    let now = env.tick();
+    env.runner.request_park(id, Some("for now"), now).unwrap();
+    env.steps_until(id, "parked", |t, _| is_parked(t));
+}
+
+fn resume(env: &mut Env, id: &str) {
+    let now = env.tick();
+    env.runner.resume(id, now).unwrap();
+}
+
+/// How many times the repo lane was fast-forwarded to `origin/pr/9`.
+fn pr9_merges(env: &Env) -> usize {
+    env.repo
+        .lock()
+        .unwrap()
+        .ran
+        .iter()
+        .filter(|(_, argv)| argv.join(" ") == "git merge --ff-only origin/pr/9")
+        .count()
+}
+
+/// `dispatch show <id>`, as the owner reads it.
+fn show_text(env: &Env, id: &str) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        .args(["show", id])
+        .env("DISPATCH_DATA_DIR", &env.data.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn pr9(t: &Ticket) -> &dispatch::ticket::PullRequestSource {
+    t.source
+        .pull_requests
+        .iter()
+        .find(|pr| pr.number == 9)
+        .unwrap()
+}
+
+#[test]
+fn a_resumed_pull_request_ticket_moves_to_the_new_head_before_its_stage_starts() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    let fetched_before = env.repo.lock().unwrap().fetched_pulls.len();
+    resume(&mut env, &id);
+    assert!(env.ticket(&id).pr_sync_due, "a resume asks for the fetch");
+    env.steps_until(&id, "review-code again", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.is_open() && a.session.is_some())
+            .count()
+            == 2
+    });
+    let t = env.ticket(&id);
+    {
+        let repo = env.repo.lock().unwrap();
+        assert!(
+            repo.fetched_pulls[fetched_before..]
+                .iter()
+                .any(|(_, r, n)| r == "origin" && *n == 9),
+            "{:?}",
+            repo.fetched_pulls
+        );
+        assert_eq!(repo.heads[&tree], "new00009");
+    }
+    assert_eq!(pr9_merges(&env), 1);
+    let pr = pr9(&t);
+    assert_eq!(pr.head, "head0009", "the head when taken is kept");
+    assert_eq!(pr.ticket_head(), "new00009");
+    // The fake cuts at `theirs00`, past the head the provider gave at
+    // the take: that is the first move, before the sign-off.
+    assert_eq!(pr.moves.len(), 2, "{:?}", pr.moves);
+    assert_eq!(
+        (pr.moves[0].stage.as_str(), pr.moves[0].from.as_str()),
+        ("inspect", "head0009")
+    );
+    let m = &pr.moves[1];
+    assert_eq!(
+        (m.stage.as_str(), m.from.as_str(), m.to.as_str()),
+        ("review-code", "theirs00", "new00009")
+    );
+    let sessions_started = t
+        .attempts_of("review-code")
+        .filter(|a| a.context == "repo" && a.is_open())
+        .map(|a| a.started_ms)
+        .max()
+        .unwrap();
+    assert!(m.at_ms <= sessions_started, "the move came first");
+    assert!(!t.pr_sync_due);
+    let texts = texts_of_kind(&env, &id, dispatch::events::Kind::HeadMoved);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.contains("before review-code"))
+            .collect::<Vec<_>>(),
+        ["PR #9 in lane repo: theirs0 to new0000 before review-code"]
+    );
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains("PR #9 taken at head000, ticket at new0000"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("moved theirs0 to new0000 before review-code"),
+        "{shown}"
+    );
+    // A second pass with nothing new moves nothing again.
+    env.step();
+    assert_eq!(pr9_merges(&env), 1);
+    assert_eq!(pr9(&env.ticket(&id)).moves.len(), 2);
+}
+
+/// Steps until `done`, answering each `rerun` question asked on the way
+/// with `rerun`.
+fn rerunning_until(env: &mut Env, id: &str, what: &str, done: impl Fn(&Ticket) -> bool) {
+    for _ in 0..12 {
+        if done(&env.ticket(id)) {
+            return;
+        }
+        while let Some(d) = pending_named(env, id, "rerun") {
+            answer(env, id, &d, "rerun");
+        }
+        env.step();
+    }
+    panic!("never reached {what}: {:#?}", env.ticket(id));
+}
+
+/// Every review-code agent still running writes its notes and stops.
+fn review_agents_finish(env: &mut Env, id: &str) {
+    let t = env.ticket(id);
+    let now = env.now;
+    for a in t.attempts_of("review-code").filter(|a| a.is_open()) {
+        std::fs::write(&a.artifacts["notes"], "looked").unwrap();
+        env.sb().stop(a.session.as_deref().unwrap(), now);
+    }
+    for _ in 0..SETTLE_POLLS {
+        env.step();
+    }
+}
+
+/// The open review-code attempt in the repo lane, once its agent runs.
+fn repo_review_running(t: &Ticket) -> bool {
+    t.attempts_of("review-code")
+        .any(|a| a.context == "repo" && a.is_open() && a.session.is_some())
+}
+
+/// The repo lane's move before review-code, as the source records it.
+fn moved_before_review(t: &Ticket) -> Vec<(String, String)> {
+    pr9(t)
+        .moves
+        .iter()
+        .filter(|m| m.stage == "review-code")
+        .map(|m| (m.from.clone(), m.to.clone()))
+        .collect()
+}
+
+#[test]
+fn a_rerun_sent_back_from_a_sign_off_starts_the_agent_on_the_new_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    review_agents_finish(&mut env, &id);
+    env.steps_until(&id, "the signoff question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "signoff")
+    });
+    pr9_pushed(&env, &id, "new00009");
+    let t = env.ticket(&id);
+    let repo_signoff = t
+        .pending_decisions()
+        .into_iter()
+        .find(|d| {
+            d.name == "signoff"
+                && d.attempt.as_ref().is_some_and(|(stage, n)| {
+                    t.attempts
+                        .iter()
+                        .any(|a| &a.stage == stage && a.n == *n && a.context == "repo")
+                })
+        })
+        .unwrap()
+        .clone();
+    let now = env.tick();
+    env.runner
+        .decide(
+            &id,
+            &repo_signoff.id,
+            "rerun",
+            Some("look at the new commit"),
+            now,
+        )
+        .unwrap();
+    assert!(env.ticket(&id).pr_sync_due);
+    env.steps_until(&id, "review-code again in the repo lane", |t, _| {
+        repo_review_running(t) && t.attempts_of("review-code").count() == 3
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        moved_before_review(&t),
+        [("theirs00".to_owned(), "new00009".to_owned())]
+    );
+    assert_eq!(
+        env.repo.lock().unwrap().heads[&repo_tree(&env, &id)],
+        "new00009"
+    );
+    // The docs lane's sign-off is still open, so its branch waits for it.
+    assert!(
+        t.attempts_of("signoff")
+            .any(|a| a.context == "docs" && a.is_open())
+    );
+    assert!(t.pr_sync_due);
+}
+
+#[test]
+fn a_rerun_of_a_failed_agent_starts_it_on_the_new_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    // The repo lane's agent stops without its notes and is given up on.
+    let t = env.ticket(&id);
+    let session = t
+        .attempts_of("review-code")
+        .find(|a| a.context == "repo")
+        .and_then(|a| a.session.clone())
+        .unwrap();
+    let now = env.now;
+    env.sb().stop(&session, now);
+    env.idle_past_grace();
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    pr9_pushed(&env, &id, "new00009");
+    answer_named(&mut env, &id, "rerun", "rerun");
+    assert!(env.ticket(&id).pr_sync_due);
+    env.steps_until(&id, "review-code again in the repo lane", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.context == "repo")
+            .count()
+            == 2
+            && repo_review_running(t)
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        moved_before_review(&t),
+        [("theirs00".to_owned(), "new00009".to_owned())]
+    );
+    assert_eq!(pr9_merges(&env), 1);
+}
+
+#[test]
+fn a_same_stage_restart_starts_on_the_new_head_and_a_ranged_one_is_still_refused() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    pr9_pushed(&env, &id, "new00009");
+    let t = restart_at(&mut env, &id, None);
+    assert!(t.pr_sync_due, "{:?}", t.state);
+    rerunning_until(&mut env, &id, "review-code again", |t| {
+        repo_review_running(t)
+            && t.attempts_of("review-code")
+                .filter(|a| a.context == "repo")
+                .count()
+                == 2
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        moved_before_review(&t),
+        [("theirs00".to_owned(), "new00009".to_owned())]
+    );
+    assert!(!t.pr_sync_due);
+    let e = restart_refused(&mut env, &id, Some("inspect"));
+    assert!(e.contains("someone else's branches"), "{e}");
+}
+
+#[test]
+fn a_force_push_parks_naming_both_heads_and_a_resume_past_it_runs_at_the_old_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    pr9_force_pushed(&env, &id, "forced09");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains(
+            "lane repo: PR #9 branch feature/escape was rewritten (a force push?): the ticket is at theirs00, the remote is at forced09"
+        ),
+        "{reason}"
+    );
+    let pr = pr9(&t);
+    assert!(moved_before_review(&t).is_empty());
+    assert_eq!(pr.ticket_head(), "theirs00");
+    assert_eq!(pr.seen.as_ref().unwrap().head, "forced09");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    // The owner resumes past it: the same tip is not asked about again,
+    // and the stage runs where the ticket is.
+    resume(&mut env, &id);
+    rerunning_until(&mut env, &id, "review-code again", |t| {
+        repo_review_running(t)
+            && t.attempts_of("review-code")
+                .filter(|a| a.context == "repo")
+                .count()
+                == 2
+    });
+    let t = env.ticket(&id);
+    assert!(t.active());
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    assert!(moved_before_review(&t).is_empty());
+}
+
+#[test]
+fn a_different_rewritten_tip_after_a_resume_parks_again() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    pr9_force_pushed(&env, &id, "forced09");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    resume(&mut env, &id);
+    rerunning_until(&mut env, &id, "review-code again", repo_review_running);
+    parked_by_hand(&mut env, &id);
+    pr9_force_pushed(&env, &id, "forced10");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked for the second rewrite", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("the remote is at forced10"), "{reason}");
+    assert_eq!(pr9(&t).seen.as_ref().unwrap().head, "forced10");
+}
+
+#[test]
+fn a_lane_ahead_of_the_remote_is_not_a_rewrite_and_is_left_alone() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    {
+        // The remote's tip is an ancestor of the lane's head: a commit
+        // made here and not pushed.
+        let mut repo = env.repo.lock().unwrap();
+        repo.fork_points.insert(tree.clone(), "behind09".into());
+        repo.upstream_tips
+            .insert("origin/pr/9".into(), "behind09".into());
+    }
+    resume(&mut env, &id);
+    rerunning_until(&mut env, &id, "review-code again", repo_review_running);
+    let t = env.ticket(&id);
+    assert!(t.active());
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    assert_eq!(pr9(&t).seen.as_ref().unwrap().head, "behind09");
+}
+
+#[test]
+fn new_commits_over_a_tree_that_is_not_clean_park_without_blaming_a_force_push() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    let tree = repo_tree(&env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    env.repo.lock().unwrap().dirty.push(tree.clone());
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    let t = env.ticket(&id);
+    let TicketState::Parked { reason } = &t.state else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("lane repo: PR #9 has new commits (theirs00 to new00009) but the tree at"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("is not clean, so the branch was not moved"),
+        "{reason}"
+    );
+    assert!(!reason.contains("force push"), "{reason}");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert!(moved_before_review(&t).is_empty());
+}
+
+#[test]
+fn a_mirrors_pull_request_moves_to_the_branch_its_remote_has() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    let text = moving_pr_pipeline(&worktrees).replace(
+        "repo = \"git@github.com:msull/docs.git\"\n",
+        "repo = \"git@github.com:msull/docs.git\"\nremotes = { bb = \"git@bitbucket.org:msull/docs.git\" }\n",
+    );
+    std::fs::write(env.data.pr_pipeline(PROJECT), text).unwrap();
+    env.bitbucket.lock().unwrap().prs.push((
+        "msull/docs".into(),
+        "feature/escape-docs".into(),
+        PullRequest {
+            number: 3,
+            url: "https://bitbucket.org/msull/docs/pull-requests/3".into(),
+            head: "theirs00".into(),
+            state: "open".into(),
+            mergeable: None,
+            branch: "feature/escape-docs".into(),
+            base: "dev".into(),
+            title: "Document escape".into(),
+            merge_commit: None,
+        },
+    ));
+    let now = env.tick();
+    let id = dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["bb:docs/3"], now)
+        .unwrap()
+        .id;
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "review-code's agent", |t, _| {
+        t.attempts_of("review-code").any(|a| a.session.is_some())
+    });
+    parked_by_hand(&mut env, &id);
+    let tree = env.ticket(&id).lanes[0].worktree.clone();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.fork_points.insert(tree.clone(), "theirs00".into());
+        repo.upstream_tips
+            .insert("bb/feature/escape-docs".into(), "bbnew003".into());
+    }
+    let fetched_before = env.repo.lock().unwrap().fetched.len();
+    resume(&mut env, &id);
+    env.steps_until(&id, "review-code again", |t, _| {
+        t.attempts_of("review-code")
+            .filter(|a| a.is_open() && a.session.is_some())
+            .count()
+            == 1
+            && t.attempts_of("review-code").count() == 2
+    });
+    let repo = env.repo.lock().unwrap();
+    assert!(
+        repo.ran.iter().any(|(d, argv)| d == &tree
+            && argv.join(" ") == "git merge --ff-only bb/feature/escape-docs"),
+        "{:?}",
+        repo.ran
+    );
+    assert!(repo.fetched_pulls.is_empty(), "no pull ref on Bitbucket");
+    assert!(
+        repo.fetched[fetched_before..]
+            .iter()
+            .any(|(_, r)| r == "bb"),
+        "{:?}",
+        repo.fetched
+    );
+    assert_eq!(repo.heads[&tree], "bbnew003");
+    drop(repo);
+    let t = env.ticket(&id);
+    let pr = &t.source.pull_requests[0];
+    assert_eq!(pr.ticket_head(), "bbnew003");
+    assert_eq!(pr.moves.len(), 1, "{:?}", pr.moves);
+}
+
+#[test]
+fn no_fetch_lands_while_a_gate_runs_in_the_lane() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(
+        env.data.pr_pipeline(PROJECT),
+        moving_pr_pipeline(&worktrees),
+    )
+    .unwrap();
+    open_pr(&env, "msull/switchboard", 9, "feature/escape", "Escape");
+    open_pr(&env, "msull/docs", 3, "feature/escape-docs", "Docs");
+    seed_pr_bases(&env);
+    let now = env.tick();
+    let id =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap()
+            .id;
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    env.steps_until(&id, "the deploy running", |t, _| {
+        t.attempts_of("deploy").any(|a| a.gate.is_some())
+    });
+    let tree = repo_tree(&env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    // A sync asked for while the deploy's checks run in the repo lane.
+    let mut t = env.ticket(&id);
+    t.pr_sync_due = true;
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+    env.step();
+    env.step();
+    let t = env.ticket(&id);
+    assert!(t.pr_sync_due, "left for a later pass");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "theirs00");
+    assert_eq!(pr9_merges(&env), 0);
+    assert!(t.attempts_of("deploy").any(Attempt::is_open));
+}
+
+#[test]
+fn earlier_stages_are_not_run_again_and_show_says_what_was_made_at_the_old_head() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    pr9_pushed(&env, &id, "new00009");
+    resume(&mut env, &id);
+    env.steps_until(&id, "review-code again", |t, _| {
+        repo_review_running(t) && !t.pr_sync_due
+    });
+    let t = env.ticket(&id);
+    assert_eq!(t.attempts_of("inspect").count(), 2, "no sign-off again");
+    assert_eq!(t.attempts_of("deploy").count(), 1, "no deploy again");
+    let deploy = t.attempts_of("deploy").next().unwrap();
+    let ended = deploy.ended_ms.unwrap();
+    assert_eq!(t.head_when("repo", ended), Some("theirs00"));
+    let shown = show_text(&env, &id);
+    let deploy_line = shown
+        .lines()
+        .skip_while(|l| *l != "deploy:")
+        .nth(1)
+        .unwrap();
+    assert!(deploy_line.ends_with(", made at theirs0"), "{shown}");
+    let inspect_answers: Vec<&str> = shown
+        .lines()
+        .filter(|l| l.contains("[inspect] inspect: answered proceed"))
+        .collect();
+    assert_eq!(inspect_answers.len(), 2, "{shown}");
+    assert_eq!(
+        inspect_answers
+            .iter()
+            .filter(|l| l.contains(", made at theirs0"))
+            .count(),
+        1,
+        "only the repo lane's answer is from before its move: {shown}"
+    );
+}
+
+/// The brief's text for the project, as the owner reads it.
+fn brief_text(env: &Env) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        .args(["brief", PROJECT])
+        .env("DISPATCH_DATA_DIR", &env.data.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn the_merge_watch_keeps_what_the_provider_reports_and_show_prints_it() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(env.data.pr_pipeline(PROJECT), pr_pipeline(&worktrees)).unwrap();
+    open_pr(&env, "msull/switchboard", 9, "feature/escape", "Escape");
+    open_pr(&env, "msull/docs", 3, "feature/escape-docs", "Docs");
+    seed_pr_bases(&env);
+    let now = env.tick();
+    let id =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap()
+            .id;
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    // The author pushed: the provider's open PR is ahead of the lane.
+    for (_, _, pr) in &mut env.prs.lock().unwrap().prs {
+        pr.head = format!("ahead00{}", pr.number);
+    }
+    env.steps_until(&id, "the merge watch's reading", |t, _| {
+        pr9(t).reported.is_some()
+    });
+    let t = env.ticket(&id);
+    assert_eq!(pr9(&t).reported.as_ref().unwrap().head, "ahead009");
+    assert!(
+        !pr9(&t).moved_on(),
+        "a provider's head is never the compared one"
+    );
+    let looked = env.prs.lock().unwrap().looked;
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains("the provider reports ahead00 (read "),
+        "{shown}"
+    );
+    let brief = brief_text(&env);
+    assert!(!brief.contains("PR #9 at"), "{brief}");
+    assert_eq!(
+        env.prs.lock().unwrap().looked,
+        looked,
+        "show reads no provider"
+    );
+}
+
+#[test]
+fn a_ticket_parked_by_a_force_push_says_where_the_pull_request_is() {
+    let mut env = Env::new();
+    let id = at_moving_review(&mut env);
+    parked_by_hand(&mut env, &id);
+    pr9_force_pushed(&env, &id, "forced09");
+    resume(&mut env, &id);
+    env.steps_until(&id, "parked again", |t, _| is_parked(t));
+    assert!(pr9(&env.ticket(&id)).moved_on());
+    let looked = env.prs.lock().unwrap().looked;
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains("the pull request is at forced0, the ticket at theirs0 (read "),
+        "{shown}"
+    );
+    let brief = brief_text(&env);
+    assert!(
+        brief.contains(" · PR #9 at forced0, ticket at theirs0"),
+        "{brief}"
+    );
+    assert_eq!(env.prs.lock().unwrap().looked, looked);
 }

@@ -122,6 +122,10 @@ public protocol HostAPI: Sendable {
     func resumeTicket(_ ticket: String) async throws -> Envelope<TicketResumedBody>
     func closeTicket(_ ticket: String) async throws -> Envelope<TicketResumedBody>
     func ticketFile(_ ticket: String, key: String) async throws -> Envelope<TicketFileBody>
+    func editedFiles(_ id: String) async throws -> Envelope<EditedFilesBody>
+    func diff(_ id: String, base: String, path: String) async throws -> Envelope<FileDiffBody>
+    /// The files of every project on the host whose path matches `query`.
+    func findFiles(_ query: String) async throws -> Envelope<FindBody>
     func ticketEvents(_ ticket: String) async throws -> Envelope<TicketEventsBody>
 }
 
@@ -307,6 +311,17 @@ public final class HostClient: HostAPI, @unchecked Sendable {
         return try await get("projects/\(project)/files/\(escaped)", query: nil)
     }
 
+    public func editedFiles(_ id: String) async throws -> Envelope<EditedFilesBody> {
+        try await get("sessions/\(id)/files", query: nil)
+    }
+
+    public func diff(_ id: String, base: String, path: String) async throws -> Envelope<FileDiffBody> {
+        let escaped = path.split(separator: "/", omittingEmptySubsequences: false)
+            .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+            .joined(separator: "/")
+        return try await get("sessions/\(id)/diff/\(base)/\(escaped)", query: nil)
+    }
+
     public func tickets() async throws -> Envelope<TicketsBody> {
         try await get("dispatch/tickets", query: nil)
     }
@@ -337,6 +352,13 @@ public final class HostClient: HostAPI, @unchecked Sendable {
 
     public func runs(_ id: String) async throws -> Envelope<RunsBody> {
         try await get("sessions/\(id)/runs", query: nil)
+    }
+
+    public func findFiles(_ query: String) async throws -> Envelope<FindBody> {
+        // The host reads `%XX` back in `q` and nothing else, so every
+        // byte that is not a letter or digit goes escaped.
+        let escaped = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        return try await get("files/find", query: "q=\(escaped)")
     }
 
     public func runOutput(_ id: String, run: Int, lines: Int?) async throws -> Envelope<RunOutputBody> {

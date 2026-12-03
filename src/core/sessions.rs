@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use crate::core::action::{AppCore, Clock, Effect, Flight, FlightKind, Out, View};
 use crate::core::model::{
-    Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, Launch, ProjectId,
-    RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
+    Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, DispatchRole, Launch,
+    ProjectId, RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
 };
 use crate::core::reconcile::env_with_record_id;
 use crate::ports::agent::AgentLaunch;
@@ -89,7 +89,10 @@ impl AppCore {
             env: Vec::new(),
             env_sets: Vec::new(),
             token_hash: None,
+            standing: None,
+            replaced: Vec::new(),
             asking: None,
+            dispatch_role: None,
         });
         out.touch(project);
         Some(id)
@@ -113,7 +116,7 @@ impl AppCore {
         // A fresh agent is a new conversation: a handle left from the old
         // one would stop Codex discovery from binding the new rollout.
         if matches!(record.kind, SessionKind::Agent(_)) && record.resume.is_some() {
-            self.edit_session(id, out, |s| s.resume = None);
+            self.edit_session(id, out, |s| s.replace_resume(None));
         }
         // A record the control port owns is marked before its launch is
         // asked for, and saved with the mark, so a restart in between
@@ -231,6 +234,11 @@ impl AppCore {
                 match (record.kind, &record.resume) {
                     (SessionKind::Agent(_), Some(handle)) if !record.not_resumable => {
                         let handle = handle.clone();
+                        // The old conversation has read its files; no
+                        // launch prompt is owed to it.
+                        if record.standing.is_some() {
+                            self.set_brief_pending(id, false, out);
+                        }
                         self.start_flight(id, FlightKind::Preflight, now);
                         out.push(Effect::CheckTranscript { id, handle });
                     }
@@ -240,7 +248,11 @@ impl AppCore {
                         if record.not_resumable {
                             self.edit_session(id, out, |s| s.not_resumable = false);
                         }
-                        self.launch_fresh(id, now, out);
+                        if record.standing.is_some() {
+                            self.launch_standing(id, false, now, out);
+                        } else {
+                            self.launch_fresh(id, now, out);
+                        }
                     }
                 }
             }
@@ -270,9 +282,38 @@ impl AppCore {
         self.return_to_session(id, now, out);
     }
 
+    /// A new run of a command record through the control port: refused
+    /// unless it is a runnable command whose pane is not running, so a
+    /// device can start only what the owner made or approved, and never
+    /// a second copy of a run in progress.
+    pub(super) fn control_run(&mut self, id: RecordId, now: Clock, out: &mut Out) {
+        let Some(record) = self.session(id) else {
+            self.error("no such session");
+            return;
+        };
+        if !matches!(record.kind, SessionKind::Command) {
+            self.error("not a command; only a command session is run");
+            return;
+        }
+        if !record.runnable() {
+            let name = record.name.clone();
+            self.error(format!(
+                "{name} comes from .switchboard/project.json and is not approved; approve it in the Run tab"
+            ));
+            return;
+        }
+        if self.is_running(id) || self.is_in_flight(id) {
+            self.error("running; wait for the run to end");
+            return;
+        }
+        self.restart_session(id, now, out);
+    }
+
     /// Kill the pane if there is one, then launch the record fresh.
     /// Agents are not restarted this way (a restart would lose the
-    /// conversation); for them it is a plain return.
+    /// conversation); for them it is a plain return. A standing agent is
+    /// the exception: its memory is its directory, so a restart is a
+    /// fresh session there with its launch prompt.
     pub(super) fn restart_session(&mut self, id: RecordId, now: Clock, out: &mut Out) {
         if self.is_in_flight(id) {
             return;
@@ -280,7 +321,8 @@ impl AppCore {
         let Some(record) = self.session(id) else {
             return;
         };
-        if matches!(record.kind, SessionKind::Agent(_)) {
+        let standing = record.standing.is_some();
+        if matches!(record.kind, SessionKind::Agent(_)) && !standing {
             self.return_to_session(id, now, out);
             return;
         }
@@ -289,7 +331,11 @@ impl AppCore {
             return;
         }
         self.kill_and_forget(id, out);
-        self.launch_fresh(id, now, out);
+        if standing {
+            self.launch_standing(id, true, now, out);
+        } else {
+            self.launch_fresh(id, now, out);
+        }
     }
 
     /// Whether the host process for this record is alive.
@@ -597,7 +643,7 @@ impl AppCore {
         };
         self.kill_pane(id, out);
         self.edit_session(id, out, |s| {
-            s.resume = Some(handle);
+            s.replace_resume(Some(handle));
             s.not_resumable = false;
             s.discard = Some(Discarded {
                 previous,
@@ -628,7 +674,7 @@ impl AppCore {
         };
         self.kill_pane(id, out);
         self.edit_session(id, out, |s| {
-            s.resume = Some(discarded.previous);
+            s.replace_resume(Some(discarded.previous));
             s.not_resumable = false;
             s.discard = None;
         });
@@ -685,7 +731,14 @@ impl AppCore {
             outputs: Vec::new(),
             // The copy gets its own token at its own launch.
             token_hash: None,
+            standing: None,
             asking: None,
+            // The copy's own launches fill it; the source's are no
+            // conversation this record was ever on.
+            replaced: Vec::new(),
+            // The owner's copy is not Dispatch's, whatever made the
+            // source.
+            dispatch_role: None,
             // `env_sets` comes from the source on purpose: the owner asked
             // for this copy of the same conversation, which keeps the
             // source's `env` the same way.
@@ -708,6 +761,7 @@ impl AppCore {
         prompt: String,
         notes: String,
         env_sets: Vec<String>,
+        dispatch_role: Option<DispatchRole>,
         now: Clock,
         out: &mut Out,
     ) -> Option<RecordId> {
@@ -751,7 +805,11 @@ impl AppCore {
             env: Vec::new(),
             env_sets,
             token_hash: None,
+            standing: None,
             asking: None,
+            replaced: Vec::new(),
+            // What the asker says this copy is for, never the source's.
+            dispatch_role,
             ..record
         });
         out.touch(record.project);
@@ -845,7 +903,7 @@ impl AppCore {
                     launch.argv.push(prompt);
                 }
                 if let Some(handle) = launch.resume {
-                    record.resume = Some(handle);
+                    record.replace_resume(Some(handle));
                     let project = record.project;
                     out.touch(project);
                 }
@@ -890,9 +948,14 @@ impl AppCore {
                     s.pending_at_stop = None;
                     s.last_exit = None;
                     s.pending_launch = false;
+                    // Nor stayed silent: a run belongs to one session.
+                    if let Some(standing) = &mut s.standing {
+                        standing.silent = None;
+                    }
                 });
                 // Nor been sent anything for an ask it no longer has.
                 self.relayed.retain(|r| *r != id);
+                self.turns.retain(|(r, _)| *r != id);
                 self.spawned_at.retain(|(r, _)| *r != id);
                 self.spawned_at.push((id, now.wall));
                 // Until the next host poll, treat the session as running so
@@ -972,7 +1035,12 @@ impl AppCore {
                     "Codex session id unknown for {name}: the only new rollout belongs to another card"
                 ));
             }
-            Ok(Some(handle)) => self.edit_session(id, out, |s| s.resume = Some(handle)),
+            Ok(Some(handle)) => {
+                self.edit_session(id, out, |s| s.resume = Some(handle));
+                // A rollout exists only once the first prompt reached
+                // Codex, so a standing agent's brief has been delivered.
+                self.codex_brief_delivered(id, out);
+            }
             Ok(None) => {
                 let name = self.session_name(id);
                 self.error_about(id, format!("Codex session id unknown for {name}"));

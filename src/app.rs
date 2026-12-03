@@ -4,7 +4,7 @@
 //! lives in [`crate::ui`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -25,9 +25,10 @@ use crate::adapters::scrollback::scrollback_dir;
 use crate::cadence::{self, Cadence, Step};
 use crate::content::{
     self, ACTIVITY_BYTES_CAP, ContentJob, ContentKey, ContentVersion, ContentView, ContentWorker,
-    ConversationCache, FILE_BYTES_CAP, Observed, PAGE_TURNS_CAP, PAGE_TURNS_DEFAULT, PageFrom,
-    Policy, PolicySpec, RUN_LINES_CAP, SCREEN_LINES_CAP, SCREEN_SLACK_LINES, Source,
-    TURN_BYTES_CAP, TicketPart, WATCH_CAP, WATCH_IDLE, Watch, redact,
+    ConversationCache, FILE_BYTES_CAP, FIND_HITS, FIND_HITS_CAP, FIND_QUERY_CAP, Observed,
+    PAGE_TURNS_CAP, PAGE_TURNS_DEFAULT, PageFrom, Policy, PolicySpec, RUN_LINES_CAP,
+    SCREEN_LINES_CAP, SCREEN_SLACK_LINES, Source, TURN_BYTES_CAP, TicketPart, WATCH_CAP,
+    WATCH_IDLE, Watch, redact,
 };
 use crate::core::revision::Fingerprints;
 use crate::core::{
@@ -36,13 +37,14 @@ use crate::core::{
     SessionKind, SessionRecord, SetsResolved, SpaceId, View, WorkflowId, aws_view, file_refs,
     resolve_sets, token_hash,
 };
+use crate::hostwork::{Capture, Done, HostWork, PaneWrite, Purpose, WriteKind};
 use crate::ports::agent::AgentLauncher;
 use crate::ports::artifacts::ArtifactFinder;
 use crate::ports::control::{OpLine, Operations};
 use crate::ports::controller::Controller;
 use crate::ports::dispatch::{Body, BuildId, DispatchPort, Reply, Status};
 use crate::ports::events::EventSource;
-use crate::ports::host::{HostId, ProcessHost, SpawnSpec};
+use crate::ports::host::{HostId, HostStatus, ProcessHost, SpawnSpec};
 use crate::ports::opener::Opener;
 use crate::ports::project_config::ProjectConfigReader;
 use crate::ports::remote::{Advertisement, Advertiser, Listen, PairedDevice, RemoteStore, Scope};
@@ -78,11 +80,16 @@ pub struct Services {
     /// An `Arc`: the content worker resolves policies through it.
     pub secrets: Arc<dyn SecretStore>,
     pub project_config: Box<dyn ProjectConfigReader>,
+    /// Standing agents' directories under the data directory.
+    pub standing: Box<dyn crate::ports::standing::StandingFiles>,
     pub round_files: Box<dyn RoundFiles>,
     /// A branch's commits and files over its base, for the ticket page.
     /// An `Arc` rather than a `Box`: the page hands a clone to the thread
     /// that reads git while `Services` stays borrowed by the frame.
     pub changes: std::sync::Arc<dyn crate::ports::changes::BranchChanges>,
+    /// A working copy against its base, for the files a session edited,
+    /// read on the content worker.
+    pub working: std::sync::Arc<dyn crate::ports::changes::WorkingChanges>,
     pub artifacts: Box<dyn ArtifactFinder>,
     /// The hand controller (a nunchuk over serial); a fake in tests.
     pub controller: Box<dyn Controller>,
@@ -174,6 +181,9 @@ pub struct SwitchboardApp {
     /// Definition file mtimes as last seen, per project, so the poll
     /// re-reads only a changed file.
     config_seen: HashMap<ProjectId, Option<SystemTime>>,
+    /// What the last poll of each standing agent's directory saw, so
+    /// only a change is dispatched.
+    standing_seen: HashMap<RecordId, crate::ports::standing::StandingState>,
     last_config: Option<Instant>,
     /// Parsed transcripts with the version each was read at, for the
     /// views and a remote port alike.
@@ -196,6 +206,14 @@ pub struct SwitchboardApp {
     /// `SWITCHBOARD_REMOTE_PORT`: a port in place of the identity's, so
     /// two instances can run on one machine; `0` picks a free one.
     remote_port_override: Option<u16>,
+    /// The home directory `project.add` from a device is held under;
+    /// the user's own unless a test sets one.
+    remote_home: Option<PathBuf>,
+    /// The owner-channel message each device op made, by device and op.
+    asks_by_op: HashMap<String, dispatch_control::AskView>,
+    /// The keys of `asks_by_op`, oldest first, so the oldest goes when
+    /// the map is full.
+    ask_op_order: VecDeque<String>,
     /// The remote port's refusals since the last summary line. In a
     /// `RefCell` because `refuse` takes `&self` at every call site;
     /// the frame is one thread and `count_refusal` and
@@ -236,6 +254,14 @@ pub struct SwitchboardApp {
     policy_epoch: u64,
     /// File diffs being read on threads of their own.
     diff_reads: DiffReads,
+    /// Host polls and pane writes on their worker threads.
+    host_work: HostWork,
+    /// Moves whenever the frame changes the host itself. A list asked for
+    /// under an older value may not show that change, and a pane it omits
+    /// would read as gone, so it is dropped rather than applied.
+    host_gen: u64,
+    /// Transcripts being read on threads of their own.
+    conversation_reads: ConversationReads,
     /// What the update threads answer, each one an action for the
     /// next frame.
     update_results: UpdateResults,
@@ -313,6 +339,9 @@ struct TicketReply {
     call: Body,
     reply: mpsc::SyncSender<RemoteReply>,
     asked: Instant,
+    /// The device's op for an owner-channel message, kept with the
+    /// answer so a repeat after a lost reply asks nothing twice.
+    op: Option<String>,
 }
 
 /// A file diff's answer from its thread.
@@ -378,6 +407,30 @@ impl Default for DiffReads {
     }
 }
 
+/// What a transcript read's thread answers. `modified` was taken before
+/// the read, so a file that grew during it is read again on the next
+/// refresh.
+struct ConversationDone {
+    id: RecordId,
+    handle: ResumeHandle,
+    modified: Option<SystemTime>,
+    result: Result<crate::ports::transcript::Conversation, String>,
+}
+
+/// The threads reading transcripts: each sends one answer, and the
+/// cache's `is_reading` says which are not yet drained.
+struct ConversationReads {
+    tx: std::sync::mpsc::Sender<ConversationDone>,
+    rx: std::sync::mpsc::Receiver<ConversationDone>,
+}
+
+impl Default for ConversationReads {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self { tx, rx }
+    }
+}
+
 /// Turn an adapter failure into the notice the user sees; the log keeps
 /// the same line. `what` names the attempt, e.g. "kill s-1".
 fn failed<E: std::fmt::Display, W: Into<String>>(
@@ -399,6 +452,7 @@ impl SwitchboardApp {
         // `take` moves the boxed port out and leaves `None`, so the
         // worker owns the only handle to it.
         let dispatch_port = DispatchWorker::new(services.dispatch.take());
+        let host_work = HostWork::new(&services.host);
         Self {
             core: AppCore::new(),
             services,
@@ -411,6 +465,7 @@ impl SwitchboardApp {
             last_caption: None,
             discoveries: Vec::new(),
             config_seen: HashMap::new(),
+            standing_seen: HashMap::new(),
             last_config: None,
             conversations: ConversationCache::default(),
             ui_state: UiState::default(),
@@ -421,6 +476,9 @@ impl SwitchboardApp {
             remote_wake: None,
             remote_bound: None,
             remote_port_override: None,
+            remote_home: None,
+            asks_by_op: HashMap::new(),
+            ask_op_order: VecDeque::new(),
             refusals: RefCell::new(RefusalSummary::default()),
             epoch: uuid::Uuid::new_v4(),
             revision: 0,
@@ -438,6 +496,9 @@ impl SwitchboardApp {
             last_watch_sweep: None,
             policy_epoch: 0,
             diff_reads: DiffReads::default(),
+            host_work,
+            host_gen: 0,
+            conversation_reads: ConversationReads::default(),
             update_results: UpdateResults::default(),
             pending_update: None,
         }
@@ -464,7 +525,12 @@ impl SwitchboardApp {
         });
         self.cadence = Some(Cadence::started(Instant::now()));
         self.poll_events();
-        self.poll_host();
+        // On this thread, before the first frame: `rearm_discoveries`
+        // reads the running sessions the list reconciles.
+        match self.services.host.list() {
+            Ok(list) => self.host_listed(list),
+            Err(e) => log::warn!("host list failed: {e}"),
+        }
         self.rearm_discoveries();
     }
 
@@ -521,7 +587,23 @@ impl SwitchboardApp {
         if self.record_actions {
             self.dispatched.push(action.clone());
         }
+        // Every route that sends a message reaches the end of it: forget
+        // that any window drew the session, so each one that draws its
+        // conversation next opens it afresh, at the end.
+        if let AppAction::SendMessage { id, .. } = &action {
+            self.ui_state
+                .conversation_now
+                .retain(|_, shown| shown != id);
+        }
+        let view_before = self.core.view();
         self.dispatch_inner(action);
+        // Coming to a session is when its copy has to be right, not up
+        // to one caption interval later.
+        if let View::Session(id) = self.core.view()
+            && view_before != View::Session(id)
+        {
+            self.refresh_conversation(id);
+        }
         self.diff_pass();
         self.sweep_watches();
     }
@@ -604,18 +686,14 @@ impl SwitchboardApp {
         }
     }
 
-    /// Type a message from one of the owner's boxes and settle that box's
-    /// draft by the outcome. The box keeps its draft until the pane has
-    /// the text, so a dead session or a failed write leaves it to resend.
-    fn send_message(
-        &mut self,
-        id: RecordId,
-        host: &HostId,
-        text: String,
-        from: Composer,
-    ) -> Option<AppAction> {
-        let result = self.services.host.write_line(host, &text);
-        match (from, result.is_ok()) {
+    /// Settle a box's draft by how its message's write went. The box
+    /// keeps its draft until the pane has the text, so a dead session or
+    /// a failed write leaves it to resend.
+    fn settle_message(&mut self, id: RecordId, text: String, from: Composer, sent: bool) {
+        if from == Composer::Line {
+            self.ui_state.sending.remove(&id);
+        }
+        match (from, sent) {
             // Only while the draft is still this message: the owner may
             // have typed on since it was sent.
             (Composer::Line, true) => {
@@ -630,7 +708,6 @@ impl SwitchboardApp {
                 self.ui_state.primed.insert(id, text);
             }
         }
-        failed(result, || format!("send a message to {}", host.0))
     }
 
     /// The persistence effects; only a workspace save reports back.
@@ -780,10 +857,13 @@ impl SwitchboardApp {
                 host,
                 title,
                 cwd,
-            } => Some(AppAction::Attached {
-                id,
-                result: self.attach(&host, &title, &cwd),
-            }),
+            } => {
+                self.host_gen += 1;
+                Some(AppAction::Attached {
+                    id,
+                    result: self.attach(&host, &title, &cwd),
+                })
+            }
             Effect::SendInput { .. }
             | Effect::SendMessage { .. }
             | Effect::SendAnswer { .. }
@@ -804,7 +884,41 @@ impl SwitchboardApp {
                 project,
                 result: s.project_config.write_text(&root, &text),
             }),
-            Effect::Kill(host) => failed(s.host.kill(&host), || format!("kill {}", host.0)),
+            Effect::PrepareStanding {
+                name,
+                agent,
+                instructions,
+                launch_flags,
+            } => {
+                let result = s.standing.prepare(&name, agent, instructions.as_deref());
+                Some(AppAction::StandingPrepared {
+                    name,
+                    agent,
+                    launch_flags,
+                    result,
+                })
+            }
+            Effect::WriteStandingInstructions {
+                id,
+                agent,
+                dir,
+                text,
+            } => Some(AppAction::StandingInstructionsWritten {
+                id,
+                result: s.standing.write_instructions(&dir, agent, &text),
+            }),
+            Effect::RefreshStandingBase { id, agent, dir } => {
+                Some(AppAction::StandingBaseRefreshed {
+                    id,
+                    result: s.standing.refresh_base(&dir, agent),
+                })
+            }
+            Effect::Kill(host) => {
+                self.host_gen += 1;
+                failed(self.services.host.kill(&host), || {
+                    format!("kill {}", host.0)
+                })
+            }
             Effect::Forget(_)
             | Effect::RemoveLog(_)
             | Effect::LogOperation { .. }
@@ -837,26 +951,51 @@ impl SwitchboardApp {
         }
     }
 
-    /// The writes into a pane, kept out of `run_effect` for its length.
+    /// The writes into a pane go to the write lane in the order they ran;
+    /// `drain_host_work` reports each one's outcome.
     fn run_pane_write(&mut self, effect: Effect) -> Option<AppAction> {
-        let host_port = &self.services.host;
-        match effect {
-            Effect::SendInput { host, text } => failed(host_port.write_line(&host, &text), || {
-                format!("send input to {}", host.0)
-            }),
+        let write = match effect {
+            Effect::SendInput { host, text } => PaneWrite {
+                what: format!("send input to {}", host.0),
+                host,
+                kind: WriteKind::Line(text),
+            },
             Effect::SendMessage {
                 id,
                 host,
                 text,
                 from,
-            } => self.send_message(id, &host, text, from),
-            Effect::SendAnswer { host, text } => failed(host_port.write_line(&host, &text), || {
-                format!("send an answer to {}", host.0)
-            }),
-            Effect::SendKeys { host, bytes } => failed(host_port.write(&host, &bytes), || {
-                format!("send keys to {}", host.0)
-            }),
+            } => {
+                if from == Composer::Line {
+                    self.ui_state.sending.insert(id);
+                }
+                PaneWrite {
+                    what: format!("send a message to {}", host.0),
+                    host,
+                    kind: WriteKind::Message { id, text, from },
+                }
+            }
+            Effect::SendAnswer { host, text } => PaneWrite {
+                what: format!("send an answer to {}", host.0),
+                host,
+                kind: WriteKind::Line(text),
+            },
+            Effect::SendKeys { host, bytes } => PaneWrite {
+                what: format!("send keys to {}", host.0),
+                host,
+                kind: WriteKind::Keys(bytes),
+            },
             _ => unreachable!("not a pane write"),
+        };
+        match self.host_work.write(write) {
+            Ok(()) => None,
+            // The lane is gone, so no `Done` will ever settle it.
+            Err(write) => {
+                if let WriteKind::Message { id, text, from } = write.kind {
+                    self.settle_message(id, text, from, false);
+                }
+                failed(Err("the write lane has ended"), || write.what)
+            }
         }
     }
 
@@ -970,13 +1109,84 @@ impl SwitchboardApp {
         }
     }
 
+    /// Ask the read lane for a list; `drain_host_work` applies it.
     fn poll_host(&mut self) {
-        match self.services.host.list() {
-            Ok(list) => {
-                log::debug!("host lists {} pane(s)", list.len());
-                self.dispatch(AppAction::HostListed(list));
+        self.host_work.list(self.host_gen);
+    }
+
+    fn host_listed(&mut self, list: Vec<HostStatus>) {
+        log::debug!("host lists {} pane(s)", list.len());
+        self.dispatch(AppAction::HostListed(list));
+    }
+
+    /// What the host workers answered since the last pass, each result
+    /// applied as the frame would have applied it. Whether there was any.
+    fn drain_host_work(&mut self) -> bool {
+        let mut any = false;
+        while let Some(done) = self.host_work.try_done() {
+            self.apply_host_done(done);
+            any = true;
+        }
+        any
+    }
+
+    /// Wait for every outstanding host job and apply its result. For
+    /// tests and `poll_now`, which have no frame loop to drain for them;
+    /// `logic` must never call it, or a slow tmux stalls the frame again.
+    pub fn settle_host(&mut self) {
+        while let Some(done) = self.host_work.wait_done() {
+            self.apply_host_done(done);
+        }
+    }
+
+    fn apply_host_done(&mut self, done: Done) {
+        match done {
+            Done::Listed { generation, result } => match result {
+                Ok(_) if generation != self.host_gen => {
+                    log::debug!("dropping a host list older than the last host change");
+                }
+                Ok(list) => self.host_listed(list),
+                Err(e) => log::warn!("host list failed: {e}"),
+            },
+            Done::Captured(panes) => {
+                for (capture, text) in panes {
+                    if let Ok(text) = text {
+                        self.apply_capture(&capture, text);
+                    }
+                }
             }
-            Err(e) => log::warn!("host list failed: {e}"),
+            Done::Wrote { write, result } => self.drain_wrote(write, result),
+        }
+    }
+
+    /// Settle a finished pane write: its message's draft, then a notice if
+    /// it failed.
+    fn drain_wrote(&mut self, write: PaneWrite, result: Result<(), String>) {
+        if let WriteKind::Message { id, text, from } = write.kind {
+            self.settle_message(id, text, from, result.is_ok());
+        }
+        if let Some(action) = failed(result, || write.what) {
+            self.dispatch(action);
+        }
+    }
+
+    fn apply_capture(&mut self, capture: &Capture, text: String) {
+        let id = capture.id;
+        match capture.purpose {
+            Purpose::Trust => {
+                let seen = text.contains(TRUST_PROMPT_MARK);
+                if seen != self.core.at_trust_prompt(id) {
+                    self.dispatch(AppAction::PromptSeen { id, seen });
+                }
+            }
+            Purpose::Caption { snapshot } => {
+                if let Some(last) = caption_of(&text) {
+                    self.ui_state.captions.insert(id, last);
+                }
+                if snapshot {
+                    self.ui_state.snapshots.insert(id, text);
+                }
+            }
         }
     }
 
@@ -996,6 +1206,36 @@ impl SwitchboardApp {
                 self.dispatch(AppAction::ProjectConfigRead {
                     project,
                     result: self.services.project_config.read(&root),
+                });
+            }
+        }
+    }
+
+    /// A standing agent's directory, read again on the poll tick: the
+    /// instructions file's hash (a stat and one small read) and the
+    /// hand-off's modified time. Only a change is dispatched.
+    fn poll_standing(&mut self) {
+        let records: Vec<(RecordId, AgentKind, PathBuf)> = self
+            .core
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .filter(|s| s.standing.is_some())
+            .filter_map(|s| match s.kind {
+                SessionKind::Agent(agent) => Some((s.id, agent, s.cwd.clone())),
+                _ => None,
+            })
+            .collect();
+        self.standing_seen
+            .retain(|id, _| records.iter().any(|(r, ..)| r == id));
+        for (id, agent, dir) in records {
+            let state = self.services.standing.inspect(&dir, agent);
+            if self.standing_seen.get(&id) != Some(&state) {
+                self.standing_seen.insert(id, state.clone());
+                self.dispatch(AppAction::StandingSeen {
+                    id,
+                    hash: state.hash,
+                    handoff_at: state.handoff_at,
                 });
             }
         }
@@ -1027,14 +1267,14 @@ impl SwitchboardApp {
     }
 
     /// The conversation shown in the session view, re-read only when the
-    /// transcript file changed. Reading is synchronous: transcripts are
-    /// usually well under a megabyte and parse in a few milliseconds,
-    /// while a long session of several megabytes costs tens of
-    /// milliseconds once per change, which one frame absorbs.
+    /// transcript file changed. The stat stays on the frame; the read
+    /// runs on a thread of its own, since a long session's transcript
+    /// takes longer than a frame to parse, and `drain_conversations`
+    /// takes the answer.
     fn refresh_conversation(&mut self, id: RecordId) {
-        let Some(handle) = self.core.session(id).and_then(|s| {
+        let Some((handle, standing)) = self.core.session(id).and_then(|s| {
             matches!(s.kind, SessionKind::Agent(_))
-                .then(|| s.resume.clone())
+                .then(|| s.resume.clone().map(|h| (h, s.standing.is_some())))
                 .flatten()
         }) else {
             return;
@@ -1043,7 +1283,81 @@ impl SwitchboardApp {
         if self.conversations.is_current(id, &handle, modified) {
             return;
         }
-        match self.services.transcripts.read(&handle) {
+        if !self.conversations.begin_read(id) {
+            return;
+        }
+        // An `Arc` clone is a second handle to the same reader, which the
+        // thread owns while it runs.
+        let reader = Arc::clone(&self.services.transcripts);
+        let tx = self.conversation_reads.tx.clone();
+        std::thread::spawn(move || {
+            // A panic still answers, or the session would count as being
+            // read for the life of the app and never be read again.
+            // `AssertUnwindSafe` says the borrowed handle is fine to use
+            // after a panic: the closure only reads it.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // A standing agent's silent wakes fold into the turn
+                // before them.
+                if standing {
+                    reader.read_standing(&handle)
+                } else {
+                    reader.read(&handle)
+                }
+            }))
+            .unwrap_or_else(|_| Err("the transcript read panicked".to_owned()));
+            let _ = tx.send(ConversationDone {
+                id,
+                handle,
+                modified,
+                result,
+            });
+        });
+    }
+
+    /// Transcripts whose threads answered since the last frame.
+    fn drain_conversations(&mut self) {
+        let done: Vec<ConversationDone> = self.conversation_reads.rx.try_iter().collect();
+        for answer in done {
+            self.land_conversation(answer);
+        }
+    }
+
+    /// Wait for the transcript reads still out, for callers with no frame
+    /// loop to drain them. A landing can start another read, so this
+    /// looks at the cache each time round.
+    fn await_conversations(&mut self) {
+        while self.conversations.any_reading() {
+            match self
+                .conversation_reads
+                .rx
+                .recv_timeout(Duration::from_secs(10))
+            {
+                Ok(answer) => self.land_conversation(answer),
+                Err(e) => {
+                    log::warn!("a transcript read did not answer: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One read's answer. The record's handle may have moved during the
+    /// read (a `/clear`, a discard), and then the answer is of a file the
+    /// session has left: it is dropped and the current one read.
+    fn land_conversation(&mut self, done: ConversationDone) {
+        let ConversationDone {
+            id,
+            handle,
+            modified,
+            result,
+        } = done;
+        self.conversations.finish_read(id);
+        let current = self.core.session(id).and_then(|s| s.resume.as_ref());
+        if current != Some(&handle) {
+            self.refresh_conversation(id);
+            return;
+        }
+        match result {
             Ok(conversation) => {
                 file_refs::keep_only(&mut self.ui_state.file_links, id, Some(&conversation));
                 self.conversations
@@ -1076,6 +1390,7 @@ impl SwitchboardApp {
         // Only the fresh token: never one a launcher or a respawn carried.
         spec.env.retain(|(k, _)| k != RECORD_TOKEN_ENV);
         spec.env.push((RECORD_TOKEN_ENV.to_owned(), token));
+        self.host_gen += 1;
         let result = self.services.host.spawn(&spec).map_err(|e| e.to_string());
         if let Err(e) = &result {
             log::error!("spawn {} failed: {e}", spec.id.0);
@@ -1137,7 +1452,7 @@ impl SwitchboardApp {
     /// Claude Code asks whether to trust a folder before any hook can
     /// run, so a pane that has reported nothing is read for that
     /// question and the core told when it appears or goes away.
-    fn check_trust_prompts(&mut self) {
+    fn check_trust_prompts(&self, batch: &mut Vec<Capture>) {
         let candidates: Vec<RecordId> = self
             .core
             .all_sessions_sorted()
@@ -1146,24 +1461,32 @@ impl SwitchboardApp {
             .filter(|s| s.activity == Activity::Unknown && self.core.is_running(s.id))
             .map(|s| s.id)
             .collect();
-        for id in candidates {
-            let host = HostId(id.host_name());
-            let Ok(text) = self.services.host.snapshot(&host, Some(TRUST_PROMPT_LINES)) else {
-                continue;
-            };
-            let seen = text.contains(TRUST_PROMPT_MARK);
-            if seen != self.core.at_trust_prompt(id) {
-                self.dispatch(AppAction::PromptSeen { id, seen });
-            }
-        }
+        batch.extend(candidates.into_iter().map(|id| Capture {
+            id,
+            host: HostId(id.host_name()),
+            lines: Some(TRUST_PROMPT_LINES),
+            purpose: Purpose::Trust,
+        }));
     }
 
     /// Captions for cards on screen and the snapshot for the open session.
     /// Agent cards excerpt the transcript rather than the pane, so their
     /// conversations are kept fresh too (a stat each; a read on change).
-    fn refresh_captions(&mut self) {
+    fn refresh_captions(&mut self, batch: &mut Vec<Capture>) {
         let view = self.core.view();
         if let View::Session(id) = view {
+            self.refresh_conversation(id);
+        }
+        // A session in its own window is on screen whatever the main
+        // window shows, and its page says it is loading until this reads.
+        let popped: Vec<RecordId> = self
+            .core
+            .settings()
+            .popouts
+            .iter()
+            .map(|p| p.session)
+            .collect();
+        for id in popped {
             self.refresh_conversation(id);
         }
         let mut ids: Vec<RecordId> = match view {
@@ -1245,14 +1568,27 @@ impl SwitchboardApp {
                 continue;
             }
             let lines = if wants_snapshot { Some(60) } else { Some(3) };
-            if let Ok(text) = self.services.host.snapshot(&host, lines) {
-                if wants_snapshot {
-                    self.ui_state.snapshots.insert(id, text.clone());
-                }
-                if let Some(last) = caption_of(&text) {
-                    self.ui_state.captions.insert(id, last);
-                }
-            }
+            batch.push(Capture {
+                id,
+                host,
+                lines,
+                purpose: Purpose::Caption {
+                    snapshot: wants_snapshot,
+                },
+            });
+        }
+    }
+
+    /// The panes one caption cycle reads, as one batch for the read lane.
+    /// A cycle that finds the last batch still out reads no panes, so a
+    /// slow tmux cannot pile them up; the transcripts and logs that
+    /// `refresh_captions` reads itself still refresh.
+    fn poll_panes(&mut self) {
+        let mut batch = Vec::new();
+        self.refresh_captions(&mut batch);
+        self.check_trust_prompts(&mut batch);
+        if !batch.is_empty() {
+            self.host_work.capture(batch);
         }
     }
 
@@ -1262,16 +1598,27 @@ impl SwitchboardApp {
     pub fn poll_now(&mut self) {
         self.cadence = Some(self.cadence.unwrap_or_default().host_polled(Instant::now()));
         self.last_caption = Some(Instant::now());
+        // A job already out would be taken for this poll's; settling
+        // around each step also gives the later steps the list's result,
+        // as the callers of this expect.
+        self.settle_host();
         self.poll_events();
         self.poll_host();
+        self.settle_host();
         self.poll_discoveries();
         self.poll_configs();
-        self.refresh_captions();
-        self.check_trust_prompts();
+        self.poll_standing();
+        self.poll_panes();
+        self.settle_host();
+        self.await_conversations();
     }
 
     fn pump(&mut self, step: &Step) {
         self.serve_pending();
+        if !self.shown.last_visible {
+            crate::ui::prompt_box::service(&self.core, &mut self.ui_state.prompt_boxes);
+        }
+        self.send_editor_prompts();
         // Every `logic` call, not every poll: a button press should land
         // in the pass its wake-up requested.
         for event in self.services.controller.poll() {
@@ -1295,8 +1642,7 @@ impl SwitchboardApp {
             .is_none_or(|t| t.elapsed() >= CAPTION_INTERVAL)
         {
             self.last_caption = Some(Instant::now());
-            self.refresh_captions();
-            self.check_trust_prompts();
+            self.poll_panes();
         }
         if self
             .last_config
@@ -1304,6 +1650,7 @@ impl SwitchboardApp {
         {
             self.last_config = Some(Instant::now());
             self.poll_configs();
+            self.poll_standing();
         }
         if self
             .last_dispatch
@@ -1505,6 +1852,7 @@ impl eframe::App for SwitchboardApp {
     /// (the control port, hook wakes, polls, the tick's own re-arm, the
     /// window raises they ask for) lives here rather than in `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.host_work.wake(ctx);
         // `take` swaps in `false` and returns the old value, so the flag
         // means "since the previous `logic`".
         let visible = std::mem::take(&mut self.shown.ui_ran);
@@ -1524,6 +1872,8 @@ impl eframe::App for SwitchboardApp {
         }
         self.flush_refusals();
         self.drain_diffs();
+        let host_answered = self.drain_host_work();
+        self.drain_conversations();
         let answered: Vec<AppAction> = self.update_results.rx.try_iter().collect();
         for action in answered {
             self.dispatch(action);
@@ -1541,13 +1891,18 @@ impl eframe::App for SwitchboardApp {
             self.pump(&step);
             ctx.request_repaint_after(step.next_in);
             let waiting = self.core.waiting_count();
-            // A hidden pass that neither ticks nor lists the host has no new
-            // waiting count; a trailing host poll changes it, so it counts.
-            if (step.tick || step.events || step.host_poll) && self.badge != Some(waiting) {
+            // A hidden pass that neither ticks nor hears from the host has
+            // no new waiting count; a list answered since the last pass
+            // changes it, so it counts.
+            if (step.tick || step.events || host_answered) && self.badge != Some(waiting) {
                 crate::adapters::dock::set_waiting_badge(waiting);
                 self.services.controller.set_waiting(waiting);
                 self.badge = Some(waiting);
             }
+        }
+        // After the pump, whose tick can start a read.
+        if self.conversations.any_reading() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         crate::ui::popout::raise(
             ctx,
@@ -1565,6 +1920,11 @@ impl eframe::App for SwitchboardApp {
             ui.ctx().request_repaint();
         }
         crate::ui::draw(self, ui);
+        // A click drawn just now can have started a read, after this
+        // frame's `logic` looked.
+        if self.conversations.any_reading() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     /// Quitting saves where the windows are, even ones that moved in the
@@ -1946,8 +2306,9 @@ impl SwitchboardApp {
                     lines: RUN_LINES_CAP,
                 },
                 ContentKey::File(..) => ContentView::Whole,
-                // Ticket text is read once per request, never watched.
-                ContentKey::TicketText(..) => continue,
+                // Ticket text and a diff are read once per request,
+                // never watched.
+                ContentKey::TicketText(..) | ContentKey::Diff(..) | ContentKey::Find(_) => continue,
             };
             if let Ok(job) = self.content_job(&key, view, None) {
                 jobs.push(job);
@@ -2014,6 +2375,14 @@ impl SwitchboardApp {
                             .map(|w| w.project.root.clone())
                             .unwrap_or_default(),
                         cwd: record.cwd.clone(),
+                        others: self
+                            .core
+                            .workspaces()
+                            .iter()
+                            .filter(|w| w.project.id != record.project)
+                            .map(|w| (w.project.id, w.project.root.clone()))
+                            .collect(),
+                        standing: record.standing.is_some(),
                     },
                     _ => {
                         return Err((
@@ -2034,8 +2403,20 @@ impl SwitchboardApp {
                 };
                 Source::Log(scrollback_dir(&self.services.store.data_dir()).join(&run.log))
             }
-            // A file is handled above, and ticket text has no record.
-            ContentKey::File(..) | ContentKey::TicketText(..) => unreachable!("no record"),
+            ContentKey::Diff(_, base, relative) => Source::Diff {
+                root: self
+                    .core
+                    .workspace(record.project)
+                    .map(|w| w.project.root.clone())
+                    .unwrap_or_default(),
+                base: base.clone(),
+                relative: relative.clone(),
+            },
+            // A file is handled above, and ticket text and a search
+            // have no record.
+            ContentKey::File(..) | ContentKey::TicketText(..) | ContentKey::Find(_) => {
+                unreachable!("no record")
+            }
         };
         Ok(ContentJob {
             key: key.clone(),
@@ -2186,6 +2567,13 @@ impl SwitchboardApp {
                 },
             ),
             [_, _, "last-response"] => (ContentKey::Conversation(id), ContentView::LastResponse),
+            [_, _, "files"] => (ContentKey::Conversation(id), ContentView::Files),
+            [_, _, "diff", base, path @ ..] => match Self::diff_params(base, path) {
+                Ok((base, relative)) => (ContentKey::Diff(id, base, relative), ContentView::Diff),
+                Err(reason) => {
+                    return Served::Now(self.refuse(request, 400, "bad_request", reason, true));
+                }
+            },
             [_, _, "conversation", n] => match n.parse::<usize>() {
                 Ok(n) if n >= 1 => (ContentKey::Conversation(id), ContentView::Turn { n }),
                 _ => {
@@ -2245,6 +2633,23 @@ impl SwitchboardApp {
         self.remote_content(request, &key, view, reply)
     }
 
+    /// A diff's base, a commit as the files list named it, and its
+    /// path, a file under the project root with no `.` or `..` component.
+    fn diff_params(base: &str, path: &[&str]) -> Result<(String, PathBuf), &'static str> {
+        if !(4..=64).contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("base is a commit, as the files list names it");
+        }
+        let relative = PathBuf::from(path.join("/"));
+        let clean = relative.components().next().is_some()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !clean {
+            return Err("the path is relative to the project root, with no . or .. component");
+        }
+        Ok((base.to_owned(), relative))
+    }
+
     /// Where a page is anchored, from `from` (a turn number or `last`)
     /// or `before` (a turn number), which do not go together.
     fn page_from(request: &RemoteRequest) -> Result<PageFrom, &'static str> {
@@ -2298,6 +2703,70 @@ impl SwitchboardApp {
             ContentView::Whole,
             reply,
         )
+    }
+
+    /// `files.find`: the files of every project whose path matches `q`,
+    /// best first, each with its project, so a device can open a file
+    /// it cannot otherwise name. Only paths the file route would serve
+    /// are listed (under a project's root, not ignored). The walk runs
+    /// on the content worker.
+    fn remote_find(
+        &mut self,
+        request: &RemoteRequest,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        let query = request
+            .param("q")
+            .and_then(content::percent_decoded)
+            .map(|q| q.trim().to_owned())
+            .filter(|q| !q.is_empty() && q.chars().count() <= FIND_QUERY_CAP);
+        let Some(query) = query else {
+            return Served::Now(self.refuse(
+                request,
+                400,
+                "bad_request",
+                "q is the text to look for, percent-encoded, at most 200 characters",
+                true,
+            ));
+        };
+        let limit = request
+            .param("limit")
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(FIND_HITS)
+            .clamp(1, FIND_HITS_CAP);
+        let roots = self
+            .core
+            .workspaces()
+            .iter()
+            .map(|w| content::FindRoot {
+                project: w.project.id,
+                root: w.project.root.clone(),
+                shown: w.project.shown.clone(),
+            })
+            .collect();
+        let job = ContentJob {
+            key: ContentKey::Find(query.clone()),
+            source: Source::Find {
+                roots,
+                query,
+                limit,
+            },
+            view: ContentView::Find,
+            // Paths are not masked, but every job names a policy.
+            policies: vec![self.policy_spec(ProjectId(uuid::Uuid::nil()), None)],
+            reply: Some(reply.clone()),
+        };
+        let submitted = self.content.as_ref().is_some_and(|c| c.submit(job));
+        if !submitted {
+            return Served::Now(self.refuse(
+                request,
+                503,
+                "busy",
+                "the content worker is behind; try again",
+                true,
+            ));
+        }
+        Served::Deferred
     }
 
     /// A device's content read: the frame checks the record and
@@ -2420,6 +2889,12 @@ impl SwitchboardApp {
             Body::Close {
                 ticket: t.id.clone(),
                 reason: None,
+                by: None,
+            }
+        } else if verb == "park" {
+            match self.ticket_park_call(request, &t) {
+                Ok(call) => call,
+                Err(served) => return served,
             }
         } else if t.state == "parked" {
             Body::Resume {
@@ -2434,12 +2909,28 @@ impl SwitchboardApp {
                 true,
             ));
         };
+        // An agent's decision, close or park carries its name, which
+        // Dispatch stamps and holds to the supervisor's table; the name
+        // is the device's as paired, never one the body gave.
+        let mut call = call;
+        let agent_by = device.agent.then(|| agent_name(device));
+        match &mut call {
+            Body::Decide { by, .. } | Body::Close { by, .. } | Body::Park { by, .. } => {
+                by.clone_from(&agent_by);
+            }
+            _ => {}
+        }
         let action = match &call {
+            Body::Decide { .. } | Body::Close { .. } if agent_by.is_some() => {
+                AppAction::DispatchBody(call.clone())
+            }
+            Body::Park { .. } => AppAction::DispatchBody(call.clone()),
             Body::Decide {
                 ticket,
                 decision,
                 answer,
                 note,
+                ..
             } => AppAction::DispatchDecide {
                 ticket: ticket.clone(),
                 decision: decision.clone(),
@@ -2453,9 +2944,467 @@ impl SwitchboardApp {
             call,
             reply: reply.clone(),
             asked: Instant::now(),
+            op: None,
         });
         self.dispatch_inner(action);
         Served::Deferred
+    }
+
+    /// The refusal of a command to a device without `control` scope.
+    fn control_only(&self, request: &RemoteRequest, device: &PairedDevice) -> Option<RemoteReply> {
+        (device.scope != Scope::Control).then(|| {
+            self.refuse(
+                request,
+                403,
+                "scope",
+                "this device reads only; raise its scope on the host",
+                true,
+            )
+        })
+    }
+
+    /// The JSON body of a request and its `op`, trimmed, or the 400
+    /// that says which was wrong.
+    fn body_op(&self, request: &RemoteRequest) -> Result<(serde_json::Value, String), RemoteReply> {
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return Err(self.refuse(request, 400, "bad_request", "the body is not JSON", true));
+        };
+        let op = body
+            .get("op")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        if op.is_empty() || op.len() > OP_CAP {
+            return Err(self.refuse(
+                request,
+                400,
+                "bad_request",
+                "op is the operation id, 1 to 64 characters",
+                true,
+            ));
+        }
+        Ok((body, op))
+    }
+
+    /// The refusal of a call to Dispatch while no runner answers.
+    fn dispatch_off(&self, request: &RemoteRequest) -> Option<RemoteReply> {
+        (!self.core.dispatch_state().connected).then(|| {
+            self.refuse(
+                request,
+                503,
+                "dispatch_off",
+                "Dispatch is not running on the host",
+                true,
+            )
+        })
+    }
+
+    /// Send `call` to Dispatch for a device, its answer going to the
+    /// device through `answer_ticket_reply`.
+    fn ask_dispatch(
+        &mut self,
+        call: Body,
+        reply: &mpsc::SyncSender<RemoteReply>,
+        op: Option<String>,
+    ) {
+        // The same owner-channel message already waiting on Dispatch
+        // (a retried or repeated op) shares its one answer; a second
+        // body would be typed twice and answered once.
+        let waiting = matches!(call, Body::SupervisorAsk { .. })
+            && self
+                .ticket_replies
+                .iter()
+                .any(|r| same_call(&r.call, &call));
+        self.ticket_replies.push(TicketReply {
+            call: call.clone(),
+            reply: reply.clone(),
+            asked: Instant::now(),
+            op,
+        });
+        if !waiting {
+            self.dispatch_inner(AppAction::DispatchBody(call));
+        }
+    }
+
+    /// A project's brief from Dispatch, masked as ticket text is.
+    /// `project` is Dispatch's name for it, as tickets carry.
+    fn remote_brief(
+        &mut self,
+        request: &RemoteRequest,
+        project: &str,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        if let Some(off) = self.dispatch_off(request) {
+            return Served::Now(off);
+        }
+        self.ask_dispatch(
+            Body::Brief {
+                project: project.to_owned(),
+            },
+            reply,
+            None,
+        );
+        Served::Deferred
+    }
+
+    /// A ticket's report, as `dispatch report <ticket> --json` prints
+    /// it, masked as ticket text is.
+    fn remote_report(
+        &mut self,
+        request: &RemoteRequest,
+        ticket: &str,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        if self.core.ticket(ticket).is_none() {
+            return Served::Now(self.refuse(request, 404, "not_found", "no such ticket", true));
+        }
+        if let Some(off) = self.dispatch_off(request) {
+            return Served::Now(off);
+        }
+        self.ask_dispatch(
+            Body::Report {
+                ticket: ticket.to_owned(),
+            },
+            reply,
+            None,
+        );
+        Served::Deferred
+    }
+
+    /// Queue an agent's message to a project's supervisor (the owner
+    /// channel) and answer with the message queued.
+    ///
+    /// Only a `control` device the owner paired as an agent may, so a
+    /// headset never types into a supervisor this way. The sender is the
+    /// device's name as paired. Dispatch types the message once the pane
+    /// is ready, and a repeat of the device's op is answered with the
+    /// message it made.
+    fn remote_ask(
+        &mut self,
+        request: &RemoteRequest,
+        device: &PairedDevice,
+        project: &str,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        if let Some(refused) = self.control_only(request, device) {
+            return Served::Now(refused);
+        }
+        if !device.agent {
+            return Served::Now(self.refuse(
+                request,
+                403,
+                "agent_only",
+                "only a device paired as an agent messages a supervisor",
+                true,
+            ));
+        }
+        let (body, op) = match self.body_op(request) {
+            Ok(parsed) => parsed,
+            Err(refused) => return Served::Now(refused),
+        };
+        let field = |name: &str| body.get(name).and_then(|v| v.as_str()).map(str::trim);
+        let text = field("text").unwrap_or_default();
+        if text.is_empty() || text.len() > SEND_BYTES_CAP {
+            return Served::Now(self.refuse(
+                request,
+                400,
+                "bad_request",
+                "text is the message, 1 byte to 16 KiB",
+                true,
+            ));
+        }
+        let key = format!("{}/{op}", device.id);
+        if let Some(a) = self.asks_by_op.get(&key).cloned() {
+            let value = ask_json(&a);
+            return self.serve_ticket_text(
+                request,
+                Some(project),
+                TicketPart::Ask(a.id.clone()),
+                value,
+                reply,
+            );
+        }
+        if let Some(off) = self.dispatch_off(request) {
+            return Served::Now(off);
+        }
+        self.ask_dispatch(
+            Body::SupervisorAsk {
+                project: project.to_owned(),
+                text: text.to_owned(),
+                by: agent_name(device),
+            },
+            reply,
+            Some(key),
+        );
+        Served::Deferred
+    }
+
+    /// Keep the message an op made, bounded: the oldest goes once the
+    /// map is full, which costs only a repeat's idempotency.
+    fn remember_ask(&mut self, key: String, ask: dispatch_control::AskView) {
+        if self.asks_by_op.insert(key.clone(), ask).is_none() {
+            self.ask_op_order.push_back(key);
+        }
+        while self.ask_op_order.len() > ASK_OPS_KEPT {
+            if let Some(old) = self.ask_op_order.pop_front() {
+                self.asks_by_op.remove(&old);
+            }
+        }
+    }
+
+    /// Where an owner-channel message stands: `queued` until Dispatch
+    /// typed it, then `delivered`, and `answered` with the supervisor's
+    /// reply once the turn it was typed as has ended. The reply is read
+    /// from the supervisor's transcript and masked with its project's
+    /// secrets, as every conversation read is.
+    fn remote_ask_status(
+        &mut self,
+        request: &RemoteRequest,
+        project: &str,
+        id: &str,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        if content::ask_number(id).is_none() {
+            return Served::Now(self.refuse(
+                request,
+                400,
+                "bad_request",
+                "the id is the message's, ask- and 12 hex digits",
+                true,
+            ));
+        }
+        if let Some(off) = self.dispatch_off(request) {
+            return Served::Now(off);
+        }
+        self.ask_dispatch(
+            Body::SupervisorAskStatus {
+                project: project.to_owned(),
+                id: id.to_owned(),
+            },
+            reply,
+            None,
+        );
+        Served::Deferred
+    }
+
+    /// A delivered message's standing from the supervisor's transcript;
+    /// without a transcript to read it is `delivered` with no reply.
+    fn answer_delivered_ask(
+        &mut self,
+        project: &str,
+        ask: &dispatch_control::AskView,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) {
+        let record = ask
+            .session
+            .as_deref()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            .map(RecordId);
+        let job = record
+            .zip(content::ask_number(&ask.id))
+            .and_then(|(id, n)| {
+                self.content_job(
+                    &ContentKey::Conversation(id),
+                    ContentView::AskReply { id: n },
+                    Some(reply.clone()),
+                )
+                .ok()
+            });
+        if let Some(job) = job
+            && self.content.as_ref().is_some_and(|c| c.submit(job))
+        {
+            return;
+        }
+        let value = ask_json(ask);
+        if !self.submit_ticket_text(Some(project), TicketPart::Ask(ask.id.clone()), value, reply) {
+            let _ = reply.try_send(RemoteReply::new(
+                503,
+                self.error_json("busy", "the content worker is behind; try again"),
+                true,
+            ));
+        }
+    }
+
+    /// A new run of a command session under `control` scope (§4.3):
+    /// only a command record the owner made, or a project entry the
+    /// owner approved in the Run tab, and only while it is not running.
+    /// The run goes through `serve` under the device's op, so it is
+    /// logged before it starts and never started twice for one op.
+    fn remote_run(
+        &mut self,
+        request: &RemoteRequest,
+        device: &PairedDevice,
+        session: &str,
+    ) -> RemoteReply {
+        if let Some(refused) = self.control_only(request, device) {
+            return refused;
+        }
+        let (_, op) = match self.body_op(request) {
+            Ok(parsed) => parsed,
+            Err(refused) => return refused,
+        };
+        let op = op.as_str();
+        let record = parse_uuid("session", session)
+            .ok()
+            .and_then(|id| self.core.session(RecordId(id)))
+            .cloned();
+        let Some(record) = record else {
+            return self.refuse(request, 404, "not_found", "no such session", true);
+        };
+        // A repeat of an op that ran is answered from the log below,
+        // whatever the record is doing now.
+        if self.replied(op).is_none() {
+            if !matches!(record.kind, SessionKind::Command) {
+                return self.refuse(
+                    request,
+                    409,
+                    "not_a_command",
+                    "only a command session is run; a service is started on the host",
+                    true,
+                );
+            }
+            if !record.runnable() {
+                return self.refuse(
+                    request,
+                    409,
+                    "not_approved",
+                    "this entry from .switchboard/project.json is not approved; the owner approves it in the Run tab",
+                    true,
+                );
+            }
+            if self.core.is_running(record.id) {
+                return self.refuse(request, 409, "running", "the command is running", true);
+            }
+        }
+        let reply = self.serve_from(
+            &wire::Request::new(
+                op,
+                wire::Body::SessionRun {
+                    session: session.to_owned(),
+                },
+            ),
+            Origin::Owner,
+        );
+        if let wire::Reply::Failed { reason } = &reply {
+            if reason.starts_with("interrupted") {
+                return self.refuse(request, 409, "interrupted", reason, true);
+            }
+            return self.remote_reply(request, &reply, STRING_CAP);
+        }
+        let run = self
+            .core
+            .session(record.id)
+            .and_then(|r| r.runs.last())
+            .map(|r| r.n);
+        self.envelope(
+            200,
+            &serde_json::json!({ "session": session, "run": run }),
+            true,
+        )
+    }
+
+    /// A new project under `control` scope, through `project.add` with
+    /// the device's op as the key. The root must be a directory strictly
+    /// below a folder of the host user's home with no dot-component, so
+    /// the one extra thing a root grants, `file.read` under it, never
+    /// reaches the home directory itself or its dotfiles.
+    fn remote_add_project(
+        &mut self,
+        request: &RemoteRequest,
+        device: &PairedDevice,
+    ) -> RemoteReply {
+        if let Some(refused) = self.control_only(request, device) {
+            return refused;
+        }
+        let (body, op) = match self.body_op(request) {
+            Ok(parsed) => parsed,
+            Err(refused) => return refused,
+        };
+        let field = |name: &str| body.get(name).and_then(|v| v.as_str()).map(str::trim);
+        let name = field("name").unwrap_or_default();
+        if name.is_empty() || name.len() > NAME_CAP {
+            return self.refuse(
+                request,
+                400,
+                "bad_request",
+                "name is the project's name, 1 to 128 bytes",
+                true,
+            );
+        }
+        let home = self
+            .remote_home
+            .clone()
+            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()));
+        let root = field("root")
+            .zip(home)
+            .and_then(|(root, home)| project_root_below_home(Path::new(root), &home));
+        let Some(root) = root else {
+            return self.refuse(
+                request,
+                400,
+                "bad_root",
+                "root is an existing directory inside a folder of the host's home, with no dot-folder on the way",
+                true,
+            );
+        };
+        let given = field("space").filter(|s| !s.is_empty()).map(str::to_owned);
+        let chosen = given.or_else(|| {
+            self.core
+                .default_project_space()
+                .map(|space| space.0.to_string())
+        });
+        let Some(space) = chosen else {
+            return self.refuse(request, 400, "bad_request", "space is required", true);
+        };
+        let reply = self.serve_from(
+            &wire::Request::new(
+                op,
+                wire::Body::ProjectAdd {
+                    space,
+                    name: name.to_owned(),
+                    root,
+                },
+            ),
+            Origin::Owner,
+        );
+        self.remote_reply(request, &reply, STRING_CAP)
+    }
+
+    /// The `park` call a request asks for, or the refusal: an active
+    /// ticket, with the body's `reason` if it gave one.
+    fn ticket_park_call(
+        &self,
+        request: &RemoteRequest,
+        t: &crate::ports::dispatch::TicketView,
+    ) -> Result<Body, Served> {
+        if t.state != "active" {
+            return Err(Served::Now(self.refuse(
+                request,
+                409,
+                "not_active",
+                &format!("the ticket is {}; only an active ticket is parked", t.state),
+                true,
+            )));
+        }
+        let reason = serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()
+            .and_then(|b| b.get("reason")?.as_str().map(str::trim).map(str::to_owned))
+            .filter(|r| !r.is_empty());
+        if reason.as_ref().is_some_and(|r| r.len() > STRING_CAP) {
+            return Err(Served::Now(self.refuse(
+                request,
+                400,
+                "bad_request",
+                "the reason is too long",
+                true,
+            )));
+        }
+        Ok(Body::Park {
+            ticket: t.id.clone(),
+            reason,
+            by: None,
+        })
     }
 
     /// The `decide` call a request's body asks for, or the refusal.
@@ -2534,28 +3483,13 @@ impl SwitchboardApp {
             decision: d.id.clone(),
             answer: chosen.join(","),
             note,
+            by: None,
         })
     }
 
     /// Dispatch's answer to a call a device asked for, sent on to it.
     fn answer_ticket_reply(&mut self, body: &Body, result: &Result<Reply, String>) {
-        let same = |a: &Body| match (a, body) {
-            (
-                Body::Decide {
-                    ticket, decision, ..
-                },
-                Body::Decide {
-                    ticket: t,
-                    decision: d,
-                    ..
-                },
-            ) => ticket == t && decision == d,
-            (Body::Resume { ticket }, Body::Resume { ticket: t })
-            | (Body::Close { ticket, .. }, Body::Close { ticket: t, .. })
-            | (Body::Events { ticket, .. }, Body::Events { ticket: t, .. }) => ticket == t,
-            (Body::Artifact { path, .. }, Body::Artifact { path: p, .. }) => path == p,
-            _ => false,
-        };
+        let same = |a: &Body| same_call(a, body);
         // Every device that asked for the same thing gets the one answer.
         let (pending, kept): (Vec<TicketReply>, Vec<TicketReply>) =
             std::mem::take(&mut self.ticket_replies)
@@ -2565,38 +3499,32 @@ impl SwitchboardApp {
         if pending.is_empty() {
             return;
         }
+        if let (Body::SupervisorAskStatus { project, .. }, Ok(Reply::Ask(a))) = (body, result)
+            && a.state == "delivered"
+        {
+            for r in pending {
+                self.answer_delivered_ask(project, a, &r.reply);
+            }
+            return;
+        }
+        if let (Body::SupervisorAsk { .. }, Ok(Reply::Ask(a))) = (body, result) {
+            for r in &pending {
+                if let Some(op) = &r.op {
+                    self.remember_ask(op.clone(), a.clone());
+                }
+            }
+        }
         // Ticket text goes to the worker to be masked, which answers
         // each device; anything else is answered here.
-        let text = match (body, result) {
-            (_, Ok(Reply::Decided(d))) => Some((
-                TicketPart::Detail,
-                serde_json::json!({
-                    "decision": crate::core::tickets::TicketDecision::from(d),
-                }),
-            )),
-            (_, Ok(Reply::Ticket(t))) => Some((
-                TicketPart::Detail,
-                serde_json::json!({ "ticket": self.core.ticket_summary(t) }),
-            )),
-            (Body::Artifact { path, .. }, Ok(Reply::Artifact { text })) => {
-                let key = crate::core::tickets::file_key(path);
-                Some((
-                    TicketPart::File(key.clone()),
-                    serde_json::json!({ "key": key, "text": text }),
-                ))
-            }
-            // The core has taken the events in by now, or marked them
-            // unavailable from this runner; either way the cache answers.
-            (Body::Events { ticket, .. }, Ok(Reply::Events(_) | Reply::Failed { .. })) => Some((
-                TicketPart::Events,
-                serde_json::to_value(self.core.ticket_events(ticket)).unwrap_or_default(),
-            )),
-            _ => None,
-        };
-        if let Some((part, value)) = text {
-            let ticket = body_ticket(body);
+        let text = self.ticket_text_of(body, result);
+        if let Some((ticket, part, value)) = text {
             for r in pending {
-                if !self.submit_ticket_text(ticket, part.clone(), value.clone(), &r.reply) {
+                if !self.submit_ticket_text(
+                    ticket.as_deref(),
+                    part.clone(),
+                    value.clone(),
+                    &r.reply,
+                ) {
                     let _ = r.reply.try_send(RemoteReply::new(
                         503,
                         self.error_json("busy", "the content worker is behind; try again"),
@@ -2615,6 +3543,18 @@ impl SwitchboardApp {
                 let (status, code, reason) = content::ContentError::TooLarge(len).refusal();
                 self.count_refusal(code);
                 RemoteReply::new(status, self.error_json(code, &reason), true)
+            }
+            (Body::SupervisorAsk { .. }, Ok(Reply::Failed { reason }))
+                if reason.starts_with(dispatch_control::NO_SUPERVISOR) =>
+            {
+                self.count_refusal("no_supervisor");
+                RemoteReply::new(409, self.error_json("no_supervisor", reason), true)
+            }
+            (Body::SupervisorAsk { .. }, Ok(Reply::Failed { reason }))
+                if reason.starts_with(dispatch_control::QUEUE_FULL) =>
+            {
+                self.count_refusal("queue_full");
+                RemoteReply::new(409, self.error_json("queue_full", reason), true)
             }
             (_, Ok(Reply::Failed { reason })) => {
                 let (status, code) = if reason.starts_with("no such") {
@@ -2637,6 +3577,64 @@ impl SwitchboardApp {
         };
         for r in pending {
             let _ = r.reply.try_send(answer.clone());
+        }
+    }
+
+    /// The masked text a device gets for Dispatch's reply to `body`:
+    /// the ticket slot of its key, the part, and the value; `None` for a
+    /// reply answered as it is.
+    fn ticket_text_of(
+        &self,
+        body: &Body,
+        result: &Result<Reply, String>,
+    ) -> Option<(Option<String>, TicketPart, serde_json::Value)> {
+        match (body, result) {
+            (Body::Brief { project }, Ok(Reply::Brief(b))) => Some((
+                Some(project.clone()),
+                TicketPart::Brief,
+                serde_json::json!({ "brief": b }),
+            )),
+            (Body::Report { ticket }, Ok(Reply::Report(r))) => Some((
+                Some(ticket.clone()),
+                TicketPart::Report,
+                serde_json::json!({ "report": r }),
+            )),
+            (
+                Body::SupervisorAsk { project, .. } | Body::SupervisorAskStatus { project, .. },
+                Ok(Reply::Ask(a)),
+            ) => Some((
+                Some(project.clone()),
+                TicketPart::Ask(a.id.clone()),
+                ask_json(a),
+            )),
+            (_, Ok(Reply::Decided(d))) => Some((
+                body_ticket(body).map(str::to_owned),
+                TicketPart::Detail,
+                serde_json::json!({
+                    "decision": crate::core::tickets::TicketDecision::from(d),
+                }),
+            )),
+            (_, Ok(Reply::Ticket(t))) => Some((
+                body_ticket(body).map(str::to_owned),
+                TicketPart::Detail,
+                serde_json::json!({ "ticket": self.core.ticket_summary(t) }),
+            )),
+            (Body::Artifact { path, .. }, Ok(Reply::Artifact { text })) => {
+                let key = crate::core::tickets::file_key(path);
+                Some((
+                    body_ticket(body).map(str::to_owned),
+                    TicketPart::File(key.clone()),
+                    serde_json::json!({ "key": key, "text": text }),
+                ))
+            }
+            // The core has taken the events in by now, or marked them
+            // unavailable from this runner; either way the cache answers.
+            (Body::Events { ticket, .. }, Ok(Reply::Events(_) | Reply::Failed { .. })) => Some((
+                Some(ticket.clone()),
+                TicketPart::Events,
+                serde_json::to_value(self.core.ticket_events(ticket)).unwrap_or_default(),
+            )),
+            _ => None,
         }
     }
 
@@ -2678,6 +3676,7 @@ impl SwitchboardApp {
             },
             reply: reply.clone(),
             asked: Instant::now(),
+            op: None,
         });
         self.dispatch_inner(AppAction::DispatchReadEvents {
             ticket: ticket.to_owned(),
@@ -2748,6 +3747,7 @@ impl SwitchboardApp {
             },
             reply: reply.clone(),
             asked: Instant::now(),
+            op: None,
         });
         self.dispatch_inner(AppAction::DispatchReadArtifact {
             ticket: ticket.to_owned(),
@@ -3197,6 +4197,12 @@ impl SwitchboardApp {
         self.remote_port_override = port;
     }
 
+    /// The home directory a device's new project must sit under; tests
+    /// set a temporary one.
+    pub fn set_remote_home(&mut self, home: Option<PathBuf>) {
+        self.remote_home = home;
+    }
+
     /// Bind the remote port as the identity says: loopback until the
     /// owner allows the local network. `wake` runs on a connection
     /// thread whenever a request is queued. Refused for a read-only
@@ -3249,6 +4255,7 @@ impl SwitchboardApp {
                 Arc::clone(&self.services.host),
                 Arc::clone(&self.services.transcripts),
                 Arc::clone(&self.services.secrets),
+                Arc::clone(&self.services.working),
                 tx,
                 wake,
             ));
@@ -3356,6 +4363,21 @@ impl SwitchboardApp {
             ("POST", ["sessions", session, "dictation"]) => {
                 return Served::Now(self.remote_dictation(request, &device, session));
             }
+            ("POST", ["projects"]) => {
+                return Served::Now(self.remote_add_project(request, &device));
+            }
+            ("POST", ["sessions", session, "run"]) => {
+                return Served::Now(self.remote_run(request, &device, session));
+            }
+            ("GET", ["dispatch", "projects", project, "brief"]) => {
+                return self.remote_brief(request, project, reply);
+            }
+            ("POST", ["dispatch", "projects", project, "supervisor", "ask"]) => {
+                return self.remote_ask(request, &device, project, reply);
+            }
+            ("GET", ["dispatch", "projects", project, "supervisor", "ask", id]) => {
+                return self.remote_ask_status(request, project, id, reply);
+            }
             ("GET", ["dispatch", "tickets"]) => return self.remote_tickets(request, reply),
             ("GET", ["dispatch", "tickets", ticket]) => {
                 return self.remote_ticket(request, ticket, reply);
@@ -3366,10 +4388,13 @@ impl SwitchboardApp {
                     "dispatch",
                     "tickets",
                     ticket,
-                    verb @ ("decide" | "resume" | "close"),
+                    verb @ ("decide" | "resume" | "close" | "park"),
                 ],
             ) => {
                 return self.remote_ticket_command(request, &device, ticket, verb, reply);
+            }
+            ("GET", ["dispatch", "tickets", ticket, "report"]) => {
+                return self.remote_report(request, ticket, reply);
             }
             ("GET", ["dispatch", "tickets", ticket, "events"]) => {
                 return self.remote_ticket_events(request, ticket, reply);
@@ -3377,9 +4402,15 @@ impl SwitchboardApp {
             ("GET", ["dispatch", "tickets", ticket, "files", key]) => {
                 return self.remote_ticket_file(request, ticket, key, reply);
             }
+            ("GET", ["files", "find"]) => return self.remote_find(request, reply),
             (
                 "GET",
-                ["sessions", _, "screen" | "conversation" | "last-response"]
+                [
+                    "sessions",
+                    _,
+                    "screen" | "conversation" | "last-response" | "files",
+                ]
+                | ["sessions", _, "diff", _, _, ..]
                 | ["sessions", _, "conversation", _]
                 | ["sessions", _, "runs", _, "output"]
                 | ["projects", _, "files", _, ..],
@@ -3479,20 +4510,11 @@ impl SwitchboardApp {
                 true,
             );
         }
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
-            return self.refuse(request, 400, "bad_request", "the body is not JSON", true);
+        let (body, op) = match self.body_op(request) {
+            Ok(parsed) => parsed,
+            Err(refused) => return refused,
         };
         let field = |name: &str| body.get(name).and_then(|v| v.as_str()).map(str::trim);
-        let op = field("op").unwrap_or_default();
-        if op.is_empty() || op.len() > OP_CAP {
-            return self.refuse(
-                request,
-                400,
-                "bad_request",
-                "op is the operation id, 1 to 64 characters",
-                true,
-            );
-        }
         let session = session.to_owned();
         let body = match verb {
             "send" => {
@@ -3545,20 +4567,11 @@ impl SwitchboardApp {
                 true,
             );
         }
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
-            return self.refuse(request, 400, "bad_request", "the body is not JSON", true);
+        let (body, op) = match self.body_op(request) {
+            Ok(parsed) => parsed,
+            Err(refused) => return refused,
         };
         let field = |name: &str| body.get(name).and_then(|v| v.as_str()).map(str::trim);
-        let op = field("op").unwrap_or_default();
-        if op.is_empty() || op.len() > OP_CAP {
-            return self.refuse(
-                request,
-                400,
-                "bad_request",
-                "op is the operation id, 1 to 64 characters",
-                true,
-            );
-        }
         let root = parse_uuid("project", project)
             .ok()
             .and_then(|id| self.core.workspace(ProjectId(id)))
@@ -3626,6 +4639,8 @@ impl SwitchboardApp {
             env: std::collections::BTreeMap::new(),
             env_sets: Vec::new(),
             replaces: None,
+            // A device cannot mark a session as Dispatch's.
+            dispatch_role: None,
         };
         let reply = self.serve(&wire::Request::new(op, body));
         if let wire::Reply::Failed { reason } = &reply
@@ -3779,6 +4794,24 @@ impl SwitchboardApp {
     /// host's own recognizer feeds it: the device recognizes, the
     /// editor keeps the document. The reply is the draft as it stands,
     /// so the device need not wait for the event.
+    /// Takes what the editors queued to their panes. The editor has
+    /// already cleared its draft, so a queued prompt must not wait on
+    /// anything that may not come. The length, never the text, is logged.
+    pub fn send_editor_prompts(&mut self) {
+        let sent = std::mem::take(&mut *crate::sync::lock_recover(
+            &self.ui_state.prompt_boxes.outbox,
+            "outbox (take)",
+        ));
+        for (id, text) in sent {
+            log::info!("editor send to {}: {} bytes", id.0, text.len());
+            self.dispatch(AppAction::SendMessage {
+                id,
+                text,
+                from: Composer::Editor,
+            });
+        }
+    }
+
     fn remote_dictation(
         &mut self,
         request: &RemoteRequest,
@@ -3831,10 +4864,14 @@ impl SwitchboardApp {
                 true,
             );
         }
+        let queued = prompt_box::queued_sends(&self.ui_state.prompt_boxes);
         let editor =
             prompt_box::ensure_editor(&self.core, &self.services, &mut self.ui_state, &record);
         prompt_box::apply_dictation(editor, recognizer, &events);
-        self.draft_reply(&record)
+        let mut draft = prompt_box::draft_view(editor);
+        draft.sent = prompt_box::queued_sends(&self.ui_state.prompt_boxes) > queued;
+        let draft = serde_json::to_value(draft).unwrap_or_default();
+        self.envelope(200, &serde_json::json!({ "draft": draft }), true)
     }
 
     /// Every draft a device could hold, fingerprinted against the
@@ -3887,7 +4924,7 @@ impl SwitchboardApp {
             "server_id": identity.server_id,
             "server_name": identity.server_name,
             "protocol": REMOTE_PROTOCOL,
-            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create"],
+            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel"],
             "spki_sha256": identity.spki_sha256,
             "version": self.core.version(),
             "limits": {
@@ -4021,6 +5058,7 @@ impl SwitchboardApp {
             "device_id": device.id,
             "name": device.name,
             "scope": device.scope,
+            "agent": device.agent,
             "server_id": identity.map(|i| i.server_id),
             "server_name": identity.map(|i| i.server_name.as_str()),
         });
@@ -4715,6 +5753,81 @@ fn same_origin(request: &RemoteRequest) -> bool {
     }
 }
 
+/// Whether a device's call `a` is answered by Dispatch's reply to
+/// `body`: the same thing asked of the same ticket or project.
+fn same_call(a: &Body, body: &Body) -> bool {
+    match (a, body) {
+        (
+            Body::Decide {
+                ticket, decision, ..
+            },
+            Body::Decide {
+                ticket: t,
+                decision: d,
+                ..
+            },
+        ) => ticket == t && decision == d,
+        (Body::Resume { ticket }, Body::Resume { ticket: t })
+        | (Body::Close { ticket, .. }, Body::Close { ticket: t, .. })
+        | (Body::Park { ticket, .. }, Body::Park { ticket: t, .. })
+        | (Body::Report { ticket }, Body::Report { ticket: t })
+        | (Body::Events { ticket, .. }, Body::Events { ticket: t, .. }) => ticket == t,
+        (Body::Artifact { path, .. }, Body::Artifact { path: p, .. }) => path == p,
+        (Body::Brief { project }, Body::Brief { project: p }) => project == p,
+        (
+            Body::SupervisorAsk { project, text, by },
+            Body::SupervisorAsk {
+                project: p,
+                text: x,
+                by: b,
+            },
+        ) => project == p && text == x && by == b,
+        (
+            Body::SupervisorAskStatus { project, id },
+            Body::SupervisorAskStatus { project: p, id: i },
+        ) => project == p && id == i,
+        _ => false,
+    }
+}
+
+/// How many owner-channel ops the app remembers the message of.
+const ASK_OPS_KEPT: usize = 256;
+
+/// Who an agent device acts as in Dispatch's records.
+fn agent_name(device: &PairedDevice) -> String {
+    format!("mcp:{}", device.name)
+}
+
+/// An owner-channel message on the wire before the supervisor has
+/// answered: the message and where it stands, with no reply.
+fn ask_json(a: &dispatch_control::AskView) -> serde_json::Value {
+    serde_json::json!({
+        "id": a.id,
+        "state": a.state,
+        "reply": serde_json::Value::Null,
+        "ask": a,
+    })
+}
+
+/// `root` canonicalised when it is a directory strictly below a direct
+/// child of `home`, with no component that starts with a dot; a link
+/// out of the home directory resolves outside it and is refused.
+fn project_root_below_home(root: &Path, home: &Path) -> Option<PathBuf> {
+    let home = home.canonicalize().ok()?;
+    let root = root.canonicalize().ok()?;
+    if !root.is_dir() {
+        return None;
+    }
+    let below = root.strip_prefix(&home).ok()?;
+    let parts: Vec<_> = below.components().collect();
+    let clean = parts.len() >= 2
+        && parts.iter().all(|c| match c {
+            std::path::Component::Normal(name) => !name.to_string_lossy().starts_with('.'),
+            _ => false,
+        });
+    clean.then_some(root)
+}
+
 /// The ticket a call to Dispatch is about.
 fn body_ticket(body: &Body) -> Option<&str> {
     match body {
@@ -4899,6 +6012,168 @@ mod tests {
         assert_eq!(masked, ["p-2", "s-1"]);
     }
 
+    /// An app on `host` with one running shell session, whose pane the
+    /// host lists.
+    fn app_with_a_pane(
+        host: &fakes::FakeHost,
+    ) -> (SwitchboardApp, crate::core::RecordId, ProjectId) {
+        let mut services = fakes::services();
+        services.host = std::sync::Arc::new(host.clone());
+        let mut app = SwitchboardApp::with_services(services);
+        let project = Project {
+            id: ProjectId::new(),
+            name: "p".into(),
+            root: PathBuf::from("/work/p"),
+            tags: Vec::new(),
+            notes: String::new(),
+            pinned: Vec::new(),
+            env: ProjectEnv::default(),
+            env_sets: Vec::new(),
+            shown: Vec::new(),
+            created: SystemTime::UNIX_EPOCH,
+            last_active: SystemTime::UNIX_EPOCH,
+            space: SpaceId::DEFAULT,
+            op: None,
+        };
+        let pid = project.id;
+        app.core_mut_for_seeding()
+            .seed(vec![Workspace::new(project)], Vec::new());
+        app.dispatch(AppAction::Control {
+            op: "op-1".into(),
+            action: ControlAction::NewSession {
+                project: pid,
+                name: "tester".into(),
+                kind: SessionKind::Shell,
+                cwd: "/work/p".into(),
+                launch: Launch::Shell,
+                prompt: None,
+                notes: String::new(),
+                env: BTreeMap::new(),
+                env_sets: Vec::new(),
+                replaces: None,
+                dispatch_role: None,
+            },
+        });
+        let id = app.core.workspace(pid).unwrap().sessions[0].id;
+        host.state().statuses = vec![running(id)];
+        app.poll_now();
+        assert!(app.core.is_running(id));
+        (app, id, pid)
+    }
+
+    fn running(id: crate::core::RecordId) -> crate::ports::host::HostStatus {
+        crate::ports::host::HostStatus {
+            id: crate::ports::host::HostId(id.host_name()),
+            liveness: crate::ports::host::Liveness::Running {
+                pid: 1,
+                command: "sh".into(),
+            },
+            cwd: None,
+            last_activity: None,
+            title: None,
+        }
+    }
+
+    /// A poll on a host that takes its time costs the frame nothing, and
+    /// what it read still arrives.
+    #[test]
+    fn polls_on_a_slow_host_leave_the_frame_at_once() {
+        let host = fakes::FakeHost::default();
+        let (mut app, id, _) = app_with_a_pane(&host);
+        host.state().snapshots.insert(
+            crate::ports::host::HostId(id.host_name()),
+            "the last line".into(),
+        );
+        host.state().delay = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        app.poll_host();
+        app.poll_panes();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            started.elapsed()
+        );
+        app.settle_host();
+        assert_eq!(app.ui_state.captions[&id], "the last line");
+    }
+
+    /// A slow poll is not queued behind itself.
+    #[test]
+    fn a_list_still_out_takes_the_place_of_the_next_poll() {
+        let host = fakes::FakeHost::default();
+        let (mut app, _, _) = app_with_a_pane(&host);
+        host.state().delay = Duration::from_millis(50);
+        app.record_actions = true;
+        app.poll_host();
+        app.poll_host();
+        app.settle_host();
+        let lists = app
+            .dispatched
+            .iter()
+            .filter(|a| matches!(a, AppAction::HostListed(_)))
+            .count();
+        assert_eq!(lists, 1);
+    }
+
+    /// A list asked for before a spawn does not show the new pane, and
+    /// applying it would mark that pane gone. It is dropped; the next
+    /// poll lists the pane.
+    #[test]
+    fn a_list_from_before_a_spawn_is_dropped() {
+        let host = fakes::FakeHost::default();
+        let (mut app, id, pid) = app_with_a_pane(&host);
+        app.dispatch(AppAction::Control {
+            op: "op-2".into(),
+            action: ControlAction::NewSession {
+                project: pid,
+                name: "second".into(),
+                kind: SessionKind::Shell,
+                cwd: "/work/p".into(),
+                launch: Launch::Shell,
+                prompt: None,
+                notes: String::new(),
+                env: BTreeMap::new(),
+                env_sets: Vec::new(),
+                replaces: None,
+                dispatch_role: None,
+            },
+        });
+        let second = app
+            .core
+            .workspace(pid)
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .find(|s| *s != id)
+            .unwrap();
+        app.settle_host();
+        app.record_actions = true;
+        host.state().delay = Duration::from_millis(50);
+        host.state().statuses = vec![running(id)];
+        app.poll_host();
+        let spec = crate::ports::host::SpawnSpec {
+            id: crate::ports::host::HostId(second.host_name()),
+            cwd: PathBuf::from("/work/p"),
+            command: None,
+            env: Vec::new(),
+            scrollback: None,
+        };
+        app.spawn(second, spec);
+        app.settle_host();
+        assert!(
+            !app.dispatched
+                .iter()
+                .any(|a| matches!(a, AppAction::HostListed(_))),
+            "{:?}",
+            app.dispatched
+        );
+        host.state().statuses = vec![running(id), running(second)];
+        app.poll_host();
+        app.settle_host();
+        assert!(app.core.is_running(second));
+    }
+
     /// Every spawn, a resume as much as the first, carries the
     /// variables on the record, under the launcher's own.
     #[test]
@@ -4938,6 +6213,7 @@ mod tests {
                 ]),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
@@ -4991,6 +6267,7 @@ mod tests {
                 env: BTreeMap::new(),
                 env_sets: Vec::new(),
                 replaces: None,
+                dispatch_role: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;

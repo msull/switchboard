@@ -152,6 +152,19 @@ final class FixturesTests: XCTestCase {
         XCTAssertFalse(view.trustQuestion)
         XCTAssertEqual(view.pending, [])
         XCTAssertNil(view.heldUntilMs)
+        XCTAssertNil(view.listedMs)
+    }
+
+    func testAStandingSessionsListedTimeDecodes() throws {
+        let text = """
+            {"id":"a","project":"p","name":"n","kind":"claude","cwd":"/","notes":"",
+             "liveness":"running","card":"idle","last_exit":null,"last_stop_at_ms":90,
+             "quiet_secs":null,"waiting":false,"waiting_reason":null,"resume_id":null,"op":null,
+             "silent":{"count":2,"last_ms":90},"listed_ms":40}
+            """
+        let view = try Wire.decode(SessionView.self, from: Data(text.utf8))
+        XCTAssertEqual(view.listedMs, 40)
+        XCTAssertEqual(view.lastStopAtMs, 90)
     }
 
     func testInviteParsesTheQRText() throws {

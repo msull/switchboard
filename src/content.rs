@@ -16,7 +16,7 @@
 //! while the host shows something else or is hidden.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,7 @@ use crate::adapters::scrollback;
 use crate::core::file_refs;
 use crate::core::model::{EnvSet, EnvVar, ProjectEnv};
 use crate::core::{ProjectId, RecordId, ResumeHandle, resolve_sets};
+use crate::ports::changes::{BaseKind, DiffBody, FileDiff, FileStatus, LineKind, WorkingChanges};
 use crate::ports::host::{HostId, ProcessHost};
 use crate::ports::secrets::SecretStore;
 use crate::ports::transcript::{
@@ -56,6 +57,12 @@ pub const SCREEN_SLACK_LINES: usize = 8;
 pub const SCREEN_LINES_CAP: usize = 200;
 /// The most lines a run output read returns.
 pub const RUN_LINES_CAP: usize = 500;
+/// How many files a search answers with when the device names no limit.
+pub const FIND_HITS: usize = 40;
+/// The most files a search answers with.
+pub const FIND_HITS_CAP: usize = 100;
+/// The longest search query, in characters.
+pub const FIND_QUERY_CAP: usize = 200;
 /// One turn's JSON is cut to this: the final text kept where possible,
 /// the tool detail and the notes dropped first.
 pub const TURN_BYTES_CAP: usize = 256 * 1024;
@@ -74,6 +81,14 @@ pub const FILE_BYTES_CAP: u64 = dispatch_control::FILE_TEXT_MAX;
 /// How many jobs may wait for the worker.
 const JOBS: usize = 64;
 
+/// How long a project's file listing answers searches before its root
+/// is walked again.
+const LISTING_TTL: Duration = Duration::from_secs(30);
+
+/// The most entries a search lists under one project root, as the
+/// app's own file index stops.
+const FIND_INDEX_ENTRIES: usize = 50_000;
+
 /// One piece of content a device can read and watch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContentKey {
@@ -89,6 +104,14 @@ pub enum ContentKey {
     /// Text from Dispatch's tickets, by the ticket (`None` for the
     /// list) and the part: masked on the worker, never watched.
     TicketText(Option<String>, TicketPart),
+    /// One file's diff for a session's edited files: the session, the
+    /// base the files list named, and the path under the project root.
+    /// Read once per request, never watched: a device re-reads it when
+    /// the files list moves.
+    Diff(RecordId, String, PathBuf),
+    /// The files of every project whose path matches a query. Read once
+    /// per request, never watched.
+    Find(String),
 }
 
 /// Which of a ticket's texts a [`ContentKey::TicketText`] read is.
@@ -102,6 +125,13 @@ pub enum TicketPart {
     Events,
     /// One file of an attempt, by its key.
     File(String),
+    /// A project's brief, by Dispatch's project name in the ticket slot.
+    Brief,
+    /// A ticket's report.
+    Report,
+    /// An owner-channel message to a project's supervisor, by its id;
+    /// the project's name is in the ticket slot.
+    Ask(String),
 }
 
 impl ContentKey {
@@ -114,6 +144,8 @@ impl ContentKey {
             Self::RunOutput(..) => "run_output",
             Self::File(..) => "file",
             Self::TicketText(..) => "ticket",
+            Self::Diff(..) => "diff",
+            Self::Find(_) => "find",
         }
     }
 
@@ -125,6 +157,8 @@ impl ContentKey {
             Self::Screen(id) | Self::Conversation(id) => id.0.to_string(),
             Self::RunOutput(id, n) => format!("{}/{n}", id.0),
             Self::File(project, path) => format!("{}/{}", project.0, path.display()),
+            Self::Diff(id, base, path) => format!("{}/{base}/{}", id.0, path.display()),
+            Self::Find(query) => query.clone(),
             Self::TicketText(ticket, part) => {
                 let ticket = ticket.as_deref().unwrap_or("");
                 match part {
@@ -132,6 +166,9 @@ impl ContentKey {
                     TicketPart::Detail => ticket.to_owned(),
                     TicketPart::Events => format!("{ticket}/events"),
                     TicketPart::File(key) => format!("{ticket}/files/{key}"),
+                    TicketPart::Brief => format!("{ticket}/brief"),
+                    TicketPart::Report => format!("{ticket}/report"),
+                    TicketPart::Ask(id) => format!("{ticket}/asks/{id}"),
                 }
             }
         }
@@ -161,8 +198,11 @@ impl ContentKey {
     #[must_use]
     pub fn record(&self) -> Option<RecordId> {
         match self {
-            Self::Screen(id) | Self::Conversation(id) | Self::RunOutput(id, _) => Some(*id),
-            Self::File(..) | Self::TicketText(..) => None,
+            Self::Screen(id)
+            | Self::Conversation(id)
+            | Self::RunOutput(id, _)
+            | Self::Diff(id, ..) => Some(*id),
+            Self::File(..) | Self::TicketText(..) | Self::Find(_) => None,
         }
     }
 }
@@ -337,11 +377,17 @@ pub enum Source {
     Pane(HostId),
     /// A Claude Code transcript, with the project root and the
     /// session's working directory the paths in its prose are resolved
-    /// against for the links on the wire.
+    /// against for the links on the wire, and the other projects' roots
+    /// a file outside its own is served from.
     Transcript {
         handle: ResumeHandle,
         root: PathBuf,
         cwd: PathBuf,
+        others: Vec<(ProjectId, PathBuf)>,
+        /// A standing agent's: its silent wakes are folded
+        /// (`TranscriptReader::read_standing`). A record never changes
+        /// between the two, so the cache needs no key for it.
+        standing: bool,
     },
     Log(PathBuf),
     /// A pinned file: the project root and the path under it.
@@ -352,6 +398,75 @@ pub enum Source {
     /// A view the frame already holds, to be masked whole: a ticket's
     /// text, as the reply carries it.
     Json(serde_json::Value),
+    /// One file of a project against a base: the root, the base's
+    /// commit, and the path under the root.
+    Diff {
+        root: PathBuf,
+        base: String,
+        relative: PathBuf,
+    },
+    /// Every project's files, to be matched against a query.
+    Find {
+        roots: Vec<FindRoot>,
+        query: String,
+        limit: usize,
+    },
+}
+
+/// `text` with its `%XX` escapes read back, as a device sends a search
+/// query; `None` for a cut escape or bytes that are not UTF-8. The port
+/// leaves every other part of a request as sent, ids and numbers only.
+#[must_use]
+pub fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// One project a [`Source::Find`] looks in: its root, and the folders
+/// under it listed even where its ignore rules hide them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindRoot {
+    pub project: ProjectId,
+    pub root: PathBuf,
+    pub shown: Vec<PathBuf>,
+}
+
+/// Where the paths a session names resolve and are served from: its
+/// project's root, its working directory, and the other projects' roots.
+#[derive(Debug, Clone, Copy)]
+pub struct Roots<'a> {
+    pub root: &'a std::path::Path,
+    pub cwd: &'a std::path::Path,
+    pub others: &'a [(ProjectId, PathBuf)],
+}
+
+impl Roots<'_> {
+    /// Where the port serves `path` from: under the session's own root
+    /// (no project named), or else under another project's, the deepest
+    /// root that holds it. A path under no project is not served.
+    #[must_use]
+    pub fn place(&self, path: &std::path::Path) -> Option<(Option<ProjectId>, PathBuf)> {
+        if let Ok(under) = path.strip_prefix(self.root) {
+            return Some((None, under.to_path_buf()));
+        }
+        self.others
+            .iter()
+            .filter_map(|(id, root)| Some((id, root, path.strip_prefix(root).ok()?)))
+            .max_by_key(|(_, root, _)| root.components().count())
+            .map(|(id, _, under)| (Some(*id), under.to_path_buf()))
+    }
 }
 
 /// Where a page is anchored. A page anchored at its start runs
@@ -383,11 +498,24 @@ pub enum ContentView {
     Turn {
         n: usize,
     },
+    /// The supervisor's answer to an owner-channel message: the turn
+    /// whose prompt starts `Owner message ask-<id>`, with `id` the 48
+    /// bits of hex after `ask-`, and its response once the turn ended.
+    AskReply {
+        id: u64,
+    },
     Tail {
         lines: usize,
     },
     /// A file whole.
     Whole,
+    /// The files a session's tool calls wrote, with their line counts
+    /// against the checkout's base.
+    Files,
+    /// One file's diff against a base, as hunks.
+    Diff,
+    /// The files matching a query.
+    Find,
 }
 
 /// One read for the worker: what to read, what names the policy to
@@ -460,7 +588,7 @@ pub struct ContentVersion {
 #[derive(Debug, Clone)]
 pub struct Watch {
     pub last_read: Option<Instant>,
-    pub subscribers: std::collections::HashSet<u64>,
+    pub subscribers: HashSet<u64>,
 }
 
 /// What goes down the worker's channel: a read, or a word that the
@@ -488,6 +616,7 @@ impl ContentWorker {
         host: Arc<dyn ProcessHost>,
         transcripts: Arc<dyn TranscriptReader>,
         secrets: Arc<dyn SecretStore>,
+        working: Arc<dyn WorkingChanges>,
         observed: Sender<Observed>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
@@ -500,7 +629,7 @@ impl ContentWorker {
             std::thread::Builder::new()
                 .name("switchboard-content".into())
                 .spawn(move || {
-                    let mut cache = Cache::new(secrets);
+                    let mut cache = Cache::new(secrets, working);
                     let every = || *lock_recover(&poll, "content poll");
                     let mut next_poll = Instant::now() + every();
                     while !stop.load(Ordering::SeqCst) {
@@ -580,20 +709,26 @@ impl Drop for ContentWorker {
 /// poll.
 struct Cache {
     secrets: Arc<dyn SecretStore>,
+    working: Arc<dyn WorkingChanges>,
     policies: HashMap<u64, (Policy, Instant)>,
     transcripts: HashMap<RecordId, ParsedEntry>,
     files: HashMap<ContentKey, FileEntry>,
     tickets: HashMap<ContentKey, TextEntry>,
+    /// Each project root's file listing, by the root, with when it was
+    /// scanned: a search a moment after another does not walk the disk.
+    listings: HashMap<PathBuf, (Instant, files::Listing)>,
 }
 
 impl Cache {
-    fn new(secrets: Arc<dyn SecretStore>) -> Self {
+    fn new(secrets: Arc<dyn SecretStore>, working: Arc<dyn WorkingChanges>) -> Self {
         Self {
             secrets,
+            working,
             policies: HashMap::new(),
             transcripts: HashMap::new(),
             files: HashMap::new(),
             tickets: HashMap::new(),
+            listings: HashMap::new(),
         }
     }
 
@@ -603,6 +738,7 @@ impl Cache {
         self.transcripts.clear();
         self.files.clear();
         self.tickets.clear();
+        self.listings.clear();
     }
 }
 
@@ -621,18 +757,25 @@ struct ParsedEntry {
     policy: u64,
     conversation: Conversation,
     links: Links,
+    /// The edited-files view of this version of the transcript, made on
+    /// its first read: git is asked again only when the agent wrote.
+    files: Option<serde_json::Value>,
     touched: Instant,
 }
 
 /// A file an agent named in its prose, as the wire carries it: the
 /// byte range of the token in the text as sent, the path under the
-/// project root, and the line the token named.
+/// project root, and the line the token named. `project` names another
+/// project whose root the path is under; without it the path is under
+/// the session's own.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Link {
     pub start: usize,
     pub end: usize,
     pub path: String,
     pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// The links of every piece of prose in a conversation, by
@@ -643,15 +786,10 @@ pub type Links = HashMap<u64, Vec<Link>>;
 
 /// The links of `conversation`'s prose, resolved as the app's own
 /// view resolves them (the project root, then the session's working
-/// directory), kept only for files under the root, since that is what
-/// the port serves; entries of `previous` are reused by text.
+/// directory), kept only for files under a project's root, since that
+/// is what the port serves; entries of `previous` are reused by text.
 #[must_use]
-pub fn link_map(
-    conversation: &Conversation,
-    root: &std::path::Path,
-    cwd: &std::path::Path,
-    previous: &Links,
-) -> Links {
+pub fn link_map(conversation: &Conversation, roots: Roots<'_>, previous: &Links) -> Links {
     let mut out = Links::new();
     for text in file_refs::prose_texts(conversation) {
         let key = file_refs::text_key(text);
@@ -659,18 +797,21 @@ pub fn link_map(
             continue;
         }
         let links = previous.get(&key).cloned().unwrap_or_else(|| {
-            file_refs::resolve(text, |r| files::existing_file(&r.path, root, cwd))
-                .into_iter()
-                .filter_map(|(r, path)| {
-                    let relative = path.strip_prefix(root).ok()?;
-                    Some(Link {
-                        start: r.range.start,
-                        end: r.range.end,
-                        path: relative.to_string_lossy().into_owned(),
-                        line: r.line,
-                    })
+            file_refs::resolve(text, |r| {
+                files::existing_file(&r.path, roots.root, roots.cwd)
+            })
+            .into_iter()
+            .filter_map(|(r, path)| {
+                let (project, relative) = roots.place(&path)?;
+                Some(Link {
+                    start: r.range.start,
+                    end: r.range.end,
+                    path: relative.to_string_lossy().into_owned(),
+                    line: r.line,
+                    project: project.map(|p| p.0.to_string()),
                 })
-                .collect()
+            })
+            .collect()
         });
         out.insert(key, links);
     }
@@ -757,9 +898,9 @@ impl Cache {
         transcripts: &dyn TranscriptReader,
         record: RecordId,
         handle: &ResumeHandle,
-        root: &std::path::Path,
-        cwd: &std::path::Path,
+        roots: Roots<'_>,
         policy: &Policy,
+        standing: bool,
     ) -> Result<(u64, &Conversation, &Links), ContentError> {
         let version = transcripts
             .version(handle)
@@ -768,11 +909,15 @@ impl Cache {
             &e.handle == handle && e.version == version && e.policy == policy.fingerprint
         });
         if !current {
-            let conversation = transcripts
-                .read_masked(handle, &|s| policy.mask(s))
-                .map_err(ContentError::Failed)?;
+            let mask = |s: &str| policy.mask(s);
+            let conversation = if standing {
+                transcripts.read_standing_masked(handle, &mask)
+            } else {
+                transcripts.read_masked(handle, &mask)
+            }
+            .map_err(ContentError::Failed)?;
             let previous = self.transcripts.remove(&record).map(|e| e.links);
-            let links = link_map(&conversation, root, cwd, &previous.unwrap_or_default());
+            let links = link_map(&conversation, roots, &previous.unwrap_or_default());
             self.transcripts.insert(
                 record,
                 ParsedEntry {
@@ -781,6 +926,7 @@ impl Cache {
                     policy: policy.fingerprint,
                     conversation,
                     links,
+                    files: None,
                     touched: Instant::now(),
                 },
             );
@@ -790,6 +936,116 @@ impl Cache {
         let mut h = DefaultHasher::new();
         (handle.provider_id(), version).hash(&mut h);
         Ok((h.finish(), &entry.conversation, &entry.links))
+    }
+
+    /// The files `record`'s session wrote under a project's root, newest
+    /// first, with their counts against the checkout's base, made once
+    /// per version of the transcript. A checkout git cannot read lists
+    /// the files without counts or a base.
+    fn edited_files(
+        &mut self,
+        transcripts: &dyn TranscriptReader,
+        record: RecordId,
+        handle: &ResumeHandle,
+        roots: Roots<'_>,
+        policy: &Policy,
+        standing: bool,
+    ) -> Result<(u64, serde_json::Value), ContentError> {
+        let (version, _, _) =
+            self.conversation(transcripts, record, handle, roots, policy, standing)?;
+        let Some(entry) = self.transcripts.get(&record) else {
+            return Err(ContentError::Failed(
+                "the transcript was not kept".to_owned(),
+            ));
+        };
+        if let Some(body) = &entry.files {
+            return Ok((version, body.clone()));
+        }
+        let body = files_body(&*self.working, &entry.conversation, roots);
+        if let Some(entry) = self.transcripts.get_mut(&record) {
+            entry.files = Some(body.clone());
+        }
+        Ok((version, body))
+    }
+
+    /// The files under `roots` whose path matches `query`, best first,
+    /// at most `limit`. A root is walked again once its listing is older
+    /// than [`LISTING_TTL`]; one that cannot be read has no hits.
+    fn find(&mut self, roots: &[FindRoot], query: &str, limit: usize) -> (u64, serde_json::Value) {
+        self.listings.retain(|root, (at, _)| {
+            at.elapsed() < LISTING_TTL && roots.iter().any(|r| &r.root == root)
+        });
+        let mut hits: Vec<(i64, ProjectId, PathBuf)> = Vec::new();
+        let mut truncated = false;
+        for found in roots {
+            if !self.listings.contains_key(&found.root) {
+                let Ok(listing) = files::scan(&found.root, FIND_INDEX_ENTRIES, &found.shown) else {
+                    continue;
+                };
+                self.listings
+                    .insert(found.root.clone(), (Instant::now(), listing));
+            }
+            let Some((_, listing)) = self.listings.get(&found.root) else {
+                continue;
+            };
+            truncated |= listing.truncated;
+            hits.extend(
+                files::fuzzy(&listing.entries, query, limit, false)
+                    .into_iter()
+                    .map(|hit| (hit.score, found.project, hit.entry.rel.clone())),
+            );
+        }
+        // Best first; the path breaks a tie so a repeat reads the same.
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        truncated |= hits.len() > limit;
+        hits.truncate(limit);
+        let body = serde_json::json!({
+            "hits": hits
+                .iter()
+                .map(|(_, project, path)| serde_json::json!({
+                    "project": project.0.to_string(),
+                    "path": path.to_string_lossy(),
+                }))
+                .collect::<Vec<_>>(),
+            "truncated": truncated,
+        });
+        let mut h = DefaultHasher::new();
+        body.to_string().hash(&mut h);
+        (h.finish(), body)
+    }
+
+    /// One file's diff against `base`, masked line by line. A masked
+    /// line loses its word marks, which name bytes of the unmasked text.
+    fn diff(
+        &mut self,
+        root: &std::path::Path,
+        base: &str,
+        relative: &std::path::Path,
+        policy: &Policy,
+    ) -> Result<(u64, serde_json::Value), ContentError> {
+        let path = root.join(relative);
+        let dir = path
+            .parent()
+            .filter(|d| d.is_dir())
+            .unwrap_or(root)
+            .to_path_buf();
+        let top = self
+            .working
+            .work_base(&dir, None)
+            .map_err(ContentError::Failed)?
+            .top;
+        let in_repo = canonical(&path)
+            .strip_prefix(canonical(&top))
+            .map(std::path::Path::to_path_buf)
+            .map_err(|_| ContentError::Failed("the file is not in a repository".to_owned()))?;
+        let diff = self
+            .working
+            .work_diff(&top, base, &in_repo.to_string_lossy())
+            .map_err(ContentError::Failed)?;
+        let body = diff_body(&diff, &|s| policy.mask(s));
+        let mut h = DefaultHasher::new();
+        body.to_string().hash(&mut h);
+        Ok((h.finish(), body))
     }
 
     /// The masked file under `key`: the walk and the stat every time,
@@ -910,26 +1166,41 @@ fn observe(
                 let redacted = policy.mask(&text);
                 (h.finish(), tail_body(&redacted, lines))
             }),
-        (Source::Transcript { handle, root, cwd }, view) => cache
-            .conversation(
-                transcripts,
-                job.key.record().unwrap_or(RecordId(uuid::Uuid::nil())),
+        (
+            Source::Transcript {
                 handle,
                 root,
                 cwd,
-                &policy,
-            )
-            .map(|(source, conversation, links)| {
-                let resume_id = handle.provider_id();
-                let body = match view {
-                    ContentView::Page { from, limit } => {
-                        conversation_page(conversation, links, &resume_id, from, limit)
-                    }
-                    ContentView::Turn { n } => turn_body(conversation, links, &resume_id, n),
-                    _ => last_response(conversation, links, &resume_id),
-                };
-                (source, body)
-            }),
+                others,
+                standing,
+            },
+            view,
+        ) => observe_transcript(
+            transcripts,
+            cache,
+            job.key.record().unwrap_or(RecordId(uuid::Uuid::nil())),
+            handle,
+            Roots { root, cwd, others },
+            view,
+            &policy,
+            *standing,
+        ),
+        (
+            Source::Find {
+                roots,
+                query,
+                limit,
+            },
+            ContentView::Find,
+        ) => Ok(cache.find(roots, query, *limit)),
+        (
+            Source::Diff {
+                root,
+                base,
+                relative,
+            },
+            ContentView::Diff,
+        ) => cache.diff(root, base, relative, &policy),
         (Source::File { root, relative }, ContentView::Whole) => {
             cache.file(&job.key, root, relative, &policy)
         }
@@ -957,6 +1228,171 @@ fn observe(
         result,
         reply: job.reply.clone(),
     }
+}
+
+/// A transcript read on the worker: the files its tool calls wrote, or
+/// the conversation cut to `view`.
+#[allow(clippy::too_many_arguments)] // the job's parts, taken apart once
+fn observe_transcript(
+    transcripts: &dyn TranscriptReader,
+    cache: &mut Cache,
+    record: RecordId,
+    handle: &ResumeHandle,
+    roots: Roots<'_>,
+    view: ContentView,
+    policy: &Policy,
+    standing: bool,
+) -> Result<(u64, serde_json::Value), ContentError> {
+    if view == ContentView::Files {
+        return cache.edited_files(transcripts, record, handle, roots, policy, standing);
+    }
+    cache
+        .conversation(transcripts, record, handle, roots, policy, standing)
+        .map(|(source, conversation, links)| {
+            let resume_id = handle.provider_id();
+            let body = match view {
+                ContentView::Page { from, limit } => {
+                    conversation_page(conversation, links, &resume_id, from, limit)
+                }
+                ContentView::Turn { n } => turn_body(conversation, links, &resume_id, n),
+                ContentView::AskReply { id } => ask_reply(conversation, id),
+                _ => last_response(conversation, links, &resume_id),
+            };
+            (source, body)
+        })
+}
+
+/// `path` with its links resolved, so paths from a transcript, a
+/// session's directory and git compare. A file that is gone is
+/// resolved through its directory.
+fn canonical(path: &std::path::Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => canonical(dir).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The files list on the wire: each file the session wrote under a
+/// project's root, newest first, with its counts against the base of
+/// the checkout the session works in. A file in no repository, or in
+/// another one, has no counts; one under another project's root names
+/// that project, and its path is under that root.
+fn files_body(
+    working: &dyn WorkingChanges,
+    conversation: &Conversation,
+    roots: Roots<'_>,
+) -> serde_json::Value {
+    let cwd = roots.cwd;
+    let root = canonical(roots.root);
+    let others: Vec<(ProjectId, PathBuf)> = roots
+        .others
+        .iter()
+        .map(|(id, root)| (*id, canonical(root)))
+        .collect();
+    let resolved = Roots {
+        root: &root,
+        cwd,
+        others: &others,
+    };
+    let written: Vec<(String, PathBuf, Option<ProjectId>)> =
+        file_refs::written_files(conversation, cwd)
+            .into_iter()
+            .filter_map(|p| {
+                let c = canonical(&p);
+                let (project, under) = resolved.place(&c)?;
+                Some((under.to_string_lossy().into_owned(), c, project))
+            })
+            .collect();
+    let base = working.work_base(cwd, conversation.start).ok();
+    let top = base.as_ref().map(|b| canonical(&b.top));
+    let mut stats = HashMap::new();
+    if let (Some(base), Some(top)) = (&base, &top) {
+        let in_top: Vec<String> = written
+            .iter()
+            .filter_map(|(_, c, _)| Some(c.strip_prefix(top).ok()?.to_string_lossy().into_owned()))
+            .collect();
+        if let Ok(found) = working.work_stats(&base.top, &base.sha, &in_top) {
+            for f in found {
+                stats.insert(top.join(&f.path), f);
+            }
+        }
+    }
+    let files: Vec<serde_json::Value> = written
+        .iter()
+        .map(|(under, c, project)| {
+            let stat = stats.get(c);
+            serde_json::json!({
+                "path": under,
+                "project": project.map(|p| p.0.to_string()),
+                "in_repo": top.as_ref().is_some_and(|t| c.starts_with(t)),
+                "changed": stat.is_some(),
+                "added": stat.map_or(0, |s| s.added),
+                "removed": stat.map_or(0, |s| s.removed),
+                "binary": stat.is_some_and(|s| s.binary),
+            })
+        })
+        .collect();
+    let base = base.map(|b| match b.kind {
+        BaseKind::Branch(onto) => serde_json::json!({"sha": b.sha, "kind": "branch", "onto": onto}),
+        BaseKind::Session => serde_json::json!({"sha": b.sha, "kind": "session"}),
+    });
+    serde_json::json!({ "base": base, "files": files })
+}
+
+/// A file's diff on the wire, each line's text masked.
+fn diff_body(diff: &FileDiff, mask: &dyn Fn(&str) -> String) -> serde_json::Value {
+    let status = match diff.status {
+        FileStatus::Modified => "modified",
+        FileStatus::Added => "added",
+        FileStatus::Deleted => "deleted",
+        FileStatus::Renamed => "renamed",
+    };
+    let body = match &diff.body {
+        DiffBody::Hunks(hunks) => {
+            let hunks: Vec<serde_json::Value> = hunks
+                .iter()
+                .map(|h| {
+                    let lines: Vec<serde_json::Value> = h
+                        .lines
+                        .iter()
+                        .map(|l| {
+                            let text = mask(&l.text);
+                            let marks: Vec<[usize; 2]> = if text == l.text {
+                                l.marks.iter().map(|m| [m.start, m.end]).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let kind = match l.kind {
+                                LineKind::Context => "context",
+                                LineKind::Added => "added",
+                                LineKind::Removed => "removed",
+                            };
+                            serde_json::json!({
+                                "kind": kind,
+                                "old": l.old_no,
+                                "new": l.new_no,
+                                "text": text,
+                                "marks": marks,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "old_start": h.old_start,
+                        "new_start": h.new_start,
+                        "lines": lines,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "kind": "hunks", "hunks": hunks })
+        }
+        DiffBody::Binary => serde_json::json!({ "kind": "binary" }),
+        DiffBody::TooLarge { lines } => serde_json::json!({ "kind": "too_large", "lines": lines }),
+        DiffBody::Empty => serde_json::json!({ "kind": "empty" }),
+    };
+    serde_json::json!({ "status": status, "body": body })
 }
 
 /// The last `lines` of a masked text, cut from the top to the byte cap.
@@ -1053,6 +1489,44 @@ pub fn conversation_page(
         "from": first,
         "next": next,
         "turns": turns,
+    })
+}
+
+/// The id an owner-channel message carries, `ask-` and 12 hex digits,
+/// as the number `ContentView::AskReply` holds; `None` for anything
+/// else.
+#[must_use]
+pub fn ask_number(id: &str) -> Option<u64> {
+    let hex = id.strip_prefix("ask-")?;
+    if hex.len() != 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// Where the supervisor stands on owner-channel message `id`: the turn
+/// it was typed as, found by the prompt's first words, and the turn's
+/// answer once the turn has ended. Not found yet is `delivered`: the
+/// transcript lags the pane by a moment.
+#[must_use]
+pub fn ask_reply(conversation: &Conversation, id: u64) -> serde_json::Value {
+    let ask = format!("ask-{id:012x}");
+    let head = format!("Owner message {ask} ");
+    let turn = conversation
+        .turns
+        .iter()
+        .rev()
+        .find(|t| t.user.trim_start().starts_with(&head));
+    let answered = turn.filter(|t| t.end.is_some() && !t.final_text.trim().is_empty());
+    let (text, truncated) = answered.map_or((String::new(), false), |t| {
+        cap_text(&t.final_text, TURN_BYTES_CAP)
+    });
+    serde_json::json!({
+        "id": ask,
+        "state": if answered.is_some() { "answered" } else { "delivered" },
+        "n": turn.map(|t| t.n),
+        "reply": answered.map(|_| text),
+        "truncated": truncated,
     })
 }
 
@@ -1215,7 +1689,7 @@ fn turn_value(
             v
         })
         .collect();
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "n": turn.n,
         "at_ms": ms(turn.at),
         "end_ms": ms(turn.end),
@@ -1229,7 +1703,15 @@ fn turn_value(
         "errors": turn.errors,
         "permission_mode": turn.permission_mode,
         "truncated": truncated,
-    })
+    });
+    // Only when set, so a turn of an ordinary session reads as before.
+    if let Some(run) = &turn.silent {
+        value["silent"] = serde_json::json!({
+            "count": run.count,
+            "last_ms": ms(run.last),
+        });
+    }
+    value
 }
 
 /// The first `cap` bytes of `text` on a character boundary, and
@@ -1347,6 +1829,9 @@ struct Entry {
 pub struct ConversationCache {
     entries: HashMap<RecordId, Entry>,
     errors: HashMap<RecordId, String>,
+    /// The sessions with a read running. Only `finish_read` clears one,
+    /// so dropping an entry never starts a second reader for a session.
+    reading: HashSet<RecordId>,
 }
 
 impl ConversationCache {
@@ -1436,6 +1921,29 @@ impl ConversationCache {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Note that a read of the session's transcript starts; false when
+    /// one is already running, and then the caller starts none.
+    pub fn begin_read(&mut self, id: RecordId) -> bool {
+        self.reading.insert(id)
+    }
+
+    /// Note that the session's read answered.
+    pub fn finish_read(&mut self, id: RecordId) {
+        self.reading.remove(&id);
+    }
+
+    /// Whether a read of any session's transcript is running.
+    #[must_use]
+    pub fn any_reading(&self) -> bool {
+        !self.reading.is_empty()
+    }
+
+    /// Whether a read of `id`'s transcript is running.
+    #[must_use]
+    pub fn is_reading(&self, id: RecordId) -> bool {
+        self.reading.contains(&id)
+    }
 }
 
 #[cfg(test)]
@@ -1454,6 +1962,113 @@ mod tests {
             });
         }
         c
+    }
+
+    #[test]
+    fn a_search_query_is_read_back_from_its_escapes() {
+        assert_eq!(
+            percent_decoded("open%20d%C3%A9c").as_deref(),
+            Some("open déc")
+        );
+        assert_eq!(percent_decoded("plain.md").as_deref(), Some("plain.md"));
+        assert_eq!(percent_decoded("cut%2"), None);
+        assert_eq!(percent_decoded("%zz"), None);
+        assert_eq!(percent_decoded("%ff"), None);
+    }
+
+    #[test]
+    fn a_path_under_another_projects_root_links_into_that_project() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let nested = other.path().join("nested");
+        std::fs::create_dir_all(nested.join("docs")).unwrap();
+        std::fs::write(other.path().join("decisions.md"), "").unwrap();
+        std::fs::write(nested.join("docs").join("deep.md"), "").unwrap();
+        let nowhere = tempfile::tempdir().unwrap();
+        std::fs::write(nowhere.path().join("stray.md"), "").unwrap();
+        let (outer, inner) = (
+            ProjectId(uuid::Uuid::from_u128(1)),
+            ProjectId(uuid::Uuid::from_u128(2)),
+        );
+        let others = [(outer, other.path().to_path_buf()), (inner, nested.clone())];
+        let roots = Roots {
+            root: root.path(),
+            cwd: root.path(),
+            others: &others,
+        };
+        let mut c = turns(1);
+        c.turns[0].final_text = format!(
+            "{} and {} but not {}",
+            other.path().join("decisions.md").display(),
+            nested.join("docs").join("deep.md").display(),
+            nowhere.path().join("stray.md").display()
+        );
+        let links = link_map(&c, roots, &Links::new());
+        let found = &links[&file_refs::text_key(&c.turns[0].final_text)];
+        let named: Vec<(Option<&str>, &str)> = found
+            .iter()
+            .map(|l| (l.project.as_deref(), l.path.as_str()))
+            .collect();
+        // The deepest root that holds a path serves it; a path under no
+        // project is no link.
+        assert_eq!(
+            named,
+            [
+                (Some(outer.0.to_string().as_str()), "decisions.md"),
+                (Some(inner.0.to_string().as_str()), "docs/deep.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_search_reads_every_root_best_first_and_names_each_hits_project() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(a.path().join("src")).unwrap();
+        std::fs::write(a.path().join("src").join("decide.rs"), "").unwrap();
+        std::fs::write(a.path().join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir_all(a.path().join("ignored")).unwrap();
+        std::fs::write(a.path().join("ignored").join("decisions.md"), "").unwrap();
+        std::fs::write(b.path().join("decisions.md"), "").unwrap();
+        let (pa, pb) = (
+            ProjectId(uuid::Uuid::from_u128(1)),
+            ProjectId(uuid::Uuid::from_u128(2)),
+        );
+        let roots = [
+            FindRoot {
+                project: pa,
+                root: a.path().to_path_buf(),
+                shown: Vec::new(),
+            },
+            FindRoot {
+                project: pb,
+                root: b.path().to_path_buf(),
+                shown: Vec::new(),
+            },
+            FindRoot {
+                project: pb,
+                root: b.path().join("gone"),
+                shown: Vec::new(),
+            },
+        ];
+        let mut cache = Cache::new(
+            Arc::new(crate::adapters::fakes::FakeSecrets::default()),
+            Arc::new(crate::adapters::fakes::FakeWorking::at(a.path(), "abc")),
+        );
+        let (_, body) = cache.find(&roots, "decisions", 10);
+        // The ignored copy is not listed; the unreadable root has no hits.
+        assert_eq!(
+            body["hits"],
+            serde_json::json!([{"project": pb.0.to_string(), "path": "decisions.md"}]),
+            "{body}"
+        );
+        assert_eq!(body["truncated"], false);
+        let (_, body) = cache.find(&roots, "dec", 1);
+        assert_eq!(body["hits"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["truncated"], true, "{body}");
+        // A listing a moment old answers without another walk.
+        std::fs::write(b.path().join("decisions-2.md"), "").unwrap();
+        let (_, body) = cache.find(&roots, "decisions-2", 10);
+        assert_eq!(body["hits"], serde_json::json!([]));
     }
 
     #[test]
@@ -1478,7 +2093,12 @@ mod tests {
             detail: None,
             text: Some("Edited plan.md first".into()),
         });
-        let links = link_map(&c, root.path(), &cwd, &Links::new());
+        let roots = Roots {
+            root: root.path(),
+            cwd: &cwd,
+            others: &[],
+        };
+        let links = link_map(&c, roots, &Links::new());
         let page = conversation_page(&c, &links, "r", PageFrom::Turn(1), 10);
         let turn = &page["turns"][0];
         assert_eq!(
@@ -1495,14 +2115,14 @@ mod tests {
 
         // A message cut to its head keeps the links in the head.
         c.turns[0].activity[0].text = Some(format!("Edited plan.md, {}", "x".repeat(2000)));
-        let links = link_map(&c, root.path(), &cwd, &links);
+        let links = link_map(&c, roots, &links);
         let page = conversation_page(&c, &links, "r", PageFrom::Turn(1), 10);
         let row = &page["turns"][0]["activity"][0];
         assert_eq!(row["more"], true);
         assert_eq!(row["links"][0]["path"], "plan.md", "{row}");
         // One cut from its front keeps none.
         c.turns[0].final_text = format!("plan.md {}", "y".repeat(TURN_BYTES_CAP));
-        let links = link_map(&c, root.path(), &cwd, &links);
+        let links = link_map(&c, roots, &links);
         let page = conversation_page(&c, &links, "r", PageFrom::Turn(1), 10);
         assert_eq!(page["turns"][0]["truncated"], true);
         assert_eq!(page["turns"][0]["links"], serde_json::json!([]));
@@ -1679,6 +2299,49 @@ mod tests {
         assert_eq!(last["total"], 3);
     }
 
+    /// A standing agent's transcript, read folded: the asked turn's
+    /// answer stays through a silent wake, for the last response and for
+    /// the ask's reply, and the turn carries the run.
+    #[test]
+    fn a_silent_wake_leaves_the_answer_and_the_ask_reply_in_place() {
+        use crate::ports::transcript::TranscriptReader as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let ask = format!("Owner message ask-{:012x} (from web): which?", 7);
+        let lines = [
+            serde_json::json!({"type":"user","timestamp":"2026-11-30T10:00:00Z","turnOrigin":"human",
+                "message":{"role":"user","content":ask}}),
+            serde_json::json!({"type":"assistant","timestamp":"2026-11-30T10:00:05Z",
+                "message":{"model":"m","content":[{"type":"text","text":"The blue one."}]}}),
+            serde_json::json!({"type":"user","timestamp":"2026-11-30T10:01:00Z","turnOrigin":"task_notification",
+                "message":{"role":"user","content":"<task-notification>done</task-notification>"}}),
+            serde_json::json!({"type":"assistant","timestamp":"2026-11-30T10:01:05Z",
+                "message":{"model":"m","content":[{"type":"text","text":crate::core::standing::SILENT_REPLY}]}}),
+        ];
+        let text: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+        std::fs::write(&path, text).unwrap();
+        let handle = ResumeHandle::ClaudeCode {
+            session_id: uuid::Uuid::nil(),
+            transcript: Some(path),
+        };
+        let reader = crate::adapters::transcript::ClaudeTranscripts;
+        let folded = reader.read_standing(&handle).unwrap();
+        let last = last_response(&folded, &Links::new(), "r");
+        assert_eq!(last["text"], "The blue one.");
+        assert_eq!(ask_reply(&folded, 7)["reply"], "The blue one.");
+        let turn = turn_body(&folded, &Links::new(), "r", 1);
+        assert_eq!(turn["turn"]["silent"]["count"], 1, "{turn}");
+        assert!(turn["turn"]["silent"]["last_ms"].is_u64());
+
+        let plain = reader.read(&handle).unwrap();
+        assert_eq!(
+            ask_reply(&plain, 7)["reply"],
+            crate::core::standing::SILENT_REPLY
+        );
+        let turn = turn_body(&plain, &Links::new(), "r", 1);
+        assert!(turn["turn"].get("silent").is_none(), "{turn}");
+    }
+
     #[test]
     fn a_run_output_key_is_the_record_and_the_run_number() {
         let id = RecordId::new();
@@ -1708,6 +2371,31 @@ mod tests {
         assert!(!cache.is_current(id, &handle("b"), at), "rebound");
         assert!(!cache.is_current(id, &handle("a"), None), "file changed");
         assert!(!cache.is_current(RecordId::new(), &handle("a"), at));
+    }
+
+    #[test]
+    fn a_session_has_one_read_at_a_time_and_only_its_answer_ends_it() {
+        let id = RecordId::new();
+        let mut cache = ConversationCache::default();
+        assert!(!cache.is_reading(id));
+        assert!(cache.begin_read(id));
+        assert!(!cache.begin_read(id), "one is running");
+        assert!(cache.is_reading(id));
+        assert!(
+            cache.begin_read(RecordId::new()),
+            "another session's is its own"
+        );
+        cache.insert(id, handle("a"), None, Conversation::default());
+        assert!(cache.is_reading(id), "insert leaves the read running");
+        cache.fail(id, "gone".into());
+        assert!(cache.is_reading(id), "fail leaves the read running");
+        cache.remove(id);
+        assert!(cache.is_reading(id), "remove leaves the read running");
+        cache.clear();
+        assert!(cache.is_reading(id), "clear leaves the read running");
+        cache.finish_read(id);
+        assert!(!cache.is_reading(id));
+        assert!(cache.begin_read(id), "free again");
     }
 
     #[test]
@@ -1789,6 +2477,7 @@ mod tests {
             Arc::new(host.clone()),
             Arc::new(crate::adapters::fakes::FakeTranscripts::default()),
             Arc::new(crate::adapters::fakes::FakeSecrets::default()),
+            Arc::new(crate::adapters::fakes::FakeWorking::default()),
             tx,
             Arc::new(|| {}),
         );

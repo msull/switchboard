@@ -23,6 +23,7 @@ use crate::scheduler::{
     latest_attempt, may_rerun, new_attempt, next_n, note_transcript, primary_tree, record_of,
     rework_key, sent_back, session_kind, settle_file, still_listed, stopped_after_nudges, vars_for,
 };
+use crate::scope;
 use crate::template::Vars;
 use crate::ticket::{
     Attempt, AttemptKind, AttemptState, DIRTY_WAIT_MS, DecisionKind, GateRun, KEPT_BY_HAND,
@@ -95,6 +96,17 @@ const DECIDED_HEADING: &str = "Found but not done";
 /// The round file's section of what reviewers said of the round that
 /// is not a point.
 const NOTES_HEADING: &str = "Reviewer notes";
+
+/// The round file's section of the previous round's points that the
+/// owner's fix note kept from the fix pass: closed, not open.
+pub(crate) const SKIPPED_HEADING: &str = "Left out by the fix note";
+
+/// What the skipped section says of its points.
+const SKIPPED_INTRO: &str = "The owner's note kept the fix pass from these; they are not open.";
+
+/// The most numbered points a question lists before pointing at the
+/// file for the rest.
+const LISTED_POINTS: usize = 20;
 
 /// The implementer prompt a stage gets when it gives none.
 const FIX_PROMPT: &str = "Reviewers of branch {branch} in {worktree} left points at {feedback}. Address each one on the branch: fix it, or dispute it with your reasons. Commit so the tree is clean. Then write {response}, answering every point by its id, one line each: \"- <id>: fixed <what>\" or \"- <id>: disputed <why>\".";
@@ -254,7 +266,7 @@ impl Runner {
         let def = p.lane(&t.lanes[i].name);
         let upstream = def.map_or_else(
             || format!("{}/{}", p.project.remote, p.project.base),
-            |l| format!("{}/{}", p.lane_remote(l), p.lane_base(l)),
+            |l| p.lane_start(l),
         );
         let sha = self.git.merge_base(cwd, &upstream, "HEAD")?;
         t.lanes[i].base_sha = Some(sha.clone());
@@ -278,7 +290,7 @@ impl Runner {
         now_ms: u64,
     ) -> Result<()> {
         let (stage_name, n) = key.clone();
-        if !self.git.is_clean(cwd)? {
+        if !self.tree_clean(t, p, cwd, lane)? {
             let reason = format!(
                 "the tree at {} is not clean when a review round would start",
                 cwd.display()
@@ -356,6 +368,8 @@ impl Runner {
             dirty_polls: 0,
             dirty_since_ms: None,
             nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
             started_ms: now_ms,
             ended_ms: None,
         });
@@ -456,9 +470,9 @@ impl Runner {
         };
         let (launch, session_cwd) = reviewer_launch(&op, &r.dir, cwd);
         let notes = format!(
-            "Dispatch ticket {} · #{} {} · stage {} attempt {} · round {round_n} reviewer {name}",
+            "Dispatch ticket {} · {} {} · stage {} attempt {} · round {round_n} reviewer {name}",
             t.id,
-            t.source.number.unwrap_or(0),
+            t.source.reference(),
             t.source.title,
             key.0,
             key.1
@@ -479,6 +493,7 @@ impl Runner {
                 env: BTreeMap::new(),
                 env_sets: env_sets(Some(&op), None),
                 replaces: None,
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -696,7 +711,9 @@ impl Runner {
             return self.open_round(t, ps, p, stage, &key, cwd, lane, now_ms);
         };
         match round.state {
-            RoundState::Reviewing => self.poll_reviewers(t, ps, p, stage, a, &round, cwd, now_ms),
+            RoundState::Reviewing => {
+                self.poll_reviewers(t, ps, p, stage, a, &round, cwd, lane, now_ms)
+            }
             RoundState::Findings => {
                 if round.fix_authorised {
                     self.start_fix(t, ps, p, stage, &key, &round, cwd, lane, now_ms)
@@ -704,7 +721,7 @@ impl Runner {
                     Ok(())
                 }
             }
-            RoundState::Fixing => self.poll_fix(t, ps, stage, a, &round, cwd, now_ms),
+            RoundState::Fixing => self.poll_fix(t, ps, p, stage, a, &round, cwd, lane, now_ms),
             RoundState::Fixed | RoundState::Converged | RoundState::Accepted => {
                 // A rewrite whose intent was saved and whose end was not:
                 // the checks passed, and the branch may have moved since.
@@ -744,6 +761,7 @@ impl Runner {
         a: &Attempt,
         round: &ReviewRound,
         cwd: &Path,
+        lane: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
         let key = (a.stage.clone(), a.n);
@@ -778,7 +796,7 @@ impl Runner {
             return Ok(());
         }
         let head = self.git.head(cwd)?;
-        if !self.git.is_clean(cwd)? || head != round.head {
+        if !self.tree_clean(t, p, cwd, lane)? || head != round.head {
             let reason = format!(
                 "round {}: the tree at {} changed while the reviewers read it (head {} then {head}); the round's evidence is void",
                 round.n,
@@ -839,15 +857,26 @@ impl Runner {
     /// number counted on from the carried attempt's rounds.
     fn judge(&self, t: &Ticket, stage: &Stage, a: &Attempt, round: &ReviewRound) -> Aggregated {
         let carry = carry_of(t, a, &no_feedback_of(stage));
-        let earlier = if round.n > 1 {
+        let (earlier, skipped) = if round.n > 1 {
             let previous = a.rounds.iter().rev().find(|x| x.n < round.n);
-            carried_points(previous)
+            (carried_points(previous), skipped_points(previous))
         } else {
-            carry.as_ref().map(|c| c.open.clone()).unwrap_or_default()
+            (
+                carry.as_ref().map(|c| c.open.clone()).unwrap_or_default(),
+                Vec::new(),
+            )
         };
         let counted = round.n + carry.as_ref().map_or(0, |c| c.through);
         let style_rounds = self.live_style_rounds(t, stage);
-        aggregate(t, stage, &a.context, round, &earlier, counted, style_rounds)
+        aggregate(
+            t,
+            stage,
+            &a.context,
+            round,
+            (&earlier, &skipped),
+            counted,
+            style_rounds,
+        )
     }
 
     /// The stage's `style_rounds` from the project's live pipeline file
@@ -954,11 +983,12 @@ impl Runner {
         }
         if passes >= cap {
             let question = format!(
-                "{} ({}): round {} of {cap} left {open} point(s) open at {short} (findings at {}). accept takes the reviewed head as it is; more is one fix pass, the checks, then one more review pass; park stops.",
+                "{} ({}): round {} of {cap} left {open} point(s) open at {short} (findings at {}). accept takes the reviewed head as it is; more is one fix pass, the checks, then one more review pass; park stops.{}",
                 key.0,
                 a.context,
                 round.n,
-                path.display()
+                path.display(),
+                numbered_listing(path)
             );
             return self.ensure_decision(
                 t,
@@ -985,11 +1015,12 @@ impl Runner {
             return self.save_ticket(t, now_ms);
         }
         let question = format!(
-            "{} ({}): round {} found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them; accept takes the head as it is; park stops.",
+            "{} ({}): round {} found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them; accept takes the head as it is; park stops.{}",
             key.0,
             a.context,
             round.n,
-            path.display()
+            path.display(),
+            numbered_listing(path)
         );
         self.ensure_decision(
             t,
@@ -1030,10 +1061,11 @@ impl Runner {
         }
         let short: String = round.head.chars().take(8).collect();
         let question = format!(
-            "{} ({}): the review of the conflict's resolution found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them, then the checks, and the stage goes on; accept takes the head as it is; park stops.",
+            "{} ({}): the review of the conflict's resolution found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them, then the checks, and the stage goes on; accept takes the head as it is; park stops.{}",
             key.0,
             a.context,
-            path.display()
+            path.display(),
+            numbered_listing(path)
         );
         self.ensure_decision(
             t,
@@ -1268,7 +1300,19 @@ impl Runner {
             .and_then(|f| f.parent())
             .map_or_else(|| cwd.to_path_buf(), Path::to_path_buf);
         let response = rdir.join("response.md");
-        let mut prompt = match Self::fix_prompt(t, p, stage, &a, round, cwd, lane, &response, &op) {
+        let feedback = match Self::fix_points(t, key, round, &rdir) {
+            Ok(feedback) => feedback,
+            Err(e) => {
+                let reason = format!("round {}: the implementer could not start: {e:#}", round.n);
+                return self.fail_round(t, ps, key, round.n, &reason, now_ms);
+            }
+        };
+        let files = Files {
+            feedback: feedback.as_ref().map(|(path, _)| path.as_path()),
+            response: &response,
+            chosen: feedback.as_ref().and_then(|(_, chosen)| chosen.as_deref()),
+        };
+        let mut prompt = match Self::fix_prompt(t, p, stage, &a, round, cwd, lane, &files, &op) {
             Ok(prompt) => prompt,
             Err(e) => {
                 let reason = format!("round {}: the implementer could not start: {e:#}", round.n);
@@ -1302,9 +1346,9 @@ impl Runner {
         r.response = Some(response);
         r.state = RoundState::Fixing;
         let notes = format!(
-            "Dispatch ticket {} · #{} {} · stage {} attempt {} · round {} implementer",
+            "Dispatch ticket {} · {} {} · stage {} attempt {} · round {} implementer",
             t.id,
-            t.source.number.unwrap_or(0),
+            t.source.reference(),
             t.source.title,
             key.0,
             key.1,
@@ -1326,6 +1370,7 @@ impl Runner {
                 env: BTreeMap::new(),
                 env_sets: sets,
                 replaces: None,
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -1339,9 +1384,61 @@ impl Runner {
         self.unmark(t, ps, now_ms)
     }
 
-    /// The implementer's prompt: the operator's guidance, the stage's
-    /// fix template (or the default), and a note the user sent the
-    /// stage back with.
+    /// The points the fix pass is given: when the round's fix note
+    /// selects some, `fix-points.md` beside the response, holding only
+    /// theirs, registered as `r<n>/fix-points`, with the numbers; the
+    /// whole round file otherwise. `None` for a round with no feedback.
+    fn fix_points(
+        t: &mut Ticket,
+        key: &(String, u32),
+        round: &ReviewRound,
+        rdir: &Path,
+    ) -> Result<Option<(PathBuf, Option<Vec<u32>>)>> {
+        let Some(feedback) = round.feedback.clone() else {
+            return Ok(None);
+        };
+        let points = numbered_points(&std::fs::read_to_string(&feedback).unwrap_or_default());
+        let count = points.len();
+        let Some(chosen) = chosen_points(round, &points) else {
+            log::info!(
+                "ticket {} {}/{} round {}: the fix pass is given the whole of {}",
+                t.id,
+                key.0,
+                key.1,
+                round.n,
+                feedback.display()
+            );
+            return Ok(Some((feedback, None)));
+        };
+        let numbers = numbers_text(&chosen);
+        let mut out = format!(
+            "# Points {numbers} of round {}, as the owner's fix note chose them\n\nEvery other point of {} is out of scope for this pass.\n\n",
+            round.n,
+            feedback.display()
+        );
+        for p in points.iter().filter(|p| chosen.contains(&p.n)) {
+            let _ = writeln!(out, "{}. {}", p.n, p.line);
+        }
+        let path = rdir.join("fix-points.md");
+        std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+        record_of(t, &key.0, key.1)
+            .artifacts
+            .insert(format!("r{}/fix-points", round.n), path.clone());
+        log::info!(
+            "ticket {} {}/{} round {}: the fix pass is given points {numbers} of {count}",
+            t.id,
+            key.0,
+            key.1,
+            round.n
+        );
+        Ok(Some((path, Some(chosen))))
+    }
+
+    /// The implementer's prompt: the scope block (the owner's fix note,
+    /// a note the user sent the stage back with, which points it is
+    /// given, and on a pull request which files it may touch), then the
+    /// operator's guidance and the stage's fix template (or the
+    /// default).
     #[allow(clippy::too_many_arguments)]
     fn fix_prompt(
         t: &mut Ticket,
@@ -1351,7 +1448,7 @@ impl Runner {
         round: &ReviewRound,
         cwd: &Path,
         lane: Option<&str>,
-        response: &Path,
+        files: &Files<'_>,
         op: &crate::pipeline::Operator,
     ) -> Result<String> {
         let mut vars = vars_for(t, p, lane);
@@ -1360,30 +1457,37 @@ impl Runner {
             .set("worktree", cwd.display().to_string())
             .set(
                 "feedback",
-                round
+                files
                     .feedback
-                    .as_ref()
                     .map(|f| f.display().to_string())
                     .unwrap_or_default(),
             )
-            .set("response", response.display().to_string());
+            .set("response", files.response.display().to_string());
         let plans = lane_plans(t, p, lane);
         if let Some(plan) = plan_value(&plans) {
             vars.set("plan", plan);
         }
-        let mut prompt = guidance_prelude(&op.guidance, &vars)?;
-        prompt.push_str(&vars.render_checked(stage.fix_prompt.as_deref().unwrap_or(FIX_PROMPT))?);
-        // A record from `RECORD_VERSION` 2 or earlier keeps the note on
-        // `t.rework` rather than on the attempt.
-        if round.n == 1
-            && let Some(note) = a
-                .rework
+        let guidance = guidance_prelude(&op.guidance, &vars)?;
+        let body = vars.render_checked(stage.fix_prompt.as_deref().unwrap_or(FIX_PROMPT))?;
+        // Taken only now that nothing can fail: an error above leaves a
+        // legacy `t.rework` note for the next run. A record from
+        // `RECORD_VERSION` 2 or earlier keeps the note there rather than
+        // on the attempt.
+        let rework = if round.n == 1 {
+            a.rework
                 .clone()
                 .or_else(|| t.rework.remove(&rework_key(&a.stage, &a.context)))
-        {
-            prompt.push_str("\n\nThe user looked at the previous attempt and sent it back: ");
-            prompt.push_str(&note);
-        }
+        } else {
+            None
+        };
+        let mut prompt = scope_block(
+            round.fix_note.as_deref(),
+            rework.as_deref(),
+            files.chosen,
+            t.source.is_pull_request(),
+        );
+        prompt.push_str(&guidance);
+        prompt.push_str(&body);
         Ok(prompt)
     }
 
@@ -1395,10 +1499,12 @@ impl Runner {
         &mut self,
         t: &mut Ticket,
         ps: &mut ProjectState,
+        p: &Pipeline,
         stage: &Stage,
         a: &Attempt,
         round: &ReviewRound,
         cwd: &Path,
+        lane: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
         let key = (a.stage.clone(), a.n);
@@ -1464,23 +1570,23 @@ impl Runner {
         if !settle_file(&response, &mut rm.settle)? {
             return self.save_ticket(t, now_ms);
         }
-        if !self.git.is_clean(cwd)? {
+        if !self.tree_clean(t, p, cwd, lane)? {
             // A commit whose hook is still running leaves the tree
             // dirty for minutes after the response settles; while the
             // session lives the round waits for it, within a bound.
+            let rm = round_of(t, &key, round.n);
             if running && waits_for_commit(rm, &ticket_id, &key.0, &a.context, now_ms) {
                 return self.save_ticket(t, now_ms);
             }
             return self.dirty_fix(t, ps, stage, a, round.n, session, running, cwd, now_ms);
         }
         let head = self.git.head(cwd)?;
-        let attempt = record_of(t, &key.0, key.1);
-        attempt.gate = None;
-        let r = attempt
-            .rounds
-            .iter_mut()
-            .find(|x| x.n == round.n)
-            .expect("the round exists");
+        let live = running.then(|| session.clone());
+        if self.failed_scope_check(t, ps, &key, round, cwd, &head, live, now_ms)? {
+            return Ok(());
+        }
+        record_of(t, &key.0, key.1).gate = None;
+        let r = round_of(t, &key, round.n);
         r.head_after = Some(head.clone());
         r.state = RoundState::Fixed;
         log::info!(
@@ -1502,6 +1608,68 @@ impl Runner {
             )?;
         }
         Ok(())
+    }
+
+    /// A pull request's fix commit checked against the reviewed files;
+    /// no other ticket has this check. True when the round failed, for
+    /// files outside them or for a listing error, since the check never
+    /// passes by failing to run. On files outside, the commit is
+    /// recorded and the implementer's session, when `live`, killed as a
+    /// fixed round's is.
+    #[allow(clippy::too_many_arguments)]
+    fn failed_scope_check(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        key: &(String, u32),
+        round: &ReviewRound,
+        cwd: &Path,
+        head: &str,
+        live: Option<String>,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if !t.source.is_pull_request() {
+            return Ok(false);
+        }
+        let out = match self.outside_scope(cwd, round, head) {
+            Ok(out) if out.is_empty() => return Ok(false),
+            Ok(out) => out,
+            Err(e) => {
+                let reason = format!(
+                    "round {}: the fix commit's files could not be listed: {e:#}",
+                    round.n
+                );
+                self.fail_round(t, ps, key, round.n, &reason, now_ms)?;
+                return Ok(true);
+            }
+        };
+        let r = round_of(t, key, round.n);
+        r.head_after = Some(head.to_owned());
+        r.out_of_scope.clone_from(&out);
+        self.save_ticket(t, now_ms)?;
+        if let Some(session) = live {
+            self.send(
+                t,
+                ps,
+                Some(key.clone()),
+                "kill",
+                Body::SessionKill { session },
+                now_ms,
+            )?;
+        }
+        self.fail_scope(t, ps, key, round.n, &out, now_ms)?;
+        Ok(true)
+    }
+
+    /// The files the fix commit touched that neither the reviewed diff
+    /// (`base..head` of the round) nor the round's fix note covers. A
+    /// rework note is never the check's scope. A fix commit that merges
+    /// the base branch in lists every file the merge brought, so it
+    /// fails the round; the owner keeps it with `accept`.
+    fn outside_scope(&self, cwd: &Path, round: &ReviewRound, head: &str) -> Result<Vec<String>> {
+        let reviewed = self.git.changed_files(cwd, &round.base, &round.head)?;
+        let made = self.git.changed_files(cwd, &round.head, head)?;
+        Ok(scope::outside(&made, &reviewed, round.fix_note.as_deref()))
     }
 
     /// The implementer left the tree dirty past the commit wait: a nudge
@@ -1587,7 +1755,7 @@ impl Runner {
         if let Some(reason) = self.run_setup(t, p, cwd, now_ms)? {
             return self.fail_checks(t, ps, &key.0, key.1, &reason, now_ms);
         }
-        if !self.git.is_clean(cwd)? {
+        if !self.tree_clean(t, p, cwd, lane)? {
             let reason = format!(
                 "the tree at {} is not clean before the checks",
                 cwd.display()
@@ -1714,7 +1882,7 @@ impl Runner {
                 return self.start_checks(t, ps, p, stage, &a, round, cwd, lane, now_ms);
             }
         };
-        let clean = self.git.is_clean(cwd)?;
+        let clean = self.tree_clean(t, p, cwd, lane)?;
         let head = self.git.head(cwd)?;
         if let Some(g) = &mut record_of(t, &key.0, key.1).gate {
             g.exit = Some(code);
@@ -1905,7 +2073,7 @@ impl Runner {
         // A tree changed since is not what the checks saw. The branch
         // is still at the reviewed head, so `keep` stays on offer for
         // once the tree is cleaned.
-        if !self.git.is_clean(&cwd)? {
+        if !self.tree_clean(t, p, &cwd, lane.as_deref())? {
             let reason = format!(
                 "the tree at {} is not clean, so the commits at {before} cannot be kept",
                 cwd.display()
@@ -1949,7 +2117,7 @@ impl Runner {
         if mode == Commits::Keep {
             return Ok(Some(before.to_owned()));
         }
-        if !self.git.is_clean(cwd)? {
+        if !self.tree_clean(t, p, cwd, lane)? {
             let reason = format!(
                 "the tree at {} is not clean when its commits would be rewritten",
                 cwd.display()
@@ -2016,7 +2184,7 @@ impl Runner {
         record.to = count(groups.len());
         record_of(t, &key.0, key.1).rewrite = Some(record);
         self.save_ticket(t, now_ms)?;
-        self.replay_and_move(t, ps, key, cwd, &base, before, &groups, now_ms)
+        self.replay_and_move(t, ps, p, key, cwd, lane, &base, before, &groups, now_ms)
     }
 
     /// `groups` replayed onto `base` and the branch moved from `before`
@@ -2028,14 +2196,16 @@ impl Runner {
         &mut self,
         t: &mut Ticket,
         ps: &mut ProjectState,
+        p: &Pipeline,
         key: &(String, u32),
         cwd: &Path,
+        lane: Option<&str>,
         base: &str,
         before: &str,
         groups: &[history::Group],
         now_ms: u64,
     ) -> Result<Option<String>> {
-        let swap = self.replay_and_swap(t, ps, key, cwd, base, before, groups, now_ms)?;
+        let swap = self.replay_and_swap(t, ps, p, key, cwd, lane, base, before, groups, now_ms)?;
         let built = match &swap {
             Swap::Moved(after) | Swap::Parked(after) => Some(after.clone()),
             Swap::Refused { built, .. } => built.clone(),
@@ -2078,8 +2248,10 @@ impl Runner {
         &mut self,
         t: &mut Ticket,
         ps: &mut ProjectState,
+        p: &Pipeline,
         key: &(String, u32),
         cwd: &Path,
+        lane: Option<&str>,
         base: &str,
         from: &str,
         groups: &[history::Group],
@@ -2111,7 +2283,7 @@ impl Runner {
             });
         }
         let head = self.git.head(cwd)?;
-        let clean = self.git.is_clean(cwd)?;
+        let clean = self.tree_clean(t, p, cwd, lane)?;
         let tree = self.git.tree(cwd, "HEAD")?;
         if head != after || !clean || tree != want {
             let problem = format!(
@@ -2199,7 +2371,7 @@ impl Runner {
             );
             return self.complete_review(t, ps, p, stage, &key, cwd, lane, before, now_ms);
         }
-        let clean = self.git.is_clean(cwd)?;
+        let clean = self.tree_clean(t, p, cwd, lane)?;
         let tree = self.git.tree(cwd, "HEAD")?;
         let want = self.git.tree(cwd, before)?;
         if clean && tree == want {
@@ -2514,9 +2686,9 @@ impl Runner {
             return self.message_failed(t, ps, p, key, &reason, now_ms);
         }
         let notes = format!(
-            "Dispatch ticket {} · #{} {} · stage {} attempt {} · message rewriter",
+            "Dispatch ticket {} · {} {} · stage {} attempt {} · message rewriter",
             t.id,
-            t.source.number.unwrap_or(0),
+            t.source.reference(),
             t.source.title,
             key.0,
             key.1
@@ -2537,6 +2709,7 @@ impl Runner {
                 env: BTreeMap::new(),
                 env_sets: sets,
                 replaces: None,
+                dispatch_role: Some(wire::DispatchRole::Unattended),
             },
             now_ms,
         )?;
@@ -2714,7 +2887,7 @@ impl Runner {
         // The rewriter's work is over, whatever comes of it.
         self.kill_rewriter(t, ps, key, now_ms)?;
         let head = self.git.head(cwd)?;
-        let clean = self.git.is_clean(cwd)?;
+        let clean = self.tree_clean(t, p, cwd, lane)?;
         if !clean || head != from {
             let context = record_of(t, &key.0, key.1).context.clone();
             return self.park(
@@ -2752,7 +2925,7 @@ impl Runner {
         groups: &[history::Group],
         now_ms: u64,
     ) -> Result<()> {
-        match self.replay_and_swap(t, ps, key, cwd, base, from, groups, now_ms)? {
+        match self.replay_and_swap(t, ps, p, key, cwd, lane, base, from, groups, now_ms)? {
             Swap::Moved(new) => self.message_landed(t, ps, p, key, cwd, lane, &new, now_ms),
             // Not through `fail_rewrite`: its `keep` assumes the branch
             // is at `before`, and it is at the folded head.
@@ -2921,7 +3094,7 @@ impl Runner {
             };
             return self.swap_messages(t, ps, p, key, cwd, lane, &base, &from, &groups, now_ms);
         }
-        let clean = self.git.is_clean(cwd)?;
+        let clean = self.tree_clean(t, p, cwd, lane)?;
         let tree = self.git.tree(cwd, "HEAD")?;
         let want = self.git.tree(cwd, &from)?;
         if clean && tree == want {
@@ -3083,15 +3256,18 @@ impl Runner {
     /// An answer to a round's question, on the attempt's last round:
     /// `fix` authorises the fix pass, `accept` takes the reviewed head
     /// (the checks run at it next), `more` at the cap authorises one
-    /// fix pass and one review pass beyond it. A head that moved since
-    /// the question makes the answer stale: the ticket parks with the
-    /// two heads named, as any unexpected movement does.
+    /// fix pass and one review pass beyond it. The note on a `fix` or
+    /// `more` is kept on the round as its fix pass's scope. A head that
+    /// moved since the question makes the answer stale: the ticket
+    /// parks with the two heads named, as any unexpected movement does.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn review_answer(
         &mut self,
         t: &mut Ticket,
         ps: &mut ProjectState,
         name: &str,
         answer: &str,
+        note: Option<&str>,
         attempt: Option<&(String, u32)>,
         now_ms: u64,
     ) -> Result<()> {
@@ -3134,10 +3310,18 @@ impl Runner {
             .iter_mut()
             .find(|x| x.n == round.n)
             .expect("the round exists");
+        let note = note
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
         match answer {
-            "fix" => r.fix_authorised = true,
+            "fix" => {
+                r.fix_authorised = true;
+                r.fix_note = note;
+            }
             "more" => {
                 r.fix_authorised = true;
+                r.fix_note = note;
                 attempt.extra_pass = true;
             }
             _ => r.state = RoundState::Accepted,
@@ -3161,6 +3345,62 @@ impl Runner {
                 self.git.kill_check(&checks_key(t, &key, round.n));
             }
         }
+    }
+}
+
+/// What a fix pass is given to read and write: the points (the
+/// whole round file, or the note's selection of it, with the numbers
+/// chosen) and the response file.
+struct Files<'a> {
+    feedback: Option<&'a Path>,
+    response: &'a Path,
+    chosen: Option<&'a [u32]>,
+}
+
+/// Point numbers as a sentence names them: `1, 3 and 5`.
+fn numbers_text(ns: &[u32]) -> String {
+    let all: Vec<String> = ns.iter().map(u32::to_string).collect();
+    match all.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What opens a fix prompt, ahead of everything else: the owner's fix
+/// note and a send-back note verbatim, what the selection means, and on
+/// a pull request which files a commit may touch. Empty when there is
+/// none of these.
+fn scope_block(
+    fix_note: Option<&str>,
+    rework: Option<&str>,
+    chosen: Option<&[u32]>,
+    pull_request: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(note) = fix_note {
+        parts.push(format!(
+            "{note}\n\nThat is the owner's note on the review's findings, and it is the scope of this fix pass: where anything below disagrees with it, the note wins."
+        ));
+    }
+    if let Some(note) = rework {
+        parts.push(format!(
+            "The user looked at the previous attempt and sent it back: {note}"
+        ));
+    }
+    if let Some(ns) = chosen {
+        parts.push(format!(
+            "Only points {} are given to you; every other point is out of scope: leave it alone.",
+            numbers_text(ns)
+        ));
+    }
+    if pull_request {
+        parts.push("This is someone else's branch: change only the files the review read, plus any the fix note names; a commit that touches another file fails the round.".to_owned());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", parts.join("\n\n"))
     }
 }
 
@@ -3271,7 +3511,9 @@ pub(crate) fn reviewer_of(id: &str) -> &str {
 
 /// The findings of a round gathered into one file: every reviewer's
 /// points with its name and a stable id, then the points open coming
-/// into the round (`earlier`) that no reviewer withdrew. A point that
+/// into the round (`earlier`) that no reviewer withdrew, and apart from
+/// them the points the previous fix note left out (`skipped`), which
+/// count as neither open nor raised. A point that
 /// contests the plan is never open; when every point left is style and
 /// the round, counted as `counted`, has reached `style_rounds`, they
 /// are left to the merge and the round converges.
@@ -3280,7 +3522,7 @@ fn aggregate(
     stage: &Stage,
     ctx: &str,
     round: &ReviewRound,
-    earlier: &[(String, String)],
+    (earlier, skipped): (&[Listed], &[Listed]),
     counted: u32,
     style_rounds: u32,
 ) -> Aggregated {
@@ -3329,6 +3571,7 @@ fn aggregate(
         .iter()
         .map(|(r, text)| format!("{r}: {text}"))
         .collect();
+    let skips: Vec<String> = skipped.iter().map(|(i, x)| format!("{i}: {x}")).collect();
     let mut out = String::new();
     let _ = writeln!(out, "# Review round {} — {} ({ctx})\n", round.n, stage.name);
     let branch = t
@@ -3342,7 +3585,7 @@ fn aggregate(
         "Branch {branch} at {}, over {}.\n",
         round.head, round.base
     );
-    if open == 0 && left.is_empty() && decided_lines.is_empty() {
+    if open == 0 && left.is_empty() && decided_lines.is_empty() && skips.is_empty() {
         let _ = writeln!(out, "{no_feedback}");
     } else {
         if open == 0 {
@@ -3365,6 +3608,7 @@ fn aggregate(
             ),
             &decided_lines,
         );
+        section(&mut out, SKIPPED_HEADING, Some(SKIPPED_INTRO), &skips);
     }
     section(
         &mut out,
@@ -3379,6 +3623,9 @@ fn aggregate(
         decided: decided_lines,
     }
 }
+
+/// A point as an id and its text.
+type Listed = (String, String);
 
 /// A section of a round file, written only when it lists something.
 fn section(out: &mut String, title: &str, intro: Option<&str>, lines: &[String]) {
@@ -3492,18 +3739,52 @@ fn collect_points(round: &ReviewRound, no_feedback: &str) -> Points {
 /// What the previous round left open: its points the implementer
 /// disputed (or did not answer).
 fn carried_points(previous: Option<&ReviewRound>) -> Vec<(String, String)> {
+    points_answered(previous, Answer::Open)
+}
+
+/// What the previous round's fix note left out: closed, listed apart.
+fn skipped_points(previous: Option<&ReviewRound>) -> Vec<(String, String)> {
+    points_answered(previous, Answer::Skipped)
+}
+
+/// The previous round's points answered `want`.
+fn points_answered(previous: Option<&ReviewRound>, want: Answer) -> Vec<(String, String)> {
     previous
         .map(answered_points)
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, _, fixed)| !fixed)
+        .filter(|(_, _, answer)| *answer == want)
         .map(|(id, text, _)| (id, text))
         .collect()
 }
 
-/// A gathered round's open points, each with whether its response
-/// answers it as fixed. Empty for a round with no feedback.
-fn answered_points(round: &ReviewRound) -> Vec<(String, String, bool)> {
+/// How a round's fix pass left one of its open points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// The response answers it as fixed.
+    Fixed,
+    /// The owner's fix note kept it from the fix pass.
+    Skipped,
+    /// Disputed, unanswered, or no fix pass yet.
+    Open,
+}
+
+/// The point numbers the round's fix note selects of `points`; `None`
+/// when it selects all of them. The fixer's file and the skipped marks
+/// both read it, so they cannot disagree.
+fn chosen_points(round: &ReviewRound, points: &[Numbered]) -> Option<Vec<u32>> {
+    let count = u32::try_from(points.len()).unwrap_or(u32::MAX);
+    match round.fix_note.as_deref().map(|n| scope::selected(n, count)) {
+        Some(scope::Selection::Selected(ns)) => Some(ns),
+        _ => None,
+    }
+}
+
+/// A gathered round's open points, each with how its fix pass left it.
+/// A point is skipped when it is not answered fixed and the round's fix
+/// note, read again over the round's numbered points, selected others.
+/// Empty for a round with no feedback.
+fn answered_points(round: &ReviewRound) -> Vec<(String, String, Answer)> {
     let Some(feedback) = &round.feedback else {
         return Vec::new();
     };
@@ -3512,11 +3793,19 @@ fn answered_points(round: &ReviewRound) -> Vec<(String, String, bool)> {
         .as_ref()
         .map(|r| std::fs::read_to_string(r).unwrap_or_default())
         .unwrap_or_default();
-    open_points_of(&std::fs::read_to_string(feedback).unwrap_or_default())
+    let points = numbered_points(&std::fs::read_to_string(feedback).unwrap_or_default());
+    let chosen = chosen_points(round, &points);
+    points
         .into_iter()
-        .map(|(id, text)| {
-            let fixed = claims_fixed(&answered, &id);
-            (id, text, fixed)
+        .map(|p| {
+            let answer = if claims_fixed(&answered, &p.id) {
+                Answer::Fixed
+            } else if chosen.as_ref().is_some_and(|ns| !ns.contains(&p.n)) {
+                Answer::Skipped
+            } else {
+                Answer::Open
+            };
+            (p.id, p.text, answer)
         })
         .collect()
 }
@@ -3551,17 +3840,85 @@ pub(crate) fn point_text(line: &str) -> Option<String> {
 /// every section before the points left to the merge, those found but
 /// not done, and the reviewers' notes.
 pub(crate) fn open_points_of(text: &str) -> Vec<(String, String)> {
+    numbered_points(text)
+        .into_iter()
+        .map(|p| (p.id, p.text))
+        .collect()
+}
+
+/// One open point of a round file with the number the owner names it
+/// by: its place among the open points, from 1, raised then carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Numbered {
+    pub n: u32,
+    pub id: String,
+    pub text: String,
+    /// The point's whole line, without its list marker.
+    pub line: String,
+}
+
+/// The open points of a round file, numbered in the order its Points
+/// and Still open sections list them; the scan stops at the first
+/// section that holds nothing open.
+pub(crate) fn numbered_points(text: &str) -> Vec<Numbered> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if [LEFT_HEADING, DECIDED_HEADING, NOTES_HEADING]
-            .iter()
-            .any(|h| line == format!("## {h}"))
+        if [
+            LEFT_HEADING,
+            DECIDED_HEADING,
+            SKIPPED_HEADING,
+            NOTES_HEADING,
+        ]
+        .iter()
+        .any(|h| line == format!("## {h}"))
         {
             break;
         }
-        out.extend(listed_point(line));
+        if let Some((id, text)) = listed_point(line) {
+            out.push(Numbered {
+                n: u32::try_from(out.len() + 1).unwrap_or(u32::MAX),
+                id,
+                text,
+                line: line.trim_start_matches("- ").to_owned(),
+            });
+        }
     }
+    out
+}
+
+/// The numbered open points of the round file at `path`, for a
+/// question: one line each, at most `LISTED_POINTS`, then the way a
+/// fix note limits the pass. Empty when the file lists none.
+fn numbered_listing(path: &Path) -> String {
+    let points = numbered_points(&std::fs::read_to_string(path).unwrap_or_default());
+    if points.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\nOpen points, by number:");
+    for p in points.iter().take(LISTED_POINTS) {
+        let text: String = p.text.chars().take(100).collect();
+        let more = if p.text.chars().count() > 100 {
+            "…"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n{} {} ({}): {text}{more}",
+            p.n,
+            p.id,
+            reviewer_of(&p.id)
+        );
+    }
+    if points.len() > LISTED_POINTS {
+        let _ = write!(
+            out,
+            "\nand {} more in feedback.md",
+            points.len() - LISTED_POINTS
+        );
+    }
+    out.push_str("\n\nfix --note \"take points 1 and 3; skip the rest\" limits the pass; the note is the fixer's scope.");
     out
 }
 
@@ -3696,11 +4053,12 @@ fn carry_of(t: &Ticket, a: &Attempt, no_feedback: &str) -> Option<Carry> {
     // A fix the attempt answered but no later round read is not
     // settled: the attempt may have failed on exactly that fix. Such a
     // point stays open, marked for its fix to be checked.
+    // A point the fix note left out is closed, not carried.
     let open: Vec<(String, String)> = answered_points(last)
         .into_iter()
-        .filter(|(id, _, _)| !withdrawn.contains(id))
-        .map(|(id, text, fixed)| {
-            let text = if fixed {
+        .filter(|(id, _, answer)| !withdrawn.contains(id) && *answer != Answer::Skipped)
+        .map(|(id, text, answer)| {
+            let text = if answer == Answer::Fixed {
                 format!("{text} {UNCHECKED_FIX}")
             } else {
                 text
@@ -4398,6 +4756,64 @@ mod tests {
     }
 
     #[test]
+    fn open_points_are_numbered_raised_then_carried_and_stop_at_the_skipped() {
+        let text = "# Review round 2 — review-code (repo)\n\n## Points\n\n- r2/lint-1 (lint): src/a.rs: unused\n- r2/style-1 (style): src/c.rs: name\n\n## Still open from earlier rounds\n\n- r1/lint-2: src/b.rs: dead\n\n## Left out by the fix note\n\nThe owner's note kept the fix pass from these; they are not open.\n\n- r1/lint-3: src/d.rs: left\n";
+        let numbered = numbered_points(text);
+        let got: Vec<(u32, &str)> = numbered.iter().map(|p| (p.n, p.id.as_str())).collect();
+        assert_eq!(got, [(1, "r2/lint-1"), (2, "r2/style-1"), (3, "r1/lint-2")]);
+        assert_eq!(numbered[0].line, "r2/lint-1 (lint): src/a.rs: unused");
+        assert_eq!(numbered[0].text, "src/a.rs: unused");
+        let ids: Vec<String> = open_points_of(text).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["r2/lint-1", "r2/style-1", "r1/lint-2"]);
+    }
+
+    #[test]
+    fn a_question_lists_twenty_numbered_points_then_the_count_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feedback.md");
+        let mut text = String::from("## Points\n\n");
+        for k in 1..=25 {
+            let _ = writeln!(text, "- r1/lint-{k} (lint): point {k} {}", "x".repeat(150));
+        }
+        std::fs::write(&path, text).unwrap();
+        let listing = numbered_listing(&path);
+        assert!(
+            listing.contains("\n1 r1/lint-1 (lint): point 1 "),
+            "{listing}"
+        );
+        assert!(listing.contains("\n20 r1/lint-20 (lint)"), "{listing}");
+        assert!(!listing.contains("r1/lint-21"), "{listing}");
+        assert!(listing.contains("and 5 more in feedback.md"), "{listing}");
+        assert!(listing.contains("fix --note"), "{listing}");
+        let longest = listing.lines().map(|l| l.chars().count()).max().unwrap();
+        assert!(longest < 160, "{listing}");
+        std::fs::write(&path, "No findings.\n").unwrap();
+        assert_eq!(numbered_listing(&path), "");
+    }
+
+    #[test]
+    fn the_scope_block_opens_with_the_notes_and_says_what_is_given() {
+        assert_eq!(scope_block(None, None, None, false), "");
+        let block = scope_block(
+            Some("take points 1 and 3"),
+            Some("start over"),
+            Some(&[1, 3]),
+            true,
+        );
+        assert!(block.starts_with("take points 1 and 3\n\n"), "{block}");
+        let rework = block.find("sent it back: start over").unwrap();
+        let only = block.find("Only points 1 and 3 are given").unwrap();
+        let branch = block.find("someone else's branch").unwrap();
+        assert!(rework < only && only < branch, "{block}");
+        assert!(block.ends_with("\n\n"), "{block}");
+        assert!(
+            scope_block(None, Some("rename tmp"), None, false).starts_with(
+                "The user looked at the previous attempt and sent it back: rename tmp"
+            ),
+        );
+    }
+
+    #[test]
     fn a_line_declaring_every_point_left_is_wording_is_a_note() {
         for yes in [
             "Every point left is wording; the round can close on it.",
@@ -4457,6 +4873,8 @@ mod tests {
             dirty_polls: 0,
             dirty_since_ms: None,
             nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
             started_ms: 0,
             ended_ms: None,
         }
@@ -4610,6 +5028,12 @@ fix_prompt = "Per {plan}."
         assert!(at(&settled) < at("Keep A."), "{prompt}");
         assert!(at("Keep A.") < at(&undecided), "{prompt}");
         assert_eq!(prompt.matches("- decided: ").count(), 1, "{prompt}");
+        let response = dir.path().join("response.md");
+        let files = Files {
+            feedback: round.feedback.as_deref(),
+            response: &response,
+            chosen: None,
+        };
         let fix = Runner::fix_prompt(
             &mut t,
             &p,
@@ -4618,7 +5042,7 @@ fix_prompt = "Per {plan}."
             &round,
             dir.path(),
             None,
-            &dir.path().join("response.md"),
+            &files,
             &p.operators["agent"],
         )
         .unwrap();

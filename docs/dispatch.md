@@ -271,8 +271,15 @@ stage before it that the ticket never ran (the refusal says to restart
 at that stage, for a ticket that can take a ranged restart), drops one
 of the ticket's lanes, or changes a lane's `path`, `repo`, `base` or
 `remote` or the project's `repo`, `base`, `remote` or `worktrees`, and
-for a stage after the current one. A stage only the live file has may
-be the target when every live stage before it was run and the first
+for a stage after the current one. A lane's `repo` counts as unchanged
+when the live URL names the same repository (the same `owner/name`) on
+another host of the same provider, such as Bitbucket's
+`ssh.bitbucket.org` for `bitbucket.org`, however the URL is spelled; a
+change of provider is refused. The refusal names each differing lane
+field with its old and new values, any user or password removed from a
+URL. The project's `repo` stays strict: it is compared as text on the
+pipeline's `project` table, not through that same-repository reading. A
+stage only the live file has may be the target when every live stage before it was run and the first
 live stage after it that the ticket has is its current stage or an
 earlier one: the ticket is put there, and the work from that following
 stage on is discarded, as for an earlier stage. When the live file
@@ -665,10 +672,14 @@ interrupted attempt.
   `proceed`, `relaunch`, `rerun` and `park`. `proceed` is the owner's
   word, so it needs no Stop: it is refused, and asked again with the
   reason first, while the running note does not exist or the tree is
-  not clean; otherwise the head is recorded on the attempt, it
-  completes, every other question on it is withdrawn, the mark comes
-  off and the session is closed, and the next stage starts. Nothing is
-  typed into the session on any of these paths. `rerun` with a note
+  not clean (in the joined context, each lane with a repository of
+  its own nested in the ticket's tree is read on its own terms, so a
+  clean lane does not count as untracked content of the tree, while a
+  lane without one stays part of the tree's status); otherwise the
+  head is recorded on the attempt, it completes, every other question
+  on it is withdrawn, the mark comes off and the session is closed,
+  and the next stage starts. Nothing is typed into the session on any
+  of these paths. `rerun` with a note
   runs the held stage itself again, not the stage before it: the
   attempt is cancelled once its session is confirmed stopped, and the
   next attempt is new, with a new note and the owner's note (and the
@@ -801,6 +812,22 @@ checks). Asking launches nothing, so it does not wait for a slot.
 `dispatch resume <ticket> --no-rerun` answers nothing and asks about
 all of them. The `resumed` event names the reruns and comes before
 their decision events.
+
+A repository's first clone (the project's or a lane's) runs off the
+runner's pass, so other tickets are stepped meanwhile. A ticket's clones
+are made one at a time, and nothing is fetched or cut until all of them
+are complete. The ticket stays active, and its card and `dispatch
+status` read `waiting for the clone of the tree` or `waiting for the
+clone of lane <name>`. The clone itself holds no slot, and a ticket that
+cannot take a step (no slot, the decision limit, a disk hold) still has
+its running clone taken up and the next one started, while the cut and
+the first stage wait as before. A clone that fails parks the ticket with
+git's reason, and `resume` tries again. A restarted runner waits for a
+clone still running and finishes or cleans up one that ended. A clone
+cannot prompt, so ssh needs an agent or a keychain and https a
+credential helper or an askpass program. `dispatch health` prints a line
+for each clone in progress. See "A first clone off the runner's pass" in
+the [design](design.md).
 
 A ticket that takes an issue again after a close finds the closed
 ticket's branches in Dispatch's clones under its own name, since a close
@@ -960,7 +987,7 @@ branch_key = '\b([A-Z]+-[0-9]+)\b'   # for {key}: a regular expression on the is
 branch_type = "feat"          # for {type} when the issue has no `type:` label
 
 [source]
-kind = "github" | "task-file" | "manual" | "pull-request"   # pull-request: see "Tickets from pull requests"
+kind = "github" | "task-file" | "manual" | "pull-request"   # manual: see "Tickets typed in"; pull-request: see "Tickets from pull requests"
 repo = "owner/name"           # github: the repository issues come from
 label = "dispatch"            # github, required: the label that marks an issue as handed over
 lane_hints = { "area:backend" = "backend" }   # github: issue labels that suggest an answer to the lanes decision
@@ -972,9 +999,9 @@ name = "..."
 path = "relative/to/tree"     # "." for a single-repo project
 repo = "git@..."              # a repository of its own (a workspace of several): cloned by
                               # Dispatch too, cut as a worktree at path inside the ticket's tree
-base = "main"                 # omitted: the project's
+base = "main"                 # omitted: the project's; on a lane with a repo, "commit:<sha>" pins a commit the lane is cut from and never moved off
 remotes = { github = "git@github.com:..." }   # this lane's mirrors, as the project's
-setup = ["cmd", "args"]       # run once, before the lane's first agent
+setup = ["cmd", "args"]       # run once, before the first stage that serves or runs in the lane (a root or joined stage: every chosen lane, or every lane before the lanes decision); a failure parks
 writable = ["~/.cargo"]       # under [policy] confine: extra paths the lane's setup, gates, checks and command reviewers may write
 merge_after = ["backend"]     # lanes whose pull requests merge first: this lane's merge question waits for them (see "Merge order")
 merge_after_deploy = true     # also wait for the base pipeline on their merge commit: true until it finishes, or a step's name ("Deploy to dev") until it passes
@@ -1045,7 +1072,7 @@ gate = { kind = "command", argv = ["..."], in = "root" | "lane" | "lane:<name>" 
 on_dirty = { nudge = 1 } | "ask"   # an agent stage with a command gate, or a code review stage's implementer: overrides the policy's
 without_lane = "base"         # a gate-only command stage in lane:<name>: when the ticket did not choose the lane, run it on the lane's base from the project's base tree
 services = ["frontend"]       # lanes with a serve, started for this stage if the ticket cut them; needs a [[resources]] entry in needs and [policy] ports
-before = { frontend = ["npm", "run", "link-env"] }   # per served lane: run before its service starts; idempotent; keys among services
+before = { frontend = ["npm", "run", "link-env"] }   # per served lane: run before its service starts, after the lane's setup finished; idempotent; keys among services
 needs = ["resource name"]     # held over each run of consecutive stages that name it, released at its end and retaken at the next; a workflow stage only last in a run; never a code review stage (refused at take and restart)
 reviewers = ["style", "lint"] # present: a code review stage (see "The code review stage"); operators, run at once each round
 implementer = "implementer"   # the claude operator that addresses a round's findings, fresh each round
@@ -1168,6 +1195,7 @@ as written.
 |---|---|
 | `{ticket}` | the ticket id |
 | `{issue.number}`, `{issue.title}`, `{issue.body}`, `{issue.url}` | the source issue |
+| `{issue.key}` | a manual ticket's `--key`, or its ticket id when taken without one; empty for any other source |
 | `{task.text}`, `{task.context}` | the source as a task (title, body) |
 | `{project.root}` | the ticket's tree, or the project root for a pipeline that works in place |
 | `{worktree}`, `{branch}`, `{lane}` | the context's tree, branch and lane (`{branch}` only where a branch is cut: a lane, or the root of a pipeline with a `repo`; `{lane}` only in a lane context) |
@@ -1225,6 +1253,15 @@ records each on the lane; everything after reads the record. A
 same name for every context already cut, and refuses one that would
 rename a branch: close and retake to change the template. A context
 not yet cut takes the new name.
+
+A manual ticket (see "Tickets typed in") has no number and brings its
+key with it. `{key}` is its `--key`, sanitised as above, never a match
+in the title, so the slug is the whole title, and a manual pipeline's
+template may use `{key}` without `branch_key` (one set is allowed and
+unused). `{type}` is `branch_type` only. A template that uses
+`{number}` refuses the take. With no template the name is
+`dispatch/manual-<key>`; with no template, or one that uses `{key}`,
+and no `--key`, it is `dispatch/manual-<ticket id>`.
 
 A ticket from pull requests keeps their branches, and a
 `kind = "pull-request"` pipeline that sets any of the branch keys is
@@ -1687,10 +1724,10 @@ name = "try"
 operator = "tester"
 context = "joined"
 needs = ["my-dev"]
-services = ["frontend", "admin"]   # each started only if its lane was cut; owned by the ticket until `tried` ends
+services = ["frontend", "admin"]   # each served chosen or not (a lane not chosen from its own tree at its base); owned by the ticket until `tried` ends
 before = { frontend = ["npm", "run", "link-env"], admin = ["npm", "run", "link-env"] }
 writes = ["notes"]
-prompt = "my-dev is running backend commit {inputs.deploy.commit}. The frontend: {services.frontend}. The admin frontend: {services.admin}. A lane this ticket did not cut is not served; test it, if at all, against the existing deployment. Try ticket #{issue.number} end to end and report to {notes}."
+prompt = "my-dev is running backend commit {inputs.deploy.commit}. The frontend: {services.frontend}. The admin frontend: {services.admin}. A lane this ticket did not choose is served as its base has it. Try ticket #{issue.number} end to end and report to {notes}."
 
 [[stages]]
 name = "tried"
@@ -1735,11 +1772,22 @@ What this pipeline showed, and what it added to the vocabulary:
   against the backend's `main` as the remote has it, deployed from the
   project's base tree, and the `tried` decision names that commit.
 - **Services are Dispatch's.** A stage's `services` name lanes; each
-  is started only if the ticket cut that lane, and a template field
-  for one that was not renders as `not served (no <lane> lane)`, so a
-  backend-only, frontend-only or admin-only ticket names nothing that
-  does not exist. For each lane that was cut, in order: the `before`
-  command runs as a child of the runner, with its log in the ticket
+  is served whether or not the ticket chose it, since a lane not being
+  worked on is still needed for testing. Every lane with a repository
+  of its own is cut at the start; once the `lanes` decision is
+  answered, a lane not chosen has its tree detached at its base (its
+  remote's branch, or the commit its `base` pins) and is served from
+  there, its branch kept; a lane chosen again later is checked out on
+  its branch again, and a git refusal either way parks the ticket with
+  git's message. A frontend-only ticket's frontend therefore reaches
+  the backend by `{services.backend}` in its `serve.env`, with no
+  companion process. A lane with no repository of its own is a path
+  in the ticket's one tree, which holds the chosen work, so not chosen
+  it is not served, and a template field for it renders as
+  `not served (no <lane> lane)`. Each served lane's `setup` runs once
+  in its own tree before anything of it is served, and a failure parks
+  the ticket with the setup's reason. For each served lane, in order:
+  the `before` command runs as a child of the runner, with its log in the ticket
   directory, and must exit zero (it must also be safe to run again:
   one lost to a runner restart is started again, and a retry or a
   send-back runs it anew); Dispatch allocates a port from the policy's
@@ -1944,6 +1992,44 @@ wait with the nudges spent or the last one unanswered, or with the
 session gone, the round fails. Its head is
 `head_after`, an authorised transition. Then
 the stage's checks run at that head, and the next round opens there.
+
+**The fix note is the fix pass's scope.** The three questions that
+authorise a fix pass (`review-code`, `review-cap`, a resolution's) list
+the open points numbered in `feedback.md`'s order, raised then carried
+(at most 20 lines, then how many more), and say that `fix --note "take
+points 1 and 3; skip the rest"` limits the pass. The note on `fix` or
+`more` is kept on the round (`ReviewRound.fix_note`), so a restart
+between the answer and the launch loses nothing, and it opens the
+fixer's prompt verbatim, ahead of the operator's guidance and the
+template; a send-back note that reaches the first fix pass opens it too
+(it used to end it). `scope.rs` reads the note: a clause that names
+points by number (`points 1, 3 and 5`, `2-4`, `#3`, `take 1 and 3`)
+selects them, a negative word (`skip`, `except`, `not`, ...) leaves out
+the numbers after it, and `fix everything except 4` leaves out 4. Any
+doubt (`?`, `maybe`, `or`, a doubled negative, numbers beside
+`everything`, no number in range) passes every point. When it selects,
+`fix-points.md` beside `response.md` holds only those points' lines with
+their numbers (artifact `r<n>/fix-points`) and is the fixer's
+`{feedback}`; the prompt says every other point is out of scope. A
+point the note left out and the response does not answer `fixed` is
+closed: the next round lists it under "Left out by the fix note",
+counted in neither its open points nor its numbering, and no rerun
+carries it. Point numbers are derived from the file, never stored.
+
+**A pull request's fix is checked against the reviewed files.** On a
+ticket taken from pull requests, the prompt says the branch is someone
+else's and only the reviewed files, plus any the fix note names, may
+change. When the fix is committed, before the checks,
+`git diff --name-only --no-renames base..head` of the round (what the
+reviewers read) is compared with `head..head_after` (what the fix
+changed; a tree diff, so a merge of the base shows the base's files and
+a rename both paths). A file in neither the reviewed diff nor a clause
+of the note that names it with no negative word fails the round with
+every such file named (`ReviewRound.out_of_scope`); a listing error
+fails it too. The question offers `rerun`, `accept` and `park`:
+`accept` keeps the commit and runs the checks at it; `rerun` reviews
+the branch as it is, so the owner resets the commit by hand first to
+undo it. Dispatch resets nothing. A resume asks the same three.
 
 **The checks** are the stage's own command gate, required. `like =
 "implement"` names an earlier stage's command gate by reference: an
@@ -2594,6 +2680,40 @@ external gate's check (`ready (pr-checks), merge (pr-merged)`), a
 frontend (after backend's base pipeline)`), and a line per held wait;
 the ticket page labels a held attempt with what it waits for.
 
+## Tickets typed in
+
+A project whose pipeline has `[source] kind = "manual"` takes a
+ticket typed on the command line rather than fetched from a tracker:
+
+```
+dispatch take Orchard --title "Export drops the last row" --body "..." --key ABC-123 --lane backend
+dispatch take Orchard --title "Tidy the README" --body-file notes.md
+```
+
+`--title` and exactly one of `--body` and `--body-file` are required;
+`--body-file` is read by the command, never by the runner. `--key` is
+the tracker's key (`ABC-123`): it names the branch through the
+template's `{key}` (see "Branch names"), fills `{issue.key}`, and is
+the ticket's identity, so a second open ticket with the same key in
+the project is refused until the first is closed. Keys compare as the
+branch spells them, so `ABC/1` after `ABC-1` is refused too. A manual
+pipeline's branch templates must use `{key}`, so two tickets never
+share a branch. The key may not be empty or hold a space or a control
+character. Without it the ticket's own
+id is its identity, its key on the page and in `{issue.key}`, and the
+id in its branch name. `--lane` may repeat; each names one of the
+pipeline's lanes and is kept as a `lane:<name>` label, which the
+`lanes` decision takes as its answer when the `lanes` dial is `auto`,
+as it does a GitHub issue's `lane_hints`. With the dial anything else
+the owner is asked, as for any ticket.
+
+A manual ticket has no number and no URL: listings, the project's
+name in Switchboard, session notes and the lanes question name it by
+its key, or by its id without one, never `#0`. The ticket page's row
+shows the key. A supervisor may take one on its own project with
+`--body` only; `--body-file` is refused to it. The control socket's
+`take` stays GitHub-only: a ticket is typed in from a shell.
+
 ## Tickets from pull requests
 
 The other kind of work: someone else's change, which the user tests,
@@ -2622,7 +2742,14 @@ identity is the set of PRs with their providers, so a PR on a live
 ticket is refused until that ticket closes. The snapshot records each
 PR's lane, provider, repository, number, URL, branch, base, remote,
 the branch the lane checks out, head and title; the ticket's title is
-the first PR's.
+the first PR's. The head is the one taken and is never rewritten; each
+PR also keeps `seen`, what the last git fetch of its branch found,
+`reported`, what the provider last said the head of the open PR was
+(the `pr-checks` and merge-watch readings, which are the only provider
+reads), and `moves`, each fast-forward of the lane to a new head with
+the stage it came before. The ticket's head is the last move's, else
+the head taken. A cut that checks out a branch someone pushed to since
+the take records that as a move before the first stage.
 
 The lanes are the PRs' branches as their remote has them. The clone
 gains the named remote when it is a mirror. On GitHub the checkout is
@@ -2636,10 +2763,30 @@ without a repository of its own makes the tree itself that branch.
 Lanes no PR is in are not cut. Nothing in this mode pushes: a pull-request
 pipeline refuses a `rebaser` or `fixer` in its policy, and the
 conflicting or red readings of `pr-checks` stay questions for the
-author to act on. Each time a human gate opens, the branches are
-brought up to what the remote has (fetch, fast-forward); a branch that
-no longer fast-forwards, a force push, parks the ticket, since what
-was looked at is gone.
+author to act on.
+
+The branches are brought up to what the remote has (fetch,
+fast-forward) each time a human gate opens, and when a stage starts
+after a resume, a `rerun` answer or a restart at the current stage
+(`pr_sync_due` on the record, so a runner restarted in between still
+does it). The fetch is the branch's own remote-tracking ref,
+`<remote>/<local>`: the pull ref on GitHub, the branch on Bitbucket or
+a mirror. A lane with an attempt open is left until it closes, since a
+command gate fails and a review round parks when the tree moves under
+it; an external gate (`pr-checks`, the merge watch) reads the provider
+by number and fetches nothing. Each move is a `head-moved` event and a
+line under the lane in `dispatch show`. A branch whose new tip is not
+on top of the ticket's head, a force push, parks the ticket naming
+both heads (`... was rewritten (a force push?): the ticket is at
+<old>, the remote is at <new>`); a resume past it keeps the ticket at
+the old head until the branch is rewritten again. New commits over a
+tree that is not clean park with that said instead, and the branch is
+not moved. Earlier stages are not run again after a move: their
+attempts and answered decisions stay, and `show` marks them `made at
+<old>`. `show` and the brief say when the last fetch found the PR
+somewhere the ticket is not (`the pull request is at <new>, the
+ticket at <old>`); `show` also prints what the provider reports when
+it differs. Both read the record only.
 
 The pipeline is the tail of an issue's: what runs on the branch (the
 project's `deploy` and `try` stages, once built, bind to the PR head
@@ -2652,7 +2799,9 @@ reports the merge, as an issue ticket does.
 
 Later: a notes-only review stage before the sign-off; posting the
 approval or a request for changes to the provider from the decision;
-a PR that moves after sign-off asking again.
+a PR that moves after sign-off asking again; reading a waiting or
+parked ticket's PR on the provider's poll cadence, so a push shows
+without a resume; `dispatch refresh`.
 
 `pipelines/examples/Orchard.pr.toml` is that tail as the client project
 runs it, under the Orchard names: an `investigate` stage first, whose
@@ -2776,13 +2925,15 @@ Commands:
 - `project.add {space, name, root}` → `project`; `project.remove`;
   `project.rename {project, name}`; `project.root {project, root}` (the
   tree moved)
-- `session.new {project, kind, cwd, launch, prompt?, notes}` →
+- `session.new {project, kind, cwd, launch, prompt?, notes,
+  dispatch_role?}` →
   `session`; `session.send {session, text}`; `session.kill`;
   `session.remove`; `session.notes {session, text}`;
   `session.waiting {session, on: bool, reason}`;
   `session.trust {session}` (Claude Code's folder trust question,
   reported on the session view as `trust_question`, answered yes);
-  `session.clone {source, name, prompt, notes}` → `session`: a Claude
+  `session.clone {source, name, prompt, notes, dispatch_role?}` →
+  `session`: a Claude
   Code session whose conversation is a copy of `source`'s whole
   transcript, in its project and cwd, launched with `prompt`; the
   record exists (with the op) before the copy does, and a source with
@@ -2790,6 +2941,24 @@ Commands:
   conversation resumed from its handle with no terminal opened, a
   running pane left alone, and a session with no handle or one marked
   not resumable refused rather than launched fresh
+- `dispatch_role` (`unattended` or `attended`) on those three marks the
+  session made, or the run's planner, for Switchboard's Recent sessions
+  filters (design.md, "Rule sets"); a clone takes the request's mark,
+  never its source's. Dispatch sends one on every such request: a held
+  stage's launch and relaunch and the supervisor are `attended`; every
+  other stage agent, the conflict rebaser and PR fixer (fresh or
+  cloned), reviewers, the round implementer, the message rewriter, lane
+  services and its `workflow.start` are `unattended`. A new launch path
+  chooses by whether the owner is meant to work in the session
+- `standing.new {name, agent?, instructions?, launch_flags?}` →
+  `session`: a standing agent in `<Switchboard data dir>/standing/<name>/`
+  (`agent` is `claude`, the default, or `codex`), in the "Standing
+  agents" project, launched with its launch prompt; `instructions`
+  replaces the owner's part of its instructions file, and an existing
+  file is kept when absent. `standing.restart {session}` kills it and
+  starts a fresh session there (never a resume; non-replayable);
+  `standing.remove {session}` kills it and removes the record, keeping
+  the directory. Both refuse a session that is not a standing agent
 - `service.new {project, name, argv, env}` → `session`: a service
   record Dispatch owns, killed and removed by it; whether it is
   listening is Dispatch's probe, not Switchboard's reply. Not built:
@@ -2810,7 +2979,8 @@ Commands:
   set's workspace fails the whole request without changing anything.
   Idempotent, so it is also how the queue view is redrawn.
 - `workflow.definitions.install [definition]`;
-  `workflow.start {source, plan, definition, owner_round?}` → `run`
+  `workflow.start {source, plan, definition, owner_round?,
+  dispatch_role?}` → `run`
   with its reviewer session, and the planner clone once made; with
   `owner_round`, round 1 is that owner's objection, which the planner
   answers before the reviewer is first asked;
@@ -3335,14 +3505,27 @@ and one against the real one:
 | `take <project> pr <lane>/<n>...` | A ticket on `<project>.pr.toml` with one PR per named lane, refused for a closed PR, an unknown or repeated lane, an unknown remote, two lanes in one repository, or a PR already on a live ticket |
 | A pull-request ticket's first pass | Each PR's lane is a worktree on the PR's branch tracking the remote (a GitHub PR from its pull ref on `pr/<n>`), chosen; no branch of Dispatch's own; lanes without a PR are not cut |
 | `take .. pr <remote>:<lane>/<n>` on a mirror | The clone gains that remote, the lane is checked out from it, the question shows the PR's base there, and the merge is read from that provider by number |
-| The sign-off gate opens on a pull-request ticket | Each branch is fetched and fast-forwarded first; a force push parks the ticket; `proceed` leads to `pr-merged`, and the merges close the ticket |
+| The sign-off gate opens on a pull-request ticket | Each branch is fetched first and fast-forwarded when the remote has new commits; a force push parks the ticket; `proceed` leads to `pr-merged`, and the merges close the ticket |
+| A parked pull-request ticket is resumed after its author pushed | Before the stage's agents start, the pull ref is fetched and the lane fast-forwarded to the new tip; one move with both heads is on the source, one `head-moved` event is logged, and `show` prints both; a second pass moves nothing (`a_resumed_pull_request_ticket_moves_to_the_new_head_before_its_stage_starts`) |
+| The same through a `rerun` answer: a sign-off sent back with a note, or a failed agent rerun | The agent starts again on the new head; a lane whose own sign-off is still open is left for later (`a_rerun_sent_back_from_a_sign_off_starts_the_agent_on_the_new_head`, `a_rerun_of_a_failed_agent_starts_it_on_the_new_head`) |
+| A same-stage restart of a pull-request ticket after a push | The stage starts on the new head; a ranged restart is still refused (`a_same_stage_restart_starts_on_the_new_head_and_a_ranged_one_is_still_refused`) |
+| A resume after a force push | Parks naming both heads; the lane and its moves are unchanged and `seen` is the rewritten tip; a resume past it runs the stage at the old head (`a_force_push_parks_naming_both_heads_and_a_resume_past_it_runs_at_the_old_head`) |
+| A resume after a push, the tree not clean | Parks saying the tree is not clean, not a force push; nothing moved (`new_commits_over_a_tree_that_is_not_clean_park_without_blaming_a_force_push`) |
+| A resume after a push to a mirror's branch | The mirror is fetched, no pull ref, and the lane is fast-forwarded to `<remote>/<branch>` (`a_mirrors_pull_request_moves_to_the_branch_its_remote_has`) |
+| Earlier stages after a move | Not run again; `show` marks the deploy attempt and the repo lane's answered sign-off `made at <old>` (`earlier_stages_are_not_run_again_and_show_says_what_was_made_at_the_old_head`) |
 | Two reviewers (one a command), no findings, `like = "implement"` at the same head | One pass; `implement`'s checks reused; the stage completes bound to the head; no implementer, no check run (`a_review_with_no_findings_completes_at_its_head_reusing_implements_checks`) |
 | Reviewers object | `feedback.md` with each point's reviewer and id; `review-code` asks; `fix` starts a fresh implementer with the file; its commit is checked at the new head; round two opens there with the earlier file in the prompt (`findings_are_fixed_by_a_fresh_implementer_and_checked_at_the_new_head`) |
 | A disputed point, no code change, the reviewer keeps it; the cap is reached | The point carries its original id, marked kept with the reason; fixed points close; `review-cap` offers accept, more, park; `accept` runs the checks at the reviewed head (not reused: a different head) and completes (`the_cap_offers_the_reviewed_head_and_accept_completes_at_it`) |
 | A disputed point the reviewer withdraws; `review-code = "auto"` | No question; the fix pass runs; the point closes in pass two, which converges (`a_withdrawn_point_closes_and_the_auto_dial_fixes_without_asking`) |
 | A rerun after three rounds and a failure | `carried_from` names the old attempt; round 1's reviewers are told the head it read through round 2, the settled points and the open ones under `a1/...` ids, and read only `git diff` since; the open point is still open in round 1's file and the settled one is not there (`a_rerun_review_carries_the_old_attempts_settled_and_open_points`) |
 | A rerun after a fix pass answers `fixed` and its checks fail | The point is open in round 1 marked "check the fix", not settled (`a_rerun_after_a_failed_fix_carries_the_fixed_point_open`) |
-| The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and ends the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
+| The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and opens the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
+| Five points over two reviewers; `fix --note "take points 1, 3 and 5; skip the rest; do not touch the changelog"`; a restart before the launch | The question lists the points numbered; the note is on the round and opens the fixer's prompt; `{feedback}` is `fix-points.md` holding points 1, 3 and 5 only; the other two appear nowhere the fixer reads (`a_fix_note_naming_points_passes_only_those_and_opens_the_prompt`) |
+| A fix note naming no point, or naming them in doubt | The whole `feedback.md`; the note still opens the prompt (`a_fix_note_without_a_clear_selection_passes_the_whole_file`) |
+| The fix answers the selected points `fixed` | Round two lists the other two under "Left out by the fix note", none open, none carried (`the_points_a_fix_note_left_out_are_listed_apart_and_not_carried`) |
+| A pull request's fix commit touches a file outside the reviewed diff | The round fails naming it, `out_of_scope` recorded, no checks; `rerun accept park`; a listing error fails the round too (`a_pull_requests_fix_outside_the_reviewed_files_fails_the_round`, `a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round`) |
+| The same with a note naming the file, or forbidding it | "also update c.rs" lets it through and the checks start; "do not touch c.rs" does not (`a_fix_note_naming_the_extra_file_lets_it_through`) |
+| `accept` on that question, after a park and resume | The resume asks `rerun accept park` again; `accept` runs the checks at the commit on the same attempt (`accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it`) |
 | Round 3 raises only a `style:` point | The round converges at the head the reviewers read with the point under "Left to the merge"; no fix pass; the checks run there and `summary.md` lists the point (`a_style_only_round_three_converges_and_leaves_the_point_to_the_merge`) |
 | Round 3's style reviewer declares every point left is wording, then lists one `style:` point | The declaration is under `## Reviewer notes`, not a point; the one point is `r3/style-1` under "Left to the merge" and the only one in `summary.md` (`a_wording_declaration_is_a_note_and_the_round_leaves_one_point`) |
 | Round 3's style reviewer writes only the declaration | The round converges with nothing left: the sentinel, then the note; the summary's "Left to the merge" is `None.` (`a_round_whose_only_style_feedback_is_the_declaration_converges_with_nothing_left`) |
@@ -3407,7 +3590,13 @@ and one against the real one:
 | The runner restarts while a ticket holds `my-dev` | The hold is read back from the record and the other ticket still waits (`a_hold_survives_a_runner_restart`) |
 | `slots = 1` with a ticket holding `my-dev` at `tried` | Another ticket's tester does not start; `status` counts one running (`a_ticket_holding_a_resource_costs_a_slot_and_status_agrees`) |
 | `try` begins with the frontend chosen | Its `before` runs in the frontend tree; after exit 0 a service session on the first free port, launched as `$SHELL -lc 'exec "$@"' dispatch-service env BROWSER=none PORT=3100 npm start` in that tree; no tester until it answers; the tester is told the URL (`services_start_after_before_on_a_free_port_and_the_tester_is_told_the_url`) |
-| A backend-only ticket at `try` | Nothing is served and the tester reads `not served (no frontend lane)` (`a_lane_not_cut_is_not_served_and_reads_so`) |
+| A backend-only ticket at `try` | The frontend, not chosen, is detached at its base and served once from its own tree; the tester is given its URL (`a_lane_not_chosen_is_served_from_its_own_tree_and_the_tester_is_given_its_url`, `an_unchosen_repo_lane_is_detached_at_its_base_and_keeps_its_branch`) |
+| A backend-only ticket at `try` whose frontend is a path in the tree | Nothing is served and the tester reads `not served (no frontend lane)` (`a_repo_less_lane_not_chosen_is_not_served_and_reads_so`) |
+| A frontend-only ticket of three lanes, the frontend naming the backend and the backend the worker | Each is served once from its own tree, worker, backend, frontend; the frontend's launch carries `PROXY=<the backend's url>` (`a_frontend_only_ticket_reaches_the_backend_by_its_address`) |
+| A lane chosen while detached; a lane git will not detach or check out | It is checked out on its branch; the ticket parks with git's message (`a_lane_chosen_while_detached_is_checked_out_on_its_branch_again`, `a_lane_git_will_not_detach_or_check_out_parks_the_ticket_with_gits_message`) |
+| A served lane not chosen, with a `setup` | It runs once in the lane's tree before its `before`; a failure parks with the setup's reason and nothing is served (`a_served_unchosen_lane_runs_its_setup_before_its_before_once`, `a_served_unchosen_lane_whose_setup_fails_parks_the_ticket_with_the_setup_reason`) |
+| A lane whose `base` is a commit | It is cut from the bare sha, never `origin/<sha>`; a sha the clone cannot read after the fetch parks naming it (`a_commit_pin_is_cut_from_the_sha_and_never_as_remote_slash_sha`, `an_unreadable_pin_parks_naming_it`) |
+| A restart of a ticket with a detached lane; one across the `lanes` gate | The detached lane is not a reset target; across the gate every lane is checked out on its branch first and detached again once the lanes are chosen (`a_ticket_with_a_detached_unchosen_lane_can_be_restarted_to_an_earlier_stage`, `a_restart_across_the_lanes_gate_attaches_every_detached_lane_before_they_are_chosen_again`) |
 | The first port is taken; every port is taken | The next port is used; with none free, a `service` question (`retry`, `park`) and nothing launched (`a_busy_port_is_skipped_and_no_free_port_is_a_question`) |
 | The `before` exits 1 | A `service` question before any tester; `retry` makes record 2, whose `before` runs under its own key (`a_before_that_fails_is_a_question_before_the_tester_and_retry_runs_it_again`) |
 | Two served lanes fail, one's port still taken when `retry` is answered | The confirmed one starts again; the other stays failed with its session, is stopped on, and is asked about once its port binds; never two records of it alive (`a_retry_leaves_a_failed_service_whose_stop_is_not_confirmed_to_its_stop`) |
@@ -3444,6 +3633,15 @@ can carry its own question:
 | Two independent mistakes | Both reported; `parse` still reports the first (`check_reports_independent_mistakes_that_parse_stops_at_the_first_of`) |
 | A stage that fails, or a stage name repeated | Reported once; the stages after it are not blamed for what it writes (`a_failed_or_repeated_stage_is_reported_once_and_not_again_by_later_stages`) |
 | Every file in `pipelines/examples/` | No error and no warning (`every_example_in_pipelines_examples_checks_clean`) |
+
+A ticket typed in (`dispatch take <project> --title ...` on a manual
+pipeline, see "Tickets typed in"):
+
+| Case | Expected |
+|---|---|
+| A take with `--key ABC-123 --lane repo` | The record has `number: null`, the key, the key as identity and a `lane:repo` label; the pipeline copy and the queue entry are written; nothing is asked of Switchboard (`a_manual_take_writes_the_ticket_with_its_key_and_no_switchboard`) |
+| The same key taken again | Refused while the first is open, taken once it is closed (same test) |
+| A take with no key on a `{key}` template | Its identity is its ticket id and its branch `dispatch/manual-<id>` (`a_keyless_manual_take_is_known_by_its_own_id_in_its_branch`) |
 
 Then, in order: `implement` with its command gate bound to a commit,
 tested with one lane committing after another lane's checks finished;

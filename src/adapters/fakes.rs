@@ -6,14 +6,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::app::Services;
 use crate::core::{
     AgentKind, ProjectId, RECORD_ID_ENV, RecordId, ResumeHandle, Settings, Views, Workspace,
 };
 use crate::ports::agent::{AgentLaunch, AgentLauncher};
-use crate::ports::changes::{BranchChanges, Changes, FileDiff};
+use crate::ports::changes::{
+    BaseKind, BranchChanges, Changes, FileDiff, FileStat, WorkBase, WorkingChanges,
+};
 use crate::ports::control::{OpLine, Operations};
 use crate::ports::controller::{Controller, ControllerEvent};
 use crate::ports::dispatch::{
@@ -44,8 +46,10 @@ pub fn services() -> Services {
         transcripts: Arc::new(FakeTranscripts::default()),
         secrets: std::sync::Arc::new(FakeSecrets::default()),
         project_config: Box::new(FakeProjectConfig),
+        standing: Box::new(FakeStanding::default()),
         round_files: Box::new(FakeRoundFiles),
         changes: Arc::new(FakeChanges::default()),
+        working: Arc::new(FakeWorking::default()),
         artifacts: Box::new(FakeArtifacts),
         controller: Box::new(FakeController),
         operations: Box::new(FakeOperations::default()),
@@ -143,6 +147,9 @@ pub struct FakeHostState {
     pub keys: Vec<(HostId, Vec<u8>)>,
     /// The next `snapshot` panics, once: a read that blows up.
     pub panic_snapshot: bool,
+    /// How long `list`, `snapshot` and each `write` take: a slow tmux.
+    /// A line is two writes, so it takes twice this.
+    pub delay: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -151,6 +158,12 @@ pub struct FakeHost(pub Arc<Mutex<FakeHostState>>);
 impl FakeHost {
     pub fn state(&self) -> std::sync::MutexGuard<'_, FakeHostState> {
         self.0.lock().expect("fake host lock")
+    }
+
+    /// Sleeps outside the lock, so a test can read the state meanwhile.
+    fn take_time(&self) {
+        let delay = self.state().delay;
+        std::thread::sleep(delay);
     }
 }
 
@@ -162,6 +175,7 @@ impl ProcessHost for FakeHost {
         })
     }
     fn list(&self) -> std::io::Result<Vec<HostStatus>> {
+        self.take_time();
         Ok(self.state().statuses.clone())
     }
     fn spawn(&self, spec: &SpawnSpec) -> std::io::Result<()> {
@@ -177,6 +191,7 @@ impl ProcessHost for FakeHost {
             .ok_or_else(|| std::io::Error::other("no such session"))
     }
     fn snapshot(&self, id: &HostId, _lines: Option<usize>) -> std::io::Result<String> {
+        self.take_time();
         // Taken in its own statement so the guard is dropped before the
         // panic, which would otherwise poison the fake for the test.
         let boom = std::mem::take(&mut self.state().panic_snapshot);
@@ -184,6 +199,7 @@ impl ProcessHost for FakeHost {
         Ok(self.state().snapshots.get(id).cloned().unwrap_or_default())
     }
     fn write(&self, id: &HostId, bytes: &[u8]) -> std::io::Result<()> {
+        self.take_time();
         if let Some(e) = &self.state().fail_write {
             return Err(std::io::Error::other(e.clone()));
         }
@@ -242,6 +258,72 @@ impl BranchChanges for FakeChanges {
     }
 }
 
+/// A working copy as a test sets it: the base answered for any
+/// directory, the counts of the asked paths it holds, and each file's
+/// diff by path. The paths asked for are recorded.
+#[derive(Debug)]
+pub struct FakeWorking {
+    pub base: Result<WorkBase, String>,
+    pub stats: Vec<FileStat>,
+    pub diffs: HashMap<String, FileDiff>,
+    pub asked: Mutex<Vec<Vec<String>>>,
+}
+
+impl Default for FakeWorking {
+    fn default() -> Self {
+        Self {
+            base: Err("not a git repository".to_owned()),
+            stats: Vec::new(),
+            diffs: HashMap::new(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl FakeWorking {
+    /// A working copy at `top` on a branch split from `origin/main`.
+    #[must_use]
+    pub fn at(top: &Path, sha: &str) -> Self {
+        Self {
+            base: Ok(WorkBase {
+                sha: sha.to_owned(),
+                kind: BaseKind::Branch("origin/main".to_owned()),
+                top: top.to_path_buf(),
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+impl WorkingChanges for FakeWorking {
+    fn work_base(&self, _dir: &Path, _since: Option<SystemTime>) -> Result<WorkBase, String> {
+        self.base.clone()
+    }
+    fn work_stats(
+        &self,
+        _top: &Path,
+        _base: &str,
+        paths: &[String],
+    ) -> Result<Vec<FileStat>, String> {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(paths.to_vec());
+        Ok(self
+            .stats
+            .iter()
+            .filter(|f| paths.contains(&f.path))
+            .cloned()
+            .collect())
+    }
+    fn work_diff(&self, _top: &Path, _base: &str, path: &str) -> Result<FileDiff, String> {
+        self.diffs
+            .get(path)
+            .cloned()
+            .ok_or_else(|| "no diff".to_owned())
+    }
+}
+
 /// Dispatch as a test sets it: a status to answer with (none means no
 /// runner).
 #[derive(Debug, Default, Clone)]
@@ -262,6 +344,14 @@ pub struct FakeDispatch {
     pub usage: HashMap<String, dispatch_control::UsageView>,
     /// What `build_on_disk` answers.
     pub on_disk: Option<dispatch_control::BuildId>,
+    /// What a brief answers, by project; any other is `no such project`.
+    pub briefs: HashMap<String, dispatch_control::BriefView>,
+    /// The owner-channel messages, shared so a test can mark one typed.
+    /// An ask to a project whose status shows no supervisor session is
+    /// refused as the runner refuses it.
+    pub asks: Arc<Mutex<Vec<dispatch_control::AskView>>>,
+    /// Every call made, in order, shared so a test can read it back.
+    pub calls: Arc<Mutex<Vec<DispatchBody>>>,
 }
 
 impl FakeDispatch {
@@ -275,6 +365,66 @@ impl FakeDispatch {
             }
             Some(text) => DispatchReply::Artifact { text: text.clone() },
         }
+    }
+
+    /// The answer to a brief, an owner-channel call, a park or a
+    /// report; `None` for any other body.
+    fn owner_channel_reply(&self, status: &Status, body: &DispatchBody) -> Option<DispatchReply> {
+        let ticket = |id: &str| status.tickets.iter().find(|t| t.id == id).cloned();
+        Some(match body {
+            DispatchBody::Brief { project } => self.briefs.get(project).cloned().map_or_else(
+                || DispatchReply::failed("no such project"),
+                DispatchReply::Brief,
+            ),
+            DispatchBody::SupervisorAsk { project, text, by } => {
+                let seated = status
+                    .projects
+                    .iter()
+                    .find(|p| &p.name == project)
+                    .and_then(|p| p.supervisor.as_ref())
+                    .is_some_and(|s| s.session.is_some());
+                if !seated {
+                    return Some(DispatchReply::failed(format!(
+                        "{}: {project} has no supervisor session",
+                        dispatch_control::NO_SUPERVISOR
+                    )));
+                }
+                let mut asks = self.asks.lock().unwrap();
+                let view = dispatch_control::AskView {
+                    id: format!("ask-{:012x}", asks.len() + 1),
+                    project: project.clone(),
+                    text: text.clone(),
+                    by: by.clone(),
+                    state: "queued".into(),
+                    ..Default::default()
+                };
+                asks.push(view.clone());
+                DispatchReply::Ask(view)
+            }
+            DispatchBody::SupervisorAskStatus { project, id } => self
+                .asks
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|a| &a.project == project && &a.id == id)
+                .cloned()
+                .map_or_else(
+                    || DispatchReply::failed("no such message"),
+                    DispatchReply::Ask,
+                ),
+            DispatchBody::Park { ticket: id, .. } => ticket(id).map_or_else(
+                || DispatchReply::failed("no such ticket"),
+                |mut t| {
+                    t.state = "parking".into();
+                    DispatchReply::Ticket(t)
+                },
+            ),
+            DispatchBody::Report { ticket: id } => ticket(id).map_or_else(
+                || DispatchReply::failed("no such ticket"),
+                |t| DispatchReply::Report(serde_json::json!({ "id": t.id, "title": t.title })),
+            ),
+            _ => return None,
+        })
     }
 
     /// The usage set for `ticket`, else the answer of a runner from
@@ -300,10 +450,15 @@ impl DispatchPort for FakeDispatch {
     fn build_on_disk(&self) -> Option<dispatch_control::BuildId> {
         self.on_disk.clone()
     }
+    #[allow(clippy::too_many_lines)] // one arm per body
     fn call(&mut self, body: &DispatchBody) -> std::io::Result<DispatchReply> {
         let Some(status) = &self.status else {
             return Err(std::io::Error::other("no runner"));
         };
+        self.calls.lock().unwrap().push(body.clone());
+        if let Some(reply) = self.owner_channel_reply(status, body) {
+            return Ok(reply);
+        }
         Ok(match body {
             DispatchBody::Status => DispatchReply::Status(status.clone()),
             DispatchBody::Ticket { id } => status
@@ -370,7 +525,7 @@ impl DispatchPort for FakeDispatch {
                     || DispatchReply::failed("no such ticket"),
                     DispatchReply::Ticket,
                 ),
-            DispatchBody::Close { ticket, reason } => status
+            DispatchBody::Close { ticket, reason, .. } => status
                 .tickets
                 .iter()
                 .find(|t| &t.id == ticket)
@@ -390,6 +545,11 @@ impl DispatchPort for FakeDispatch {
                         DispatchReply::Ticket(t)
                     },
                 ),
+            DispatchBody::Brief { .. }
+            | DispatchBody::SupervisorAsk { .. }
+            | DispatchBody::SupervisorAskStatus { .. }
+            | DispatchBody::Park { .. }
+            | DispatchBody::Report { .. } => DispatchReply::failed("answered above"),
             // As the runner answers: the intent saved, the status at once.
             DispatchBody::SupervisorFresh { project } => {
                 let mut status = status.clone();
@@ -643,11 +803,23 @@ impl crate::ports::secrets::SecretStore for FakeSecrets {
 #[derive(Debug, Default, Clone)]
 pub struct FakeTranscripts {
     state: Arc<Mutex<FakeTranscriptState>>,
+    /// While true, `read` waits, so a test can look at a read in flight.
+    gate: Arc<Gate>,
+}
+
+/// A flag reads wait on while it is set.
+#[derive(Debug, Default)]
+struct Gate {
+    closed: Mutex<bool>,
+    opened: std::sync::Condvar,
 }
 
 #[derive(Debug, Default)]
 pub struct FakeTranscriptState {
     pub conversation: Option<Conversation>,
+    /// What `read_standing` serves when set, so a test can tell which
+    /// read a caller asked for; otherwise it serves `conversation`.
+    pub folded: Option<Conversation>,
     /// Bumped by every `set`, so a version names each conversation.
     pub version: u64,
 }
@@ -666,10 +838,36 @@ impl FakeTranscripts {
         state.conversation = conversation;
         state.version += 1;
     }
+
+    /// Replace what a standing agent's read serves; the version moves.
+    pub fn set_folded(&self, conversation: Option<Conversation>) {
+        let mut state = self.state.lock().expect("fake transcripts");
+        state.folded = conversation;
+        state.version += 1;
+    }
+
+    /// Reads wait from here until `release`.
+    pub fn hold(&self) {
+        *self.gate.closed.lock().expect("fake transcripts") = true;
+    }
+
+    /// Let the reads waiting since `hold` go on.
+    pub fn release(&self) {
+        *self.gate.closed.lock().expect("fake transcripts") = false;
+        self.gate.opened.notify_all();
+    }
 }
 
 impl TranscriptReader for FakeTranscripts {
     fn read(&self, _handle: &ResumeHandle) -> Result<Conversation, String> {
+        {
+            let closed = self.gate.closed.lock().expect("fake transcripts");
+            let _open = self
+                .gate
+                .opened
+                .wait_while(closed, |closed| *closed)
+                .expect("fake transcripts");
+        }
         self.state
             .lock()
             .expect("fake transcripts")
@@ -677,16 +875,30 @@ impl TranscriptReader for FakeTranscripts {
             .clone()
             .ok_or_else(|| "no transcript".to_owned())
     }
+    fn read_standing(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
+        let folded = self.state.lock().expect("fake transcripts").folded.clone();
+        match folded {
+            Some(c) => Ok(c),
+            None => self.read(handle),
+        }
+    }
+    fn read_standing_masked(
+        &self,
+        handle: &ResumeHandle,
+        mask: &dyn Fn(&str) -> String,
+    ) -> Result<Conversation, String> {
+        self.read_standing(handle).map(|c| c.masked(mask))
+    }
     fn modified(&self, handle: &ResumeHandle) -> Option<SystemTime> {
         self.version(handle)?.modified
     }
     fn version(&self, _handle: &ResumeHandle) -> Option<TranscriptVersion> {
         let state = self.state.lock().expect("fake transcripts");
-        // A fixed time and the set count as the size: the app reads a
+        // The set count as the size and the file time: the app reads a
         // conversation once per `set`.
         state.conversation.as_ref().map(|_| TranscriptVersion {
             size: state.version,
-            modified: Some(std::time::UNIX_EPOCH),
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(state.version)),
         })
     }
     fn clone_all(&self, handle: &ResumeHandle) -> Result<ResumeHandle, String> {
@@ -719,6 +931,102 @@ impl ProjectConfigReader for FakeProjectConfig {
     }
     fn modified(&self, _root: &Path) -> Option<SystemTime> {
         None
+    }
+}
+
+/// Standing directories in memory: the instructions text per
+/// directory, and the writes made. Shared handles, so a test keeps a
+/// clone to read and change it under a running app.
+#[derive(Debug, Default, Clone)]
+pub struct FakeStanding {
+    pub files: Arc<Mutex<HashMap<PathBuf, String>>>,
+    pub writes: Arc<Mutex<Vec<(PathBuf, String)>>>,
+}
+
+impl FakeStanding {
+    /// Where the fake keeps its standing agents.
+    pub const ROOT: &'static str = "/tmp/switchboard-fake/standing";
+
+    fn hash(text: &str) -> String {
+        format!("hash-{}", text.len())
+    }
+}
+
+impl crate::ports::standing::StandingFiles for FakeStanding {
+    fn prepare(
+        &self,
+        name: &str,
+        _agent: crate::core::AgentKind,
+        instructions: Option<&str>,
+    ) -> Result<crate::ports::standing::PreparedStanding, String> {
+        if !crate::core::standing::valid_standing_name(name) {
+            return Err(format!("{name:?} is not a standing agent's name"));
+        }
+        let root = PathBuf::from(Self::ROOT);
+        let dir = root.join(name);
+        let mut files = self.files.lock().expect("fake standing");
+        let text = match instructions {
+            Some(text) => text.to_owned(),
+            None => files.get(&dir).cloned().unwrap_or_default(),
+        };
+        files.insert(dir.clone(), text.clone());
+        Ok(crate::ports::standing::PreparedStanding {
+            dir,
+            root,
+            hash: Self::hash(&text),
+        })
+    }
+    fn inspect(
+        &self,
+        dir: &Path,
+        _agent: crate::core::AgentKind,
+    ) -> crate::ports::standing::StandingState {
+        crate::ports::standing::StandingState {
+            hash: self
+                .files
+                .lock()
+                .expect("fake standing")
+                .get(dir)
+                .map(|t| Self::hash(t)),
+            handoff_at: None,
+        }
+    }
+    fn read_instructions(
+        &self,
+        dir: &Path,
+        _agent: crate::core::AgentKind,
+    ) -> Result<Option<String>, String> {
+        Ok(self.files.lock().expect("fake standing").get(dir).cloned())
+    }
+    fn write_instructions(
+        &self,
+        dir: &Path,
+        _agent: crate::core::AgentKind,
+        text: &str,
+    ) -> Result<String, String> {
+        self.files
+            .lock()
+            .expect("fake standing")
+            .insert(dir.to_path_buf(), text.to_owned());
+        self.writes
+            .lock()
+            .expect("fake standing")
+            .push((dir.to_path_buf(), text.to_owned()));
+        Ok(Self::hash(text))
+    }
+    fn refresh_base(
+        &self,
+        dir: &Path,
+        _agent: crate::core::AgentKind,
+    ) -> Result<Option<String>, String> {
+        // The fake keeps only the owner's text, so there is no base to
+        // change: the file stands as it was.
+        Ok(self
+            .files
+            .lock()
+            .expect("fake standing")
+            .get(dir)
+            .map(|t| Self::hash(t)))
     }
 }
 

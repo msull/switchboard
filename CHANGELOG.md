@@ -10,6 +10,105 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-11-30
+
+### Added
+
+- A standing Claude Code agent can answer a background wake that has nothing to report with NO_UPDATE; the previous reply stays, and the conversation on the Mac and web page shows a "no update" count. Existing agents learn this at their next Restart.
+- Recent sessions sets have pills to choose which kinds of session they show and to hide Dispatch's unattended sessions; hiding is on by default, so sets you already have change on upgrade (the runner leaves at once, while other sessions Dispatch made earlier stay until they go quiet for the set's window; restart the Dispatch runner so that new ones are marked).
+- on the headset, a web page can sit in either side pane of a card, on a board as a tile, or in a window of its own: the system's web view, with back, forward and reload, so a page a session serves on the network renders as it does in Safari. A typed address or a page opened before is chosen in a pane's chooser, a web link tapped in a card asks where to open it (left pane, right pane, its own window or Safari), a link dragged from another app drops onto a pane or a board, and a page is pinned to a board from its bar or the board's Add page.
+
+### Fixed
+
+- switchboard-mcp no longer waits 20 seconds on each address that does not answer a connection: it tries IPv4 first, gives each connect 3 seconds, and after a tool call moves the stored address that answered to the front.
+- Restarting a running Claude Code standing agent now sends the new session its brief, with no "new conversation" notice; late events from a replaced session no longer move a card back to it or reverse a Discard or its Undo.
+- A repository's first clone no longer stops Dispatch: other tickets keep moving, the waiting ticket and dispatch health say what is being cloned, and a restarted runner waits for or cleans up an earlier clone instead of starting a second one (a clone that would need a terminal prompt now fails with its reason).
+
+## [0.16.0] - 2026-11-24
+
+### Added
+
+- on the headset, the Files pane has a button that clears the files that match the base again, such as those left from an earlier branch; one that changes again comes back, and the choice is kept per session.
+- on the headset, either side of a card can hold the edited files, a file or another session, so one file can stay pinned on one side with the other free; the chooser lists the newest files the session wrote in any project, the files opened on the headset before, and, typed into its box, the files of every project on the host. The host serves that search at `files/find?q=`.
+
+### Changed
+
+- on the headset, side panes turn in 20 degrees by default (was 30); a card with its angle already set keeps it.
+- on the headset, the side slot's chooser offers only running sessions unless asked for the ended ones, this project's first and the last active first, with a box that filters sessions and documents by name.
+- a file a session wrote or named in another project of the host is now listed and linked for a paired device, and opens from that project; before, only files under the session's own project root were.
+
+### Fixed
+
+- on the headset, a code file and a diff fill their window's width instead of wrapping every line narrow; only a line longer than the window wraps.
+
+## [0.15.1] - 2026-11-10
+
+### Changed
+
+- The example Switchboard pipeline keeps a facts-stage spike in the attempt's evidence directory, where the planner cites it and the implementer's first commit lands it under spikes/, so the facts stage never runs the pre-commit build; and it gains the owner's try stage, a human gate between code review and the pull request.
+
+### Fixed
+
+- The host now advertises itself to paired devices through the system's own Bonjour service instead of a second one of its own, so discovery no longer clashes with macOS and the record is dropped when the app quits or crashes.
+
+## [0.15.0] - 2026-11-09
+
+### Added
+
+- switchboard-mcp, an MCP server in the bundle that lets an agent session watch and drive paired Switchboard hosts: a project brief, an owner channel to a project's supervisor, decisions, and runs of approved commands.
+- Standing agents, Claude Code or Codex sessions with instructions, notes, a ledger and a hand-off in a directory of their own, that Restart into a fresh session and show when their instructions changed.
+
+### Fixed
+
+- Dispatch restart no longer refuses a ticket because a lane's repo URL changed host within the same provider (for example Bitbucket's SSH host), and a refusal now names the lane field that differs with both values.
+- Typing no longer stalls while Switchboard waits on tmux; polls and sent messages run off the UI thread, and messages to one session arrive in the order sent.
+- A session opens at the end of its current conversation, and says when it is loading or updating.
+
+## [0.14.0] - 2026-11-09
+
+### Added
+
+- a Send button on the keys panel's top row, and the panel is slightly narrower.
+- on the headset, a card window of its own has side panes that move with it: on the left the files the session edited, with the lines added and removed since the branch split from the default branch (or since the session started) and a diff window for each; on the right a slot for a document the session wrote or a second session to work beside it. The panes turn in toward you and scale with the window, each card keeps its panes, angle and sizes (set in a new Card settings sheet), and the header's rarer buttons move behind a ⋯ menu, with the keys panel button beside the message box. The host serves the list and the diffs at `sessions/{id}/files` and `sessions/{id}/diff/{base}/{path}`.
+
+### Changed
+
+- a chunk dictated from a device that ends in the spoken send, such as "fix the test computer send", now sends its words without the phrase; the trigger anywhere else in a chunk is still dictation.
+
+### Fixed
+
+- on the headset, one microphone serves every window, so the keys panel can stop dictation started in a card; a spoken send now stops dictation, as the Send button does.
+- on the headset, a failed read no longer empties an open conversation, and a conversation that was cleared comes back on the next change without changing tabs.
+
+## [0.13.1] - 2026-11-06
+
+### Fixed
+
+- A prompt sent by voice from a device now reaches its session while the host Mac is locked or the window is hidden; before, it vanished from the draft without being delivered.
+
+## [0.13.0] - 2026-11-06
+
+### Added
+
+- `dispatch take <project> --title <text> (--body <text> | --body-file <path>) [--key <id>] [--lane <name>]...` takes a ticket typed on the command line for a project whose pipeline has `[source] kind = "manual"`; `--key` names the branch through the template's `{key}` and shows on the ticket's row, and a manual pipeline's branch templates must use `{key}`.
+- A lane the ticket did not choose is now served for testing from its own tree, detached at its base, when a stage lists it in services, so a frontend-only ticket can use {services.backend}; a lane with its own repository may pin its base to a commit written `commit:<sha>`.
+
+### Fixed
+
+- A held stage in the joined context can be answered proceed when the project's lanes are separate repositories; the lane trees are checked on their own instead of showing as untracked in the ticket's tree.
+- A lane's setup now finishes before the stage that serves the lane or runs in it starts, and the investigator's root stage sets up every lane first; a setup that fails parks the ticket.
+
+## [0.12.1] - 2026-11-02
+
+### Changed
+
+- A release is published by the "Release" workflow on GitHub, run by hand from main after the bump commit merges; the bundle is signed with the hardened runtime and notarized, so a download opens without a Gatekeeper warning.
+- The Orchard example pipeline settles the investigation's open questions in a facts stage before the plan, reviews the plan in two rounds (premises, then cuts), and names a model on each planning and code operator, as the plan trial found worked.
+
+### Fixed
+
+- pulldown-cmark 0.13.6 (RUSTSEC-2026-0433) and clipboard-win 5.4.3 (5.4.1 was yanked) in the lockfile.
+
 ## [0.12.0] - 2026-10-30
 
 ### Added

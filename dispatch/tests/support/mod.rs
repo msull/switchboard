@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use dispatch::port::Port;
 use switchboard_control::{
-    Body, Definition, Found, Liveness, Made, OpStatus, Pin, ProjectView, RecordKind, Reply,
-    Request, RunState, RunView, SessionKind, SessionView, SetView, SpaceView,
+    Body, Definition, DispatchRole, Found, Liveness, Made, OpStatus, Pin, ProjectView, RecordKind,
+    Reply, Request, RunState, RunView, SessionKind, SessionView, SetView, SpaceView,
 };
 
 /// A transcript with one prompt and one message of 100 tokens out, at
@@ -62,6 +62,9 @@ pub struct FakeSwitchboard {
     pub cloned: Vec<(String, String)>,
     /// Objections taken with `workflow.object`: run, round, text.
     pub objections: Vec<(String, u32, String)>,
+    /// The `dispatch_role` each session was made with, by session id: a
+    /// workflow's reviewer and planner take the `workflow.start`'s.
+    pub roles: BTreeMap<String, Option<DispatchRole>>,
     // --- knobs
     /// The next launch of this kind fails outright (no records).
     pub fail_next: Option<String>,
@@ -258,6 +261,8 @@ impl FakeSwitchboard {
             held_until_ms: None,
             transcript,
             pid: Some(5000 + u32::try_from(self.sessions.len()).unwrap()),
+            silent: None,
+            listed_ms: None,
         });
         self.resumable.push(id.clone());
         id
@@ -315,12 +320,14 @@ impl FakeSwitchboard {
                 session_kind,
                 cwd,
                 notes,
+                dispatch_role,
                 ..
             } => {
                 if !self.projects.iter().any(|p| &p.id == project) {
                     return Reply::failed("cannot start a session: unknown project");
                 }
                 let id = self.new_session(project, name, *session_kind, cwd, notes, op);
+                self.roles.insert(id.clone(), *dispatch_role);
                 (
                     vec![Made {
                         kind: RecordKind::Session,
@@ -335,6 +342,7 @@ impl FakeSwitchboard {
                 prompt: _,
                 notes,
                 env_sets: _,
+                dispatch_role,
             } => {
                 let Some(src) = self.sessions.iter().find(|s| &s.id == source).cloned() else {
                     return Reply::failed("no such session");
@@ -346,6 +354,7 @@ impl FakeSwitchboard {
                     ));
                 }
                 let id = self.new_session(&src.project, name, src.kind, &src.cwd, notes, op);
+                self.roles.insert(id.clone(), *dispatch_role);
                 self.cloned.push((source.clone(), id.clone()));
                 (
                     vec![Made {
@@ -399,6 +408,7 @@ impl FakeSwitchboard {
                 reviewer_cwd,
                 reviewer_args: _,
                 owner_round: _,
+                dispatch_role,
             } => {
                 let Some(src) = self.sessions.iter().find(|s| &s.id == source).cloned() else {
                     return Reply::failed("no such session");
@@ -427,6 +437,8 @@ impl FakeSwitchboard {
                     "",
                     op,
                 );
+                self.roles.insert(reviewer.clone(), *dispatch_role);
+                self.roles.insert(planner.clone(), *dispatch_role);
                 let id = self.id("run");
                 self.runs.push(RunView {
                     id: id.clone(),

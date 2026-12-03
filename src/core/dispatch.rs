@@ -522,14 +522,15 @@ pub(crate) struct StaleGuard {
     pub still_noted: bool,
 }
 
-/// `#104` for an issue, `PR #3` for a pull request, nothing for a
-/// ticket without a number.
+/// `#104` for an issue, `PR #3` for a pull request, and for a ticket
+/// without a number (one typed in) its key, `ABC-123` or its own id;
+/// nothing when it has neither, as from a runner too old to send a key.
 #[must_use]
 pub fn ticket_source(t: &TicketView) -> String {
     match t.number {
         Some(n) if t.kind == "pull-request" => format!("PR #{n}"),
         Some(n) => format!("#{n}"),
-        None => String::new(),
+        None => t.key.clone().unwrap_or_default(),
     }
 }
 
@@ -1374,12 +1375,14 @@ impl AppCore {
                         decision,
                         answer,
                         note,
+                        by: None,
                     },
                 );
             }
             AppAction::DispatchResume(ticket) => {
                 self.dispatch_call(out, Body::Resume { ticket });
             }
+            AppAction::DispatchBody(body) => self.dispatch_call(out, body),
             AppAction::DispatchSupervisorFresh(project) => {
                 self.dispatch_call(out, Body::SupervisorFresh { project });
             }
@@ -1389,6 +1392,7 @@ impl AppCore {
                     Body::Close {
                         ticket,
                         reason: None,
+                        by: None,
                     },
                 );
             }
@@ -1684,6 +1688,15 @@ impl AppCore {
                 self.dispatch.connected = false;
                 self.error(format!("Dispatch did not answer: {e}"));
             }
+            // A device's own reads and owner-channel messages are
+            // answered to the device; the owner is not told.
+            (
+                Body::Brief { .. }
+                | Body::SupervisorAsk { .. }
+                | Body::SupervisorAskStatus { .. }
+                | Body::Report { .. },
+                Ok(Reply::Failed { .. }),
+            ) => {}
             (_, Ok(Reply::Failed { reason })) => self.error(format!("Dispatch: {reason}")),
             (Body::Artifact { path, .. }, Ok(Reply::Artifact { text })) => {
                 let asked_at = self
