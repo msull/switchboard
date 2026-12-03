@@ -1097,6 +1097,11 @@ fn remap(t: &mut Ticket, old: &Pipeline, c: &Checked) {
     } else {
         t.refreshed_stage.and_then(|i| moved(i, false))
     };
+    // A same-stage restart starts its stage on what the pull requests
+    // have now; a ranged one puts nothing of theirs anywhere.
+    if !c.ranged && t.source.is_pull_request() {
+        t.pr_sync_due = true;
+    }
     t.stage = c.target_new;
 }
 

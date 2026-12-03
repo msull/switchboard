@@ -492,6 +492,9 @@ fn pull_request_source(
         local,
         head: pr.head,
         title: pr.title,
+        seen: None,
+        reported: None,
+        moves: Vec::new(),
     })
 }
 
@@ -804,6 +807,7 @@ fn lane_head(t: &Ticket, lane: &str) -> Option<String> {
 
 fn lane_view(t: &Ticket, p: Option<&Pipeline>, l: &crate::ticket::LaneRecord) -> LaneView {
     let spec = p.and_then(|p| p.lane(&l.name));
+    let pr = t.source.pull_requests.iter().find(|pr| pr.lane == l.name);
     LaneView {
         name: l.name.clone(),
         worktree: l.worktree.clone(),
@@ -836,6 +840,22 @@ fn lane_view(t: &Ticket, p: Option<&Pipeline>, l: &crate::ticket::LaneRecord) ->
         merge_after_step: spec.and_then(|s| match s.deploy_wait() {
             DeployWait::Step(step) => Some(step.to_owned()),
             DeployWait::Merge | DeployWait::Run => None,
+        }),
+        pr_ticket_head: pr.map(|pr| pr.ticket_head().to_owned()),
+        pr_seen_head: pr.and_then(|pr| pr.seen.as_ref()).map(|r| r.head.clone()),
+        pr_reported_head: pr
+            .and_then(|pr| pr.reported.as_ref())
+            .map(|r| r.head.clone()),
+        pr_moves: pr.map_or_else(Vec::new, |pr| {
+            pr.moves
+                .iter()
+                .map(|m| dispatch_control::HeadMoveView {
+                    stage: m.stage.clone(),
+                    from: m.from.clone(),
+                    to: m.to.clone(),
+                    at_ms: m.at_ms,
+                })
+                .collect()
         }),
     }
 }
@@ -884,7 +904,16 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
         trees_retryable: t.trees_retryable(),
         removes: p.map_or_else(Vec::new, |p| crate::scheduler::close_removes(t, p)),
         lanes: t.lanes.iter().map(|l| lane_view(t, p, l)).collect(),
-        attempts: t.attempts.iter().map(attempt_view).collect(),
+        attempts: t
+            .attempts
+            .iter()
+            .map(|a| AttemptView {
+                made_at_head: t
+                    .head_when(&a.context, a.ended_ms.unwrap_or(a.started_ms))
+                    .map(str::to_owned),
+                ..attempt_view(a)
+            })
+            .collect(),
         decisions: t.decisions.iter().map(|d| decision_view(t, d)).collect(),
         root_project: t.root_project.clone(),
         current_session: t.current_session().cloned(),
@@ -922,6 +951,7 @@ fn attempt_view(a: &crate::ticket::Attempt) -> AttemptView {
         stage: a.stage.clone(),
         n: a.n,
         context: a.context.clone(),
+        made_at_head: None,
         kind: match a.kind {
             AttemptKind::Agent => "agent",
             AttemptKind::Workflow => "workflow",
@@ -1031,6 +1061,18 @@ fn service_views(t: &Ticket) -> Vec<dispatch_control::ServiceView> {
         .collect()
 }
 
+/// The head an answered decision was given at, when the lane of the
+/// attempt it is about moved since.
+#[must_use]
+pub fn decision_made_at(t: &Ticket, d: &Decision) -> Option<String> {
+    let DecisionState::Answered { at_ms, .. } = &d.state else {
+        return None;
+    };
+    let (stage, n) = d.attempt.as_ref()?;
+    let a = t.attempts.iter().find(|a| &a.stage == stage && a.n == *n)?;
+    t.head_when(&a.context, *at_ms).map(str::to_owned)
+}
+
 /// A pending decision the ticket no longer waits on (it is closing)
 /// reads as `cancelling`, so no view offers to answer it or counts it.
 fn decision_view(t: &Ticket, d: &Decision) -> DecisionView {
@@ -1075,6 +1117,7 @@ fn decision_view(t: &Ticket, d: &Decision) -> DecisionView {
             .filter(|o| crate::needs_note(&d.name, o))
             .cloned()
             .collect(),
+        made_at_head: decision_made_at(t, d),
     }
 }
 

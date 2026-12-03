@@ -1079,6 +1079,9 @@ fn show(args: &[&str]) -> Result<()> {
             if l.removed { " (removed)" } else { "" },
             brought_up_clause(&view, l)
         );
+        for line in dispatch::brief::pull_request_lines(&t, &l.name, now_ms()) {
+            say!("    {line}");
+        }
     }
     if let Some(order) = merge_order_line(&view, pipeline.as_ref()) {
         say!("merge order: {order}");
@@ -1251,11 +1254,12 @@ fn print_attempts(view: &dispatch_control::TicketView) -> Result<()> {
             format!(" rewrite {} {}→{}{message}", r.mode, r.from, r.to)
         });
         say!(
-            "  #{} {} {state} head {}{gate}{rewrite}{}",
+            "  #{} {} {state} head {}{gate}{rewrite}{}{}",
             a.n,
             a.context,
             a.head.as_deref().map_or("-", short),
-            nudged_clause(a.nudges.len())
+            nudged_clause(a.nudges.len()),
+            made_at_clause(a.made_at_head.as_deref())
         );
         if let Some(at) = a.evidence_swept_ms {
             say!("    evidence: swept {}", date_of(at));
@@ -1295,6 +1299,12 @@ fn brought_up_clause(
         .map_or_else(String::new, |c| format!(", {c}"))
 }
 
+/// `, made at <head>` after an attempt or answer from before its pull
+/// request's lane moved to a new head, or nothing.
+fn made_at_clause(head: Option<&str>) -> String {
+    head.map_or_else(String::new, |h| format!(", made at {}", short(h)))
+}
+
 /// `, nudged N times` after an attempt, round or stage line, worded as
 /// the page words it, or nothing.
 fn nudged_clause(n: usize) -> String {
@@ -1318,11 +1328,13 @@ fn print_answered(t: &Ticket) -> Result<()> {
         } = &d.state
         {
             let note = note.as_ref().map_or(String::new(), |n| format!(" — {n}"));
+            let made_at = dispatch::serve::decision_made_at(t, d);
             say!(
-                "  {} [{}] {}: answered {answer} by {by}{note}",
+                "  {} [{}] {}: answered {answer} by {by}{}{note}",
                 d.id,
                 d.stage,
-                d.name
+                d.name,
+                made_at_clause(made_at.as_deref())
             );
         }
     }
