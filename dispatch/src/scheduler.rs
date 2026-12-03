@@ -34,12 +34,24 @@ use crate::store::{
 use crate::template::Vars;
 use crate::ticket::{
     Attempt, AttemptKind, AttemptState, CheckGroup, CloseProgress, Decision, DecisionKind,
-    DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS, Held, LaneRecord,
-    MergeWait, Operation, OrphanKill, ProjectState, PullRequestRecord, PullRequestSource, RELAUNCH,
-    RefreshConflict, Refreshed, Released, RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS,
-    STUCK, ServiceState, Settle, SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil,
-    held_polls_after,
+    DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS, HeadMove,
+    HeadReading, Held, LaneRecord, MergeWait, Operation, OrphanKill, ProjectState,
+    PullRequestRecord, PullRequestSource, RELAUNCH, RefreshConflict, Refreshed, Released,
+    RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK, ServiceState, Settle,
+    SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil, held_polls_after,
 };
+
+/// What a fetch of one pull request's lane did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advance {
+    /// The lane already stood where the remote does, or at a rewrite
+    /// the owner resumed past.
+    Same,
+    /// Fast-forwarded to the remote's new head.
+    Moved,
+    /// The ticket was parked instead.
+    Parked,
+}
 
 /// A day in ms: how often the evidence sweep runs, and the unit of
 /// `evidence_keep_days`.
@@ -705,6 +717,7 @@ impl Runner {
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,
@@ -1195,6 +1208,10 @@ impl Runner {
             return Ok(());
         }
         if self.refresh_lanes(t, ps, p, &stage, now_ms)? || !t.active() {
+            return Ok(());
+        }
+        self.sync_pull_requests(t, ps, p, &stage, now_ms)?;
+        if !t.active() {
             return Ok(());
         }
         if self.resolution_passes(t, ps, p, now_ms)? || !t.active() {
@@ -4193,47 +4210,215 @@ impl Runner {
     /// The pull requests' branches brought up to what the remote has,
     /// before the user is asked about them. A branch that no longer
     /// fast-forwards (a force push) parks the ticket, since what was
-    /// looked at is gone.
+    /// looked at is gone. Every lane is fetched, so a sync a resume or a
+    /// rerun asked for is done.
     fn refresh_pull_requests(
         &mut self,
         t: &mut Ticket,
         ps: &mut ProjectState,
         p: &Pipeline,
+        stage: &str,
         now_ms: u64,
     ) -> Result<()> {
-        for pr in t.source.pull_requests.clone() {
-            let Some(lane) = p.lane(&pr.lane) else {
-                continue;
-            };
-            let Some(record) = t.lanes.iter().find(|l| l.name == pr.lane) else {
-                continue;
-            };
-            let clone = self.lane_clone(p, lane);
-            let extra = extra_remote(p, Some(lane), &pr);
-            let worktree = record.worktree.clone();
-            let refresh = self.fetch_pull_request(&clone, &pr, extra).and_then(|()| {
-                let argv = [
-                    "git",
-                    "merge",
-                    "--ff-only",
-                    &format!("{}/{}", pr.remote, pr.local()),
-                ]
-                .map(str::to_owned);
-                self.git.run(&worktree, &argv, &[])
-            });
-            if let Err(e) = refresh {
-                return self.park(
-                    t,
-                    ps,
-                    &format!(
-                        "lane {}: PR #{} branch {} no longer fast-forwards (a force push?): {e:#}",
-                        pr.lane, pr.number, pr.branch
-                    ),
-                    now_ms,
-                );
+        for i in 0..t.source.pull_requests.len() {
+            if self.advance_pull_request(t, ps, p, i, stage, now_ms)? == Advance::Parked {
+                return Ok(());
             }
         }
+        if t.pr_sync_due {
+            t.pr_sync_due = false;
+            self.save_ticket(t, now_ms)?;
+        }
         Ok(())
+    }
+
+    /// A pull-request ticket's branches brought up to their pull
+    /// requests before a stage starts, once after a resume, a `rerun`
+    /// answer or a restart (`Ticket::pr_sync_due`). A human gate does it
+    /// as it opens; an external gate reads the provider by number and a
+    /// merge watch may have lost its branch, so it only drops the flag.
+    /// A lane with an attempt open is left for a later pass: a command
+    /// gate fails, and a review round parks, when the tree moves under
+    /// it.
+    fn sync_pull_requests(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        stage: &Stage,
+        now_ms: u64,
+    ) -> Result<()> {
+        if !t.pr_sync_due {
+            return Ok(());
+        }
+        match &stage.gate {
+            // The gate's own opening refreshes, but only when it has no
+            // attempt open; one that is open has been through it.
+            Some(Gate::Human { .. }) if stage.kind() == StageKind::GateOnly => {
+                if t.attempts_of(&stage.name).any(Attempt::is_open) {
+                    t.pr_sync_due = false;
+                    return self.save_ticket(t, now_ms);
+                }
+                return Ok(());
+            }
+            Some(Gate::External { check, .. }) if check == "pr-checks" || check == "pr-merged" => {
+                t.pr_sync_due = false;
+                return self.save_ticket(t, now_ms);
+            }
+            _ => {}
+        }
+        let mut waiting = false;
+        for i in 0..t.source.pull_requests.len() {
+            let lane = &t.source.pull_requests[i].lane;
+            // An attempt in the root or the joined context spans every
+            // lane.
+            let busy = t.attempts.iter().any(|a| {
+                a.is_open() && (a.context == *lane || !t.lanes.iter().any(|l| l.name == a.context))
+            });
+            if busy {
+                waiting = true;
+                continue;
+            }
+            if self.advance_pull_request(t, ps, p, i, &stage.name, now_ms)? == Advance::Parked {
+                return Ok(());
+            }
+        }
+        if !waiting {
+            t.pr_sync_due = false;
+            self.save_ticket(t, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// One pull request's lane fetched and, when the remote has new
+    /// commits on top of it, fast-forwarded to them, the move recorded
+    /// before `stage` starts. What the fetch found is kept as `seen`.
+    /// A rewritten branch, or new commits over a tree that is not
+    /// clean, parks the ticket with both heads named; a rewrite already
+    /// seen by the fetch before it is one the owner resumed past, so
+    /// the lane stays where it is.
+    fn advance_pull_request(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        i: usize,
+        stage: &str,
+        now_ms: u64,
+    ) -> Result<Advance> {
+        let pr = t.source.pull_requests[i].clone();
+        let Some(lane) = p.lane(&pr.lane) else {
+            return Ok(Advance::Same);
+        };
+        let Some(record) = t.lanes.iter().find(|l| l.name == pr.lane) else {
+            return Ok(Advance::Same);
+        };
+        let clone = self.lane_clone(p, lane);
+        let extra = extra_remote(p, Some(lane), &pr);
+        let worktree = record.worktree.clone();
+        if let Err(e) = self.fetch_pull_request(&clone, &pr, extra) {
+            let why = format!(
+                "lane {}: could not fetch {} in {}: {e:#}",
+                pr.lane,
+                pr.remote,
+                clone.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        let target = format!("{}/{}", pr.remote, pr.local());
+        let to = match self.git.rev_parse(&worktree, &target) {
+            Ok(to) => to,
+            Err(e) => {
+                let why = format!(
+                    "lane {}: PR #{} branch {} is not on {} any more: {e:#}",
+                    pr.lane, pr.number, pr.branch, pr.remote
+                );
+                return self.park_lane(t, ps, &why, now_ms);
+            }
+        };
+        let from = self.git.head(&worktree)?;
+        let prior = t.source.pull_requests[i].seen.replace(HeadReading {
+            head: to.clone(),
+            at_ms: now_ms,
+        });
+        // `merge-base` is the older of two commits on one line of
+        // history: `from` when the remote is ahead, `to` when the lane
+        // is (a commit made here, not yet pushed). Unrelated histories
+        // have none, a rewrite neither.
+        let base = if from == to {
+            None
+        } else {
+            self.git.merge_base(&worktree, &from, &to).ok()
+        };
+        if from == to || base.as_deref() == Some(to.as_str()) {
+            self.save_ticket(t, now_ms)?;
+            return Ok(Advance::Same);
+        }
+        if base.as_deref() != Some(from.as_str()) {
+            if prior.is_some_and(|seen| seen.head == to) {
+                self.save_ticket(t, now_ms)?;
+                return Ok(Advance::Same);
+            }
+            let why = format!(
+                "lane {}: PR #{} branch {} was rewritten (a force push?): the ticket is at {from}, the remote is at {to}",
+                pr.lane, pr.number, pr.branch
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        if !self.tree_clean(t, p, &worktree, Some(&pr.lane))? {
+            let why = format!(
+                "lane {}: PR #{} has new commits ({from} to {to}) but the tree at {} is not clean, so the branch was not moved",
+                pr.lane,
+                pr.number,
+                worktree.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        let argv = ["git", "merge", "--ff-only", &target].map(str::to_owned);
+        if let Err(e) = self.git.run(&worktree, &argv, &[]) {
+            let why = format!(
+                "lane {}: PR #{} has new commits ({from} to {to}) but `git merge --ff-only {target}` failed in {}: {e:#}",
+                pr.lane,
+                pr.number,
+                worktree.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        if self.git.head(&worktree).ok().as_deref() != Some(to.as_str()) {
+            let why = format!(
+                "lane {}: PR #{} has new commits ({from} to {to}) but the branch at {} did not land on {to} after the merge",
+                pr.lane,
+                pr.number,
+                worktree.display()
+            );
+            return self.park_lane(t, ps, &why, now_ms);
+        }
+        t.source.pull_requests[i].moves.push(HeadMove {
+            stage: stage.to_owned(),
+            from: from.clone(),
+            to: to.clone(),
+            at_ms: now_ms,
+        });
+        log::info!(
+            "ticket {} lane {}: PR #{} moved {from} to {to} before {stage}",
+            t.id,
+            pr.lane,
+            pr.number
+        );
+        self.save_ticket(t, now_ms)?;
+        Ok(Advance::Moved)
+    }
+
+    /// `park` for a lane's sync, which answers `Parked`; `seen` is
+    /// saved by the park, so a resume past a rewrite finds it.
+    fn park_lane(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<Advance> {
+        self.park(t, ps, why, now_ms).map(|()| Advance::Parked)
     }
 
     /// What the clone needs of a pull request: its remote pointed at
@@ -4377,6 +4562,24 @@ impl Runner {
                 now_ms,
             )?;
             return Ok(false);
+        }
+        if let Some(pr) = pr
+            && let Ok(at) = self.git.head(dir)
+        {
+            let taken = t
+                .source
+                .pull_requests
+                .iter()
+                .find(|s| s.lane == pr.lane && s.number == pr.number)
+                .map(|s| s.ticket_head().to_owned());
+            // A branch force-pushed since the take is not a move the
+            // ticket can be said to have fast-forwarded over.
+            let descends = taken.is_some_and(|taken| {
+                self.git
+                    .merge_base(dir, &taken, &at)
+                    .is_ok_and(|base| base == taken)
+            });
+            cut_at(t, pr, &at, descends, now_ms);
         }
         Ok(true)
     }
@@ -5040,6 +5243,9 @@ impl Runner {
             Some(_) => Pushed::Overdue,
         };
         let reading = self.read_pr(&target, none_expected);
+        if let Ok(Some((pr, _))) = &reading {
+            note_reported(t, &a.context, pr, now_ms);
+        }
         let question = match reading {
             Err(e) => match self.record_pr_error(t, a, &target, &head, &e, now_ms)? {
                 None => return Ok(()),
@@ -5176,7 +5382,7 @@ impl Runner {
         // Someone else's branches are read as they are now, once per
         // opening of the gate.
         if t.source.is_pull_request() && !t.attempts_of(&stage.name).any(Attempt::is_open) {
-            self.refresh_pull_requests(t, ps, p, now_ms)?;
+            self.refresh_pull_requests(t, ps, p, &stage.name, now_ms)?;
             if !t.active() {
                 return Ok(());
             }
@@ -5600,6 +5806,7 @@ impl Runner {
                 if pr.state == "merged" && pr.merge_commit.is_none() {
                     pr.merge_commit = self.merge_commit_by_number(&target, pr.number);
                 }
+                note_reported(t, &a.context, &pr, now_ms);
                 record_of(t, &a.stage, a.n).pr = Some(PullRequestRecord {
                     number: pr.number,
                     url: pr.url.clone(),
@@ -9414,6 +9621,11 @@ impl Runner {
                 acted: false,
             };
             let d = d.clone();
+            // A rerun starts its stage again, so a pull request's
+            // branches are brought up to their remote first.
+            if answer == "rerun" && t.source.is_pull_request() {
+                t.pr_sync_due = true;
+            }
             write_ticket_stamped(&self.data, &mut t, now_ms)?;
             Ok(d)
         })
@@ -9564,6 +9776,11 @@ impl Runner {
             }
             t.state = TicketState::Active;
             t.state_by.clone_from(&self.actor);
+            // Whatever starts next starts on what the pull requests
+            // have now.
+            if t.source.is_pull_request() {
+                t.pr_sync_due = true;
+            }
             write_ticket_stamped(&self.data, &mut t, now_ms)?;
             Ok(Resumed {
                 ticket: t,
@@ -11013,6 +11230,59 @@ fn pr_target(
         branch: lane_record.branch.clone(),
         number: None,
     })
+}
+
+/// A pull request's lane as the cut checked it out, kept as what the
+/// fetch found. A push between the take and the cut puts the lane past
+/// the head taken; that is recorded as a move before the first stage,
+/// so the ticket's head is where the lane is, not where it was taken.
+/// With `descends` false (the branch was rewritten) only `seen` is kept.
+fn cut_at(t: &mut Ticket, pr: &PullRequestSource, at: &str, descends: bool, now_ms: u64) {
+    let stage = crate::events::stage_names(t)
+        .get(t.stage)
+        .cloned()
+        .unwrap_or_default();
+    let Some(source) = t
+        .source
+        .pull_requests
+        .iter_mut()
+        .find(|s| s.lane == pr.lane && s.number == pr.number)
+    else {
+        return;
+    };
+    source.seen = Some(HeadReading {
+        head: at.to_owned(),
+        at_ms: now_ms,
+    });
+    if descends && source.ticket_head() != at {
+        source.moves.push(HeadMove {
+            stage,
+            from: source.ticket_head().to_owned(),
+            to: at.to_owned(),
+            at_ms: now_ms,
+        });
+    }
+}
+
+/// A provider's reading of a pull request, kept on the source it was
+/// taken from as what the provider reports, but only while it calls the
+/// pull request open: a merged or closed one is on the attempt already,
+/// and on Bitbucket a force push can close it with no new head.
+fn note_reported(t: &mut Ticket, lane: &str, pr: &crate::github::PullRequest, now_ms: u64) {
+    if pr.state != "open" {
+        return;
+    }
+    if let Some(source) = t
+        .source
+        .pull_requests
+        .iter_mut()
+        .find(|s| s.lane == lane && s.number == pr.number)
+    {
+        source.reported = Some(HeadReading {
+            head: pr.head.clone(),
+            at_ms: now_ms,
+        });
+    }
 }
 
 /// The remote a pull request is fetched from when it is not the
@@ -13494,6 +13764,7 @@ network = "deny"
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,
@@ -13647,6 +13918,7 @@ gate = { kind = "human", decision = "inspect" }
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Parked {
                 reason: "parked".into(),
@@ -14061,6 +14333,7 @@ gate = { kind = "human", decision = "each" }
             root_project: None,
             rework: BTreeMap::new(),
             refreshed_stage: None,
+            pr_sync_due: false,
             tree_refreshed: None,
             state: TicketState::Active,
             state_by: None,

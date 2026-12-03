@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 33;
+pub const RECORD_VERSION: u32 = 34;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -647,6 +647,12 @@ pub fn migrate(mut value: Value) -> Value {
         // transformed. A build that would drop them must refuse the
         // record, or a restart would lose the scope a fix pass was told
         // and the files a failed round named.
+        //
+        // 33 to 34: a pull request source gains `seen`, `reported` and
+        // `moves`, and a ticket `pr_sync_due`, all from their serde
+        // defaults; no existing field changes meaning. A build that
+        // would drop them must refuse the record, or a lane's moves to
+        // a new head would be forgotten and `head` read as where it is.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1088,6 +1094,39 @@ mod tests {
         assert!(value["supervisor"].get("asks").is_none());
         ps.version = RECORD_VERSION + 1;
         assert!(write_project(&project, &ps).is_err(), "never written back");
+    }
+
+    #[test]
+    fn a_version_thirty_three_pull_request_ticket_reads_with_no_head_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = dir.path().join("t.json");
+        let pr = r#""pull_requests": [{"lane": "backend", "provider": "github", "repo": "o/r", "number": 7, "url": "u", "branch": "their-work", "base": "main", "remote": "origin", "local": "pr/7", "head": "pr000007", "title": "t"}]"#;
+        let text = TICKET_V0.replacen('{', "{\"version\": 33,", 1).replacen(
+            r#""pull_requests": []"#,
+            pr,
+            1,
+        );
+        fs::write(&ticket, text).unwrap();
+        let mut t = read_ticket(&ticket).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        assert!(!t.pr_sync_due);
+        let source = &t.source.pull_requests[0];
+        assert_eq!(
+            (source.seen.as_ref(), source.reported.as_ref()),
+            (None, None)
+        );
+        assert!(source.moves.is_empty());
+        assert_eq!(source.ticket_head(), "pr000007");
+        write_ticket(&ticket, &t).unwrap();
+        let value: Value = read_json(&ticket).unwrap();
+        assert_eq!(value["version"], RECORD_VERSION);
+        assert_eq!(value["pr_sync_due"], false);
+        assert_eq!(
+            value["source"]["pull_requests"][0]["moves"],
+            serde_json::json!([])
+        );
+        t.version = RECORD_VERSION + 1;
+        assert!(write_ticket(&ticket, &t).is_err(), "never written back");
     }
 
     #[test]

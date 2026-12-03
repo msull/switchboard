@@ -123,12 +123,64 @@ pub struct PullRequestSource {
     /// ref (so a fork's PR works), the PR's own branch elsewhere.
     #[serde(default)]
     pub local: String,
-    /// Its head when taken.
+    /// Its head when taken; never rewritten, the moves since are in
+    /// `moves`.
     pub head: String,
     pub title: String,
+    /// What the last git fetch of the remote found the branch at, and
+    /// nothing else: never a provider's reading.
+    #[serde(default)]
+    pub seen: Option<HeadReading>,
+    /// What the provider last said the head was, for a pull request it
+    /// called open. Kept apart from `seen` because on a mirror the
+    /// provider's head and the fetched branch need not agree.
+    #[serde(default)]
+    pub reported: Option<HeadReading>,
+    /// Every fast-forward of the lane to a new head, oldest first.
+    #[serde(default)]
+    pub moves: Vec<HeadMove>,
+}
+
+/// A head as read at a moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadReading {
+    pub head: String,
+    /// When it was read, in milliseconds.
+    pub at_ms: u64,
+}
+
+/// A pull request's lane fast-forwarded to a new head, before a stage
+/// started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadMove {
+    /// The stage whose start it came before.
+    pub stage: String,
+    /// The head before the move.
+    pub from: String,
+    /// The head after it.
+    pub to: String,
+    /// When it moved, in milliseconds.
+    pub at_ms: u64,
 }
 
 impl PullRequestSource {
+    /// The head the ticket's lane stands at: the last move's, else the
+    /// head when taken.
+    #[must_use]
+    pub fn ticket_head(&self) -> &str {
+        self.moves.last().map_or(&self.head, |m| &m.to)
+    }
+
+    /// Whether the last fetch found the branch somewhere other than the
+    /// ticket's head. Only `seen` is compared: a provider's head is not
+    /// a git head on every provider.
+    #[must_use]
+    pub fn moved_on(&self) -> bool {
+        self.seen
+            .as_ref()
+            .is_some_and(|s| s.head != self.ticket_head())
+    }
+
     /// The branch the lane is on.
     #[must_use]
     pub fn local(&self) -> &str {
@@ -1278,6 +1330,12 @@ pub struct Ticket {
     /// a refresh runs once per stage entry.
     #[serde(default)]
     pub refreshed_stage: Option<usize>,
+    /// A pull-request ticket's branches are to be fetched and brought up
+    /// to the pull request before its stage starts: set by a resume, a
+    /// `rerun` answer or a restart, cleared once every lane is fetched.
+    /// On the record so a runner restarted in between still fetches.
+    #[serde(default)]
+    pub pr_sync_due: bool,
     #[serde(flatten)]
     pub state: TicketState,
     /// Who made the last park, resume or close: `supervisor`, or `None`
@@ -1559,6 +1617,23 @@ impl ServiceRecord {
 }
 
 impl Ticket {
+    /// The head something made in `lane` at `ms` was made at, when the
+    /// lane's pull request has moved since: the `from` of the first
+    /// move at or after `ms`. A move on the very millisecond something
+    /// ended counts as after it: a stage's end and the next pass's
+    /// sync can share a tick, and the stage ended first. `None` means it is current.
+    #[must_use]
+    pub fn head_when(&self, lane: &str, ms: u64) -> Option<&str> {
+        self.source
+            .pull_requests
+            .iter()
+            .filter(|pr| pr.lane == lane)
+            .flat_map(|pr| &pr.moves)
+            .filter(|m| m.at_ms >= ms)
+            .min_by_key(|m| m.at_ms)
+            .map(|m| m.from.as_str())
+    }
+
     /// The name of the secret artifact at `file`, already canonical,
     /// when it is one of any attempt's: what Dispatch never reads.
     #[must_use]
@@ -2029,6 +2104,7 @@ pub(crate) fn blank() -> Ticket {
         root_project: None,
         rework: BTreeMap::new(),
         refreshed_stage: None,
+        pr_sync_due: false,
         tree_refreshed: None,
         state: TicketState::Active,
         state_by: None,
@@ -2132,12 +2208,88 @@ mod tests {
                 local: String::new(),
                 head: "abc".into(),
                 title: "t".into(),
+                seen: None,
+                reported: None,
+                moves: Vec::new(),
             }],
             ..github(7)
         };
         assert_eq!(pr.manual_name(), None);
         assert_eq!(pr.label(), "pr api/7");
         assert_eq!(pr.reference(), "#7");
+    }
+
+    fn pr_source(lane: &str, moves: Vec<HeadMove>, seen: Option<&str>) -> PullRequestSource {
+        PullRequestSource {
+            lane: lane.into(),
+            provider: "github".into(),
+            repo: "o/r".into(),
+            number: 7,
+            url: "u".into(),
+            branch: "feature".into(),
+            base: "main".into(),
+            remote: "origin".into(),
+            local: "pr/7".into(),
+            head: "aaa".into(),
+            title: "t".into(),
+            seen: seen.map(|h| HeadReading {
+                head: h.into(),
+                at_ms: 5,
+            }),
+            reported: None,
+            moves,
+        }
+    }
+
+    fn head_move(from: &str, to: &str, at_ms: u64) -> HeadMove {
+        HeadMove {
+            stage: "review".into(),
+            from: from.into(),
+            to: to.into(),
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn a_pull_requests_ticket_head_is_its_last_move_and_moved_on_compares_the_fetch() {
+        let taken = pr_source("api", Vec::new(), None);
+        assert_eq!(taken.ticket_head(), "aaa");
+        assert!(!taken.moved_on(), "nothing fetched yet");
+        assert!(!pr_source("api", Vec::new(), Some("aaa")).moved_on());
+        assert!(pr_source("api", Vec::new(), Some("bbb")).moved_on());
+        let moved = pr_source("api", vec![head_move("aaa", "bbb", 10)], Some("bbb"));
+        assert_eq!(moved.ticket_head(), "bbb");
+        assert!(!moved.moved_on());
+        // A provider's reading is never compared with the ticket's head.
+        let mut reported = pr_source("api", Vec::new(), Some("aaa"));
+        reported.reported = Some(HeadReading {
+            head: "ccc".into(),
+            at_ms: 6,
+        });
+        assert!(!reported.moved_on());
+    }
+
+    #[test]
+    fn head_when_names_the_head_before_the_first_move_after_the_moment() {
+        let mut t = blank();
+        t.source.pull_requests = vec![
+            pr_source(
+                "api",
+                vec![head_move("aaa", "bbb", 10), head_move("bbb", "ccc", 20)],
+                None,
+            ),
+            pr_source("web", vec![head_move("xxx", "yyy", 15)], None),
+        ];
+        assert_eq!(t.head_when("api", 5), Some("aaa"));
+        assert_eq!(
+            t.head_when("api", 10),
+            Some("aaa"),
+            "made on the move's tick: before it"
+        );
+        assert_eq!(t.head_when("api", 12), Some("bbb"));
+        assert_eq!(t.head_when("api", 25), None, "current");
+        assert_eq!(t.head_when("web", 12), Some("xxx"));
+        assert_eq!(t.head_when("root", 1), None, "no pull request in that lane");
     }
 
     #[test]

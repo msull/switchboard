@@ -2212,6 +2212,12 @@ pub struct FakeRepo {
     /// reused branch's fork point, which a test sets apart from the
     /// `start` that `rev_parse` resolves.
     pub fork_points: std::collections::BTreeMap<PathBuf, String>,
+    /// Where a remote-tracking ref (`origin/pr/7`) stands, in every
+    /// directory, read by `rev_parse` before anything else: a branch
+    /// someone pushed to since it was taken. A `git merge --ff-only` of
+    /// one moves the tree's head there. Absent, a tracked branch's ref
+    /// stands at its worktree's head, as nobody pushed.
+    pub upstream_tips: std::collections::BTreeMap<String, String>,
     /// `branch_ahead` fails with this, as a missing `<remote>/<base>`
     /// makes git fail.
     pub fail_ahead: Option<String>,
@@ -2662,6 +2668,12 @@ impl Repo for FakeRepo {
         if let Some(why) = self.fail_run.take() {
             bail!("{why}");
         }
+        if let ["git", "merge", "--ff-only", rev] =
+            argv.iter().map(String::as_str).collect::<Vec<_>>()[..]
+            && let Some(tip) = self.upstream_tips.get(rev)
+        {
+            self.heads.insert(dir.to_path_buf(), tip.clone());
+        }
         Ok(())
     }
     fn run_confined(
@@ -2791,18 +2803,33 @@ impl Repo for FakeRepo {
         if self.unreadable.iter().any(|r| r == rev) {
             bail!("fatal: Needed a single revision");
         }
+        if let Some(tip) = self.upstream_tips.get(rev) {
+            return Ok(tip.clone());
+        }
+        if self
+            .tracked
+            .iter()
+            .any(|(_, d, branch, remote)| d == dir && format!("{remote}/{branch}") == rev)
+            && let Some(head) = self.heads.get(dir)
+        {
+            return Ok(head.clone());
+        }
         Ok(self
             .bases
             .get(dir)
             .cloned()
             .unwrap_or_else(|| "base0000".into()))
     }
-    fn merge_base(&self, dir: &Path, _a: &str, _b: &str) -> Result<String> {
+    fn merge_base(&self, dir: &Path, a: &str, _b: &str) -> Result<String> {
         if self.no_merge_base.iter().any(|d| d == dir) {
             bail!("no merge base in {}: the fake was told so", dir.display());
         }
         if let Some(fork) = self.fork_points.get(dir) {
             return Ok(fork.clone());
+        }
+        // A tracked branch nobody rewrote: its head is under the next.
+        if self.tracked.iter().any(|(_, d, _, _)| d == dir) {
+            return Ok(a.to_owned());
         }
         Ok(self
             .bases
