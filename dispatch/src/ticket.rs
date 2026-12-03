@@ -792,8 +792,34 @@ pub struct ReviewRound {
     /// stopped with a dirty tree, in ms; each round starts at none.
     #[serde(default)]
     pub nudges: Vec<u64>,
+    /// The owner's note on the answer that authorised this round's fix
+    /// pass (`fix`, or `more` at the cap), trimmed; `None` when there
+    /// was none. It is the fix pass's scope: it opens the fixer's
+    /// prompt, and the points it names are the only ones passed.
+    #[serde(default)]
+    pub fix_note: Option<String>,
+    /// The files a pull request's fix commit touched outside the
+    /// reviewed diff and the note's scope; empty when the check passed
+    /// or did not run. Kept after `accept` as the record of what was
+    /// accepted.
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
+}
+
+impl ReviewRound {
+    /// Words in a round's failure reason that mark it a file-check
+    /// failure; `out_of_scope` alone outlives `accept`, so it cannot.
+    pub const SCOPE_REASON: &'static str = "outside the reviewed diff";
+
+    /// Whether the round failed at the file check: a fix commit outside
+    /// the reviewed diff, and not a later failure of the same round.
+    #[must_use]
+    pub fn failed_at_scope(&self) -> bool {
+        !self.out_of_scope.is_empty()
+            && matches!(&self.state, RoundState::Failed { reason } if reason.contains(Self::SCOPE_REASON))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -302,6 +302,10 @@ pub trait Repo: Send {
     /// lines its diff changes. Read in Dispatch's clone, which outlives
     /// the ticket's trees.
     fn range_size(&self, dir: &Path, base: &str, head: &str) -> Result<RangeSize>;
+    /// The files the tree at `head` differs in from the tree at `base`,
+    /// in `dir`, with rename detection off so a rename lists its old
+    /// path and its new one. Read-only.
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>>;
     /// The names among `names` that neither the diff of `rev` against its
     /// parent nor the tree at `head` has, as `history::occurs` and
     /// `history::is_path` judge them. Read-only.
@@ -1698,6 +1702,19 @@ impl Repo for GitCli {
         })
     }
 
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        // `--no-renames` is explicit: `diff.renames` in a config would
+        // turn detection back on, and a rename out of the reviewed files
+        // must be caught by its old path.
+        let listing =
+            output(git_in(dir).args(["diff", "--name-only", "--no-renames", "-z", base, head]))?;
+        Ok(listing
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn absent(&self, dir: &Path, rev: &str, head: &str, names: &[String]) -> Result<Vec<String>> {
         if names.is_empty() {
             return Ok(Vec::new());
@@ -2201,6 +2218,9 @@ pub struct FakeRepo {
     /// What `range_size` answers by `(dir, base, head)`; any other range
     /// is an error, as git's would be for a clone without the commits.
     pub ranges: std::collections::BTreeMap<(PathBuf, String, String), RangeSize>,
+    /// What `changed_files` answers by `(dir, base, head)`; any other
+    /// range is an error.
+    pub changed: std::collections::BTreeMap<(PathBuf, String, String), Vec<String>>,
     /// The names a tree lacks, whatever the rev and head; any other
     /// name is present.
     pub absent_names: std::collections::BTreeMap<PathBuf, Vec<String>>,
@@ -2872,6 +2892,12 @@ impl Repo for FakeRepo {
             .copied()
             .with_context(|| format!("no range {base}..{head} in {}", dir.display()))
     }
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        self.changed
+            .get(&(dir.to_path_buf(), base.to_owned(), head.to_owned()))
+            .cloned()
+            .with_context(|| format!("no range {base}..{head} in {}", dir.display()))
+    }
     fn absent(&self, dir: &Path, _rev: &str, _head: &str, names: &[String]) -> Result<Vec<String>> {
         let lacks = self.absent_names.get(dir).cloned().unwrap_or_default();
         Ok(names
@@ -3131,6 +3157,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn range_size(&self, dir: &Path, base: &str, head: &str) -> Result<RangeSize> {
         self.lock().unwrap().range_size(dir, base, head)
+    }
+    fn changed_files(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+        self.lock().unwrap().changed_files(dir, base, head)
     }
     fn absent(&self, dir: &Path, rev: &str, head: &str, names: &[String]) -> Result<Vec<String>> {
         self.lock().unwrap().absent(dir, rev, head, names)
@@ -4310,6 +4339,34 @@ mod tests {
         all.extend_from_slice(args);
         sh(dir, &all);
         sh(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    #[test]
+    fn a_range_lists_its_files_with_a_rename_as_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        let reviewed = commit(&wt, "r", "r1\n", &["-m", "R"]);
+        // The base gains a file the branch then merges.
+        sh(&wt, &["checkout", "-q", "-b", "side", &base]);
+        commit(&wt, "m", "m1\n", &["-m", "M"]);
+        sh(&wt, &["checkout", "-q", "dispatch/1-x"]);
+        sh(&wt, &["merge", "-q", "--no-edit", "side"]);
+        sh(&wt, &["mv", "r", "r2"]);
+        sh(&wt, &["commit", "-q", "-m", "rename"]);
+        let head = sh(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+        let cli = GitCli::default();
+        assert_eq!(
+            cli.changed_files(&wt, &reviewed, &head).unwrap(),
+            ["m", "r", "r2"]
+        );
+        // A config that turns rename detection on changes nothing.
+        sh(&wt, &["config", "diff.renames", "true"]);
+        assert_eq!(
+            cli.changed_files(&wt, &reviewed, &head).unwrap(),
+            ["m", "r", "r2"]
+        );
+        assert_eq!(cli.changed_files(&wt, &base, &reviewed).unwrap(), ["r"]);
+        assert!(cli.changed_files(&wt, "nope", &head).is_err());
     }
 
     #[test]

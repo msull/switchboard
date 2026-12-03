@@ -1993,6 +1993,44 @@ session gone, the round fails. Its head is
 `head_after`, an authorised transition. Then
 the stage's checks run at that head, and the next round opens there.
 
+**The fix note is the fix pass's scope.** The three questions that
+authorise a fix pass (`review-code`, `review-cap`, a resolution's) list
+the open points numbered in `feedback.md`'s order, raised then carried
+(at most 20 lines, then how many more), and say that `fix --note "take
+points 1 and 3; skip the rest"` limits the pass. The note on `fix` or
+`more` is kept on the round (`ReviewRound.fix_note`), so a restart
+between the answer and the launch loses nothing, and it opens the
+fixer's prompt verbatim, ahead of the operator's guidance and the
+template; a send-back note that reaches the first fix pass opens it too
+(it used to end it). `scope.rs` reads the note: a clause that names
+points by number (`points 1, 3 and 5`, `2-4`, `#3`, `take 1 and 3`)
+selects them, a negative word (`skip`, `except`, `not`, ...) leaves out
+the numbers after it, and `fix everything except 4` leaves out 4. Any
+doubt (`?`, `maybe`, `or`, a doubled negative, numbers beside
+`everything`, no number in range) passes every point. When it selects,
+`fix-points.md` beside `response.md` holds only those points' lines with
+their numbers (artifact `r<n>/fix-points`) and is the fixer's
+`{feedback}`; the prompt says every other point is out of scope. A
+point the note left out and the response does not answer `fixed` is
+closed: the next round lists it under "Left out by the fix note",
+counted in neither its open points nor its numbering, and no rerun
+carries it. Point numbers are derived from the file, never stored.
+
+**A pull request's fix is checked against the reviewed files.** On a
+ticket taken from pull requests, the prompt says the branch is someone
+else's and only the reviewed files, plus any the fix note names, may
+change. When the fix is committed, before the checks,
+`git diff --name-only --no-renames base..head` of the round (what the
+reviewers read) is compared with `head..head_after` (what the fix
+changed; a tree diff, so a merge of the base shows the base's files and
+a rename both paths). A file in neither the reviewed diff nor a clause
+of the note that names it with no negative word fails the round with
+every such file named (`ReviewRound.out_of_scope`); a listing error
+fails it too. The question offers `rerun`, `accept` and `park`:
+`accept` keeps the commit and runs the checks at it; `rerun` reviews
+the branch as it is, so the owner resets the commit by hand first to
+undo it. Dispatch resets nothing. A resume asks the same three.
+
 **The checks** are the stage's own command gate, required. `like =
 "implement"` names an earlier stage's command gate by reference: an
 accepted head whose checks that stage already ran (same command, same
@@ -3445,7 +3483,13 @@ and one against the real one:
 | A disputed point the reviewer withdraws; `review-code = "auto"` | No question; the fix pass runs; the point closes in pass two, which converges (`a_withdrawn_point_closes_and_the_auto_dial_fixes_without_asking`) |
 | A rerun after three rounds and a failure | `carried_from` names the old attempt; round 1's reviewers are told the head it read through round 2, the settled points and the open ones under `a1/...` ids, and read only `git diff` since; the open point is still open in round 1's file and the settled one is not there (`a_rerun_review_carries_the_old_attempts_settled_and_open_points`) |
 | A rerun after a fix pass answers `fixed` and its checks fail | The point is open in round 1 marked "check the fix", not settled (`a_rerun_after_a_failed_fix_carries_the_fixed_point_open`) |
-| The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and ends the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
+| The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and opens the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
+| Five points over two reviewers; `fix --note "take points 1, 3 and 5; skip the rest; do not touch the changelog"`; a restart before the launch | The question lists the points numbered; the note is on the round and opens the fixer's prompt; `{feedback}` is `fix-points.md` holding points 1, 3 and 5 only; the other two appear nowhere the fixer reads (`a_fix_note_naming_points_passes_only_those_and_opens_the_prompt`) |
+| A fix note naming no point, or naming them in doubt | The whole `feedback.md`; the note still opens the prompt (`a_fix_note_without_a_clear_selection_passes_the_whole_file`) |
+| The fix answers the selected points `fixed` | Round two lists the other two under "Left out by the fix note", none open, none carried (`the_points_a_fix_note_left_out_are_listed_apart_and_not_carried`) |
+| A pull request's fix commit touches a file outside the reviewed diff | The round fails naming it, `out_of_scope` recorded, no checks; `rerun accept park`; a listing error fails the round too (`a_pull_requests_fix_outside_the_reviewed_files_fails_the_round`, `a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round`) |
+| The same with a note naming the file, or forbidding it | "also update c.rs" lets it through and the checks start; "do not touch c.rs" does not (`a_fix_note_naming_the_extra_file_lets_it_through`) |
+| `accept` on that question, after a park and resume | The resume asks `rerun accept park` again; `accept` runs the checks at the commit on the same attempt (`accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it`) |
 | Round 3 raises only a `style:` point | The round converges at the head the reviewers read with the point under "Left to the merge"; no fix pass; the checks run there and `summary.md` lists the point (`a_style_only_round_three_converges_and_leaves_the_point_to_the_merge`) |
 | Round 3's style reviewer declares every point left is wording, then lists one `style:` point | The declaration is under `## Reviewer notes`, not a point; the one point is `r3/style-1` under "Left to the merge" and the only one in `summary.md` (`a_wording_declaration_is_a_note_and_the_round_leaves_one_point`) |
 | Round 3's style reviewer writes only the declaration | The round converges with nothing left: the sentinel, then the note; the summary's "Left to the merge" is `None.` (`a_round_whose_only_style_feedback_is_the_declaration_converges_with_nothing_left`) |

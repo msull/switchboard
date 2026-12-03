@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 32;
+pub const RECORD_VERSION: u32 = 33;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -641,6 +641,12 @@ pub fn migrate(mut value: Value) -> Value {
         // defaults. Nothing is transformed. A build that would drop them
         // must refuse the record, or a queued owner message would be
         // lost, or one already typed typed again.
+        //
+        // 32 to 33: a review round gains `fix_note` and `out_of_scope`,
+        // absent and empty from their serde defaults. Nothing is
+        // transformed. A build that would drop them must refuse the
+        // record, or a restart would lose the scope a fix pass was told
+        // and the files a failed round named.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -2043,6 +2049,8 @@ mod tests {
             dirty_polls: 0,
             dirty_since_ms: None,
             nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
             started_ms: 1,
             ended_ms: None,
         });

@@ -36,8 +36,8 @@ use crate::ticket::{
     Attempt, AttemptKind, AttemptState, CheckGroup, CloseProgress, Decision, DecisionKind,
     DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS, Held, LaneRecord,
     MergeWait, Operation, OrphanKill, ProjectState, PullRequestRecord, PullRequestSource, RELAUNCH,
-    RefreshConflict, Refreshed, Released, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK,
-    ServiceState, Settle, SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil,
+    RefreshConflict, Refreshed, Released, RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS,
+    STUCK, ServiceState, Settle, SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil,
     held_polls_after,
 };
 
@@ -3434,6 +3434,37 @@ impl Runner {
         self.unmark(t, ps, now_ms)
     }
 
+    /// A fix commit that went outside the reviewed files, kept: the
+    /// attempt runs again from its last round, which reads as fixed at
+    /// the commit, so the checks run at it next. The files stay on the
+    /// round as the record of what was accepted.
+    fn accept_fix(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        attempt: Option<&(String, u32)>,
+        now_ms: u64,
+    ) -> Result<()> {
+        if let Some(a) =
+            attempt.and_then(|(s, n)| t.attempts.iter_mut().find(|a| &a.stage == s && a.n == *n))
+            && let Some(r) = a.rounds.last_mut().filter(|r| r.failed_at_scope())
+        {
+            r.state = RoundState::Fixed;
+            r.ended_ms = None;
+            a.state = AttemptState::Running;
+            a.gate = None;
+            a.ended_ms = None;
+            log::info!(
+                "ticket {} {}/{} fix outside the reviewed files accepted; checks next",
+                t.id,
+                a.stage,
+                a.context
+            );
+        }
+        self.save_ticket(t, now_ms)?;
+        self.unmark(t, ps, now_ms)
+    }
+
     /// Clear the waiting marks decisions put on sessions, once none is
     /// pending: every session still marked in the ledger, which need not
     /// be the ticket's current one (another lane may have launched since).
@@ -3620,13 +3651,16 @@ impl Runner {
                     self.check_again(t, ps, attempt.as_ref(), now_ms)?;
                 }
                 ("rerun", "keep") => self.keep_history(t, ps, p, attempt.as_ref(), now_ms)?,
+                ("rerun", "accept") => self.accept_fix(t, ps, attempt.as_ref(), now_ms)?,
                 ("pr", "recheck") => recheck_pr(t, attempt.as_ref()),
                 (REFRESH, "recheck") => t.refreshed_stage = None,
                 (_, "recheck") if watches_merge(p, attempt.as_ref()) => {
                     self.merge_recheck(t, ps, p, &name, attempt.as_ref(), now_ms)?;
                 }
                 ("review-code" | "review-cap" | RESOLUTION, "fix" | "accept" | "more") => {
-                    self.review_answer(t, ps, &name, &answer, attempt.as_ref(), now_ms)?;
+                    let note = answered_note(&t.decisions[i]);
+                    let note = note.as_deref();
+                    self.review_answer(t, ps, &name, &answer, note, attempt.as_ref(), now_ms)?;
                 }
                 ("message", "accept" | "rewrite") => {
                     self.message_answer(t, ps, &answer, attempt.as_ref(), now_ms)?;
@@ -3638,10 +3672,7 @@ impl Runner {
                     self.pass_human_gate(t, ps, p, attempt.as_ref(), now_ms)?;
                 }
                 (name, "rerun") if name != "rerun" => {
-                    let note = match &t.decisions[i].state {
-                        DecisionState::Answered { note, .. } => note.clone(),
-                        _ => None,
-                    };
+                    let note = answered_note(&t.decisions[i]);
                     if held {
                         self.rerun_held(t, ps, i, name, attempt.as_ref(), note, now_ms)?;
                     } else {
@@ -8232,6 +8263,44 @@ impl Runner {
         self.fail_attempt_with(t, ps, stage, n, reason, &["rerun", "keep", "park"], now_ms)
     }
 
+    /// A pull request's fix commit touched files outside the reviewed
+    /// diff and the fix note's scope: the round fails with every file
+    /// named, and the owner may keep the commit (`accept`) as well as
+    /// rerun or park. Nothing is reset.
+    pub(crate) fn fail_scope(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        key: &(String, u32),
+        round_n: u32,
+        files: &[String],
+        now_ms: u64,
+    ) -> Result<()> {
+        let reason = format!(
+            "round {round_n}: the fix commit touched {} file(s) {}: {}",
+            files.len(),
+            crate::ticket::ReviewRound::SCOPE_REASON,
+            files.join(", ")
+        );
+        if let Some(r) = find_attempt_mut(t, &key.0, key.1)
+            .and_then(|a| a.rounds.iter_mut().find(|r| r.n == round_n))
+        {
+            r.state = RoundState::Failed {
+                reason: reason.clone(),
+            };
+            r.ended_ms = Some(now_ms);
+        }
+        self.fail_attempt_with(
+            t,
+            ps,
+            &key.0,
+            key.1,
+            &reason,
+            &["rerun", "accept", "park"],
+            now_ms,
+        )
+    }
+
     /// The attempt fails and the user is asked what next, unless the
     /// stage has failed in this context as often as the policy's
     /// `max_reruns` allows: then the ticket parks, so a broken stage
@@ -10667,6 +10736,8 @@ fn rerun_ask(t: &Ticket, a: &Attempt) -> Option<(String, &'static [&'static str]
                 &["rerun", "check", "park"]
             } else if a.failed_at_rewrite || offered("keep") {
                 &["rerun", "keep", "park"]
+            } else if failed_at_scope(a) {
+                &["rerun", "accept", "park"]
             } else {
                 &["rerun", "park"]
             };
@@ -10731,6 +10802,9 @@ pub(crate) fn rework_key(stage: &str, ctx: &str) -> String {
 /// What each answer to a failed rewrite does, when the question offers
 /// `keep`; nothing otherwise.
 fn rewrite_choices(a: &Attempt, options: &[&str]) -> String {
+    if options.contains(&"accept") && failed_at_scope(a) {
+        return " The commit stays on the branch. `accept` keeps it and runs the checks at its head; `rerun` reviews the branch as it is, so reset the commit by hand first to undo it, and a note on the rerun is the next fix pass's scope; `park` stops. Dispatch resets nothing.".into();
+    }
     match &a.rewrite {
         Some(r) if options.contains(&"keep") => format!(
             " `rerun` reviews the branch again and rewrites it the same way; `keep` completes the stage at {} with the history as it is, once the tree is clean; `park` stops.",
@@ -10738,6 +10812,22 @@ fn rewrite_choices(a: &Attempt, options: &[&str]) -> String {
         ),
         _ => String::new(),
     }
+}
+
+/// The note an answered decision was given, if any.
+fn answered_note(d: &Decision) -> Option<String> {
+    match &d.state {
+        DecisionState::Answered { note, .. } => note.clone(),
+        _ => None,
+    }
+}
+
+/// Whether the attempt failed at its last round's file check: a fix
+/// commit outside the reviewed diff.
+fn failed_at_scope(a: &Attempt) -> bool {
+    a.rounds
+        .last()
+        .is_some_and(crate::ticket::ReviewRound::failed_at_scope)
 }
 
 /// The tree a context runs in: the lane's worktree, or the ticket's.
