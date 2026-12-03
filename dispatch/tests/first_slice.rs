@@ -9682,7 +9682,12 @@ fn a_rerun_noted_start_over_reviews_the_whole_branch() {
         review_attempt(t).rounds[0].implementer.is_some()
     });
     let prompt = last_prompt_of(&env, "implementer");
-    assert!(prompt.ends_with("start over please"), "{prompt}");
+    assert!(
+        prompt.starts_with(
+            "The user looked at the previous attempt and sent it back: start over please"
+        ),
+        "{prompt}"
+    );
 }
 
 /// A note given to an attempt that failed before any fixer saw it is
@@ -9709,7 +9714,10 @@ fn a_note_survives_a_review_that_fails_before_its_fix_pass() {
         review_attempt(t).rounds[0].implementer.is_some()
     });
     let prompt = last_prompt_of(&env, "implementer");
-    assert!(prompt.ends_with("rename tmp"), "{prompt}");
+    assert!(
+        prompt.starts_with("The user looked at the previous attempt and sent it back: rename tmp"),
+        "{prompt}"
+    );
     fix_pass(
         &mut env,
         &id,
@@ -26586,4 +26594,348 @@ fn two_tickets_of_one_project_share_one_clone() {
     release_clone(&env, &backend);
     env.steps_until(&a, "A cut", |t, _| t.lanes.len() == 2);
     env.steps_until(&b, "B cut", |t, _| t.lanes.len() == 2);
+}
+
+/// Five points over two reviewers, three from lint and two from style,
+/// with the round question pending. The points' lines in the order the
+/// round file numbers them.
+fn five_points_asked(env: &mut Env) -> (String, Vec<String>) {
+    let id = at_review(env);
+    lint_exits(
+        env,
+        &id,
+        1,
+        1,
+        "- src/a.rs:1: alpha\n- src/a.rs:2: bravo\n- src/a.rs:3: charlie\n",
+    );
+    style_says(env, &id, 1, "- src/x.rs: delta\n- docs: echo\n");
+    env.steps_until(&id, "the round question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|d| d.name == "review-code")
+    });
+    let t = env.ticket(&id);
+    let feedback =
+        std::fs::read_to_string(review_attempt(&t).rounds[0].feedback.clone().unwrap()).unwrap();
+    let points: Vec<String> = feedback
+        .lines()
+        .filter_map(|l| l.strip_prefix("- "))
+        .filter(|l| l.starts_with("r1/"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(points.len(), 5, "{feedback}");
+    (id, points)
+}
+
+/// The round question answered `fix` with `note`.
+fn fix_noted(env: &mut Env, id: &str, note: Option<&str>) {
+    let d = env
+        .pending(id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    let now = env.tick();
+    env.runner.decide(id, &d.id, "fix", note, now).unwrap();
+}
+
+/// A point line's id: `r1/lint-2` of `r1/lint-2 (lint): text`.
+fn id_of(line: &str) -> &str {
+    line.split(' ').next().unwrap()
+}
+
+/// A point line's text after its id and reviewer.
+fn text_of(line: &str) -> &str {
+    line.split_once(": ").unwrap().1
+}
+
+/// The owner's `fix` note naming points 1, 3 and 5 is the fixer's
+/// scope: it opens the prompt ahead of everything, the fixer is given a
+/// file with only those points, and the two left out appear nowhere it
+/// reads. A restart between the answer and the launch loses none of it.
+#[test]
+fn a_fix_note_naming_points_passes_only_those_and_opens_the_prompt() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    for (k, line) in points.iter().enumerate() {
+        let listed = format!("\n{} {}", k + 1, id_of(line));
+        assert!(d.question.contains(&listed), "{}", d.question);
+    }
+    assert!(d.question.contains("fix --note"), "{}", d.question);
+    let note = "take points 1, 3 and 5; skip the rest; do not touch the changelog";
+    fix_noted(&mut env, &id, Some(note));
+    env.steps_until(&id, "the note on the round", |t, _| {
+        review_attempt(t).rounds[0].fix_note.is_some()
+    });
+    env.restart();
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    let round = &a.rounds[0];
+    assert_eq!(round.fix_note.as_deref(), Some(note));
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.starts_with(note), "{prompt}");
+    let feedback = round.feedback.clone().unwrap();
+    let chosen = feedback.parent().unwrap().join("fix-points.md");
+    assert_eq!(a.artifacts["r1/fix-points"], chosen);
+    assert!(prompt.contains(&chosen.display().to_string()), "{prompt}");
+    assert!(
+        !prompt.contains(&feedback.display().to_string()),
+        "{prompt}"
+    );
+    let given = std::fs::read_to_string(&chosen).unwrap();
+    for n in [1, 3, 5] {
+        let line = &points[n - 1];
+        assert!(given.contains(&format!("{n}. {line}")), "{given}");
+    }
+    for n in [2, 4] {
+        let line = &points[n - 1];
+        for text in [id_of(line), text_of(line)] {
+            assert!(!given.contains(text), "{text}: {given}");
+            assert!(!prompt.contains(text), "{text}: {prompt}");
+        }
+    }
+    assert!(prompt.contains("Only points 1, 3 and 5"), "{prompt}");
+    // An issue's ticket is no one else's branch.
+    assert!(!prompt.contains("someone else's branch"), "{prompt}");
+}
+
+/// A note that names no point, or names them in doubt, passes the whole
+/// round file; it still opens the prompt as the scope.
+#[test]
+fn a_fix_note_without_a_clear_selection_passes_the_whole_file() {
+    for note in ["keep the public API as it is", "take 1 and 3 or maybe 2"] {
+        let mut env = Env::new();
+        let (id, points) = five_points_asked(&mut env);
+        fix_noted(&mut env, &id, Some(note));
+        env.steps_until(&id, "the implementer", |t, _| {
+            review_attempt(t).rounds[0].implementer.is_some()
+        });
+        let t = env.ticket(&id);
+        let a = review_attempt(&t);
+        let feedback = a.rounds[0].feedback.clone().unwrap();
+        let prompt = last_prompt_of(&env, "implementer");
+        assert!(prompt.starts_with(note), "{prompt}");
+        assert!(prompt.contains(&feedback.display().to_string()), "{prompt}");
+        assert!(!a.artifacts.contains_key("r1/fix-points"));
+        assert!(!feedback.parent().unwrap().join("fix-points.md").exists());
+        assert!(!prompt.contains("Only points"), "{prompt}");
+        assert_eq!(points.len(), 5);
+    }
+}
+
+/// The points a fix note left out are closed: the next round lists them
+/// under their own heading, counts them in neither its open points nor
+/// its scan of them, and does not carry them.
+#[test]
+fn the_points_a_fix_note_left_out_are_listed_apart_and_not_carried() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some("take points 1, 3 and 5"));
+    let response = [1, 3, 5]
+        .iter()
+        .map(|n| format!("- {}: fixed it", id_of(&points[n - 1])))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fix_pass(&mut env, &id, 1, "fix00001", &response, 0);
+    round_started(&mut env, &id, 2);
+    lint_exits(&mut env, &id, 2, 0, "");
+    style_says(&mut env, &id, 2, "No findings.");
+    env.steps_until(&id, "round two gathered", |t, _| {
+        review_attempt(t).rounds[1].feedback.is_some()
+    });
+    let t = env.ticket(&id);
+    let round2 = &review_attempt(&t).rounds[1];
+    assert_eq!(round2.open_points, 0);
+    let text = std::fs::read_to_string(round2.feedback.clone().unwrap()).unwrap();
+    let heading = text.find("## Left out by the fix note").unwrap();
+    for n in [2, 4] {
+        let at = text.find(id_of(&points[n - 1])).unwrap();
+        assert!(heading < at, "{text}");
+    }
+    assert!(!text.contains("## Still open"), "{text}");
+    for n in [1, 3, 5] {
+        assert!(!text.contains(id_of(&points[n - 1])), "{text}");
+    }
+}
+
+/// The ticket's source made a pull request's, as one taken with
+/// `take_pull_requests` reads.
+fn as_pull_request(env: &mut Env, id: &str) {
+    let mut t = env.ticket(id);
+    t.source
+        .pull_requests
+        .push(dispatch::ticket::PullRequestSource {
+            lane: t.lanes[0].name.clone(),
+            provider: "github".into(),
+            repo: "repo".into(),
+            number: 9,
+            url: "https://example.invalid/repo/pull/9".into(),
+            branch: t.lanes[0].branch.clone(),
+            base: "main".into(),
+            remote: String::new(),
+            local: String::new(),
+            head: "base0000".into(),
+            title: "a pull request".into(),
+        });
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+}
+
+/// A pull request's round with points, answered `fix` with `note`, and
+/// the fake's file lists: the reviewed diff holds `a.rs` and `b.rs`, the
+/// fix commit `fix00001` touches `a.rs` and `c.rs` (when `lists`). The
+/// implementer commits and answers.
+fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    as_pull_request(&mut env, &id);
+    fix_noted(&mut env, &id, note);
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let t = env.ticket(&id);
+    let round = review_attempt(&t).rounds[0].clone();
+    let tree = t.lanes[0].worktree.clone();
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.contains("someone else's branch"), "{prompt}");
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.heads.insert(tree.clone(), "fix00001".into());
+        if lists {
+            let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+            repo.changed.insert(
+                (tree.clone(), round.base.clone(), round.head.clone()),
+                s(&["a.rs", "b.rs"]),
+            );
+            repo.changed.insert(
+                (tree, round.head.clone(), "fix00001".into()),
+                s(&["a.rs", "c.rs"]),
+            );
+        }
+    }
+    env.finish(
+        &round.implementer.unwrap(),
+        &round.response.unwrap(),
+        "- r1/lint-1: fixed it\n",
+    );
+    (env, id)
+}
+
+/// On a pull request, a fix commit that touches a file outside the
+/// reviewed diff fails the round with the file named, and the owner may
+/// accept it, rerun or park; no checks start.
+#[test]
+fn a_pull_requests_fix_outside_the_reviewed_files_fails_the_round() {
+    let (mut env, id) = pull_request_fixed(None, true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    assert!(
+        matches!(&a.rounds[0].state, RoundState::Failed { reason } if reason.contains("c.rs")),
+        "{:?}",
+        a.rounds[0].state
+    );
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+    assert_eq!(a.rounds[0].head_after.as_deref(), Some("fix00001"));
+    assert!(a.gate.is_none(), "no checks");
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_eq!(d.options, vec!["rerun", "accept", "park"]);
+    assert!(d.question.contains("c.rs"), "{}", d.question);
+    assert!(d.question.contains("resets nothing"), "{}", d.question);
+    assert!(!d.question.contains("b.rs"), "{}", d.question);
+}
+
+/// The file check never passes by failing to run: a listing error fails
+/// the round.
+#[test]
+fn a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round() {
+    let (mut env, id) = pull_request_fixed(None, false);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert!(
+        matches!(&a.rounds[0].state, RoundState::Failed { reason } if reason.contains("could not be listed")),
+        "{:?}",
+        a.rounds[0].state
+    );
+    assert!(a.rounds[0].out_of_scope.is_empty());
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_eq!(d.options, vec!["rerun", "park"]);
+}
+
+/// A fix note that names the extra file lets it through, and the checks
+/// start; one that forbids it does not.
+#[test]
+fn a_fix_note_naming_the_extra_file_lets_it_through() {
+    let (mut env, id) = pull_request_fixed(Some("also update c.rs"), true);
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.rounds[0].state, RoundState::Fixed);
+    assert!(a.rounds[0].out_of_scope.is_empty());
+    assert_eq!(a.gate.as_ref().unwrap().head, "fix00001");
+
+    let (mut env, id) = pull_request_fixed(Some("do not touch c.rs"), true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+}
+
+/// `accept` keeps the commit outside the reviewed files: the attempt
+/// runs on, the round reads as fixed and the checks run at the commit.
+/// A resume after a park asks again with `accept` offered.
+#[test]
+fn accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it() {
+    let (mut env, id) = pull_request_fixed(None, true);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let first = env.pending(&id).remove(0);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &first.id, "park", None, now)
+        .unwrap();
+    env.steps_until(&id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the question again", |t, _| {
+        !t.pending_decisions().is_empty()
+    });
+    let again = env.pending(&id).remove(0);
+    assert_ne!(again.id, first.id);
+    assert_eq!(again.options, vec!["rerun", "accept", "park"]);
+    assert!(again.question.contains("c.rs"), "{}", again.question);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &again.id, "accept", None, now)
+        .unwrap();
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let t = env.ticket(&id);
+    let a = review_attempt(&t);
+    assert_eq!(a.state, AttemptState::Running);
+    assert_eq!(a.rounds[0].state, RoundState::Fixed);
+    assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+    assert_eq!(a.gate.as_ref().unwrap().head, "fix00001");
+    assert_eq!(t.attempts_of("review-code").count(), 1);
 }

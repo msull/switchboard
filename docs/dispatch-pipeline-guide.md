@@ -322,6 +322,18 @@ guidance = "Address one round of review points on the branch. For each point, fi
   points is a question. `auto` pairs with `style_rounds`: rounds go
   on unasked until only wording is left, and then they stop.
 
+The question lists the open points by number. A note on `fix` is the
+fix pass's scope: `dispatch decide <ticket> <id> fix --note "take
+points 1 and 3; skip the rest"` gives the fixer only those points, and
+the note opens its prompt. The points left out are closed, listed in
+the next round under "Left out by the fix note". A note in doubt ("1
+and 3 or maybe 2") passes every point and still reaches the fixer
+verbatim. On a ticket of someone else's pull requests, a fix commit
+that touches a file the review did not read fails the round, naming
+the file, unless the note names it ("also update CHANGELOG.md"); the
+question offers `accept` to keep the commit. Dispatch never resets it:
+to undo it, reset the branch yourself and answer `rerun`.
+
 **`budget_usd`** on an operator is meant as a budget per ticket across
 that operator's attempts, priced by `[policy] rates` (step 8).
 Budgets are not built yet: `budget_usd` parses and nothing reads it,
