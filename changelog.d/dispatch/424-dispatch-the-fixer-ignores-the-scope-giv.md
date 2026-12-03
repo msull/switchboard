@@ -1,1 +1,0 @@
-Fixed: A note on a review question's fix answer now reaches the fixer as its scope, ahead of the findings, passing only the points it names by number; on a pull request a fix commit outside the reviewed files fails the round with the files named.

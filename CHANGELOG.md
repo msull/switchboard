@@ -10,6 +10,16 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-03
+
+### Changed
+
+- Dispatch fetches a pull-request ticket's branches and moves them to the pull request's new head when a resume, a rerun answer or a restart starts a stage, records both heads in the event log and in dispatch show, and says in dispatch show and the brief when the pull request has moved on; a force push still parks the ticket, now naming both heads.
+
+### Fixed
+
+- A note on a review question's fix answer now reaches the fixer as its scope, ahead of the findings, passing only the points it names by number; on a pull request a fix commit outside the reviewed files fails the round with the files named.
+
 ## [0.17.0] - 2026-11-30
 
 ### Added

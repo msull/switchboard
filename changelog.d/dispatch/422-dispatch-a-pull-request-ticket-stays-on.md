@@ -1,1 +1,0 @@
-Changed: Dispatch fetches a pull-request ticket's branches and moves them to the pull request's new head when a resume, a rerun answer or a restart starts a stage, records both heads in the event log and in dispatch show, and says in dispatch show and the brief when the pull request has moved on; a force push still parks the ticket, now naming both heads.
