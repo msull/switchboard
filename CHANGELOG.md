@@ -10,6 +10,12 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-04
+
+### Fixed
+
+- A ranged restart is no longer held by the clean worktree of a lane the ticket did not choose.
+
 ## [0.18.0] - 2026-12-04
 
 ### Added
