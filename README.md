@@ -433,7 +433,7 @@ src/core/
   reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
   standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`)
-  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time or an event), the tap recorded before it is typed and refused when the pane cannot take a line now (`item_tap_gate`), the board's groups (`item_board`), the helper's list, the wire view
+  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time or an event), a Send of several answers recorded in one save before its one line is typed, held until the agent is between turns, and refused whole when one answer cannot be taken (`item_send`, `item_tap_gate`, `typed_batch`), the board's groups (`item_board`), the helper's list, the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set, Z's radial menu, the session C holds open
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
@@ -516,7 +516,7 @@ src/ui/
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header, embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
-  items.rs               a standing agent's items card on a working set: Needs you, Answered, Waiting (due ones marked) and Done today, an option tapped to answer and `done` tapped on a to-do, disabled with the reason while the pane cannot take a line
+  items.rs               a standing agent's items card on a working set: Needs you, Answered, Waiting (due ones marked) and Done today, options chosen (a to-do's `done` the same way) and sent together as one line by `Send N answers`, a choice kept while its option is disabled and Send disabled with the first such key and its reason, and a note while a sent line waits for the agent to be between turns
   working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs

@@ -34,7 +34,8 @@ const USAGE: &str = "usage:
   switchboard-item done <key> [--note <text>]
   switchboard-item drop <key> [--note <text>]
   switchboard-item note <key> \"<text>\"
-  switchboard-item list [--open|--due]";
+  switchboard-item list [--open|--due]
+An option's <word> is one word, with no spaces or commas.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]

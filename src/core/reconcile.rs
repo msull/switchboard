@@ -166,16 +166,20 @@ impl AppCore {
         self.record_exit_codes(out);
         self.close_runs(now, out);
         // A `Stop` replayed after a restart lands before the first host
-        // list, while no pane reads as running; the answer goes out here.
-        let answered: Vec<_> = self
+        // list, while no pane reads as running; the answer, or a held
+        // line of item answers, goes out here.
+        let mut waiting: Vec<_> = self
             .workspaces
             .iter()
             .flat_map(|w| &w.sessions)
             .filter(|s| s.asking.as_ref().is_some_and(|a| a.answer.is_some()))
             .map(|s| s.id)
+            .chain(self.held_items.iter().map(|(id, _)| *id))
             .collect();
-        for id in answered {
-            self.deliver_answer(id, out);
+        waiting.sort_unstable();
+        waiting.dedup();
+        for id in waiting {
+            self.deliver_at_stop(id, out);
         }
         if self.store_loaded && !self.reconciled {
             self.reconciled = true;

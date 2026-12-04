@@ -483,16 +483,16 @@ impl AppCore {
     /// between turns, clearing the ask in the same step; otherwise
     /// nothing. Called at a `Stop` and on every host poll, so an answer
     /// left by a restart still goes out.
-    pub(super) fn deliver_answer(&mut self, id: RecordId, out: &mut Out) {
+    pub(super) fn deliver_answer(&mut self, id: RecordId, out: &mut Out) -> bool {
         if !self.between_turns(id) {
-            return;
+            return false;
         }
         let Some(text) = self
             .session(id)
             .and_then(|s| s.asking.as_ref())
             .and_then(|a| Some(ask_answer_text(a, a.answer.as_deref()?)))
         else {
-            return;
+            return false;
         };
         // Clearing `discard` follows the rule in `send_to_pane`.
         self.edit_session(id, out, |s| {
@@ -500,6 +500,10 @@ impl AppCore {
             s.discard = None;
         });
         self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
+        if !self.answer_typed.contains(&id) {
+            self.answer_typed.push(id);
+        }
+        true
     }
 
     /// Kill the record's pane and drop its status, so a launch right

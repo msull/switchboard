@@ -429,9 +429,15 @@ mod tests {
         );
         assert!(base.contains("no cd, pipe, && or ;"), "{base}");
         assert!(base.contains("already recorded"), "{base}");
-        assert!(base.contains("tapping an option"), "{base}");
+        assert!(base.contains("choosing options"), "{base}");
+        assert!(base.contains("as one line"), "{base}");
+        assert!(base.contains("\"d5 file, d6 no, d7 file\""), "{base}");
+        assert!(base.contains("no spaces or commas"), "{base}");
         assert!(base.contains("d98 done"), "{base}");
-        assert!(!base_instructions(AgentKind::Codex, Some(&helper)).contains("tapping"));
+        let codex = base_instructions(AgentKind::Codex, Some(&helper));
+        assert!(!codex.contains("choosing options"));
+        // The line of several is taught to every agent: the owner can type it.
+        assert!(codex.contains("d5 file, d6 no, d7 file"));
         // No helper beside the app: no paragraph, and no path that is not there.
         assert!(!base_instructions(AgentKind::ClaudeCode, None).contains("switchboard-item"));
     }

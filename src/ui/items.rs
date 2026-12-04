@@ -2,7 +2,8 @@
 //! what is answered and not yet carried out, what waits on a time or an
 //! event, and how many closed today. Drawing only: the groups, the due
 //! flags, a to-do's `done` option and the reason an option cannot be
-//! tapped come from `AppCore::item_board`.
+//! tapped come from `AppCore::item_board`. A tap stages an option, a draft
+//! kept in `UiState`; Send hands every staged answer to the core at once.
 
 use std::time::SystemTime;
 
@@ -44,6 +45,7 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
     let target = PinTarget::StandingItems(agent.to_owned());
     let present = cx.core.standing_items(agent).is_some();
     let board = cx.core.item_board(agent, SystemTime::now(), day_start());
+    let staged = board.staged_answers(agent, &mut cx.state.item_staged);
     theme::surface(ui)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -78,12 +80,46 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                     group(cx, ui, agent, "Needs you", &board.needs_you);
                     group(cx, ui, agent, "Answered", &board.answered);
                     group(cx, ui, agent, "Waiting", &board.waiting);
+                    if board.held {
+                        ui.add_space(4.0);
+                        ui.label(
+                            theme::meta_text(
+                                ui,
+                                "Answers recorded; sent when the agent is between turns.",
+                            )
+                            .color(p.accent_text),
+                        );
+                    }
                     ui.add_space(8.0);
                     theme::kicker(ui, &format!("Done today {}", board.done_today), p.n600);
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     super::action_spacing(ui);
+                    let label = match staged.answers.len() {
+                        1 => "Send 1 answer".to_owned(),
+                        n => format!("Send {n} answers"),
+                    };
+                    let line = crate::core::items::typed_batch(&staged.answers);
+                    let enabled = !staged.answers.is_empty() && staged.blocked.is_none();
+                    let send = ui
+                        .add_enabled_ui(enabled, |ui| theme::primary(ui, &label))
+                        .inner;
+                    let send = match &staged.blocked {
+                        _ if staged.answers.is_empty() => {
+                            send.on_disabled_hover_text("Choose an option on an item first")
+                        }
+                        Some((key, why)) => {
+                            send.on_disabled_hover_text(format!("{key} cannot be sent: {why}"))
+                        }
+                        None => send.on_hover_text(format!("Records them and types \"{line}\"")),
+                    };
+                    if send.clicked() {
+                        cx.dispatch(AppAction::ItemsSend {
+                            agent: agent.to_owned(),
+                            answers: staged.answers,
+                        });
+                    }
                     if theme::ghost_muted(ui, "Take off")
                         .on_hover_text("Take it off the working set")
                         .clicked()
@@ -133,6 +169,7 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
             if row.state == ItemState::OwnerTodo {
                 ui.label(theme::meta_text(ui, "for you to do"));
             }
+            let staged_key = (agent.to_owned(), row.key.clone());
             ui.horizontal_wrapped(|ui| {
                 for option in &row.options {
                     let label = if option.recommended {
@@ -140,9 +177,12 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
                     } else {
                         option.word.clone()
                     };
+                    let chosen = cx.state.item_staged.get(&staged_key) == Some(&option.word);
                     let button = ui.add_enabled(
                         option.disabled.is_none(),
-                        Button::new(label).stroke(p.hairline()).corner_radius(2),
+                        Button::selectable(chosen, label)
+                            .stroke(p.hairline())
+                            .corner_radius(2),
                     );
                     let button = match option.disabled {
                         Some(why) => button.on_disabled_hover_text(format!(
@@ -154,12 +194,15 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
                         }
                         None => button,
                     };
+                    // A tap chooses; a tap on the chosen option takes it back.
                     if button.clicked() {
-                        cx.dispatch(AppAction::ItemAnswer {
-                            agent: agent.to_owned(),
-                            key: row.key.clone(),
-                            word: option.word.clone(),
-                        });
+                        if chosen {
+                            cx.state.item_staged.remove(&staged_key);
+                        } else {
+                            cx.state
+                                .item_staged
+                                .insert(staged_key.clone(), option.word.clone());
+                        }
                     }
                 }
             });

@@ -7,6 +7,7 @@
 //! cargo test --locked --test live -- --ignored ghostty_live --nocapture
 //! cargo test --locked --test live -- --ignored owner_message_live --nocapture
 //! cargo test --locked --test live -- --ignored item_helper_live --nocapture
+//! cargo test --locked --test live -- --ignored batch_answer_live --nocapture
 //! ```
 //!
 //! `item_helper_live` starts an interactive haiku session in a tmux pane
@@ -17,6 +18,14 @@
 //! command. It asserts the stub ran and the pane shows no permission
 //! prompt: what the `-p` spike `20261204-0135-item-helper-allow` could not
 //! measure for an interactive pane.
+//!
+//! `batch_answer_live` starts the same kind of pane with the standing
+//! base text as its `CLAUDE.md`, three open questions behind a stub
+//! `switchboard-item` that answers as it does after a board's Send (each
+//! answer already recorded as tapped), and the line the board types,
+//! `d1 file, d2 no, d3 file`, as its prompt. It asserts the agent carried
+//! out all three, in order, in that one turn, and prints the pane for
+//! its report: whether an agent follows the line of several answers.
 //!
 //! `owner_message_live` sends one owner-channel message, headed as
 //! Dispatch types it into a supervisor's pane, to a one-turn haiku
@@ -258,6 +267,122 @@ fn owner_message_live() {
     println!("reply: {reply}");
     assert_eq!(reply["state"], "answered", "{reply}");
     assert!(reply["reply"].as_str().is_some_and(|r| !r.is_empty()));
+}
+
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+fn batch_answer_live() {
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-batch-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane {
+        socket: format!("switchboard-test-{}-batch", std::process::id()),
+        dir: dir.clone(),
+    };
+    let ran = dir.join("ran.txt");
+    let helper = dir.join("bin/switchboard-item");
+    // Each item was answered on the board before the line was typed, so
+    // `answer` says so, as the real helper does.
+    let list = "D1 [needs_answer] Archive last week's logs? (file | skip) ANSWERED \\\"file\\\", not yet carried out\n\
+                D2 [needs_answer] Rotate the staging key now? (yes | no) ANSWERED \\\"no\\\", not yet carried out\n\
+                D3 [needs_answer] Keep the old report? (file | skip) ANSWERED \\\"file\\\", not yet carried out";
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{ran}'\ncase \"$1\" in\n\
+             list) printf '%s\\n' \"{list}\" ;;\n\
+             answer) echo \"$2 is already recorded as tapped; carry it out\" >&2; exit 1 ;;\n\
+             *) echo \"$2 $1\" ;;\n\
+             esac\n",
+            ran = ran.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    write_standing_files(&dir, &helper);
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let mut cmd = Command::new("tmux");
+    cmd.args([
+        "-L",
+        &pane.socket,
+        "new-session",
+        "-d",
+        "-x",
+        "200",
+        "-y",
+        "50",
+    ])
+    .arg("-c")
+    .arg(&dir)
+    .args([
+        claude.as_str(),
+        "--model",
+        "haiku",
+        "--allowedTools",
+        &format!("Bash({}:*)", helper.display()),
+        "--",
+        "d1 file, d2 no, d3 file",
+    ]);
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-L", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let closes = || -> Vec<String> {
+        std::fs::read_to_string(&ran)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("done ") || l.starts_with("drop "))
+            .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while closes().len() < 3 && std::time::Instant::now() < deadline {
+        let text = screen();
+        assert!(
+            !text.contains("Do you want to proceed"),
+            "a permission prompt appeared:\n{text}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // Let the turn finish so its one report is on the screen.
+    std::thread::sleep(Duration::from_secs(15));
+    println!("{}", screen());
+    println!(
+        "helper calls:\n{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    let closes: Vec<String> = closes().iter().map(|c| c.to_ascii_uppercase()).collect();
+    assert_eq!(closes, ["DONE D1", "DROP D2", "DONE D3"], "{closes:?}");
+}
+
+/// The files a standing agent reads at its start, for
+/// `batch_answer_live`: the base text as `CLAUDE.md` and notes that say
+/// what each answer word means.
+fn write_standing_files(dir: &Path, helper: &Path) {
+    let base = switchboard::core::standing::base_instructions(AgentKind::ClaudeCode, Some(helper));
+    std::fs::write(dir.join("CLAUDE.md"), base).unwrap();
+    std::fs::write(
+        dir.join("notes.md"),
+        "# Notes\n\nOpen items: D1, D2 and D3 are questions to the owner.\n\
+         An answer \"file\" means close the item with done; \"skip\" or \"no\" means drop it.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("handoff.md"), "# Handoff\n\nNothing in flight.\n").unwrap();
+    std::fs::write(dir.join("ledger.md"), "# Ledger\n").unwrap();
 }
 
 /// Kills the private tmux server and removes the directory on drop.
