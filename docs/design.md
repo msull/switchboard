@@ -2030,8 +2030,12 @@ recorded head, a branch stays where it is when nothing after the target
 the entry) can have moved it, or when it is at its base with a clean
 tree; a gate-only command is assumed not to commit. Each reset
 is saved as it lands, and a refusal holds the restart parked with its
-intent, which `resume` will not drop. A lane whose `setup` changed runs
-it again, before a `check` answer's checks too, failing the checks
+intent, which `resume` will not drop. The root tree's cleanliness check,
+with a recorded head or without, leaves out every lane with a
+repository of its own, so the worktree of a lane the ticket did not
+choose, untracked content in the root, no longer holds the restart. A
+lane whose `setup` changed runs it again, before a `check` answer's
+checks too, failing the checks
 rather than parking. No agent of the stage launches until its `rerun`
 question is answered, unless the restart gave `--note`: the note is the
 answer, so the agent launches without asking and `check` is not
@@ -4674,8 +4678,10 @@ Each served lane's `setup` runs once in its tree before anything of it
 is served: the stage setup that finishes a lane's setup before the
 stage serves it (`ensure_stage_setup`) counts a served unchosen lane
 as served, parking on a failure. A restart
-leaves an unchosen lane out of its reset targets, and one across the
-`lanes` gate puts every detached lane back on its branch first.
+leaves an unchosen lane out of its reset targets and out of the root's
+cleanliness check, unread (`git::uncommitted_leaving`); a chosen lane is
+still checked on its own terms. One across the `lanes` gate puts every
+detached lane back on its branch first.
 
 A lane with a repository of its own may pin its `base` to a commit,
 written `commit:<sha>` (a bare hex-looking name such as `20251101` is a

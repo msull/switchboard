@@ -17176,6 +17176,45 @@ fn a_ranged_restart_without_heads_is_refused_when_the_tree_moved() {
     assert_eq!(env.ticket(&id), before, "nothing written");
 }
 
+/// Without entries, the unchosen frontend's worktree is untracked
+/// content in the tree; the tree's check leaves it out, so only a
+/// change beside it refuses the restart, and the refusal names that
+/// change alone.
+#[test]
+fn a_ranged_restart_without_heads_is_not_refused_for_an_unchosen_lane() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    deployed(&mut env, &id);
+    served(&mut env, &id);
+    tester_done(&mut env, &id);
+    let mut t = env.ticket(&id);
+    t.entered.clear();
+    dispatch::store::write_ticket(&env.data.ticket_file(&id), &t).unwrap();
+    let tree = t.tree.clone().unwrap();
+    let lane = lane_tree(&env, &id, "frontend")
+        .strip_prefix(&tree)
+        .unwrap()
+        .to_path_buf();
+    env.repo.lock().unwrap().changes.insert(
+        tree.clone(),
+        vec![lane.clone(), PathBuf::from("src/lib.rs")],
+    );
+    let before = env.ticket(&id);
+    let e = restart_refused(&mut env, &id, Some("deploy"));
+    assert!(e.contains("root has uncommitted changes in"), "{e}");
+    assert!(e.contains("src/lib.rs"), "{e}");
+    assert!(!e.contains("orchard-frontend"), "{e}");
+    assert_eq!(env.ticket(&id), before, "nothing written");
+    env.repo
+        .lock()
+        .unwrap()
+        .changes
+        .insert(tree.clone(), vec![lane]);
+    let t = restart_at(&mut env, &id, Some("deploy"));
+    assert!(t.active(), "{:?}", t.state);
+    assert!(t.pipeline_file.ends_with("pipeline.2.toml"));
+    assert!(env.repo.lock().unwrap().resets.is_empty());
+}
+
 /// Without entries, a lane with a repository of its own that moved
 /// from its base is named in the refusal; the tree, still at its base,
 /// is not.
@@ -21352,6 +21391,44 @@ fn a_ticket_with_a_detached_unchosen_lane_can_be_restarted_to_an_earlier_stage()
     );
     let frontend = lane_tree(&env, &id, "frontend");
     assert!(env.repo.lock().unwrap().detached.contains(&frontend));
+}
+
+/// The tree moved after `deploy`, so a restart there resets it, and
+/// the unchosen frontend's worktree is untracked content in it: the
+/// tree's check leaves that lane out, so the restart is not held.
+#[test]
+fn a_ranged_restart_that_resets_the_root_is_not_held_by_an_unchosen_lane() {
+    let (mut env, id) = back_half_env(&["area:backend"]);
+    deployed(&mut env, &id);
+    served(&mut env, &id);
+    tester_done(&mut env, &id);
+    let t = env.ticket(&id);
+    let tree = t.tree.clone().unwrap();
+    let frontend = lane_tree(&env, &id, "frontend");
+    let entry = t
+        .entered
+        .iter()
+        .rev()
+        .find(|e| e.stage == "deploy")
+        .cloned()
+        .unwrap();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.heads.insert(tree.clone(), "moved001".into());
+        repo.changes.insert(
+            tree.clone(),
+            vec![frontend.strip_prefix(&tree).unwrap().to_path_buf()],
+        );
+    }
+    let t = restart_at(&mut env, &id, Some("deploy"));
+    assert!(t.active(), "{:?}", t.state);
+    let keys: Vec<&str> = t.restarts[0].reset.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(keys, ["root"]);
+    assert!(t.pipeline_file.ends_with("pipeline.2.toml"));
+    let repo = env.repo.lock().unwrap();
+    let reset: Vec<&PathBuf> = repo.resets.iter().map(|(d, ..)| d).collect();
+    assert_eq!(reset, [&tree]);
+    assert_eq!(repo.heads[&tree], entry.heads["root"]);
 }
 
 #[test]
