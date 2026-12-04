@@ -96,6 +96,8 @@ const EXTRA_LINES: &[&str] = &[
     "sleep",
     "standing-new",
     "standing-restart",
+    "item-open",
+    "add-items-to-working-set",
 ];
 
 /// The lines `review_step` handles.
@@ -578,6 +580,12 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
             )?;
         }
         ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
+        ["item-open", rest @ ..] => item_open(app, rest)?,
+        // A standing agent's items card, onto the named set or the first.
+        ["add-items-to-working-set", agent, set @ ..] => {
+            let name = crate::core::items::agent_key(agent);
+            add_to_set(app, set.first().copied(), PinTarget::StandingItems(name))?;
+        }
         _ => return Err(format!("unknown line: {}", w.join(" "))),
     }
     Ok(())
@@ -601,6 +609,51 @@ fn show_file(app: &mut SwitchboardApp, n: &str, path: &str, line: &[&str]) -> Re
         record,
         path: cwd.join(path),
         line,
+    });
+    Ok(())
+}
+
+/// `item-open <agent> <title> | <word>=<consequence> ...`: an item on
+/// the agent's board as `switchboard-item open` would make it, saved
+/// through the items port and installed. No option makes a to-do.
+fn item_open(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    use switchboard_control::{ItemCall, ItemOptionView};
+    const USAGE: &str = "item-open <agent> <title> | <word>=<consequence> ...";
+    let line = w.join(" ");
+    let mut parts = line.split('|').map(str::trim);
+    let head = parts.next().unwrap_or("");
+    let (agent, title) = head.split_once(' ').ok_or(USAGE)?;
+    let options: Vec<ItemOptionView> = parts
+        .map(|p| {
+            let (word, consequence) = p.split_once('=').unwrap_or((p, ""));
+            ItemOptionView {
+                word: word.trim().to_owned(),
+                consequence: consequence.trim().to_owned(),
+                recommended: false,
+            }
+        })
+        .collect();
+    let agent = crate::core::items::agent_key(agent);
+    let store = app
+        .core()
+        .standing_items(&agent)
+        .cloned()
+        .ok_or_else(|| format!("no items read for {agent}"))?;
+    let call = ItemCall::Open {
+        parent: None,
+        title: title.to_owned(),
+        body: String::new(),
+        todo: options.is_empty(),
+        options,
+        links: Vec::new(),
+    };
+    let (store, _key) = crate::core::items::apply(&store, call, std::time::SystemTime::now())?;
+    let result = app.services().items.save(&agent, &store);
+    app.dispatch(AppAction::ItemsSaved {
+        agent,
+        store,
+        result,
+        then: crate::core::items::ItemsThen::Nothing,
     });
     Ok(())
 }

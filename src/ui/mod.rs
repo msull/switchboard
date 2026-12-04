@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod document;
 pub mod env;
 pub mod files;
+pub mod items;
 pub mod markdown;
 pub mod notes;
 pub mod palette;
@@ -73,6 +74,10 @@ pub struct UiState {
     /// Create real `egui_term` backends for shell sessions. Tests set
     /// this to `false` so nothing is spawned.
     pub embed_terminals: bool,
+    /// `switchboard-item`'s absolute path, when it is installed beside
+    /// the app; the instructions preview shows the base text with it.
+    /// Set once at startup.
+    pub item_helper: Option<std::path::PathBuf>,
     /// One-line captions per session (last output), filled by the app.
     pub captions: HashMap<RecordId, String>,
     /// Screen snapshots per session, filled by the app; shown read-only
@@ -315,6 +320,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             embed_terminals: true,
+            item_helper: None,
             captions: HashMap::new(),
             snapshots: HashMap::new(),
             expand_activity: false,

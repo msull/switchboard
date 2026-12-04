@@ -112,6 +112,9 @@ pub enum ContentKey {
     /// The files of every project whose path matches a query. Read once
     /// per request, never watched.
     Find(String),
+    /// A standing agent's items, by its lower-case name: a view the
+    /// frame holds, masked whole on the worker and watched like a file.
+    StandingItems(String),
 }
 
 /// Which of a ticket's texts a [`ContentKey::TicketText`] read is.
@@ -146,6 +149,7 @@ impl ContentKey {
             Self::TicketText(..) => "ticket",
             Self::Diff(..) => "diff",
             Self::Find(_) => "find",
+            Self::StandingItems(_) => "standing_items",
         }
     }
 
@@ -158,7 +162,7 @@ impl ContentKey {
             Self::RunOutput(id, n) => format!("{}/{n}", id.0),
             Self::File(project, path) => format!("{}/{}", project.0, path.display()),
             Self::Diff(id, base, path) => format!("{}/{base}/{}", id.0, path.display()),
-            Self::Find(query) => query.clone(),
+            Self::Find(query) | Self::StandingItems(query) => query.clone(),
             Self::TicketText(ticket, part) => {
                 let ticket = ticket.as_deref().unwrap_or("");
                 match part {
@@ -190,6 +194,9 @@ impl ContentKey {
                 let project = ProjectId(uuid::Uuid::parse_str(project).ok()?);
                 Some(Self::File(project, PathBuf::from(path)))
             }
+            "standing_items" if crate::core::standing::valid_standing_name(id) => {
+                Some(Self::StandingItems(crate::core::items::agent_key(id)))
+            }
             _ => None,
         }
     }
@@ -202,7 +209,7 @@ impl ContentKey {
             | Self::Conversation(id)
             | Self::RunOutput(id, _)
             | Self::Diff(id, ..) => Some(*id),
-            Self::File(..) | Self::TicketText(..) | Self::Find(_) => None,
+            Self::File(..) | Self::TicketText(..) | Self::Find(_) | Self::StandingItems(_) => None,
         }
     }
 }

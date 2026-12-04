@@ -19,6 +19,7 @@ pub mod files;
 pub mod ghostty;
 pub mod git;
 pub mod hooks;
+pub mod items;
 #[cfg(target_os = "macos")]
 pub mod keychain;
 pub mod project_config;

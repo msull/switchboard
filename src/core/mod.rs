@@ -11,6 +11,7 @@ pub mod env;
 mod events;
 pub mod file_refs;
 pub mod grid;
+pub mod items;
 pub mod model;
 pub mod reconcile;
 pub mod remote;

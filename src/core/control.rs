@@ -112,6 +112,13 @@ pub enum ControlAction {
     },
     /// Answer Claude's folder trust question in the pane with yes.
     TrustFolder(RecordId),
+    /// One call on a standing agent's items, from its own pane: taken
+    /// only with the token its latest spawn was given.
+    ItemCall {
+        id: RecordId,
+        token: String,
+        call: wire::ItemCall,
+    },
     /// A standing agent in `<data dir>/standing/<name>/`.
     NewStanding {
         name: String,
@@ -211,6 +218,9 @@ pub struct ControlOutcome {
     pub op: String,
     pub made: Vec<wire::Made>,
     pub error: Option<String>,
+    /// What the command answers as text (`Reply::Text`): an opened
+    /// item's key. Set only once the write behind it completed.
+    pub text: Option<String>,
 }
 
 fn made(kind: wire::RecordKind, id: uuid::Uuid) -> wire::Made {
@@ -253,8 +263,12 @@ impl AppCore {
                 ids: made.iter().map(|m| m.id.clone()).collect(),
             });
         }
-        self.control_outcomes
-            .push(ControlOutcome { op, made, error });
+        self.control_outcomes.push(ControlOutcome {
+            op,
+            made,
+            error,
+            text: None,
+        });
     }
 
     /// The outcome of `op`, once; `None` if no such command ran.
@@ -407,6 +421,10 @@ impl AppCore {
             }
             ControlAction::TrustFolder(id) => {
                 self.trust_folder(id, out);
+                Vec::new()
+            }
+            ControlAction::ItemCall { id, token, call } => {
+                self.item_call(id, &token, call, now, out);
                 Vec::new()
             }
             // The record is made when its directory is ready, and the
@@ -759,6 +777,14 @@ impl AppCore {
                 return;
             }
         }
+        // A client never sees an items card, so it cannot list one: the
+        // set keeps its own where nothing new covers them.
+        let mut items = items;
+        let kept: Vec<PinnedItem> = set_items_cards(self.working_set(id))
+            .into_iter()
+            .filter(|k| !items.iter().any(|i| i.rect.overlaps(k.rect)))
+            .collect();
+        items.extend(kept);
         self.update_set(out, id, |s| s.items = items);
     }
 
@@ -943,7 +969,7 @@ impl AppCore {
                 items: self
                     .set_cards(s, RULE_COLUMNS)
                     .iter()
-                    .map(pin_view)
+                    .filter_map(pin_view)
                     .collect(),
                 op: s.op.clone(),
                 rule: s.rule.map(|r| match r {
@@ -1048,6 +1074,20 @@ impl AppCore {
     }
 }
 
+/// A set's items cards, which the wire does not carry: `pin_view` leaves
+/// them out of `pins` for clients that cannot decode them, so a client
+/// set sync would drop them unless they are re-added from the stored set.
+fn set_items_cards(set: Option<&WorkingSet>) -> Vec<PinnedItem> {
+    set.map(|s| {
+        s.items
+            .iter()
+            .filter(|i| matches!(i.target, PinTarget::StandingItems(_)))
+            .cloned()
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// The set called `name`, made empty when there is none.
 fn set_entry<'a>(sets: &'a mut Vec<EnvSet>, name: &str) -> &'a mut EnvSet {
     let pos = sets.iter().position(|s| s.name == name).unwrap_or_else(|| {
@@ -1082,8 +1122,10 @@ fn found_record(kind: wire::RecordKind, id: uuid::Uuid) -> wire::Found {
     }
 }
 
-fn pin_view(item: &PinnedItem) -> wire::Pin {
-    wire::Pin {
+/// A card as the wire carries it; `None` for an items card, which an
+/// installed client could not decode, so it is left out of `pins`.
+fn pin_view(item: &PinnedItem) -> Option<wire::Pin> {
+    Some(wire::Pin {
         target: match &item.target {
             PinTarget::Session(id) => wire::PinTarget::Session {
                 session: id.0.to_string(),
@@ -1092,9 +1134,10 @@ fn pin_view(item: &PinnedItem) -> wire::Pin {
                 project: project.0.to_string(),
                 path: path.clone(),
             },
+            PinTarget::StandingItems(_) => return None,
         },
         rect: rect_view(item.rect),
-    }
+    })
 }
 
 fn rect_view(r: GridRect) -> wire::Rect {
@@ -1107,6 +1150,20 @@ fn rect_view(r: GridRect) -> wire::Rect {
 }
 
 impl AppCore {
+    /// Whether `token` is the one `id`'s latest spawn was given.
+    pub(super) fn check_token(&self, id: RecordId, token: &str) -> Result<(), String> {
+        let Some(record) = self.session(id) else {
+            return Err("no such session".into());
+        };
+        let Some(hash) = &record.token_hash else {
+            return Err("this session was launched before tokens; restart it".into());
+        };
+        if token.is_empty() || super::token_hash(token) != *hash {
+            return Err("token does not match".into());
+        }
+        Ok(())
+    }
+
     /// Mark or clear a session's own question, for the holder of its
     /// launch token only, as `env.resolve` checks it. Never touches
     /// `waiting_on`, which is Dispatch's. Only a Claude Code agent may
@@ -1246,6 +1303,7 @@ fn control_kind(action: &ControlAction) -> String {
         ControlAction::SetWaiting { .. } => "session.waiting",
         ControlAction::Ask { .. } => "session.ask",
         ControlAction::TrustFolder(_) => "session.trust",
+        ControlAction::ItemCall { .. } => "session.item",
         ControlAction::NewStanding { .. } => "standing.new",
         ControlAction::RestartStanding(_) => "standing.restart",
         ControlAction::RemoveStanding(_) => "standing.remove",
@@ -1462,6 +1520,15 @@ impl TryFrom<wire::Body> for ControlAction {
                 choices,
             },
             wire::Body::SessionTrust { session: s } => Self::TrustFolder(session(&s)?),
+            wire::Body::SessionItem {
+                session: s,
+                token,
+                call,
+            } => Self::ItemCall {
+                id: session(&s)?,
+                token,
+                call,
+            },
             wire::Body::StandingNew {
                 name,
                 agent,

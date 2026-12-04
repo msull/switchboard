@@ -51,17 +51,28 @@ fn port_with(
     host: FakeHost,
     secrets: FakeSecrets,
 ) -> Port {
+    port_from(
+        Services {
+            secrets: std::sync::Arc::new(secrets),
+            store: Box::new(MemoryStore {
+                initial,
+                ..MemoryStore::default()
+            }),
+            host: std::sync::Arc::new(host),
+            ..fakes::services()
+        },
+        operations,
+    )
+}
+
+/// A port on `services`, with an opener and the `operations` log the
+/// test keeps handles to.
+fn port_from(services: Services, operations: FakeOperations) -> Port {
     let opener = FakeOpener::default();
     let services = Services {
-        secrets: std::sync::Arc::new(secrets),
-        store: Box::new(MemoryStore {
-            initial,
-            ..MemoryStore::default()
-        }),
-        host: std::sync::Arc::new(host),
         opener: Box::new(opener.clone()),
         operations: Box::new(operations.clone()),
-        ..fakes::services()
+        ..services
     };
     let mut app = SwitchboardApp::with_services(services);
     app.start();
@@ -1413,4 +1424,289 @@ fn the_binary_refuses_without_credentials_and_while_setup_is_locked() {
 fn the_binary_never_uses_the_app_crate() {
     let source = include_str!("../src/bin/switchboard-env.rs");
     assert!(!source.contains(concat!("switchboard", "::")));
+}
+
+/// The token the last spawn's pane was given.
+fn last_token(host: &FakeHost) -> String {
+    host.state()
+        .spawned
+        .last()
+        .and_then(|s| {
+            s.env
+                .iter()
+                .find(|(k, _)| k == "SWITCHBOARD_RECORD_TOKEN")
+                .map(|(_, v)| v.clone())
+        })
+        .expect("the pane's token")
+}
+
+fn item(session: &str, token: &str, call: switchboard_control::ItemCall) -> Body {
+    Body::SessionItem {
+        session: session.into(),
+        token: token.into(),
+        call,
+    }
+}
+
+fn reply_text(reply: &Reply) -> &str {
+    match reply {
+        Reply::Text { text } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A standing agent opens, lists, waits on and closes an item through
+/// `session.item` with its own token; a repeated op is answered from the
+/// log with the same key; a wrong token and a record that is not a
+/// standing agent are refused.
+#[test]
+#[allow(clippy::too_many_lines)] // one life, read through in order
+fn a_standing_agent_keeps_its_items_through_the_port() {
+    use switchboard_control::{ItemCall, ItemOptionView};
+    let host = FakeHost::default();
+    let mut port = port_on(Loaded::default(), FakeOperations::default(), host.clone());
+    let reply = call(
+        &mut port,
+        Request::new(
+            "sn",
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+            },
+        ),
+    );
+    let session = made_id(&reply, RecordKind::Session);
+    let token = last_token(&host);
+    let open = ItemCall::Open {
+        parent: None,
+        title: "Merge the branch?".into(),
+        body: String::new(),
+        options: vec![ItemOptionView {
+            word: "merge".into(),
+            consequence: "it merges".into(),
+            recommended: true,
+        }],
+        todo: false,
+        links: vec![],
+    };
+    let first = call(
+        &mut port,
+        Request::new("i1", item(&session, &token, open.clone())),
+    );
+    assert_eq!(reply_text(&first), "D1");
+    // The same op again: the logged reply, not a second item.
+    let again = call(&mut port, Request::new("i1", item(&session, &token, open)));
+    assert_eq!(again, first);
+    let list = call(
+        &mut port,
+        Request::new(
+            "l1",
+            Body::SessionItems {
+                session: session.clone(),
+                token: token.clone(),
+                filter: Some("open".into()),
+            },
+        ),
+    );
+    assert_eq!(reply_text(&list).lines().count(), 1, "{list:?}");
+    assert!(
+        reply_text(&list).starts_with("D1 [needs_answer]"),
+        "{list:?}"
+    );
+    for (op, call_, want) in [
+        (
+            "i2",
+            ItemCall::Answer {
+                key: "d1".into(),
+                words: "merge".into(),
+            },
+            "D1 answered \"merge\"; carry it out",
+        ),
+        (
+            "i3",
+            ItemCall::Wait {
+                key: "D1".into(),
+                due: None,
+                event: Some("CI passes".into()),
+                next: "merge".into(),
+                authorized: true,
+                note: None,
+            },
+            "D1 waiting",
+        ),
+        (
+            "i4",
+            ItemCall::Done {
+                key: "D1".into(),
+                note: Some("merged".into()),
+            },
+            "D1 done",
+        ),
+    ] {
+        let reply = call(&mut port, Request::new(op, item(&session, &token, call_)));
+        assert_eq!(reply_text(&reply), want, "{op}");
+    }
+    let read = call(
+        &mut port,
+        Request::new("r1", Body::StandingItems { name: "OPS".into() }),
+    );
+    let Reply::StandingItems { items } = read else {
+        panic!("{read:?}")
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, "done");
+    assert_eq!(items[0].history.len(), 5);
+
+    // A wrong token.
+    let refused = call(
+        &mut port,
+        Request::new(
+            "i5",
+            item(
+                &session,
+                "not-the-token",
+                ItemCall::Note {
+                    key: "D1".into(),
+                    text: "x".into(),
+                },
+            ),
+        ),
+    );
+    assert_eq!(refused, Reply::failed("token does not match"));
+    // A session that is not a standing agent, with its own token.
+    let Reply::Spaces { spaces } = call(&mut port, Request::new("q", Body::Spaces)) else {
+        panic!("spaces")
+    };
+    let reply = call(
+        &mut port,
+        Request::new(
+            "pj",
+            Body::ProjectAdd {
+                space: spaces[0].id.clone(),
+                name: "p".into(),
+                root: PathBuf::from("/tmp"),
+            },
+        ),
+    );
+    let project = made_id(&reply, RecordKind::Project);
+    let reply = call(&mut port, Request::new("se", session_new(&project, None)));
+    let plain = made_id(&reply, RecordKind::Session);
+    let plain_token = last_token(&host);
+    let refused = call(
+        &mut port,
+        Request::new(
+            "i6",
+            item(
+                &plain,
+                &plain_token,
+                ItemCall::Note {
+                    key: "D1".into(),
+                    text: "x".into(),
+                },
+            ),
+        ),
+    );
+    assert_eq!(refused, Reply::failed("not a standing agent"));
+    let missing = call(
+        &mut port,
+        Request::new(
+            "r2",
+            Body::StandingItems {
+                name: "nobody".into(),
+            },
+        ),
+    );
+    assert_eq!(missing, Reply::failed("no such standing agent"));
+}
+
+/// `standing.remove` leaves the agent's items file where it is, and an
+/// agent made again under the same name reads it back: its open item is
+/// listed and the next key follows the old ones. The name stays taken
+/// through the remove's undo window, so the remake runs in a second app
+/// on the same data directory, as it would after a restart.
+#[test]
+fn a_removed_standing_agent_keeps_its_items_for_one_remade_under_its_name() {
+    use switchboard::adapters::items::ItemFiles;
+    use switchboard_control::ItemCall;
+    let data = tempfile::tempdir().expect("data dir");
+    let start = |host: &FakeHost| {
+        port_from(
+            Services {
+                host: std::sync::Arc::new(host.clone()),
+                items: Box::new(ItemFiles::new(data.path())),
+                ..fakes::services()
+            },
+            FakeOperations::default(),
+        )
+    };
+    let standing_new = |op: &str| {
+        Request::new(
+            op,
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+            },
+        )
+    };
+    let todo = || ItemCall::Open {
+        parent: None,
+        title: "Renew the domain".into(),
+        body: String::new(),
+        options: vec![],
+        todo: true,
+        links: vec![],
+    };
+    let host = FakeHost::default();
+    let mut port = start(&host);
+    let reply = call(&mut port, standing_new("sn1"));
+    let session = made_id(&reply, RecordKind::Session);
+    let token = last_token(&host);
+    let opened = call(
+        &mut port,
+        Request::new("i1", item(&session, &token, todo())),
+    );
+    assert_eq!(reply_text(&opened), "D1");
+    let file = data.path().join("standing-items").join("ops.json");
+    let before = std::fs::read(&file).expect("the items file");
+
+    let removed = call(
+        &mut port,
+        Request::new(
+            "rm",
+            Body::StandingRemove {
+                session: session.clone(),
+            },
+        ),
+    );
+    assert!(!matches!(removed, Reply::Failed { .. }), "{removed:?}");
+    drop(port);
+    assert_eq!(
+        std::fs::read(&file).expect("still there after the remove"),
+        before
+    );
+
+    let host = FakeHost::default();
+    let mut port = start(&host);
+    let reply = call(&mut port, standing_new("sn2"));
+    let remade = made_id(&reply, RecordKind::Session);
+    assert_ne!(remade, session);
+    let token = last_token(&host);
+    let list = call(
+        &mut port,
+        Request::new(
+            "l1",
+            Body::SessionItems {
+                session: remade.clone(),
+                token: token.clone(),
+                filter: Some("open".into()),
+            },
+        ),
+    );
+    assert!(reply_text(&list).starts_with("D1 [owner_todo]"), "{list:?}");
+    let next = call(&mut port, Request::new("i2", item(&remade, &token, todo())));
+    assert_eq!(reply_text(&next), "D2");
 }

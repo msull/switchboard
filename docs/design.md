@@ -5223,6 +5223,75 @@ Known gaps:
 - The delivery reaches attempts not yet launched; the decide-time parts
   reach a running ticket once the runner restarts on this build.
 
+## Standing items (2026-12-04)
+
+Built (#436, spike `20261204-0135-item-helper-allow`): a standing agent
+keeps what waits on the owner as items Switchboard stores for it, and a
+working-set card shows them. The record is data, as everything else is:
+`<data dir>/standing-items/<name>.json` (`core::items::ItemStore`,
+`ITEMS_SCHEMA_VERSION` 1), written only through the store's atomic path
+with a `.bak`, outside the agent's own directory so the agent cannot
+edit it except through the helper.
+
+- **The helper.** `switchboard-item` (std and the wire crate, beside
+  `switchboard-hook`) sends `session.item` (non-replayable: the op is
+  logged first, a repeat is answered from the log with the same key) and
+  `session.items` (a query) with the pane's record id and token; the
+  core refuses a wrong token and a record that is not a standing agent.
+  Verbs: `open` (a question with option words, or `--todo`), `sub` (a
+  child of an open item), `answer` (the owner's typed words), `wait`
+  (`--due` or `--on`, with `--then`), `done`, `drop`, `note`, `list`.
+  Keys are `D<n>` per agent and only go up, across drops and reloads.
+  A child needs an open parent; an item with an open child cannot close;
+  a second answer is refused with the one recorded; `wait`, `done` and
+  `drop` carry out a recorded answer and clear it.
+- **Save before reply.** Every change is computed in the core
+  (`items::apply`), saved through `Effect::SaveItems`, and only on
+  `ItemsSaved` installed in memory and answered, so a key the agent sees
+  is always on disk. A failed save leaves memory as it was.
+- **The allow rule.** A standing Claude Code launch appends
+  `--allowedTools "Bash(<abs>/switchboard-item:*)"` after the owner's
+  flags when the helper is installed, so the agent runs it without a
+  permission prompt; the base text teaches the absolute path and to run
+  it as a plain command (the rule covers nothing chained to it). Codex
+  gets the base text but no rule.
+- **The card.** `PinTarget::StandingItems(name)` (views schema 9) puts
+  the agent's items on a working set: Needs you, Answered (not yet
+  carried out), Waiting (a passed due time marked `due`) and a count
+  done today. A question's options are buttons, and a to-do has one,
+  `done`; a tap records the answer `Tapped` and saves it, then types
+  `d<n> <word>` into the pane (`d98 done` for a to-do, which the agent
+  carries out by closing it). A tap is refused, the button disabled with the reason, while the agent is
+  not running, is at a prompt or the trust question, is Codex, or the
+  item already has an answer. The card survives its agent's removal and
+  is left out of the wire's `pins`; a set sync from a device keeps it.
+- **A removed agent.** `standing.remove` trashes the record and leaves
+  the items file; an agent made again under the name (once the remove's
+  undo window has closed) reads it back, keys continuing from the old
+  ones.
+- **Reads.** `standing.items` on the control socket and
+  `GET /api/v1/standing/{name}/items` on the remote port, every string
+  masked under the agent's project and record policy; the port's
+  content key `standing_items` moves with each save and each policy
+  change.
+
+Known gaps:
+
+- A running agent learns the helper only at its next Restart, which
+  rewrites the base text and adds the rule.
+- `tests/live.rs`'s `item_helper_live` passed once (2026-12-03, Claude
+  Code 2.1.336, haiku): the interactive pane ran the helper as a plain
+  command with no permission prompt. The owner's own settings had that
+  session in auto mode, so the run does not separate the allow rule
+  from auto mode; a pane in the default permission mode is not
+  measured.
+- No headset window and no web page draw the items yet; the route and
+  the content key are there for them.
+- Codex shows its options only as text in its own reply.
+- A crash between a tap's save and the keys reaching the pane keeps the
+  answer recorded but never typed; the agent sees it on its next `list`.
+- A `.bak` read in place of an unreadable file is logged, not shown.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

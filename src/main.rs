@@ -196,6 +196,12 @@ fn main() -> eframe::Result {
     if let Err(e) = write_hook_settings(&data_dir, &hook_bin) {
         log::error!("could not write hook settings: {e}");
     }
+    // The items helper too, but only when it is there: a standing agent
+    // is never told of, or allowed, a path that does not exist.
+    let item_helper = hook_bin
+        .parent()
+        .map(|d| d.join("switchboard-item"))
+        .filter(|p| p.is_file());
 
     // The running process sets its own Dock icon; without this macOS shows
     // a generic one while the app is open. Raw RGBA from scripts/icon.sh.
@@ -235,12 +241,18 @@ fn main() -> eframe::Result {
                 store: Box::new(store),
                 host: std::sync::Arc::new(host),
                 events: Box::new(HookLog::new(data_dir.clone())),
-                agents: Box::new(Agents::detect(data_dir.clone())),
+                agents: Box::new(
+                    Agents::detect(data_dir.clone()).with_item_helper(item_helper.clone()),
+                ),
                 opener: Box::new(MacOpener::detect()),
                 transcripts: std::sync::Arc::new(ClaudeTranscripts),
                 secrets: secret_store(),
                 project_config: Box::new(FileConfigReader::new()),
-                standing: Box::new(switchboard::adapters::standing::StandingDirs::new(
+                standing: Box::new(
+                    switchboard::adapters::standing::StandingDirs::new(data_dir.clone())
+                        .with_item_helper(item_helper.clone()),
+                ),
+                items: Box::new(switchboard::adapters::items::ItemFiles::new(
                     data_dir.clone(),
                 )),
                 round_files: Box::new(switchboard::adapters::round_files::DiskRoundFiles),
@@ -260,6 +272,7 @@ fn main() -> eframe::Result {
                 wake,
             };
             let mut app = SwitchboardApp::with_services(services);
+            app.ui_state.item_helper = item_helper;
             app.start();
             listen(&mut app, &cc.egui_ctx);
             listen_remote(&mut app, &cc.egui_ctx);

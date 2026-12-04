@@ -349,7 +349,7 @@ impl AppCore {
     fn selected_session(&self) -> Option<RecordId> {
         match self.selected_card()? {
             PinTarget::Session(id) => Some(id),
-            PinTarget::File(..) => None,
+            PinTarget::File(..) | PinTarget::StandingItems(_) => None,
         }
     }
 

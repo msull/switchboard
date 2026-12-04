@@ -6117,3 +6117,205 @@ fn a_file_in_another_project_is_listed_linked_found_and_read_there() {
     let (status, _) = get(&mut port, "/api/v1/files/find?q=zq", None);
     assert_eq!(status, 401);
 }
+
+/// A standing agent's items over the port (`/standing/{name}/items`):
+/// every text field the agent wrote has its project's secret values
+/// named, a store that cannot resolve them refuses, a new item and a
+/// changed secret each move the revision, a name with no record is
+/// `not_found`, and a set's wire `pins` leave the items card out.
+#[test]
+#[allow(clippy::too_many_lines)] // one life, read through in order
+fn a_standing_agents_items_are_read_masked_and_versioned() {
+    use switchboard_control::{ItemCall, ItemOptionView};
+    const SECRET: &str = "tok-5e3cr3t";
+    let mut port = port();
+    let reply = control(
+        &mut port,
+        Request::new(
+            "sn",
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+            },
+        ),
+    );
+    let session = made_id(&reply, RecordKind::Session);
+    let token = port
+        .host
+        .state()
+        .spawned
+        .last()
+        .and_then(|s| {
+            s.env
+                .iter()
+                .find(|(k, _)| k == "SWITCHBOARD_RECORD_TOKEN")
+                .map(|(_, v)| v.clone())
+        })
+        .expect("the pane's token");
+    let pid = port
+        .app
+        .core()
+        .workspaces()
+        .iter()
+        .find(|w| w.project.name == "Standing agents")
+        .map(|w| w.project.id)
+        .expect("the standing project");
+    let env = |port: &mut Port| {
+        port.app.dispatch(AppAction::SetProjectEnv(
+            pid,
+            switchboard::core::ProjectEnv {
+                vars: vec![switchboard::core::EnvVar {
+                    name: "API_TOKEN".into(),
+                    value: String::new(),
+                    secret: true,
+                }],
+                ..Default::default()
+            },
+        ));
+    };
+    env(&mut port);
+    port.secrets.state().insert(
+        switchboard::core::SecretScope::Project(pid).account("API_TOKEN"),
+        SECRET.into(),
+    );
+    let item = |n: &str, call: ItemCall| {
+        Request::new(
+            n,
+            Body::SessionItem {
+                session: session.clone(),
+                token: token.clone(),
+                call,
+            },
+        )
+    };
+    let reply = control(
+        &mut port,
+        item(
+            "i1",
+            ItemCall::Open {
+                parent: None,
+                title: "Rotate the key?".into(),
+                body: format!("the key is {SECRET} today"),
+                options: vec![ItemOptionView {
+                    word: "rotate".into(),
+                    consequence: format!("replaces {SECRET}"),
+                    recommended: true,
+                }],
+                todo: false,
+                links: vec![],
+            },
+        ),
+    );
+    assert_eq!(reply, Reply::Text { text: "D1".into() });
+    let reply = control(
+        &mut port,
+        item(
+            "i2",
+            ItemCall::Note {
+                key: "D1".into(),
+                text: format!("seen {SECRET} in the log"),
+            },
+        ),
+    );
+    assert!(matches!(reply, Reply::Text { .. }), "{reply:?}");
+
+    let token_read = pair(&mut port, "ABCD2345", Scope::Read, "Pad");
+    let t = Some(token_read.as_str());
+    let (status, reply) = get(&mut port, "/api/v1/standing/OPS/items", t);
+    assert_eq!(status, 200, "{reply}");
+    assert!(!reply.to_string().contains(SECRET), "{reply}");
+    let items = &reply["body"]["items"];
+    assert_eq!(items[0]["key"], "D1");
+    assert_eq!(items[0]["body"], "the key is <API_TOKEN> today");
+    assert_eq!(
+        items[0]["options"][0]["consequence"],
+        "replaces <API_TOKEN>"
+    );
+    assert_eq!(
+        items[0]["history"][1]["text"],
+        "seen <API_TOKEN> in the log"
+    );
+    let first = reply["revision"].as_u64().unwrap();
+    let (_, again) = get(&mut port, "/api/v1/standing/ops/items", t);
+    assert_eq!(
+        again["revision"], first,
+        "unchanged items keep their revision"
+    );
+
+    // A new item moves the revision.
+    let reply = control(
+        &mut port,
+        item(
+            "i3",
+            ItemCall::Open {
+                parent: None,
+                title: "Renew the domain".into(),
+                body: String::new(),
+                options: vec![],
+                todo: true,
+                links: vec![],
+            },
+        ),
+    );
+    assert_eq!(reply, Reply::Text { text: "D2".into() });
+    let (_, reply) = get(&mut port, "/api/v1/standing/ops/items", t);
+    let second = reply["revision"].as_u64().unwrap();
+    assert!(second > first, "{first} then {second}");
+
+    // A changed secret moves it too, and the new value is masked.
+    port.secrets.state().insert(
+        switchboard::core::SecretScope::Project(pid).account("API_TOKEN"),
+        "the key is".into(),
+    );
+    env(&mut port);
+    let (_, reply) = get(&mut port, "/api/v1/standing/ops/items", t);
+    assert!(reply["revision"].as_u64().unwrap() > second, "{reply}");
+    assert_eq!(
+        reply["body"]["items"][0]["body"],
+        format!("<API_TOKEN> {SECRET} today")
+    );
+
+    // No such agent.
+    let (status, reply) = get(&mut port, "/api/v1/standing/nobody/items", t);
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+    let (status, reply) = get(&mut port, "/api/v1/standing/..%2Fx/items", t);
+    assert_eq!(status, 404, "{reply}");
+
+    // A set's pins leave the items card out.
+    let id = RecordId(uuid::Uuid::parse_str(&session).unwrap());
+    port.app.dispatch(AppAction::NewWorkingSet {
+        name: Some("Desk".into()),
+        clone_of: None,
+        with: Some(switchboard::core::PinTarget::Session(id)),
+        columns: 24,
+    });
+    let set = port
+        .app
+        .core()
+        .working_sets()
+        .iter()
+        .find(|s| s.name == "Desk")
+        .map(|s| s.id)
+        .expect("the set");
+    port.app.dispatch(AppAction::AddToWorkingSet {
+        set,
+        target: switchboard::core::PinTarget::StandingItems("ops".into()),
+        columns: 24,
+    });
+    assert_eq!(port.app.core().working_set(set).unwrap().items.len(), 2);
+    let (status, reply) = get(&mut port, &format!("/api/v1/sets/{}", set.0), t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        reply["body"]["sets"][0]["items"].as_array().map(Vec::len),
+        Some(1),
+        "{reply}"
+    );
+
+    // A store that cannot resolve the secrets refuses.
+    port.secrets.set_failing(true);
+    env(&mut port);
+    let (status, reply) = get(&mut port, "/api/v1/standing/ops/items", t);
+    assert_eq!((status, code(&reply)), (503, "policy"), "{reply}");
+}

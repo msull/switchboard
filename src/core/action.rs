@@ -669,6 +669,26 @@ pub enum AppAction {
         id: RecordId,
         result: Result<Option<String>, String>,
     },
+    /// A standing agent's items file was read: `Ok(None)` is no file yet,
+    /// an empty store. `agent` is the lower-case name.
+    ItemsLoaded {
+        agent: String,
+        result: Result<Option<crate::core::items::ItemStore>, String>,
+    },
+    /// The write of `store` for `agent` finished; on `Ok` it becomes the
+    /// store in memory and `then` runs, on `Err` memory stays as it was.
+    ItemsSaved {
+        agent: String,
+        store: crate::core::items::ItemStore,
+        result: Result<(), String>,
+        then: crate::core::items::ItemsThen,
+    },
+    /// The owner tapped `word` on the item `key` of `agent`'s board.
+    ItemAnswer {
+        agent: String,
+        key: String,
+        word: String,
+    },
     Tick,
     /// One command from the control port, run quietly under its
     /// operation id; the outcome is taken with `take_control_outcome`.
@@ -974,6 +994,17 @@ pub enum Effect {
         id: RecordId,
         agent: AgentKind,
         dir: PathBuf,
+    },
+    /// Read a standing agent's items file (reports `ItemsLoaded`).
+    LoadItems {
+        agent: String,
+    },
+    /// Write a standing agent's items file (reports `ItemsSaved`, which
+    /// carries `store` and `then` back).
+    SaveItems {
+        agent: String,
+        store: crate::core::items::ItemStore,
+        then: crate::core::items::ItemsThen,
     },
     /// Read `<root>/.switchboard/project.json`; answered with
     /// `ProjectConfigRead`.
@@ -1366,6 +1397,13 @@ pub struct AppCore {
     pub(super) update_inflight: Option<super::updates::UpdateCheck>,
     /// When a scheduled check that got no answer is tried again.
     pub(super) update_retry_at: Option<SystemTime>,
+    /// Each standing agent's items, by lower-case name, as last read or
+    /// saved. An agent whose file could not be read has none, and no
+    /// call writes over its file.
+    pub(super) items: crate::core::items::ItemStores,
+    /// How many times each agent's items were installed: the version
+    /// the remote port serves them at. Transient.
+    pub(super) items_revs: std::collections::BTreeMap<String, u64>,
 }
 
 impl AppCore {
@@ -1471,6 +1509,9 @@ impl AppCore {
             | AppAction::StandingInstructionsWritten { .. }
             | AppAction::StandingBaseRefreshed { .. }
             | AppAction::RemoveStanding(_) => self.standing_action(action, now, &mut out),
+            AppAction::ItemsLoaded { .. }
+            | AppAction::ItemsSaved { .. }
+            | AppAction::ItemAnswer { .. } => self.items_action(action, now, &mut out),
             AppAction::Tick => self.tick(now, &mut out),
             AppAction::SetEnvSetup { open } => {
                 self.env_setup_until = open.then_some(now.mono + ENV_SETUP_WINDOW);
@@ -1872,6 +1913,13 @@ impl AppCore {
         let kind = match &target {
             PinTarget::Session(id) => self.session(*id).map(|s| s.kind),
             PinTarget::File(..) => None,
+            // Only a standing agent's own card offers its items.
+            PinTarget::StandingItems(name) => {
+                if self.standing_named(name).is_none() {
+                    return;
+                }
+                None
+            }
         };
         let (w, h) = grid::default_size(&target, kind);
         let rect = grid::first_free(&set.items, w, h, columns);
@@ -2153,6 +2201,15 @@ impl AppCore {
         let project = match target {
             PinTarget::Session(id) => self.session(*id).map(|s| s.project),
             PinTarget::File(pid, _) => Some(*pid),
+            // A card whose agent is gone stays: a remade agent under the
+            // name finds its items, so the card is not pruned with the
+            // record.
+            PinTarget::StandingItems(name) => {
+                match self.standing_named(name).and_then(|id| self.session(id)) {
+                    Some(record) => Some(record.project),
+                    None => return true,
+                }
+            }
         };
         project
             .and_then(|p| self.project_space(p))
@@ -2186,10 +2243,9 @@ impl AppCore {
                 }
             }
         }
-        effects.extend(
-            rest.into_iter()
-                .filter(|e| !(self.read_only && matches!(e, Effect::Delete(_)))),
-        );
+        effects.extend(rest.into_iter().filter(|e| {
+            !(self.read_only && matches!(e, Effect::Delete(_) | Effect::SaveItems { .. }))
+        }));
         effects
     }
 
@@ -2980,7 +3036,7 @@ impl AppCore {
                     .iter()
                     .filter_map(|i| match &i.target {
                         PinTarget::Session(id) => Some(*id),
-                        PinTarget::File(..) => None,
+                        PinTarget::File(..) | PinTarget::StandingItems(_) => None,
                     })
                     .collect()
             })

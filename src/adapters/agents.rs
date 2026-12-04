@@ -31,6 +31,8 @@ pub struct Agents {
     pub claude_projects: PathBuf,
     /// `~/.codex/sessions`: rollouts live at `YYYY/MM/DD/rollout-*.jsonl`.
     pub codex_sessions: PathBuf,
+    /// `switchboard-item`'s absolute path, when it is installed.
+    pub item_helper: Option<PathBuf>,
 }
 
 impl Agents {
@@ -47,7 +49,26 @@ impl Agents {
             codex_bin: find_binary("codex", &[]),
             claude_projects: home.join(".claude/projects"),
             codex_sessions: home.join(".codex/sessions"),
+            item_helper: None,
         }
+    }
+
+    /// The same launcher, allowing `helper` to standing agents.
+    #[must_use]
+    pub fn with_item_helper(mut self, helper: Option<PathBuf>) -> Self {
+        self.item_helper = helper;
+        self
+    }
+
+    /// The allow rule for the items helper (spike
+    /// `20261204-0135-item-helper-allow`).
+    fn item_allow(&self, kind: AgentKind) -> Option<String> {
+        if kind != AgentKind::ClaudeCode {
+            return None;
+        }
+        self.item_helper
+            .as_ref()
+            .map(|p| format!("Bash({}:*)", p.display()))
     }
 
     fn env(&self, record: RecordId) -> Vec<(String, String)> {
@@ -118,6 +139,7 @@ impl AgentLauncher for Agents {
             AgentKind::ClaudeCode => {
                 let session_id = Uuid::new_v4();
                 Ok(AgentLaunch {
+                    item_allow: self.item_allow(kind),
                     argv: vec![
                         bin,
                         "--session-id".into(),
@@ -135,6 +157,7 @@ impl AgentLauncher for Agents {
                 })
             }
             AgentKind::Codex => Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec![bin],
                 env,
                 resume: None,
@@ -152,6 +175,7 @@ impl AgentLauncher for Agents {
         let env = self.env(record);
         match handle {
             ResumeHandle::ClaudeCode { session_id, .. } => Ok(AgentLaunch {
+                item_allow: self.item_allow(AgentKind::ClaudeCode),
                 argv: vec![
                     self.binary(AgentKind::ClaudeCode)?,
                     "--resume".into(),
@@ -165,6 +189,7 @@ impl AgentLauncher for Agents {
                 resume: Some(handle.clone()),
             }),
             ResumeHandle::Codex { rollout_id, .. } => Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec![
                     self.binary(AgentKind::Codex)?,
                     "resume".into(),
@@ -329,7 +354,34 @@ mod tests {
             codex_bin: Some(PathBuf::from("/opt/bin/codex")),
             claude_projects: dir.join("claude-projects"),
             codex_sessions: dir.join("codex-sessions"),
+            item_helper: None,
         }
+    }
+
+    #[test]
+    fn only_claude_code_gets_the_items_rule_and_only_with_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = RecordId::new();
+        let plain = agents(dir.path());
+        let launch = plain
+            .prepare_launch(AgentKind::ClaudeCode, record, "ops", dir.path())
+            .unwrap();
+        assert_eq!(launch.item_allow, None);
+        let with =
+            agents(dir.path()).with_item_helper(Some(PathBuf::from("/App/switchboard-item")));
+        let launch = with
+            .prepare_launch(AgentKind::ClaudeCode, record, "ops", dir.path())
+            .unwrap();
+        assert_eq!(
+            launch.item_allow.as_deref(),
+            Some("Bash(/App/switchboard-item:*)")
+        );
+        // The rule is the core's to place: the adapter's argv has none.
+        assert!(!launch.argv.iter().any(|a| a == "--allowedTools"));
+        let codex = with
+            .prepare_launch(AgentKind::Codex, record, "ops", dir.path())
+            .unwrap();
+        assert_eq!(codex.item_allow, None);
     }
 
     #[test]

@@ -210,6 +210,7 @@ fn launch_agent(core: &mut AppCore, id: RecordId, handle: Option<ResumeHandle>) 
         AppAction::LaunchPrepared {
             id,
             result: Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec!["claude".into()],
                 env: vec![],
                 resume: handle,
@@ -2227,6 +2228,7 @@ fn launch_prepared_stores_resume_and_spawns_with_record_id() {
         AppAction::LaunchPrepared {
             id,
             result: Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec!["claude".into(), "--session-id".into(), "x".into()],
                 env: vec![("A".into(), "1".into())],
                 resume: Some(handle.clone()),
@@ -2259,6 +2261,7 @@ fn an_agent_records_own_flags_come_after_the_composed_command_and_before_the_pro
         AppAction::LaunchPrepared {
             id,
             result: Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec!["claude".into(), "--session-id".into(), "x".into()],
                 env: vec![],
                 resume: None,
@@ -2967,6 +2970,7 @@ fn repeated_return_during_agent_resume_is_ignored() {
         AppAction::LaunchPrepared {
             id,
             result: Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec!["claude".into(), "--resume".into()],
                 env: vec![],
                 resume: None,
@@ -3028,6 +3032,7 @@ fn failed_resume_spawn_marks_not_resumable() {
         AppAction::LaunchPrepared {
             id,
             result: Ok(AgentLaunch {
+                item_allow: None,
                 argv: vec![],
                 env: vec![],
                 resume: None,
@@ -3086,6 +3091,7 @@ fn stray_results_for_unknown_flights_are_ignored() {
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec![],
                     env: vec![],
                     resume: None
@@ -4833,6 +4839,7 @@ mod workflow {
             AppAction::LaunchPrepared {
                 id: reviewer,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["codex".into()],
                     env: vec![],
                     resume: None,
@@ -5002,6 +5009,7 @@ mod workflow {
             AppAction::LaunchPrepared {
                 id: planner,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["claude".into(), "--resume".into(), "x".into()],
                     env: vec![],
                     resume: Some(claude_handle()),
@@ -5166,6 +5174,7 @@ mod workflow {
             AppAction::LaunchPrepared {
                 id: reviewer,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["codex".into(), "resume".into(), "r-1".into()],
                     env: vec![],
                     resume: None,
@@ -5656,6 +5665,7 @@ mod workflow {
                 AppAction::LaunchPrepared {
                     id: reviewer,
                     result: Ok(AgentLaunch {
+                        item_allow: None,
                         argv: vec!["claude".into()],
                         env: vec![],
                         resume: None,
@@ -6108,6 +6118,7 @@ mod workflow {
             AppAction::LaunchPrepared {
                 id: source,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(claude_handle()),
@@ -14964,6 +14975,7 @@ mod standing {
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(ResumeHandle::ClaudeCode {
@@ -15153,6 +15165,68 @@ mod standing {
     }
 
     #[test]
+    fn a_remove_leaves_the_items_and_a_remake_after_the_undo_window_loads_them() {
+        use crate::core::items::{ItemStore, agent_key, apply};
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        let todo = switchboard_control::ItemCall::Open {
+            parent: None,
+            title: "Renew the domain".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        };
+        let (on_disk, _) =
+            apply(&ItemStore::default(), todo, Clock::at(1_500).wall).expect("a valid call");
+        core.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "ops".into(),
+                result: Ok(Some(on_disk.clone())),
+            },
+            Clock::at(1_600),
+        );
+        let effects = core.dispatch(AppAction::RemoveStanding(id), Clock::at(3_000));
+        // Nothing saves or deletes the items file.
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SaveItems { .. } | Effect::LoadItems { .. })),
+            "{effects:?}"
+        );
+        let after = 3_000 + u64::try_from(UNDO_WINDOW.as_millis()).unwrap() + 1_000;
+        let effects = core.dispatch(AppAction::Tick, Clock::at(after));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SaveItems { .. })),
+            "{effects:?}"
+        );
+        // Made again under the name: its items are read back.
+        let (remade, effects) = make(&mut core, "Ops", AgentKind::ClaudeCode, after + 1);
+        assert_ne!(remade, id);
+        assert!(
+            effects.contains(&Effect::LoadItems {
+                agent: agent_key("Ops")
+            }),
+            "{effects:?}"
+        );
+        core.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "ops".into(),
+                result: Ok(Some(on_disk)),
+            },
+            Clock::at(after + 2),
+        );
+        let views = core
+            .item_views("ops", Clock::at(after + 3).wall)
+            .expect("a standing agent named ops");
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].key, "D1");
+        assert_eq!(views[0].state, "owner_todo");
+    }
+
+    #[test]
     fn names_collide_without_case_and_across_the_undo_window() {
         let mut core = fresh();
         let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
@@ -15234,6 +15308,7 @@ mod standing {
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["codex".into()],
                     env: vec![],
                     resume: None,
@@ -15265,6 +15340,7 @@ mod standing {
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["codex".into()],
                     env: vec![],
                     resume: None,
@@ -15675,6 +15751,7 @@ mod standing {
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(handle.clone()),
@@ -16123,6 +16200,7 @@ mod silent {
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
+                    item_allow: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(ResumeHandle::ClaudeCode {
@@ -16201,4 +16279,909 @@ fn a_new_project_lands_in_the_active_space_or_the_first_real_one() {
         .find(|id| !id.is_global());
     assert!(first.is_some());
     assert_eq!(core.default_project_space(), first);
+}
+
+// --- standing agents' items
+
+mod items {
+    use super::*;
+    use crate::core::ControlAction;
+    use crate::core::items::{
+        DONE_WORD, HistoryKind, ItemState, ItemStore, ItemsThen, agent_key, typed_answer,
+    };
+    use crate::ports::host::SpawnSpec;
+    use switchboard_control::{ItemCall, ItemOptionView};
+
+    const TOKEN: &str = "tok";
+
+    /// A loaded core with one running Claude Code standing agent `ops`
+    /// whose items file was read empty.
+    fn core_with(kind: SessionKind, running_pane: bool) -> (AppCore, RecordId) {
+        let p = project("Standing agents");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, kind, 0);
+        r.name = "ops".into();
+        r.cwd = PathBuf::from("/data/standing/ops");
+        r.standing = Some(crate::core::Standing::default());
+        r.token_hash = Some(crate::core::token_hash(TOKEN));
+        r.activity = Activity::Working;
+        let id = r.id;
+        w.sessions.push(r);
+        let host = if running_pane {
+            vec![running(id)]
+        } else {
+            vec![]
+        };
+        let (mut core, _) = loaded(vec![w], host);
+        core.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "ops".into(),
+                result: Ok(None),
+            },
+            Clock::at(2),
+        );
+        (core, id)
+    }
+
+    fn question(title: &str) -> ItemCall {
+        ItemCall::Open {
+            parent: None,
+            title: title.into(),
+            body: String::new(),
+            options: vec![
+                ItemOptionView {
+                    word: "merge".into(),
+                    consequence: "it merges".into(),
+                    recommended: true,
+                },
+                ItemOptionView {
+                    word: "wait".into(),
+                    consequence: String::new(),
+                    recommended: false,
+                },
+            ],
+            todo: false,
+            links: vec![],
+        }
+    }
+
+    fn control(core: &mut AppCore, id: RecordId, op: &str, call: ItemCall, at: u64) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::Control {
+                op: op.into(),
+                action: ControlAction::ItemCall {
+                    id,
+                    token: TOKEN.into(),
+                    call,
+                },
+            },
+            Clock::at(at),
+        )
+    }
+
+    /// The one `SaveItems` among `effects`, finished with `result`; the
+    /// effects that follow.
+    fn finish(core: &mut AppCore, effects: &[Effect], result: Result<(), String>) -> Vec<Effect> {
+        let saves: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SaveItems { agent, store, then } => {
+                    Some((agent.clone(), store.clone(), then.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saves.len(), 1, "{effects:?}");
+        let (agent, store, then) = saves.into_iter().next().unwrap();
+        core.dispatch(
+            AppAction::ItemsSaved {
+                agent,
+                store,
+                result,
+                then,
+            },
+            Clock::at(0),
+        )
+    }
+
+    /// A call run through its save; the helper's line or the refusal.
+    fn call_ok(core: &mut AppCore, id: RecordId, op: &str, call: ItemCall, at: u64) -> String {
+        let effects = control(core, id, op, call, at);
+        if !effects
+            .iter()
+            .any(|e| matches!(e, Effect::SaveItems { .. }))
+        {
+            let outcome = core.take_control_outcome(op).expect("outcome");
+            return format!("refused: {}", outcome.error.unwrap_or_default());
+        }
+        finish(core, &effects, Ok(()));
+        let outcome = core.take_control_outcome(op).expect("outcome");
+        assert_eq!(outcome.error, None);
+        outcome.text.expect("text")
+    }
+
+    fn store(core: &AppCore) -> ItemStore {
+        core.standing_items("ops").cloned().expect("items read")
+    }
+
+    #[test]
+    fn an_item_lives_from_question_to_done_with_its_history_in_order() {
+        let (mut core, id) = core_with(agent(), true);
+        assert_eq!(call_ok(&mut core, id, "o1", question("Merge?"), 10), "D1");
+        // The tap: recorded first, typed after the record is on disk.
+        let effects = core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "d1".into(),
+                word: "merge".into(),
+            },
+            Clock::at(20),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendAnswer { .. })),
+            "{effects:?}"
+        );
+        let sent = finish(&mut core, &effects, Ok(()));
+        assert_eq!(
+            sent,
+            vec![Effect::SendAnswer {
+                host: HostId(id.host_name()),
+                text: "d1 merge".into(),
+            }]
+        );
+        // The agent reads the typed line and is told it is recorded.
+        let again = call_ok(
+            &mut core,
+            id,
+            "o2",
+            ItemCall::Answer {
+                key: "D1".into(),
+                words: "merge".into(),
+            },
+            30,
+        );
+        assert!(again.contains("already recorded as tapped"), "{again}");
+        let waited = call_ok(
+            &mut core,
+            id,
+            "o3",
+            ItemCall::Wait {
+                key: "d1".into(),
+                due: Some("2023-11-14T22:14:00Z".into()),
+                event: None,
+                next: "merge it".into(),
+                authorized: true,
+                note: None,
+            },
+            40,
+        );
+        assert_eq!(waited, "D1 waiting");
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert_eq!(item.state, ItemState::Waiting);
+        assert_eq!(item.answer, None, "the wait carried the answer out");
+        assert_eq!(
+            call_ok(
+                &mut core,
+                id,
+                "o4",
+                ItemCall::Done {
+                    key: "D1".into(),
+                    note: None
+                },
+                50
+            ),
+            "D1 done"
+        );
+        let item = store(&core).item("D1").cloned().unwrap();
+        let kinds: Vec<HistoryKind> = item.history.iter().map(|h| h.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                HistoryKind::Asked,
+                HistoryKind::Answered,
+                HistoryKind::CarriedOut,
+                HistoryKind::Changed,
+                HistoryKind::Changed,
+            ]
+        );
+        assert_eq!(item.state, ItemState::Done);
+        assert!(item.closed_at.is_some());
+    }
+
+    #[test]
+    fn a_key_is_never_issued_twice_after_a_drop_or_a_reload() {
+        let (mut core, id) = core_with(agent(), true);
+        assert_eq!(call_ok(&mut core, id, "a", question("one"), 10), "D1");
+        assert_eq!(
+            call_ok(
+                &mut core,
+                id,
+                "b",
+                ItemCall::Drop {
+                    key: "D1".into(),
+                    note: None
+                },
+                11
+            ),
+            "D1 dropped"
+        );
+        assert_eq!(call_ok(&mut core, id, "c", question("two"), 12), "D2");
+        // A child takes its parent's counter, which also only goes up.
+        let sub = ItemCall::Open {
+            parent: Some("d2".into()),
+            title: "child".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        };
+        assert_eq!(call_ok(&mut core, id, "d", sub.clone(), 13), "D2.1");
+        assert_eq!(
+            call_ok(
+                &mut core,
+                id,
+                "e",
+                ItemCall::Drop {
+                    key: "D2.1".into(),
+                    note: None
+                },
+                14
+            ),
+            "D2.1 dropped"
+        );
+        assert_eq!(call_ok(&mut core, id, "f", sub, 15), "D2.2");
+        // The file as saved, read by a fresh core.
+        let saved = store(&core);
+        let (mut fresh, id2) = core_with(agent(), true);
+        fresh.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "ops".into(),
+                result: Ok(Some(saved)),
+            },
+            Clock::at(3),
+        );
+        assert_eq!(call_ok(&mut fresh, id2, "g", question("three"), 20), "D3");
+    }
+
+    #[test]
+    fn a_locked_store_refuses_item_calls_and_taps_and_writes_nothing() {
+        let (mut core, id) = core_with(agent(), true);
+        let open = call_ok(&mut core, id, "op1", question("Merge it?"), 10);
+        assert!(open.contains("D1"), "{open}");
+        core.seed_status(None, None, true);
+        let effects = control(&mut core, id, "op2", question("Another"), 11);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SaveItems { .. }))
+        );
+        let outcome = core.take_control_outcome("op2").expect("outcome");
+        assert!(outcome.error.is_some());
+        let effects = core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "D1".into(),
+                word: "merge".into(),
+            },
+            Clock::at(12),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SaveItems { .. }))
+        );
+        assert!(core.notice().unwrap().is_error);
+    }
+
+    #[test]
+    fn a_failed_save_shows_no_key_and_leaves_memory_as_it_was() {
+        let (mut core, id) = core_with(agent(), true);
+        let before = store(&core);
+        let effects = control(&mut core, id, "o", question("Merge?"), 10);
+        finish(&mut core, &effects, Err("disk full".into()));
+        let outcome = core.take_control_outcome("o").unwrap();
+        assert_eq!(outcome.text, None);
+        assert!(outcome.error.unwrap().contains("disk full"));
+        assert_eq!(store(&core), before);
+        assert_eq!(core.items_rev("ops"), 1, "only the load installed");
+    }
+
+    #[test]
+    fn a_loaded_file_reproduces_the_board_after_a_restart() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let todo = ItemCall::Open {
+            parent: None,
+            title: "Rotate the key".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        };
+        call_ok(&mut core, id, "b", todo, 11);
+        let now = Clock::at(100).wall;
+        let board = core.item_board("ops", now, UNIX_EPOCH);
+        assert_eq!(board.needs_you.len(), 2);
+        let (mut fresh, _) = core_with(agent(), true);
+        fresh.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "OPS".into(),
+                result: Ok(Some(store(&core))),
+            },
+            Clock::at(3),
+        );
+        assert_eq!(fresh.item_board("ops", now, UNIX_EPOCH), board);
+    }
+
+    #[test]
+    fn the_tap_gate_refuses_each_state_a_line_cannot_be_typed_in() {
+        // Stopped.
+        let (mut core, id) = core_with(agent(), false);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        assert_eq!(core.item_tap_gate("ops", "D1"), Err("not running"));
+        // Running and working: allowed, the line queues.
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        assert_eq!(core.item_tap_gate("ops", "d1"), Ok(id));
+        // At a permission prompt or a question dialog.
+        core.session_mut(id).unwrap().activity = Activity::WaitingOnYou;
+        assert_eq!(core.item_tap_gate("ops", "D1"), Err("at a prompt"));
+        // The agent exited; the pane may run a shell.
+        core.session_mut(id).unwrap().activity = Activity::Ended;
+        assert_eq!(core.item_tap_gate("ops", "D1"), Err("not running"));
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        // Claude's own trust question.
+        core.dispatch(AppAction::PromptSeen { id, seen: true }, Clock::at(11));
+        assert_eq!(core.item_tap_gate("ops", "D1"), Err("at a prompt"));
+        core.dispatch(AppAction::PromptSeen { id, seen: false }, Clock::at(12));
+        // Already answered.
+        call_ok(
+            &mut core,
+            id,
+            "b",
+            ItemCall::Answer {
+                key: "D1".into(),
+                words: "merge".into(),
+            },
+            13,
+        );
+        assert_eq!(core.item_tap_gate("ops", "D1"), Err("already answered"));
+        // Codex.
+        let (mut codex_core, cid) = core_with(codex(), true);
+        call_ok(&mut codex_core, cid, "a", question("q"), 10);
+        assert_eq!(
+            codex_core.item_tap_gate("ops", "D1"),
+            Err("Codex takes typed answers only")
+        );
+        // A refused tap is never stored.
+        let before = store(&codex_core);
+        let effects = codex_core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "D1".into(),
+                word: "merge".into(),
+            },
+            Clock::at(20),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(store(&codex_core), before);
+        assert!(codex_core.notice().is_some_and(|n| n.is_error));
+    }
+
+    #[test]
+    fn a_tap_never_marks_an_ask_or_stores_an_answer_on_the_record() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        let effects = core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "D1".into(),
+                word: "wait".into(),
+            },
+            Clock::at(20),
+        );
+        assert_eq!(saves(&effects), 0, "no workspace record changes");
+        let after = finish(&mut core, &effects, Ok(()));
+        assert_eq!(saves(&after), 0);
+        assert_eq!(core.session(id).unwrap().asking, None);
+        assert_eq!(typed_answer("D1", "wait"), "d1 wait");
+        // A word that is not an option is refused.
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        let effects = core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "D1".into(),
+                word: "nope".into(),
+            },
+            Clock::at(20),
+        );
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn a_to_do_tapped_done_is_saved_then_typed_and_closed_by_the_agent() {
+        let todo = ItemCall::Open {
+            parent: None,
+            title: "Renew the domain".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        };
+        // A stopped pane: the row offers done, disabled with the reason.
+        let (mut core, id) = core_with(agent(), false);
+        call_ok(&mut core, id, "a", todo.clone(), 10);
+        let board = core.item_board("ops", Clock::at(11).wall, UNIX_EPOCH);
+        let options = &board.needs_you[0].options;
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].word, DONE_WORD);
+        assert_eq!(options[0].disabled, Some("not running"));
+
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        assert_eq!(call_ok(&mut core, id, "b", todo, 11), "D2");
+        assert_eq!(core.item_tap_gate("ops", "D2"), Ok(id));
+        let board = core.item_board("ops", Clock::at(12).wall, UNIX_EPOCH);
+        let row = board.needs_you.iter().find(|r| r.key == "D2").unwrap();
+        assert_eq!(row.options[0].word, "done");
+        assert_eq!(row.options[0].disabled, None);
+        // A to-do takes no word but done, and a question has no done.
+        for (key, word) in [("D2", "merge"), ("D1", "done")] {
+            let effects = core.dispatch(
+                AppAction::ItemAnswer {
+                    agent: "ops".into(),
+                    key: key.into(),
+                    word: word.into(),
+                },
+                Clock::at(13),
+            );
+            assert!(effects.is_empty(), "{key} {word}: {effects:?}");
+        }
+        // The tap goes through the same gate: refused at a prompt.
+        core.session_mut(id).unwrap().activity = Activity::WaitingOnYou;
+        let tapped = AppAction::ItemAnswer {
+            agent: "ops".into(),
+            key: "d2".into(),
+            word: "done".into(),
+        };
+        assert!(core.dispatch(tapped.clone(), Clock::at(14)).is_empty());
+        core.session_mut(id).unwrap().activity = Activity::Working;
+        // Saved first, typed only once the record is on disk.
+        let effects = core.dispatch(tapped, Clock::at(20));
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendAnswer { .. })),
+            "{effects:?}"
+        );
+        let sent = finish(&mut core, &effects, Ok(()));
+        assert_eq!(
+            sent,
+            vec![Effect::SendAnswer {
+                host: HostId(id.host_name()),
+                text: "d2 done".into(),
+            }]
+        );
+        assert_eq!(core.item_tap_gate("ops", "D2"), Err("already answered"));
+        let board = core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH);
+        assert_eq!(board.answered[0].key, "D2");
+        assert_eq!(board.answered[0].answer.as_deref(), Some("done"));
+        // The agent reads the line, is told it is recorded, and closes it.
+        let again = call_ok(
+            &mut core,
+            id,
+            "c",
+            ItemCall::Answer {
+                key: "D2".into(),
+                words: "done".into(),
+            },
+            30,
+        );
+        assert!(again.contains("already recorded as tapped"), "{again}");
+        assert_eq!(
+            call_ok(
+                &mut core,
+                id,
+                "d",
+                ItemCall::Done {
+                    key: "D2".into(),
+                    note: None
+                },
+                40
+            ),
+            "D2 done"
+        );
+        let item = store(&core).item("D2").cloned().unwrap();
+        let kinds: Vec<HistoryKind> = item.history.iter().map(|h| h.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                HistoryKind::Asked,
+                HistoryKind::Answered,
+                HistoryKind::CarriedOut,
+                HistoryKind::Changed,
+            ]
+        );
+        assert_eq!(item.answer, None);
+        assert_eq!(core.session(id).unwrap().asking, None);
+    }
+
+    #[test]
+    fn a_call_is_refused_with_a_wrong_token_or_on_a_record_that_is_not_standing() {
+        let (mut core, id) = core_with(agent(), true);
+        let effects = core.dispatch(
+            AppAction::Control {
+                op: "x".into(),
+                action: ControlAction::ItemCall {
+                    id,
+                    token: "wrong".into(),
+                    call: question("q"),
+                },
+            },
+            Clock::at(10),
+        );
+        assert!(effects.is_empty());
+        let outcome = core.take_control_outcome("x").unwrap();
+        assert_eq!(outcome.error.as_deref(), Some("token does not match"));
+
+        let (mut plain, pid) = {
+            let p = project("p");
+            let mut w = Workspace::new(p.clone());
+            let mut r = record(p.id, agent(), 0);
+            r.token_hash = Some(crate::core::token_hash(TOKEN));
+            let id = r.id;
+            w.sessions.push(r);
+            (loaded(vec![w], vec![running(id)]).0, id)
+        };
+        let refused = call_ok(&mut plain, pid, "y", question("q"), 10);
+        assert_eq!(refused, "refused: not a standing agent");
+    }
+
+    #[test]
+    fn the_rules_refuse_what_the_issue_forbids() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("parent"), 10);
+        let child = ItemCall::Open {
+            parent: Some("D1".into()),
+            title: "child".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        };
+        call_ok(&mut core, id, "b", child, 11);
+        let done = call_ok(
+            &mut core,
+            id,
+            "c",
+            ItemCall::Done {
+                key: "D1".into(),
+                note: None,
+            },
+            12,
+        );
+        assert!(done.contains("open child"), "{done}");
+        let drop = call_ok(
+            &mut core,
+            id,
+            "d",
+            ItemCall::Drop {
+                key: "D1".into(),
+                note: None,
+            },
+            13,
+        );
+        assert!(drop.contains("open child"), "{drop}");
+        let bare = ItemCall::Open {
+            parent: None,
+            title: "nothing to answer".into(),
+            body: String::new(),
+            options: vec![],
+            todo: false,
+            links: vec![],
+        };
+        assert!(call_ok(&mut core, id, "e", bare, 14).starts_with("refused"));
+        let nothing = ItemCall::Wait {
+            key: "D1".into(),
+            due: None,
+            event: None,
+            next: "x".into(),
+            authorized: false,
+            note: None,
+        };
+        assert!(call_ok(&mut core, id, "f", nothing, 15).contains("--due or --on"));
+        call_ok(
+            &mut core,
+            id,
+            "g",
+            ItemCall::Done {
+                key: "D1.1".into(),
+                note: None,
+            },
+            16,
+        );
+        call_ok(
+            &mut core,
+            id,
+            "h",
+            ItemCall::Done {
+                key: "D1".into(),
+                note: None,
+            },
+            17,
+        );
+        let late = ItemCall::Open {
+            parent: Some("D1".into()),
+            title: "late".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        };
+        assert!(call_ok(&mut core, id, "i", late, 18).contains("closed"));
+    }
+
+    #[test]
+    fn a_due_wait_is_listed_due_and_counted_on_the_board() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        call_ok(
+            &mut core,
+            id,
+            "b",
+            ItemCall::Wait {
+                key: "D1".into(),
+                due: Some("2023-11-14T22:13:20Z".into()),
+                event: None,
+                next: "deploy".into(),
+                authorized: false,
+                note: None,
+            },
+            11,
+        );
+        let before = UNIX_EPOCH + Duration::from_secs(1_700_000_000 - 60);
+        let after = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 60);
+        assert!(!core.item_board("ops", before, UNIX_EPOCH).waiting[0].due);
+        let board = core.item_board("ops", after, UNIX_EPOCH);
+        assert!(board.waiting[0].due);
+        assert_eq!(board.waiting[0].then.as_deref(), Some("deploy"));
+        let list = core.items_list(id, TOKEN, Some("due"), after).unwrap();
+        assert!(
+            list.starts_with("D1 [waiting]") && list.ends_with("DUE"),
+            "{list}"
+        );
+        assert_eq!(
+            core.items_list(id, TOKEN, Some("due"), before).unwrap(),
+            "no items"
+        );
+        assert!(core.items_list(id, "wrong", None, after).is_err());
+    }
+
+    #[test]
+    fn the_board_counts_what_closed_since_the_day_began() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("q"), 10);
+        call_ok(
+            &mut core,
+            id,
+            "b",
+            ItemCall::Drop {
+                key: "D1".into(),
+                note: None,
+            },
+            10_000,
+        );
+        let closed = Clock::at(10_000).wall;
+        let later = closed + Duration::from_secs(60);
+        assert_eq!(core.item_board("ops", later, closed).done_today, 1);
+        assert_eq!(
+            core.item_board("ops", later, closed + Duration::from_secs(1))
+                .done_today,
+            0
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one life, read through in order
+    fn a_standing_launch_carries_the_items_rule_after_the_owners_flags() {
+        let mut core = loaded(vec![], vec![]).0;
+        core.dispatch(
+            AppAction::NewStanding {
+                name: "ops".into(),
+                agent: AgentKind::ClaudeCode,
+                instructions: None,
+                launch_flags: vec!["--model".into(), "haiku".into()],
+            },
+            Clock::at(1),
+        );
+        let effects = core.dispatch(
+            AppAction::StandingPrepared {
+                name: "Ops".into(),
+                agent: AgentKind::ClaudeCode,
+                launch_flags: vec!["--model".into(), "haiku".into()],
+                result: Ok(crate::ports::standing::PreparedStanding {
+                    dir: PathBuf::from("/data/standing/Ops"),
+                    root: PathBuf::from("/data/standing"),
+                    hash: "h".into(),
+                }),
+            },
+            Clock::at(2),
+        );
+        // A remade agent finds its items.
+        assert!(
+            effects.contains(&Effect::LoadItems {
+                agent: agent_key("Ops")
+            }),
+            "{effects:?}"
+        );
+        let id = core
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.standing.is_some())
+            .map(|s| s.id)
+            .unwrap();
+        let rule = "Bash(/App/switchboard-item:*)".to_owned();
+        let effects = core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    item_allow: Some(rule.clone()),
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: None,
+                }),
+            },
+            Clock::at(3),
+        );
+        let command = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Spawn {
+                    spec: SpawnSpec { command, .. },
+                    ..
+                } => command.clone(),
+                _ => None,
+            })
+            .expect("a spawn");
+        assert_eq!(
+            command,
+            vec![
+                "claude".to_owned(),
+                "--model".into(),
+                "haiku".into(),
+                "--allowedTools".into(),
+                rule.clone(),
+            ]
+        );
+
+        // Not for a session that is not standing.
+        let (mut plain, pid) = {
+            let p = project("p");
+            let mut w = Workspace::new(p.clone());
+            let r = record(p.id, agent(), 0);
+            let id = r.id;
+            w.sessions.push(r);
+            (loaded(vec![w], vec![]).0, id)
+        };
+        let prepare = plain.dispatch(AppAction::RestartSession(pid), Clock::at(5));
+        assert!(
+            prepare
+                .iter()
+                .any(|e| matches!(e, Effect::PrepareLaunch { .. })),
+            "{prepare:?}"
+        );
+        let effects = plain.dispatch(
+            AppAction::LaunchPrepared {
+                id: pid,
+                result: Ok(AgentLaunch {
+                    item_allow: Some(rule),
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: None,
+                }),
+            },
+            Clock::at(6),
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::Spawn { spec, .. } if spec.command.as_ref().is_some_and(|c| c.contains(&"--allowedTools".to_owned()))
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_store_loads_every_standing_agents_items() {
+        let p = project("Standing agents");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, agent(), 0);
+        r.cwd = PathBuf::from("/data/standing/Ops");
+        r.standing = Some(crate::core::Standing::default());
+        w.sessions.push(r);
+        w.sessions.push(record(p.id, agent(), 1));
+        let mut core = AppCore::new();
+        let effects = core.dispatch(
+            AppAction::StoreLoaded(Ok(Loaded {
+                workspaces: vec![w],
+                notices: vec![],
+                ..Loaded::default()
+            })),
+            Clock::at(0),
+        );
+        let loads: Vec<_> = effects
+            .iter()
+            .filter(|e| matches!(e, Effect::LoadItems { .. }))
+            .collect();
+        assert_eq!(
+            loads,
+            vec![&Effect::LoadItems {
+                agent: "ops".into()
+            }]
+        );
+        // An unread file is never written over.
+        let refused = core.dispatch(
+            AppAction::Control {
+                op: "o".into(),
+                action: ControlAction::ItemCall {
+                    id: core.workspaces()[0].sessions[0].id,
+                    token: String::new(),
+                    call: question("q"),
+                },
+            },
+            Clock::at(1),
+        );
+        assert!(refused.is_empty());
+        let _ = ItemsThen::Nothing;
+    }
+
+    #[test]
+    fn an_items_card_stays_when_its_agent_is_gone_and_is_left_off_the_wire() {
+        let (mut core, id) = core_with(agent(), true);
+        let set = new_set(&mut core, 5);
+        core.dispatch(
+            AppAction::AddToWorkingSet {
+                set,
+                target: PinTarget::StandingItems("ops".into()),
+                columns: 24,
+            },
+            Clock::at(6),
+        );
+        pin(&mut core, set, id, 7);
+        assert_eq!(core.working_set(set).unwrap().items.len(), 2);
+        let space = core.working_set(set).unwrap().space;
+        let views = core.set_views(space);
+        let view = views
+            .iter()
+            .find(|v| v.name == core.working_set(set).unwrap().name)
+            .unwrap();
+        assert_eq!(
+            view.items.len(),
+            1,
+            "only the session's card is on the wire"
+        );
+        // No card for an agent that does not exist.
+        core.dispatch(
+            AppAction::AddToWorkingSet {
+                set,
+                target: PinTarget::StandingItems("nobody".into()),
+                columns: 24,
+            },
+            Clock::at(8),
+        );
+        assert_eq!(core.working_set(set).unwrap().items.len(), 2);
+        // The agent's record goes; its card stays.
+        core.dispatch(AppAction::RemoveSession(id), Clock::at(9));
+        assert!(
+            core.working_set(set)
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.target == PinTarget::StandingItems("ops".into()))
+        );
+    }
 }

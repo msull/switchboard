@@ -248,6 +248,7 @@ pub fn show_standing(cx: &mut DrawCtx<'_>, ctx: &Context) {
     };
     let mut keep = true;
     let mut save = false;
+    let helper = cx.state.item_helper.clone();
     egui::Window::new("")
         .id(egui::Id::unique("standing-instructions"))
         .title_bar(false)
@@ -279,7 +280,7 @@ pub fn show_standing(cx: &mut DrawCtx<'_>, ctx: &Context) {
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(base_instructions(draft.agent))
+                            RichText::new(base_instructions(draft.agent, helper.as_deref()))
                                 .text_style(theme::meta())
                                 .color(p.n700),
                         )

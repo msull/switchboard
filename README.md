@@ -122,7 +122,12 @@ the plan, feedback, and response at the end of each review round), and
 instructions below it, with a `.bak` of the last save or of the
 base text's rewrite at a Restart; and the
 `notes.md`, `ledger.md` and `handoff.md` the agent keeps, which
-Switchboard never reads; removing the agent leaves the directory). Sessions run
+Switchboard never reads; removing the agent leaves the directory), and
+`standing-items/<name>.json` (a standing agent's items, by its
+lower-case name, with a `.bak` of the last save: what waits on the owner
+or on a time or an event, written only through `switchboard-item`'s
+calls and a tap on the board; removing the agent keeps it, and an agent
+made again under the name finds it). Sessions run
 on a private tmux server (`tmux -L switchboard`), never on your default
 one. Nothing is written into a project directory except what the Config
 editor saves on your click. Secret values live in the login Keychain,
@@ -186,9 +191,11 @@ as you type; Save is the only time Switchboard writes into
 ```
 
 The bundle carries the binaries side by side in `Contents/MacOS`:
-`switchboard`, `switchboard-hook` (which the app locates next to its own
-executable), `switchboard-env` and `switchboard-ask` (which Dispatch
-locates next to its own) and `dispatch`. Raising a Ghostty
+`switchboard`, `switchboard-hook` and `switchboard-item` (which the app
+locates next to its own executable; a standing agent is taught and
+allowed the latter only when it is there), `switchboard-env` and
+`switchboard-ask` (which Dispatch locates next to its own) and
+`dispatch`. Raising a Ghostty
 window needs Accessibility, and macOS ties that grant to the code
 signature, and the Keychain ties its per-item "always allow" to the
 signer's Team ID. The script signs with `CODESIGN_IDENTITY`, else the
@@ -392,7 +399,11 @@ Dev aids, all environment variables:
   `place-card`, `new-workspace`, `workspace`, `workspace-global`,
   `move-project`, `move-working-set`, `controller`,
   `open-terminal`, `update-check on|off`, `prompt-box`, `theme`, `sleep`,
-  `standing-new <name> [claude|codex]`, `standing-restart <name>`).
+  `standing-new <name> [claude|codex]`, `standing-restart <name>`,
+  `item-open <agent> <title> | <word>=<consequence> ...` (an item on a
+  standing agent's board, a to-do when no option is given, saved as
+  `switchboard-item open` would save it), `add-items-to-working-set
+  <agent> [set]`).
 - `SWITCHBOARD_CONTROLLER=<device>`: the nunchuk's serial port (default: the
   `/dev/cu.usbmodem*` whose USB product name is Feather or MagTag, waited
   for if absent; no other board is ever opened, since a port that never answers
@@ -413,6 +424,7 @@ cargo test --test gate -- --ignored --nocapture     # the Milestone 1 gate items
 src/main.rs              launcher: wires real adapters, opens the window
 src/bin/switchboard-hook.rs  helper Claude Code hooks call (std only)
 src/bin/switchboard-env.rs   runs one child with a session's environment sets, resolved over the control port with its launch token; the sets' setup commands (std and the wire crate only)
+src/bin/switchboard-item.rs  a standing agent's items: open a question with option words or a to-do (`open`, `sub` for a child), record the owner's typed answer, say what an item waits on and what follows, close, annotate and list them, over the control port with its launch token; prints the key, a one-line refusal or the list (std and the wire crate only)
 src/bin/switchboard-ask.rs   marks the session it runs in as asking the owner a one-line question, or a confirm, a choice or a line of text whose answer comes back as its next prompt, or clears it, over the control port with its launch token (std and the wire crate only)
 src/lib.rs               module tree and the layering rules
 src/core/
@@ -421,6 +433,7 @@ src/core/
   reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
   standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`)
+  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time or an event), the tap recorded before it is typed and refused when the pane cannot take a line now (`item_tap_gate`), the board's groups (`item_board`), the helper's list, the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set, Z's radial menu, the session C holds open
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
@@ -438,7 +451,7 @@ src/core/
   dispatch.rs            Dispatch as the app shows it: the runner's last status as views, decisions answered as calls, a ticket's events and full view read once per change and its timeline, a project's supervisor chip, the console session; the stale-runner rule (an older build is restarted once no attempt is open, else named and offered Restart)
   window_fit.rs          a saved window frame fitted before a window is asked for it: to its display's visible frame and to 8192 device pixels a side; the first launch's frame from the primary display
   tests.rs               state-transition tests for the core
-src/ports/               traits: store, host, events, agent, opener, transcript, secrets, project_config, standing (a standing agent's directory: prepare, inspect, read and write its instructions, refresh their base text), round_files, artifacts, changes (a branch's commits and files over its base, one file's diff), controller, control (the operations log), dispatch (Dispatch's port), remote (the identity and paired-device files, and the Bonjour advertisement), updates (the release source: the newest release, its bundle fetched and checked, the swap arranged)
+src/ports/               traits: store, host, events, agent, opener, transcript, secrets, project_config, standing (a standing agent's directory: prepare, inspect, read and write its instructions, refresh their base text), items (a standing agent's items file: load, save), round_files, artifacts, changes (a branch's commits and files over its base, one file's diff), controller, control (the operations log), dispatch (Dispatch's port), remote (the identity and paired-device files, and the Bonjour advertisement), updates (the release source: the newest release, its bundle fetched and checked, the swap arranged)
 src/adapters/
   store.rs               JSON store: atomic writes, .bak, flock
   updates.rs             GitHub Releases over `ureq`: the latest release parsed from the API by a conditional (`If-None-Match`), size-capped request that follows redirects only to two pinned hosts, the zip staged under `$TMPDIR/switchboard-update` and checked against its `.sha256` asset, unpacked with `ditto`, verified with `codesign` and pinned to the running app's Team ID; the swap helper that replaces the bundle after exit and relaunches, keeping the old one aside
@@ -460,6 +473,7 @@ src/adapters/
   dotenv.rs              .env parser (opt-in per project) and .env.example names
   project_config.rs      reads and validates .switchboard/project.json (capped, no symlinks)
   standing.rs            standing agents' directories under <data dir>/standing/: the instructions file written through the store's atomic path (capped, no symlinks, only a direct child of the root), its base text rewritten above the marker on Restart with the owner's bytes kept, its hash, and `handoff.md`'s modified time
+  items.rs               standing agents' items files under <data dir>/standing-items/: one per lower-case name, written through the store's atomic path with a `.bak`, read falling back to it, a newer version never written over, no symlinks, only a direct child of the root
   round_files.rs         a workflow's round files on disk: probe, snapshot into the data dir, delete
   scrollback.rs          read the pipe-pane stream back as plain text (cold sessions); the masked tail with its overlap and the log's version for the remote port
   artifacts.rs           a run's declared outputs: glob under the cwd, modified since the run began
@@ -502,6 +516,7 @@ src/ui/
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header, embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
+  items.rs               a standing agent's items card on a working set: Needs you, Answered, Waiting (due ones marked) and Done today, an option tapped to answer and `done` tapped on a to-do, disabled with the reason while the pane cannot take a line
   working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs

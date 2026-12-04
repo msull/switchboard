@@ -892,6 +892,17 @@ impl AppCore {
                 if let Launch::Argv(extra) = &record.launch {
                     launch.argv.extend(extra.iter().cloned());
                 }
+                // A standing agent may run its items helper unprompted:
+                // the rule is its own flag after the owner's, never
+                // merged into theirs, and repeated flags accumulate
+                // (spike `20261204-0135-item-helper-allow`).
+                if record.standing.is_some()
+                    && record.kind == SessionKind::Agent(AgentKind::ClaudeCode)
+                    && let Some(rule) = launch.item_allow.take()
+                {
+                    launch.argv.push("--allowedTools".into());
+                    launch.argv.push(rule);
+                }
                 // A prompt on the command line is submitted as soon as the
                 // agent is up, which no key sent into the pane could time.
                 // Claude Code's flags that take several values would read

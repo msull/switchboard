@@ -635,8 +635,11 @@ pub struct WindowFrame {
 /// toggle off and the scale at 100. The bump keeps an older build from
 /// dropping them on its next save. v8 added a rule set's filters
 /// (`show_unattended` and `hidden`); a v7 set reads hiding Dispatch's
-/// unattended sessions with every kind shown.
-pub const VIEWS_SCHEMA_VERSION: u32 = 8;
+/// unattended sessions with every kind shown. v9 added a standing
+/// agent's items card (`PinTarget::StandingItems`); a v8 file reads
+/// unchanged, and the bump keeps an older build, which cannot read the
+/// card, from rewriting a file that holds one.
+pub const VIEWS_SCHEMA_VERSION: u32 = 9;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -971,6 +974,9 @@ pub enum PinTarget {
     Session(RecordId),
     /// A file of a project, by its path relative to the root.
     File(ProjectId, PathBuf),
+    /// A standing agent's items, by the agent's name: a name, not a
+    /// record, so a remade agent's card finds its items again.
+    StandingItems(String),
 }
 
 /// A rectangle in grid units: the working set's grid, not pixels.

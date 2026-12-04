@@ -47,6 +47,7 @@ pub fn services() -> Services {
         secrets: std::sync::Arc::new(FakeSecrets::default()),
         project_config: Box::new(FakeProjectConfig),
         standing: Box::new(FakeStanding::default()),
+        items: Box::new(FakeItems::default()),
         round_files: Box::new(FakeRoundFiles),
         changes: Arc::new(FakeChanges::default()),
         working: Arc::new(FakeWorking::default()),
@@ -632,6 +633,7 @@ impl AgentLauncher for FakeAgents {
             AgentKind::Codex => None,
         };
         Ok(AgentLaunch {
+            item_allow: None,
             argv: vec!["fake-agent".into(), kind.label().into(), name.into()],
             env: vec![(RECORD_ID_ENV.into(), record.0.to_string())],
             resume,
@@ -645,6 +647,7 @@ impl AgentLauncher for FakeAgents {
         _cwd: &Path,
     ) -> Result<AgentLaunch, String> {
         Ok(AgentLaunch {
+            item_allow: None,
             argv: vec!["fake-agent".into(), "resume".into(), handle.provider_id()],
             env: vec![(RECORD_ID_ENV.into(), record.0.to_string())],
             resume: Some(handle.clone()),
@@ -1080,5 +1083,36 @@ impl Advertiser for FakeAdvertiser {
     }
     fn withdraw(&mut self) {
         self.log().push(None);
+    }
+}
+
+/// Standing agents' items in memory, by lower-case name. `fail` makes
+/// every save fail with its text. Shared handles, so a test keeps a
+/// clone to read and change it under a running app.
+#[derive(Debug, Default, Clone)]
+pub struct FakeItems {
+    pub stores: Arc<Mutex<HashMap<String, crate::core::items::ItemStore>>>,
+    pub fail: Arc<Mutex<Option<String>>>,
+}
+
+impl crate::ports::items::StandingItems for FakeItems {
+    fn load(&self, name: &str) -> Result<Option<crate::core::items::ItemStore>, String> {
+        Ok(self
+            .stores
+            .lock()
+            .expect("fake items")
+            .get(&crate::core::items::agent_key(name))
+            .cloned())
+    }
+
+    fn save(&self, name: &str, store: &crate::core::items::ItemStore) -> Result<(), String> {
+        if let Some(e) = self.fail.lock().expect("fake items").clone() {
+            return Err(e);
+        }
+        self.stores
+            .lock()
+            .expect("fake items")
+            .insert(crate::core::items::agent_key(name), store.clone());
+        Ok(())
     }
 }

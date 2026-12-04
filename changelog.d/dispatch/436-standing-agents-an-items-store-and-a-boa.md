@@ -1,0 +1,1 @@
+Added: A standing agent keeps what waits on you as items it writes with switchboard-item, and a working-set card lists them by state, shows due times, and lets you answer a question by tapping an option.

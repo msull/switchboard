@@ -25,6 +25,9 @@ const HANDOFF: &str = "handoff.md";
 #[derive(Debug, Clone)]
 pub struct StandingDirs {
     root: PathBuf,
+    /// `switchboard-item`'s absolute path, taught in the base text when
+    /// it is installed.
+    item_helper: Option<PathBuf>,
 }
 
 impl StandingDirs {
@@ -32,7 +35,20 @@ impl StandingDirs {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             root: data_dir.into().join(STANDING_DIR),
+            item_helper: None,
         }
+    }
+
+    /// The same directories, with the items helper taught in the base
+    /// text.
+    #[must_use]
+    pub fn with_item_helper(mut self, helper: Option<PathBuf>) -> Self {
+        self.item_helper = helper;
+        self
+    }
+
+    fn base(&self, agent: AgentKind) -> String {
+        base_instructions(agent, self.item_helper.as_deref())
     }
 
     /// Errs unless `dir` is a direct child of the root, named like a
@@ -77,8 +93,8 @@ fn hash_hex(bytes: &[u8]) -> String {
 }
 
 /// The whole file: Switchboard's base, the marker, the owner's text.
-fn compose(agent: AgentKind, text: &str) -> String {
-    let mut file = base_instructions(agent);
+fn compose(base: String, text: &str) -> String {
+    let mut file = base;
     file.push('\n');
     file.push_str(INSTRUCTIONS_MARKER);
     file.push_str("\n\n");
@@ -88,7 +104,7 @@ fn compose(agent: AgentKind, text: &str) -> String {
 }
 
 /// Write `text` as the owner's part of `dir`'s instructions file.
-fn write_file(dir: &Path, agent: AgentKind, text: &str) -> Result<String, String> {
+fn write_file(dir: &Path, agent: AgentKind, base: String, text: &str) -> Result<String, String> {
     if text.len() > MAX_INSTRUCTIONS_BYTES {
         return Err(format!(
             "the text is over the {MAX_INSTRUCTIONS_BYTES} byte limit"
@@ -96,7 +112,7 @@ fn write_file(dir: &Path, agent: AgentKind, text: &str) -> Result<String, String
     }
     let path = dir.join(agent.instructions_file());
     refuse_symlink(&path)?;
-    let bytes = compose(agent, text).into_bytes();
+    let bytes = compose(base, text).into_bytes();
     JsonStore::write_atomic(dir, &path, &bytes, true).map_err(|e| e.to_string())?;
     Ok(hash_hex(&bytes))
 }
@@ -117,10 +133,10 @@ impl StandingFiles for StandingDirs {
         let path = dir.join(agent.instructions_file());
         refuse_symlink(&path)?;
         let hash = match (instructions, std::fs::read(&path)) {
-            (Some(text), _) => write_file(&dir, agent, text)?,
+            (Some(text), _) => write_file(&dir, agent, self.base(agent), text)?,
             (None, Ok(bytes)) => hash_hex(&bytes),
             (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_file(&dir, agent, "")?
+                write_file(&dir, agent, self.base(agent), "")?
             }
             (None, Err(e)) => return Err(format!("{}: {e}", path.display())),
         };
@@ -169,7 +185,7 @@ impl StandingFiles for StandingDirs {
         if !dir.is_dir() {
             return Err(format!("{} does not exist", dir.display()));
         }
-        write_file(dir, agent, text)
+        write_file(dir, agent, self.base(agent), text)
     }
 
     fn refresh_base(&self, dir: &Path, agent: AgentKind) -> Result<Option<String>, String> {
@@ -188,7 +204,7 @@ impl StandingFiles for StandingDirs {
         // Only the base is replaced: the owner's bytes are carried over
         // as they are, not run through `compose`, which trims, and the
         // size limit is for text the owner sends, not text already here.
-        let mut bytes = base_instructions(agent).into_bytes();
+        let mut bytes = self.base(agent).into_bytes();
         bytes.push(b'\n');
         bytes.extend_from_slice(&old[at..]);
         if bytes != old {
@@ -347,7 +363,10 @@ mod tests {
         let now = std::fs::read_to_string(&file).expect("file");
         assert_eq!(
             now,
-            format!("{}\n{owner}", base_instructions(AgentKind::ClaudeCode))
+            format!(
+                "{}\n{owner}",
+                base_instructions(AgentKind::ClaudeCode, None)
+            )
         );
         assert_eq!(hash, hash_hex(now.as_bytes()));
         assert_eq!(
@@ -395,9 +414,32 @@ mod tests {
     }
 
     #[test]
+    fn the_base_text_teaches_the_items_helper_as_a_plain_command_when_it_is_installed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let helper = PathBuf::from("/Applications/Switchboard.app/Contents/MacOS/switchboard-item");
+        let dirs = StandingDirs::new(tmp.path()).with_item_helper(Some(helper.clone()));
+        let prepared = dirs
+            .prepare("ops", AgentKind::ClaudeCode, Some("mine"))
+            .expect("prepare");
+        let text = std::fs::read_to_string(prepared.dir.join("CLAUDE.md")).expect("file");
+        let base = &text[..text.find(INSTRUCTIONS_MARKER).expect("marker")];
+        assert!(
+            base.contains(&format!("{} open", helper.display())),
+            "{base}"
+        );
+        assert!(base.contains("no cd, pipe, && or ;"), "{base}");
+        assert!(base.contains("already recorded"), "{base}");
+        assert!(base.contains("tapping an option"), "{base}");
+        assert!(base.contains("d98 done"), "{base}");
+        assert!(!base_instructions(AgentKind::Codex, Some(&helper)).contains("tapping"));
+        // No helper beside the app: no paragraph, and no path that is not there.
+        assert!(!base_instructions(AgentKind::ClaudeCode, None).contains("switchboard-item"));
+    }
+
+    #[test]
     fn the_base_text_teaches_the_silent_reply_to_claude_code_only() {
         use crate::core::standing::SILENT_REPLY;
-        assert!(base_instructions(AgentKind::ClaudeCode).contains(SILENT_REPLY));
-        assert!(!base_instructions(AgentKind::Codex).contains(SILENT_REPLY));
+        assert!(base_instructions(AgentKind::ClaudeCode, None).contains(SILENT_REPLY));
+        assert!(!base_instructions(AgentKind::Codex, None).contains(SILENT_REPLY));
     }
 }
