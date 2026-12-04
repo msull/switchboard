@@ -1,0 +1,13 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote the reminders module in `src/lib.rs`, but I couldn't compile or run it. Every shell command I tried (`cargo test`, `rustfmt --check`) was blocked by an approval prompt, so the tests and formatting check are unverified.
+
+What's in the file:
+
+- **`Reminder`**: a public struct with `title: String` and `done: bool`, derives `Debug, Clone, PartialEq, Eq`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`**: trims the title, refuses an empty result with `"reminder title must not be empty"`, and otherwise pushes a new reminder with `done: false`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`**: returns the reminders in insertion order.
+- **Tests**: `add_trims_title_and_refuses_empty` covers trimming, the stored value, and the empty-title error. `list_returns_insertion_order` adds three titles and checks their order.
+
+No dependencies were added. Public items have one-line doc comments. The plan's Step 1 and Step 2 are identical, so I implemented them once.
+
+To verify, run `cargo test` and `cargo fmt -- --check` in the project directory. The formatting of the `assert_eq!` and chained-iterator lines in the tests is my best guess at rustfmt's output, so `cargo fmt` may reflow them.

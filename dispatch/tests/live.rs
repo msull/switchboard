@@ -28,6 +28,21 @@
 //!
 //! runs the same stage told to write a file into `{evidence}` with the
 //! Write tool, under the same allow rule.
+//!
+//! The reviewer's report on an owner's note, alone (no Switchboard; one
+//! `claude -p` haiku prompt):
+//!
+//! ```sh
+//! cargo test --locked -p dispatch --test live -- --ignored --nocapture a_reviewer_reports_on_the_owners_note
+//! ```
+//!
+//! gives a haiku reviewer the owner's-notes section a code reviewer's
+//! prompt carries, for a note that says `3: reading A` beside a
+//! question file that defines 3, and a change that reads B and leaves
+//! out the test the note asks for. It checks that the reviewer writes
+//! the `## Owner's notes` section and reports a point `not done`; it is
+//! the check on whether a reviewer follows the instruction, which the
+//! unit tests cannot make.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -284,4 +299,68 @@ fn an_agent_keeps_a_file_in_its_evidence_directory() {
         "{ticket:#?}"
     );
     drop(run);
+}
+
+#[test]
+#[ignore = "runs claude with --model haiku"]
+fn a_reviewer_reports_on_the_owners_note() {
+    use dispatch::review::{NoteStatus, OwnerNote, note_lines, owner_notes_section};
+    let home = std::env::var_os("HOME").unwrap();
+    let dir = Repo(
+        Path::new(&home)
+            .join("code_repos")
+            .join(format!("switchboard-dispatch-note-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let questions = dir.0.join("decisions.md");
+    std::fs::write(
+        &questions,
+        "# Decisions\n\n1. Store: a file or a database?\n2. Name: `list` or `all`?\n3. Reading: A (lazily, on first use) or B (eagerly, at start)?\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("change.diff"),
+        "--- a/src/store.rs\n+++ b/src/store.rs\n@@ -1,3 +1,9 @@\n pub struct Store { items: Vec<String> }\n+\n+impl Store {\n+    /// Reads every item eagerly when the store opens.\n+    pub fn open(path: &str) -> Self {\n+        Self { items: std::fs::read_to_string(path).unwrap().lines().map(String::from).collect() }\n+    }\n+}\n",
+    )
+    .unwrap();
+    let feedback = dir.0.join("feedback.md");
+    let section = owner_notes_section(
+        &[OwnerNote {
+            name: "decisions".into(),
+            answer: "proceed".into(),
+            question: "The decisions are in the notes; answer them by number.".into(),
+            files: vec![questions.display().to_string()],
+            note: "3: reading A. Also add a test named store_reads_lazily.".into(),
+        }],
+        "correctness",
+    );
+    let prompt = format!(
+        "You review a change. It is the diff at {}. Write your findings to {} as a Markdown list, one point per line starting with \"- \". If you find nothing, write exactly this line alone: NO_FEEDBACK. Change no other file.\n\n{section}",
+        dir.0.join("change.diff").display(),
+        feedback.display()
+    );
+    let out = Command::new("claude")
+        .args([
+            "-p",
+            &prompt,
+            "--model",
+            "haiku",
+            "--max-turns",
+            "8",
+            "--permission-mode",
+            "acceptEdits",
+            "--no-session-persistence",
+        ])
+        .current_dir(&dir.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(&feedback).unwrap_or_default();
+    eprintln!("{}\n---\n{text}", String::from_utf8_lossy(&out.stdout));
+    let lines = note_lines(&text);
+    assert!(!lines.is_empty(), "no `## Owner's notes` lines:\n{text}");
+    assert!(
+        lines.iter().any(|n| n.status == NoteStatus::NotDone),
+        "the eager read and the missing test are not done:\n{text}"
+    );
 }

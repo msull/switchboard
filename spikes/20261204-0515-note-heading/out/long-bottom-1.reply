@@ -1,0 +1,15 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote the implementation to `src/lib.rs`, but I could not compile or test it. The sandbox denied `cargo test` and `cargo fmt --check`, both of which need approval I can't grant myself. Please approve those commands, or run `cargo test` yourself, to confirm the build.
+
+What's in the file:
+
+- **`Reminder`**: a public struct with `title: String` and `done: bool`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`**: trims the title, refuses an empty one with an error string, and appends with `done = false`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`**: returns the reminders in insertion order.
+- **`mark_done(&mut [Reminder], usize) -> Result<(), String>`**: the row's done tap from the owner's addition. It sets `done = true` on the reminder at that index and returns an error string if the index is out of range.
+- **Tests**:
+  - `add_trims_title_and_refuses_empty`
+  - `list_returns_insertion_order`
+  - `reminder_done_tap_marks_it_done`, the test the owner asked for
+
+I read the code through by hand for type and borrow errors and found none, but that is not a substitute for compiling it. No dependencies were added.

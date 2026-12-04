@@ -17,14 +17,14 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use dispatch_control::{
     AttemptView, Body, DecisionView, EventView, EventsView, FILE_TEXT_MAX, LaneFile, LaneView,
-    PathsView, PlanRevision, PlanRoundView, ProjectView, Reply, Request, SOCKET_FILE, Status,
-    TicketView, too_large_reason,
+    NoteRouteView, PathsView, PlanRevision, PlanRoundView, ProjectView, Reply, Request,
+    SOCKET_FILE, Status, TicketView, too_large_reason,
 };
 
 use crate::epoch_ms;
 use crate::events;
 use crate::github::Issues;
-use crate::pipeline::{DeployWait, Pipeline, Source};
+use crate::pipeline::{DeployWait, NoteRoute, Pipeline, Source};
 use crate::scheduler::{Runner, lane_files, shown_lane_files};
 use crate::store::DataDir;
 use crate::ticket::{
@@ -103,7 +103,8 @@ impl Handler {
                     r.decide(ticket, decision, answer, note.as_deref(), now_ms)
                 })?;
                 let t = self.runner.load_ticket(ticket)?;
-                Reply::Decided(decision_view(&t, &d))
+                let p = self.runner.pipeline_of(&t).ok();
+                Reply::Decided(decision_view(&t, p.as_ref(), &d))
             }
             Body::Queue { project, order } => {
                 let ps = if order.is_empty() {
@@ -914,7 +915,7 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
                 ..attempt_view(a)
             })
             .collect(),
-        decisions: t.decisions.iter().map(|d| decision_view(t, d)).collect(),
+        decisions: t.decisions.iter().map(|d| decision_view(t, p, d)).collect(),
         root_project: t.root_project.clone(),
         current_session: t.current_session().cloned(),
         holds: t.holds.iter().map(|h| h.resource.clone()).collect(),
@@ -1075,7 +1076,7 @@ pub fn decision_made_at(t: &Ticket, d: &Decision) -> Option<String> {
 
 /// A pending decision the ticket no longer waits on (it is closing)
 /// reads as `cancelling`, so no view offers to answer it or counts it.
-fn decision_view(t: &Ticket, d: &Decision) -> DecisionView {
+fn decision_view(t: &Ticket, p: Option<&Pipeline>, d: &Decision) -> DecisionView {
     let waiting = t.waiting_on_you().iter().any(|w| w.id == d.id);
     let (state, answer, note) = match &d.state {
         DecisionState::Pending if waiting => ("pending", None, None),
@@ -1118,6 +1119,39 @@ fn decision_view(t: &Ticket, d: &Decision) -> DecisionView {
             .cloned()
             .collect(),
         made_at_head: decision_made_at(t, d),
+        note_routes: note_routes(p, d, waiting),
+    }
+}
+
+/// Where a note would go with each option of a decision the ticket
+/// waits on, or went with the answer of an answered one. Empty for a
+/// cancelling or cancelled decision or an unreadable pipeline copy. An
+/// answered decision never reads as refused: its note was accepted, so
+/// only where it went is told.
+fn note_routes(p: Option<&Pipeline>, d: &Decision, waiting: bool) -> Vec<NoteRouteView> {
+    let Some(p) = p else {
+        return Vec::new();
+    };
+    match &d.state {
+        DecisionState::Pending if waiting => d
+            .options
+            .iter()
+            .map(|a| p.note_route(&d.stage, &d.name, a, &d.options).view(a))
+            .collect(),
+        // A refusal under today's rules says nothing about a note the
+        // runner accepted earlier, so an answered decision then carries
+        // no route rather than a claim the record cannot back.
+        DecisionState::Answered { answer, .. } => {
+            match p.note_route(&d.stage, &d.name, answer, &d.options) {
+                NoteRoute::Goes(goes_to) => vec![NoteRouteView {
+                    answer: answer.clone(),
+                    goes_to,
+                    refusal: None,
+                }],
+                NoteRoute::Refused(_) => Vec::new(),
+            }
+        }
+        DecisionState::Pending | DecisionState::Cancelled => Vec::new(),
     }
 }
 
@@ -2312,6 +2346,103 @@ slots = 1
         );
     }
 
+    /// A ticket taken through the port, waiting on decision `d1`, a
+    /// gate's question at the last stage, `investigate`.
+    fn waiting_on_a_gate(h: &mut Handler) -> String {
+        let Reply::Taken(t) = h.handle(
+            &Request::new(
+                "1",
+                Body::Take {
+                    project: "P".into(),
+                    issue: "#7".into(),
+                },
+            ),
+            1_000,
+        ) else {
+            panic!("taken")
+        };
+        let mut ticket = h.runner.load_ticket(&t.id).unwrap();
+        ticket.decisions.push(Decision {
+            id: "d1".into(),
+            stage: "investigate".into(),
+            name: "inspect".into(),
+            kind: crate::ticket::DecisionKind::Permission,
+            question: "Go?".into(),
+            options: vec!["proceed".into(), "rerun".into(), "park".into()],
+            recommendation: None,
+            attempt: None,
+            state: DecisionState::Pending,
+            made_ms: 1_000,
+            refusals: Vec::new(),
+        });
+        h.runner.save_ticket(&mut ticket, 1_000).unwrap();
+        t.id
+    }
+
+    fn decide(h: &mut Handler, ticket: &str, answer: &str, note: Option<&str>) -> Reply {
+        h.handle(
+            &Request::new(
+                "2",
+                Body::Decide {
+                    ticket: ticket.to_owned(),
+                    decision: "d1".into(),
+                    answer: answer.into(),
+                    note: note.map(str::to_owned),
+                    by: None,
+                },
+            ),
+            2_000,
+        )
+    }
+
+    #[test]
+    fn a_note_no_agent_reads_is_refused_and_the_decision_still_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let id = waiting_on_a_gate(&mut h);
+        let Reply::Ticket(view) =
+            h.handle(&Request::new("t", Body::Ticket { id: id.clone() }), 1_500)
+        else {
+            panic!("ticket")
+        };
+        let routes = &view.decisions[0].note_routes;
+        assert_eq!(
+            routes.iter().map(|r| r.answer.as_str()).collect::<Vec<_>>(),
+            ["proceed", "rerun", "park"]
+        );
+        assert!(routes[0].refusal.is_some(), "{routes:?}");
+        assert_eq!(
+            routes[2].clause().as_deref(),
+            Some("no agent reads this note")
+        );
+        let refused = decide(&mut h, &id, "proceed", Some("also add X"));
+        assert!(
+            matches!(&refused, Reply::Failed { reason }
+                if reason.contains("no stage after `investigate` reads this note")
+                    && reason.contains("`rerun --note` instead (sends it back to `investigate`)")),
+            "{refused:?}"
+        );
+        assert!(h.runner.load_ticket(&id).unwrap().decisions[0].pending());
+        // A blank note is no note. An answered decision is never shown
+        // as refused, whatever today's rules would say of a note on it:
+        // it carries no route at all.
+        let Reply::Decided(d) = decide(&mut h, &id, "proceed", Some("  ")) else {
+            panic!("a blank note is accepted")
+        };
+        assert!(d.note_routes.is_empty(), "{:?}", d.note_routes);
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let id = waiting_on_a_gate(&mut h);
+        let Reply::Decided(d) = decide(&mut h, &id, "park", Some("not now")) else {
+            panic!("a note on park is accepted")
+        };
+        assert_eq!(d.note_routes.len(), 1);
+        assert_eq!(
+            d.note_routes[0].clause().as_deref(),
+            Some("no agent reads this note")
+        );
+    }
+
     #[test]
     fn only_revise_on_finalize_needs_a_note() {
         let decision = |name: &str, options: &[&str]| Decision {
@@ -2328,9 +2459,17 @@ slots = 1
             refusals: Vec::new(),
         };
         let t = crate::ticket::blank();
-        let view = decision_view(&t, &decision("finalize", &["finalize", "revise", "park"]));
+        let view = decision_view(
+            &t,
+            None,
+            &decision("finalize", &["finalize", "revise", "park"]),
+        );
         assert_eq!(view.needs_note, ["revise"]);
-        let view = decision_view(&t, &decision("inspect", &["proceed", "rerun", "park"]));
+        let view = decision_view(
+            &t,
+            None,
+            &decision("inspect", &["proceed", "rerun", "park"]),
+        );
         assert!(view.needs_note.is_empty());
     }
 

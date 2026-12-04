@@ -10833,6 +10833,50 @@ mod dispatch_page {
         assert!(core.session(id).unwrap().asking.is_some());
     }
 
+    /// A device's answer with a note the runner would refuse is refused
+    /// before it is sent, by the route the decision carries.
+    #[test]
+    fn a_note_refused_by_its_route_is_refused_before_it_is_sent() {
+        use crate::ports::dispatch::NoteRouteView;
+        let d = DecisionView {
+            id: "d1".into(),
+            options: vec!["done".into(), "park".into()],
+            note_routes: vec![
+                NoteRouteView {
+                    answer: "done".into(),
+                    goes_to: Vec::new(),
+                    refusal: Some("no stage after `try` reads this note".into()),
+                },
+                NoteRouteView {
+                    answer: "park".into(),
+                    ..NoteRouteView::default()
+                },
+            ],
+            ..DecisionView::default()
+        };
+        assert_eq!(
+            crate::core::tickets::note_refusal(&d, &["done"], Some("x")).as_deref(),
+            Some("no stage after `try` reads this note")
+        );
+        assert_eq!(
+            crate::core::tickets::note_refusal(&d, &["done"], None),
+            None
+        );
+        assert_eq!(
+            crate::core::tickets::note_refusal(&d, &["done"], Some(" ")),
+            None
+        );
+        assert_eq!(
+            crate::core::tickets::note_refusal(&d, &["park"], Some("x")),
+            None
+        );
+        let copied = crate::core::tickets::TicketDecision::from(&d);
+        assert_eq!(
+            copied.note_routes[0].refusal.as_deref(),
+            Some("no stage after `try` reads this note")
+        );
+    }
+
     /// The plan tab's feedback block, and the card's Revise…, apply to a
     /// pending `finalize` that offers `revise` on a stage reviewing the
     /// plan, and to nothing else.

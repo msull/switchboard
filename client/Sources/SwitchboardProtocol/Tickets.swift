@@ -22,6 +22,9 @@ public struct TicketDecisionView: Decodable, Sendable, Equatable, Identifiable {
     public let answeredMs: UInt64?
     /// The options refused without a note.
     public let needsNote: [String]
+    /// Where a note goes with each option, or went with the answer;
+    /// `nil` from a host that predates it.
+    public let noteRoutes: [TicketNoteRouteView]?
 
     public var pending: Bool { state == "pending" }
 
@@ -31,13 +34,14 @@ public struct TicketDecisionView: Decodable, Sendable, Equatable, Identifiable {
         case answeredBy = "answered_by"
         case answeredMs = "answered_ms"
         case needsNote = "needs_note"
+        case noteRoutes = "note_routes"
     }
 
     public init(
         id: String, stage: String = "plan", name: String, question: String, options: [String],
         recommendation: String? = nil, multiple: Bool = false, state: String = "pending",
         answer: String? = nil, note: String? = nil, madeMs: UInt64 = 0, answeredBy: String? = nil,
-        answeredMs: UInt64? = nil, needsNote: [String] = []
+        answeredMs: UInt64? = nil, needsNote: [String] = [], noteRoutes: [TicketNoteRouteView]? = nil
     ) {
         self.id = id
         self.stage = stage
@@ -53,6 +57,26 @@ public struct TicketDecisionView: Decodable, Sendable, Equatable, Identifiable {
         self.answeredBy = answeredBy
         self.answeredMs = answeredMs
         self.needsNote = needsNote
+        self.noteRoutes = noteRoutes
+    }
+}
+
+/// Where a note given with `answer` goes: the stages that read it, or
+/// why the runner refuses it. Neither is a note no agent reads.
+public struct TicketNoteRouteView: Decodable, Sendable, Equatable {
+    public let answer: String
+    public let goesTo: [String]
+    public let refusal: String?
+
+    enum CodingKeys: String, CodingKey {
+        case answer, refusal
+        case goesTo = "goes_to"
+    }
+
+    public init(answer: String, goesTo: [String] = [], refusal: String? = nil) {
+        self.answer = answer
+        self.goesTo = goesTo
+        self.refusal = refusal
     }
 }
 

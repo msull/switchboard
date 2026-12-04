@@ -19,7 +19,7 @@ use crate::git::{Adopted, Confine, Network, Push, Repo, is_clean_beside, yyyymmd
 use crate::github::{Checks, Gh, PullRequests, github_repo};
 use crate::health::Health;
 use crate::pipeline::{
-    Context, DeployWait, Gate, Lane, OnDirty, Pipeline, Rate, Stage, StageKind, Write,
+    Context, DeployWait, Gate, Lane, NoteRoute, OnDirty, Pipeline, Rate, Stage, StageKind, Write,
     base_context, env_key, env_sets,
 };
 use crate::port::Port;
@@ -600,9 +600,7 @@ impl Runner {
 
     /// The pipeline a ticket runs under: its own copy.
     pub fn pipeline_of(&self, t: &Ticket) -> Result<Pipeline> {
-        let text = std::fs::read_to_string(&t.pipeline_file)
-            .with_context(|| format!("read {}", t.pipeline_file.display()))?;
-        Pipeline::parse(&text)
+        Pipeline::of_ticket(t)
     }
 
     /// The rates a ticket's tokens are priced at: the defaults under
@@ -5563,6 +5561,9 @@ impl Runner {
             }
         }
         q.push_str(&deployed_and_served(t, p));
+        if let Some(summary) = review_summary(t, p, lane) {
+            q.push_str(&crate::review::owner_notes_listing(summary));
+        }
         q
     }
 
@@ -9613,6 +9614,28 @@ impl Runner {
                     crate::supervisor::OWNER_ROUTES
                 );
             }
+            // A note no agent would read is refused, not dropped; the
+            // decision still waits. An unreadable pipeline refuses
+            // nothing: the answer is the owner's way out of it.
+            if note.is_some_and(|n| !n.trim().is_empty()) {
+                match self.pipeline_of(&t) {
+                    Ok(p) => {
+                        let d = t.decisions.iter().find(|d| d.id == decision);
+                        if let Some(d) = d
+                            && let NoteRoute::Refused(why) =
+                                p.note_route(&d.stage, &d.name, answer, &d.options)
+                        {
+                            return Err(UsageError(why).into());
+                        }
+                    }
+                    Err(e) => log::warn!("ticket {ticket}: note route unread: {e:#}"),
+                }
+            }
+            let d = t
+                .decisions
+                .iter_mut()
+                .find(|d| d.id == decision)
+                .with_context(|| format!("ticket {ticket} has no pending decision {decision}"))?;
             d.state = DecisionState::Answered {
                 answer: answer.into(),
                 note: note.map(str::to_owned),
@@ -11799,7 +11822,9 @@ fn stage_prompt(
             ev.dir.display().to_string(),
         );
     }
-    let prompt = guidance_prelude(guidance, &vars)? + &vars.render_checked(template)?;
+    let prompt = owner_notes_prelude(t, p, stage, lane)
+        + &guidance_prelude(guidance, &vars)?
+        + &vars.render_checked(template)?;
     Ok((prompt, env))
 }
 
@@ -12900,10 +12925,49 @@ pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
 /// `{decisions.X}` and `{decisions.X.note}` for every decision a gate of
 /// the pipeline or Dispatch asks: the newest answer a reader in `lane`
 /// sees, and empty while there is none, so an unanswered decision never
-/// reaches an agent as written. A decision about an attempt is seen
-/// where that attempt's writes are; a later answer (a gate asked again
-/// after a `rerun`) takes over from an earlier one.
+/// reaches an agent as written.
 fn decision_vars(vars: &mut Vars, t: &Ticket, p: &Pipeline, lane: Option<&str>) {
+    let newest = newest_answers(t, p, lane);
+    for name in decision_names_of(p) {
+        let (answer, note) = newest
+            .iter()
+            .find(|a| a.name == name)
+            .map_or((String::new(), String::new()), |a| {
+                (a.answer.clone(), a.note.clone())
+            });
+        vars.set(format!("decisions.{name}"), answer)
+            .set(format!("decisions.{name}.note"), note);
+    }
+}
+
+/// Every decision a gate of the pipeline or Dispatch asks, by name.
+fn decision_names_of(p: &Pipeline) -> BTreeSet<&str> {
+    p.gate_decisions()
+        .into_iter()
+        .chain(DECISIONS.iter().copied())
+        .collect()
+}
+
+/// A decision's newest answer, with its note: what `{decisions.X}`
+/// renders, what an agent stage is given at its top, and what a code
+/// reviewer holds the branch to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnsweredNote {
+    pub name: String,
+    pub answer: String,
+    /// Empty when the answer carried none.
+    pub note: String,
+    /// The stage the decision was asked at.
+    pub stage: String,
+    /// The question as the owner was shown it.
+    pub question: String,
+}
+
+/// The newest answer to each decision a reader in `lane` sees, in name
+/// order. A decision about an attempt is seen where that attempt's
+/// writes are; a later answer (a gate asked again after a `rerun`) takes
+/// over from an earlier one, note and all.
+pub(crate) fn newest_answers(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vec<AnsweredNote> {
     let seen = |d: &Decision| {
         d.attempt.as_ref().is_none_or(|(stage, n)| {
             t.attempts
@@ -12912,32 +12976,72 @@ fn decision_vars(vars: &mut Vars, t: &Ticket, p: &Pipeline, lane: Option<&str>) 
                 .is_none_or(|a| visible(p, lane, a))
         })
     };
-    let names: BTreeSet<&str> = p
-        .gate_decisions()
+    decision_names_of(p)
         .into_iter()
-        .chain(DECISIONS.iter().copied())
-        .collect();
-    for name in names {
-        let latest = t
-            .decisions
-            .iter()
-            .filter(|d| d.name == name && seen(d))
-            .filter_map(|d| match &d.state {
-                DecisionState::Answered {
-                    answer,
-                    note,
-                    at_ms,
-                    ..
-                } => Some((*at_ms, answer, note)),
-                _ => None,
-            })
-            .max_by_key(|(at_ms, ..)| *at_ms);
-        let (answer, note) = latest.map_or((String::new(), String::new()), |(_, a, n)| {
-            (a.clone(), n.clone().unwrap_or_default())
-        });
-        vars.set(format!("decisions.{name}"), answer)
-            .set(format!("decisions.{name}.note"), note);
-    }
+        .filter_map(|name| {
+            t.decisions
+                .iter()
+                .filter(|d| d.name == name && seen(d))
+                .filter_map(|d| match &d.state {
+                    DecisionState::Answered {
+                        answer,
+                        note,
+                        at_ms,
+                        ..
+                    } => Some((*at_ms, d, answer, note)),
+                    _ => None,
+                })
+                .max_by_key(|(at_ms, ..)| *at_ms)
+                .map(|(_, d, answer, note)| AnsweredNote {
+                    name: name.to_owned(),
+                    answer: answer.clone(),
+                    note: note.clone().unwrap_or_default(),
+                    stage: d.stage.clone(),
+                    question: d.question.clone(),
+                })
+        })
+        .collect()
+}
+
+/// The summary of the newest completed code review a reader in `lane`
+/// sees.
+fn review_summary<'a>(t: &'a Ticket, p: &Pipeline, lane: Option<&str>) -> Option<&'a Path> {
+    t.attempts
+        .iter()
+        .filter(|a| a.state == AttemptState::Complete && visible(p, lane, a))
+        .filter(|a| {
+            p.stages
+                .iter()
+                .any(|s| s.name == a.stage && s.kind() == StageKind::Review)
+        })
+        .filter_map(|a| a.artifacts.get("summary").map(|s| (a.ended_ms, s)))
+        .max_by_key(|(ended, _)| *ended)
+        .map(|(_, s)| s.as_path())
+}
+
+/// The notes the owner gave with a forward answer whose default stage
+/// is `stage`, as the paragraph at the top of its prompt. Each opens with
+/// the line "The owner said, when answering X:", which must not be
+/// reworded: spike 20261204-0515-note-heading showed an agent attends
+/// to a note opened this way. Empty when there is none.
+fn owner_notes_prelude(t: &Ticket, p: &Pipeline, stage: &Stage, lane: Option<&str>) -> String {
+    newest_answers(t, p, lane)
+        .into_iter()
+        .filter(|a| !a.note.trim().is_empty())
+        .filter(|a| crate::note_use(&a.name, &a.answer) == crate::NoteUse::Forward)
+        .filter(|a| {
+            p.default_note_stage(&a.stage, &a.name)
+                .is_some_and(|s| s.name == stage.name)
+        })
+        .fold(String::new(), |mut out, a| {
+            let _ = write!(
+                out,
+                "The owner said, when answering {}:\n\n{}\n\n",
+                a.name,
+                a.note.trim()
+            );
+            out
+        })
 }
 
 /// Whether a reader in `lane` (none in the root) sees what attempt `a`
@@ -15052,6 +15156,118 @@ prompt = "Decided: {decisions.lead} ({decisions.lead.note}); {decisions.look.not
         assert_eq!(field(&vars, "decisions.lanes.note").as_deref(), Some(""));
         let prompt = vars.render(p.stages[2].prompt.as_deref().unwrap());
         assert_eq!(prompt, "Decided:  (); .");
+    }
+
+    /// A gate, then an agent stage whose prompt holds `extra`, then a
+    /// code review when `review`.
+    fn noted_pipeline_with(extra: &str, review: bool) -> Pipeline {
+        let review = if review {
+            "\n[[stages]]\nname = \"review-code\"\nreviewers = [\"agent\"]\nimplementer = \"agent\"\ngate = { kind = \"command\", like = \"implement\" }\n"
+        } else {
+            ""
+        };
+        crate::pipeline::two_lanes(&format!(
+            r#"
+[[stages]]
+name = "lead"
+gate = {{ kind = "human", decision = "lead" }}
+
+[[stages]]
+name = "implement"
+operator = "agent"
+prompt = "Implement it. {extra}"
+gate = {{ kind = "command", argv = ["true"], in = "lane" }}
+{review}"#
+        ))
+    }
+
+    /// `noted_pipeline_with` and a code review, so a forward note is
+    /// accepted.
+    fn noted_pipeline(extra: &str) -> Pipeline {
+        noted_pipeline_with(extra, true)
+    }
+
+    fn implement_prompt(t: &Ticket, p: &Pipeline) -> String {
+        stage_prompt(t, p, &p.stages[1], "agent", None, &BTreeMap::new(), None)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn a_forward_note_opens_the_next_agent_s_prompt_until_a_newer_answer_replaces_it() {
+        let p = noted_pipeline("");
+        let mut t = crate::ticket::blank();
+        decided(
+            &mut t,
+            "lead",
+            1,
+            "root",
+            "finalize",
+            Some(("finalize", Some("Add a done tap.\n"), 5)),
+        );
+        let prompt = implement_prompt(&t, &p);
+        assert!(
+            prompt.starts_with(
+                "The owner said, when answering finalize:\n\nAdd a done tap.\n\nImplement it."
+            ),
+            "{prompt}"
+        );
+        // A relaunch renders it again from the decisions; a newer answer
+        // with no note takes it away.
+        assert_eq!(implement_prompt(&t, &p), prompt);
+        decided(
+            &mut t,
+            "lead",
+            2,
+            "root",
+            "finalize",
+            Some(("finalize", None, 9)),
+        );
+        assert!(implement_prompt(&t, &p).starts_with("Implement it."));
+        // A `park` or a send-back's note is not forwarded here.
+        let mut t = crate::ticket::blank();
+        decided(
+            &mut t,
+            "lead",
+            1,
+            "root",
+            "lead",
+            Some(("park", Some("why"), 5)),
+        );
+        assert!(implement_prompt(&t, &p).starts_with("Implement it."));
+    }
+
+    #[test]
+    fn a_refused_forward_note_is_never_put_in_a_prompt() {
+        // No code review and nothing naming the note: `decide` refuses
+        // it, and a note already on the ticket is not delivered either.
+        let p = noted_pipeline_with("", false);
+        let mut t = crate::ticket::blank();
+        decided(
+            &mut t,
+            "lead",
+            1,
+            "root",
+            "finalize",
+            Some(("finalize", Some("Add a done tap."), 5)),
+        );
+        assert!(implement_prompt(&t, &p).starts_with("Implement it."));
+    }
+
+    #[test]
+    fn a_stage_that_names_the_note_gets_it_once_where_it_names_it() {
+        let p = noted_pipeline("Owner: {decisions.finalize.note}");
+        let mut t = crate::ticket::blank();
+        decided(
+            &mut t,
+            "lead",
+            1,
+            "root",
+            "finalize",
+            Some(("finalize", Some("Add a done tap."), 5)),
+        );
+        let prompt = implement_prompt(&t, &p);
+        assert_eq!(prompt, "Implement it. Owner: Add a done tap.");
     }
 
     #[test]

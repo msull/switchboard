@@ -5148,6 +5148,81 @@ Known gaps:
   does not lead it). It is handled whatever made it.
 - A cheaper first clone is #421.
 
+## A note on an answer reaches the work or is refused (2026-12-04)
+
+Built (#447, spike `20261204-0515-note-heading`): a note given with an
+answer is either read by an agent or refused at `decide`, never saved
+for no one. The rule is one function, `note_use(name, answer)` in
+`dispatch/src/lib.rs`, which follows the arms of the runner's answer
+loop: `Read` (a `revise`, a `rerun` or send-back, a review's
+`fix`/`accept`/`more`: the answer's own action carries the note),
+`Forward` (`finalize`, `continue`, `proceed`, `done`: the action reads
+no note), `Park`, and `Unread` (`lanes`, `rerun` answered
+`check`/`keep`/`accept`, `recheck`, `reuse`/`fresh`, `message`
+answers, `retry`, `relaunch`, `stuck`). `Pipeline::note_route` turns it
+into where the note goes, read off the ticket's frozen copy alone, so
+nothing is stored and no record changed: a forward note is accepted
+only when a later stage's templates name `{decisions.<name>.note}` or a
+code review stage follows the gate, and then goes to those stages and
+to the first later agent stage when it does not name it; an agent stage
+after the gate does not by itself accept a note, because nobody would
+hold the branch to it. A refused note is refused with the alternative
+the decision offers (`revise --note`, `rerun --note` naming the stage it
+sends back to, or no note). An unread answer's note is refused; a
+`park` takes its note and says no agent reads it. A blank note is no
+note; an unreadable pipeline copy refuses nothing.
+
+Delivery: the default stage's prompt opens with `The owner said, when
+answering <name>:` and the note, the placement the spike tested (3/3
+at the top of a short and of a ~3,000-word plan, 0/3 for the control),
+recomputed from the decisions at every launch, so it holds until a
+newer answer to the same decision replaces it. A stage that names the
+note gets it where it names it and no paragraph. Code reviewers get
+every newest non-blank note but a `park`'s and the review's own
+(`review-code`, `review-cap`, `resolution`, whose notes scope the fix
+pass), each with the question it answered and the existing files that
+question's template names, and report each point under `## Owner's
+notes` as `done`, `not done` (also raised as a point) or `not checked`
+with a reason (never a point). The round file collects those lines per
+reviewer (`N1 (style)`, `N1 (correctness)`), the summary keeps them,
+and the try gate's question lists the `not done` and `not checked`
+ones, at most 20 each; nothing about them holds a round open or gates
+an answer.
+
+Where it is said: `dispatch decide`, `show`'s answered list and the
+`answered` event end with `; note goes to: <stages>` or `; no agent
+reads this note`; `DecisionView.note_routes` carries the route per
+option over the port; the Dispatch page disables an answer whose note
+would be refused (its hover is the refusal) and lists where the note
+goes under the box; a device's answer is refused by the app before it
+is sent. `dispatch check` warns of each human gate whose forward note
+would be refused.
+
+Departures from the issue: the spike sits at its time-stamped path with
+no index row (the `spikes/README.md` rule); the plan reviewer is not
+given the notes, because its workflow definition is named by a hash of
+its text and the only per-start channel opens a run as the owner's
+objection; a forward note is also accepted when a later stage names it
+without a code review, which keeps the `decisions` gate's note working
+in a pipeline with no review.
+
+Status: built and tested with fakes and invented pipelines. Not run
+against a real review: whether a reviewer, or an implementer under a
+real pipeline prompt, follows a note is unresolved; the ignored
+`a_reviewer_reports_on_the_owners_note` in `dispatch/tests/live.rs` is
+that check.
+
+Known gaps:
+
+- The plan reviewer reads a note only where its own `review_first`
+  names it. A per-start `owner_notes` field on `WorkflowStart` would give
+  it the notes without a per-ticket definition; it changes the app's
+  `src/core/control.rs` and is left to the owner.
+- A note given before this build with an answer now refused stays
+  saved; `show` and the event print no route clause for it.
+- The delivery reaches attempts not yet launched; the decide-time parts
+  reach a running ticket once the runner restarts on this build.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

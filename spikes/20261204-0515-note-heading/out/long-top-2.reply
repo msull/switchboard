@@ -1,0 +1,16 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote `src/lib.rs` but have not compiled or run it. My `cargo test` and `rustfmt` calls were blocked by the approval gate, so the code is checked only by reading it.
+
+What's in `src/lib.rs`:
+- **`Reminder`** with public `title: String` and `done: bool`, plus a `tap_done(&mut self)` method that sets `done = true` (your addition 1).
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`** trims the title, refuses an empty one with an error string, and appends with `done = false`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`** returns the list in insertion order.
+- Public items have one-line doc comments. There are no dependencies.
+- Tests:
+  - `add_reminder_trims_title_and_refuses_empty`
+  - `list_reminders_returns_insertion_order`
+  - `reminder_done_tap_marks_it_done` (your addition 2)
+
+The plan's Steps 2–60 repeat Step 1 word for word, so I implemented the spec once.
+
+To verify, run `cargo fmt` and `cargo test` in the project directory. I can run them if you approve the commands.

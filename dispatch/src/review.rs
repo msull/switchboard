@@ -97,6 +97,15 @@ const DECIDED_HEADING: &str = "Found but not done";
 /// is not a point.
 const NOTES_HEADING: &str = "Reviewer notes";
 
+/// The section, of a reviewer's feedback, a round file and a summary,
+/// where each point of the owner's notes is reported done, not done or
+/// not checked. Not points: a `not done` is raised in Points as well.
+pub const OWNER_NOTES_HEADING: &str = "Owner's notes";
+
+/// What the round file says of its owner's-notes section.
+const OWNER_NOTES_INTRO: &str =
+    "Each point of the owner's notes, as a reviewer found it on the branch; not points.";
+
 /// The round file's section of the previous round's points that the
 /// owner's fix note kept from the fix pass: closed, not open.
 pub(crate) const SKIPPED_HEADING: &str = "Left out by the fix note";
@@ -577,6 +586,10 @@ impl Runner {
         if let Some(decided) = decided_text(&plans, &vars) {
             prompt.push_str("\n\n");
             prompt.push_str(&decided);
+        }
+        if let Some(owner) = owner_notes_text(t, p, &vars, lane, &stage.name, &r.name) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&owner);
         }
         prompt.push_str("\n\n");
         prompt.push_str(REVIEW_STYLE);
@@ -1229,7 +1242,9 @@ impl Runner {
         if !settle_file(&rm.feedback, &mut rm.settle)? {
             return Ok(());
         }
-        let text = std::fs::read_to_string(&rm.feedback).unwrap_or_default();
+        // The owner's-notes section beside the sentinel is a report,
+        // not a finding.
+        let text = without_owner_notes(&std::fs::read_to_string(&rm.feedback).unwrap_or_default());
         rm.result = Some(if text.trim() == no_feedback {
             ReviewerResult::Clean
         } else {
@@ -3610,18 +3625,31 @@ fn aggregate(
         );
         section(&mut out, SKIPPED_HEADING, Some(SKIPPED_INTRO), &skips);
     }
-    section(
-        &mut out,
-        NOTES_HEADING,
-        Some("Not points: what a reviewer said of the round."),
-        &note_lines,
-    );
+    closing_sections(&mut out, round, &note_lines);
     Aggregated {
         text: out,
         open: u32::try_from(open).unwrap_or(u32::MAX),
         left,
         decided: decided_lines,
     }
+}
+
+/// A round file's sections that are not points, written whatever the
+/// round found: the reviewers' report on the owner's notes and what
+/// they said of the round.
+fn closing_sections(out: &mut String, round: &ReviewRound, note_lines: &[String]) {
+    section(
+        out,
+        OWNER_NOTES_HEADING,
+        Some(OWNER_NOTES_INTRO),
+        &owner_report(round),
+    );
+    section(
+        out,
+        NOTES_HEADING,
+        Some("Not points: what a reviewer said of the round."),
+        note_lines,
+    );
 }
 
 /// A point as an id and its text.
@@ -3683,7 +3711,7 @@ fn collect_points(round: &ReviewRound, no_feedback: &str) -> Points {
         if r.result != Some(ReviewerResult::Findings) {
             continue;
         }
-        let text = std::fs::read_to_string(&r.feedback).unwrap_or_default();
+        let text = without_owner_notes(&std::fs::read_to_string(&r.feedback).unwrap_or_default());
         if text.trim() == no_feedback {
             continue;
         }
@@ -3734,6 +3762,205 @@ fn collect_points(round: &ReviewRound, no_feedback: &str) -> Points {
         }
     }
     (points, withdrawn, kept, notes)
+}
+
+/// Whether `line` is a Markdown heading naming the owner's-notes
+/// section, at any level.
+fn is_owner_heading(line: &str) -> bool {
+    line.starts_with('#')
+        && line
+            .trim_start_matches('#')
+            .trim()
+            .eq_ignore_ascii_case(OWNER_NOTES_HEADING)
+}
+
+/// A reviewer's feedback without its owner's-notes section: what is
+/// read for points and for the no-findings sentinel. The section runs
+/// to the next heading.
+fn without_owner_notes(text: &str) -> String {
+    let mut inside = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            inside = is_owner_heading(t);
+        }
+        if !inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The list items of `text`'s owner's-notes section, at any heading
+/// level, without their markers.
+fn owner_section_items(text: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            inside = is_owner_heading(t);
+        } else if inside && let Some(item) = point_text(t) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Every reviewer's owner's-notes lines for the round file, each
+/// written `<id> (<reviewer>): <status>: <text>` whatever tag the
+/// reviewer gave it, so two reviewers' `N1` stay apart. A reviewer with
+/// no findings may still report on the notes.
+fn owner_report(round: &ReviewRound) -> Vec<String> {
+    round
+        .reviewers
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.result,
+                Some(ReviewerResult::Findings | ReviewerResult::Clean)
+            )
+        })
+        .flat_map(|r| {
+            let text = std::fs::read_to_string(&r.feedback).unwrap_or_default();
+            owner_section_items(&text)
+                .into_iter()
+                .map(|item| {
+                    let n = parse_note_line(&item);
+                    let id = if n.id.is_empty() { "?" } else { &n.id };
+                    match n.status {
+                        Some(status) => format!("{id} ({}): {}: {}", r.name, status.word(), n.text),
+                        None => format!("{id} ({}): {}", r.name, n.text),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// How a reviewer found one point of the owner's notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteStatus {
+    Done,
+    NotDone,
+    /// Not judged from the branch, with the reason; also any line whose
+    /// status is not one of the three, so nothing drops out of sight.
+    NotChecked,
+}
+
+impl NoteStatus {
+    /// The word a line spells it with.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::NotDone => "not done",
+            Self::NotChecked => "not checked",
+        }
+    }
+}
+
+/// One point of the owner's notes as a round file reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteLine {
+    /// The reviewer's number for the point: `N1`, `N2`, ...
+    pub id: String,
+    /// The reviewer, from the parenthesis after the id.
+    pub by: Option<String>,
+    pub status: NoteStatus,
+    /// What follows the status; the whole line when it names none.
+    pub text: String,
+    /// The line as written, without its list marker.
+    pub line: String,
+}
+
+/// A line's parts: id, tag, recognised status (if any) and text.
+struct ParsedNote {
+    id: String,
+    by: Option<String>,
+    status: Option<NoteStatus>,
+    text: String,
+}
+
+/// `N1 (tag): done: text`, the tag optional; a line with no
+/// recognisable status keeps its whole text after the id.
+fn parse_note_line(item: &str) -> ParsedNote {
+    let item = item.trim();
+    let Some((head, rest)) = item.split_once(':') else {
+        return ParsedNote {
+            id: String::new(),
+            by: None,
+            status: None,
+            text: item.to_owned(),
+        };
+    };
+    let (id, by) = match head.split_once(" (") {
+        Some((id, tag)) => (id.trim(), Some(tag.trim_end_matches(')').trim().to_owned())),
+        None => (head.trim(), None),
+    };
+    let rest = rest.trim();
+    let lower = rest.to_ascii_lowercase();
+    let status = [
+        ("not done", NoteStatus::NotDone),
+        ("not checked", NoteStatus::NotChecked),
+        ("done", NoteStatus::Done),
+    ]
+    .into_iter()
+    .find(|(w, _)| lower.starts_with(w) && rest[w.len()..].trim_start().starts_with(':'));
+    match status {
+        Some((w, status)) => ParsedNote {
+            id: id.to_owned(),
+            by,
+            status: Some(status),
+            text: rest[w.len()..].trim_start()[1..].trim().to_owned(),
+        },
+        None => ParsedNote {
+            id: id.to_owned(),
+            by,
+            status: None,
+            text: rest.to_owned(),
+        },
+    }
+}
+
+/// The owner's-notes lines of a round file or summary, under its
+/// `## Owner's notes` heading. A line whose status is not one of the
+/// three reads as `NotChecked` with its whole text.
+#[must_use]
+pub fn note_lines(text: &str) -> Vec<NoteLine> {
+    let heading = format!("## {OWNER_NOTES_HEADING}");
+    let mut inside = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("## ") {
+            inside = t == heading;
+            continue;
+        }
+        let Some(item) = t.strip_prefix("- ").filter(|_| inside) else {
+            continue;
+        };
+        let n = parse_note_line(item);
+        out.push(match n.status {
+            Some(status) => NoteLine {
+                id: n.id,
+                by: n.by,
+                status,
+                text: n.text,
+                line: item.to_owned(),
+            },
+            None => NoteLine {
+                id: n.id,
+                by: n.by,
+                status: NoteStatus::NotChecked,
+                text: item.to_owned(),
+                line: item.to_owned(),
+            },
+        });
+    }
+    out
 }
 
 /// What the previous round left open: its points the implementer
@@ -3868,6 +4095,7 @@ pub(crate) fn numbered_points(text: &str) -> Vec<Numbered> {
             LEFT_HEADING,
             DECIDED_HEADING,
             SKIPPED_HEADING,
+            OWNER_NOTES_HEADING,
             NOTES_HEADING,
         ]
         .iter()
@@ -3919,6 +4147,38 @@ fn numbered_listing(path: &Path) -> String {
         );
     }
     out.push_str("\n\nfix --note \"take points 1 and 3; skip the rest\" limits the pass; the note is the fixer's scope.");
+    out
+}
+
+/// What a try gate's question adds from a code review's summary at
+/// `path`: the owner's-notes points reported `not done`, then, apart,
+/// those `not checked` with the reviewer's reason. Each list at most
+/// `LISTED_POINTS`, then the file; a list with nothing is left out. Not
+/// a gate: the answers stay as they are.
+pub(crate) fn owner_notes_listing(path: &Path) -> String {
+    let lines = note_lines(&std::fs::read_to_string(path).unwrap_or_default());
+    let mut out = String::new();
+    for (status, title) in [
+        (NoteStatus::NotDone, "Owner's notes not done:"),
+        (NoteStatus::NotChecked, "Owner's notes not checked:"),
+    ] {
+        let of: Vec<&NoteLine> = lines.iter().filter(|n| n.status == status).collect();
+        if of.is_empty() {
+            continue;
+        }
+        let _ = write!(out, "\n\n{title}");
+        for n in of.iter().take(LISTED_POINTS) {
+            let _ = write!(out, "\n{}", n.line);
+        }
+        if of.len() > LISTED_POINTS {
+            let _ = write!(
+                out,
+                "\nand {} more in {}",
+                of.len() - LISTED_POINTS,
+                path.display()
+            );
+        }
+    }
     out
 }
 
@@ -4236,6 +4496,131 @@ fn decided_text(plans: &[(Option<&str>, &PathBuf)], vars: &Vars) -> Option<Strin
     Some(blocks.join("\n\n"))
 }
 
+/// What opens the owner's-notes section of a reviewer's prompt.
+const REVIEW_OWNER_INTRO: &str =
+    "The owner gave these notes with their answers. Hold the branch to them as requirements.";
+
+/// How a reviewer reports on the owner's notes; `{name}` is its own.
+const REVIEW_OWNER_REPORT: &str = "Resolve each point of each note against the question it answers and the files that question names, then judge it against the branch. After your points (after the no-findings line when you have none), write a heading `## Owner's notes` and under it one line a point, numbered by you N1, N2, ...: `- N1 ({name}): done: <what on the branch shows it>`, `- N1 ({name}): not done: <what is missing>`, or `- N1 ({name}): not checked: <why>`. A `not done` point is a correctness point: raise it in your points as well, as any other. Use `not checked` for a point you cannot judge from the branch (a reference you cannot resolve, a choice the plan already absorbed, a point about a measurement) and always give the reason; it is never a correctness point and is not raised in your points.";
+
+/// The decisions a code review asks of its own rounds: their notes
+/// scope the fix pass and are not requirements on the branch.
+const REVIEW_OWN: [&str; 3] = ["review-code", "review-cap", crate::scheduler::RESOLUTION];
+
+/// One owner's note as a code reviewer is given it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerNote {
+    /// The decision's name.
+    pub name: String,
+    pub answer: String,
+    /// The question as the owner was shown it.
+    pub question: String,
+    /// The files that question names, that exist.
+    pub files: Vec<String>,
+    pub note: String,
+}
+
+/// The owner's notes a code reviewer holds the branch to: each newest
+/// forward answer's non-blank note, from a gate before the review stage
+/// `stage`, with the question it answers and the files that question
+/// names, so a note that says `3: reading A` can be resolved. A note an
+/// answer acts on itself (a `rerun`'s) steers that stage, not the
+/// review. `None` with no note.
+fn owner_notes_text(
+    t: &Ticket,
+    p: &Pipeline,
+    vars: &Vars,
+    lane: Option<&str>,
+    stage: &str,
+    reviewer: &str,
+) -> Option<String> {
+    let notes: Vec<OwnerNote> = crate::scheduler::newest_answers(t, p, lane)
+        .into_iter()
+        .filter(|a| !a.note.trim().is_empty())
+        .filter(|a| crate::note_use(&a.name, &a.answer) == crate::NoteUse::Forward)
+        .filter(|a| p.later_stages(&a.stage).any(|s| s.name == stage))
+        .filter(|a| !REVIEW_OWN.contains(&a.name.as_str()))
+        .map(|a| OwnerNote {
+            files: question_files(p, &a.stage, vars),
+            name: a.name,
+            answer: a.answer,
+            question: a.question,
+            note: a.note,
+        })
+        .collect();
+    (!notes.is_empty()).then(|| owner_notes_section(&notes, reviewer))
+}
+
+/// The owner's-notes section of reviewer `reviewer`'s prompt: each note
+/// with its question and files, then how to report on them.
+#[must_use]
+pub fn owner_notes_section(notes: &[OwnerNote], reviewer: &str) -> String {
+    let mut out = String::from(REVIEW_OWNER_INTRO);
+    for a in notes {
+        let _ = write!(
+            out,
+            "\n\nNote on `{}` (answered `{}`), given to this question:\n\n{}",
+            a.name,
+            a.answer,
+            quoted(&a.question)
+        );
+        if !a.files.is_empty() {
+            out.push_str("\n\nThe question names these files; the note's numbers and references refer to them, so read them:\n");
+            for f in &a.files {
+                let _ = write!(out, "\n- {f}");
+            }
+        }
+        let _ = write!(out, "\n\nThe note:\n\n{}", quoted(&a.note));
+    }
+    let mut report = Vars::default();
+    report.set("name", reviewer);
+    out.push_str("\n\n");
+    out.push_str(&report.render(REVIEW_OWNER_REPORT));
+    out
+}
+
+/// `text` as a Markdown quote.
+fn quoted(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|l| {
+            if l.is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The files a human gate's question template at `stage` names, as
+/// `vars` resolves them, that exist. A decision Dispatch asks itself has
+/// no template, and names none.
+fn question_files(p: &Pipeline, stage: &str, vars: &Vars) -> Vec<String> {
+    let Some(Gate::Human {
+        question: Some(q), ..
+    }) = p
+        .stages
+        .iter()
+        .find(|s| s.name == stage)
+        .and_then(|s| s.gate.as_ref())
+    else {
+        return Vec::new();
+    };
+    crate::template::input_names(q)
+        .into_iter()
+        .filter_map(|(stage, name)| {
+            let key = match stage {
+                Some(s) => format!("inputs.{s}.{name}"),
+                None => format!("inputs.{name}"),
+            };
+            vars.0.get(&key).cloned()
+        })
+        .filter(|path| Path::new(path).exists())
+        .collect()
+}
+
 /// The rewriter input's plan lines: the one plan, or each lane's.
 /// Several plans come only from per-lane writers, so each carries its
 /// lane; an unlabelled one is listed by path alone, as `plan_value` does.
@@ -4483,7 +4868,18 @@ fn summary_of(a: &Attempt, carry: Option<&Carry>, head: &str) -> String {
         .map(|(_, line)| line)
         .collect();
     summary_section(&mut out, DECIDED_HEADING, &decided);
+    owner_summary(&mut out, &last_text);
     out
+}
+
+/// Informational: the reviewers' report on the owner's notes, all three
+/// outcomes, as the last round file wrote them; written only when there
+/// is one, so a ticket with no note reads as before.
+fn owner_summary(out: &mut String, last_text: &str) {
+    let owner: Vec<String> = note_lines(last_text).into_iter().map(|n| n.line).collect();
+    if !owner.is_empty() {
+        summary_section(out, OWNER_NOTES_HEADING, &owner);
+    }
 }
 
 /// A summary section; `None.` when it lists nothing.
@@ -4682,6 +5078,7 @@ fn reviewer_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ticket::{Decision, DecisionState};
 
     #[test]
     fn the_decisions_section_is_found_by_its_heading() {
@@ -4838,6 +5235,305 @@ mod tests {
         ] {
             assert!(!declares_wording(no), "{no}");
         }
+    }
+
+    /// An investigation, a gate whose question names its notes, a plan
+    /// and a code review with two reviewers.
+    fn owner_pipeline() -> Pipeline {
+        crate::pipeline::two_lanes(
+            r#"
+[operators.style]
+kind = "claude"
+
+[operators.correctness]
+kind = "claude"
+
+[[stages]]
+name = "investigate"
+operator = "agent"
+writes = ["notes"]
+prompt = "Write {notes}."
+
+[[stages]]
+name = "lead"
+gate = { kind = "human", decision = "decisions", question = "The decisions are in {inputs.notes}; answer them by number." }
+
+[[stages]]
+name = "review-code"
+context = "each"
+reviewers = ["style", "correctness"]
+implementer = "agent"
+no_feedback = "NO_FEEDBACK"
+gate = { kind = "command", argv = ["true"] }
+"#,
+        )
+    }
+
+    fn answered(
+        id: &str,
+        stage: &str,
+        name: &str,
+        answer: &str,
+        note: &str,
+        at_ms: u64,
+    ) -> Decision {
+        Decision {
+            id: id.into(),
+            stage: stage.into(),
+            name: name.into(),
+            kind: crate::ticket::DecisionKind::Permission,
+            question: format!("Question of {name}:\n1. A or B?\n3. Read it?"),
+            options: vec![answer.into(), "park".into()],
+            recommendation: None,
+            attempt: None,
+            state: DecisionState::Answered {
+                answer: answer.into(),
+                note: Some(note.into()),
+                by: "you".into(),
+                at_ms,
+                acted: true,
+            },
+            made_ms: 0,
+            refusals: Vec::new(),
+        }
+    }
+
+    fn owner_prompt(t: &Ticket, p: &Pipeline, dir: &Path) -> String {
+        let a = new_attempt(
+            "review-code",
+            1,
+            "A",
+            AttemptKind::Workflow,
+            AttemptState::Running,
+            BTreeMap::new(),
+            0,
+        );
+        let mut round = round_said(dir, "");
+        round.n = 1;
+        Runner::reviewer_prompt(
+            t,
+            p,
+            &p.stages[2],
+            &a,
+            &round,
+            &round.reviewers[0],
+            dir,
+            Some("A"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reviewer_is_given_each_note_with_its_question_and_the_files_it_names() {
+        let p = owner_pipeline();
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, "3. Reading A or B?").unwrap();
+        let mut t = crate::ticket::blank();
+        t.attempts.push(new_attempt(
+            "investigate",
+            1,
+            "root",
+            AttemptKind::Agent,
+            AttemptState::Complete,
+            BTreeMap::from([("notes".to_owned(), notes.clone())]),
+            0,
+        ));
+        assert!(
+            !owner_prompt(&t, &p, dir.path()).contains("Owner's notes"),
+            "no note, no section"
+        );
+        t.decisions.push(answered(
+            "d1",
+            "lead",
+            "decisions",
+            "proceed",
+            "3: reading A",
+            5,
+        ));
+        t.decisions.push(answered(
+            "d2",
+            "investigate",
+            "finalize",
+            "finalize",
+            "Add a done tap.",
+            6,
+        ));
+        t.decisions
+            .push(answered("d3", "lead", "lead", "park", "not this week", 7));
+        t.decisions.push(answered(
+            "d4",
+            "review-code",
+            "review-code",
+            "fix",
+            "take points 1 and 3",
+            8,
+        ));
+        // A send-back note steers the stage it acts on, not the review.
+        t.decisions
+            .push(answered("d5", "lead", "lead", "rerun", "start over", 9));
+        let prompt = owner_prompt(&t, &p, dir.path());
+        assert!(!prompt.contains("start over"), "{prompt}");
+        let at = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {prompt}"))
+        };
+        assert!(at("Hold the branch to them as requirements.") < at("Note on `decisions`"));
+        assert!(at("> Question of decisions:") < at("> 3: reading A"));
+        assert!(
+            at("the note's numbers and references refer to them")
+                < at(&format!("- {}", notes.display()))
+        );
+        // Dispatch asks `finalize` itself: its question, and no file.
+        assert!(at("Note on `finalize`") < at("> Add a done tap."));
+        assert_eq!(
+            prompt.matches("The question names these files").count(),
+            1,
+            "{prompt}"
+        );
+        assert!(!prompt.contains("not this week"), "a park's note: {prompt}");
+        assert!(
+            !prompt.contains("take points 1 and 3"),
+            "the review's own: {prompt}"
+        );
+        assert!(prompt.contains("`- N1 (style): done:"), "{prompt}");
+        assert!(
+            prompt.contains("`- N1 (style): not checked: <why>`"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("never a correctness point"), "{prompt}");
+        assert!(at("## Owner's notes") < at(REVIEW_STYLE));
+        // A file the question names that is not there is left out.
+        std::fs::remove_file(&notes).unwrap();
+        let prompt = owner_prompt(&t, &p, dir.path());
+        assert!(
+            !prompt.contains("The question names these files"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn the_owner_s_notes_report_reaches_the_round_file_the_summary_and_the_try_question() {
+        let p = owner_pipeline();
+        let stage = &p.stages[2];
+        let dir = tempfile::tempdir().unwrap();
+        let mut round = round_said(
+            dir.path(),
+            "- The done tap is missing (src/a.rs).\n\n## Owner's notes\n\n- N1 (style): done: the test exists\n- N2 (style): not done: no done tap\n- N3: not checked: it is about a measurement\n- N4 (style): perhaps\n",
+        );
+        let other = dir.path().join("correctness.md");
+        std::fs::write(
+            &other,
+            "NO_FEEDBACK\n\n### Owner's notes\n\n- N1 (correctness): done: fine\n",
+        )
+        .unwrap();
+        let mut second = round.reviewers[0].clone();
+        second.name = "correctness".into();
+        second.feedback = other;
+        second.result = Some(ReviewerResult::Clean);
+        round.reviewers.push(second);
+        let t = crate::ticket::blank();
+        let agg = aggregate(&t, stage, "A", &round, (&[], &[]), 1, 2);
+        assert_eq!(agg.open, 1, "{}", agg.text);
+        let numbered = numbered_points(&agg.text);
+        assert_eq!(numbered.len(), 1, "{}", agg.text);
+        assert!(numbered[0].text.contains("done tap is missing"));
+        let lines = note_lines(&agg.text);
+        let shown: Vec<(&str, Option<&str>, NoteStatus)> = lines
+            .iter()
+            .map(|n| (n.id.as_str(), n.by.as_deref(), n.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("N1", Some("style"), NoteStatus::Done),
+                ("N2", Some("style"), NoteStatus::NotDone),
+                ("N3", Some("style"), NoteStatus::NotChecked),
+                ("N4", Some("style"), NoteStatus::NotChecked),
+                ("N1", Some("correctness"), NoteStatus::Done),
+            ],
+            "{}",
+            agg.text
+        );
+        assert_eq!(lines[3].text, "N4 (style): perhaps");
+        assert_eq!(lines[2].text, "it is about a measurement");
+        // The summary keeps all three outcomes, and the try question
+        // lists the two that ask the owner to look.
+        let feedback = dir.path().join("round.md");
+        std::fs::write(&feedback, &agg.text).unwrap();
+        round.feedback = Some(feedback);
+        round.state = RoundState::Converged;
+        let mut a = new_attempt(
+            "review-code",
+            1,
+            "A",
+            AttemptKind::Workflow,
+            AttemptState::Complete,
+            BTreeMap::new(),
+            0,
+        );
+        a.rounds.push(round);
+        let summary = summary_of(&a, None, "h");
+        assert_eq!(note_lines(&summary), lines, "{summary}");
+        let path = dir.path().join("summary.md");
+        std::fs::write(&path, &summary).unwrap();
+        assert_eq!(
+            owner_notes_listing(&path),
+            "\n\nOwner's notes not done:\nN2 (style): not done: no done tap\n\nOwner's notes not checked:\nN3 (style): not checked: it is about a measurement\nN4 (style): perhaps"
+        );
+    }
+
+    #[test]
+    fn a_round_whose_only_owner_lines_are_not_checked_opens_nothing() {
+        let p = owner_pipeline();
+        let dir = tempfile::tempdir().unwrap();
+        let mut round = round_said(
+            dir.path(),
+            "NO_FEEDBACK\n\n## Owner's notes\n\n- N1 (style): not checked: the plan absorbed it\n",
+        );
+        round.reviewers[0].result = Some(ReviewerResult::Clean);
+        let agg = aggregate(
+            &crate::ticket::blank(),
+            &p.stages[2],
+            "A",
+            &round,
+            (&[], &[]),
+            1,
+            2,
+        );
+        assert_eq!(agg.open, 0, "{}", agg.text);
+        assert!(numbered_points(&agg.text).is_empty());
+        assert_eq!(note_lines(&agg.text).len(), 1, "{}", agg.text);
+        assert!(!agg.text.contains("r1/style"), "{}", agg.text);
+    }
+
+    #[test]
+    fn the_try_question_lists_at_most_so_many_and_leaves_an_empty_list_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.md");
+        let mut text = format!("## {OWNER_NOTES_HEADING}\n\n");
+        for k in 1..=LISTED_POINTS + 3 {
+            let _ = writeln!(text, "- N{k} (style): not done: missing {k}");
+        }
+        std::fs::write(&path, &text).unwrap();
+        let listing = owner_notes_listing(&path);
+        assert!(
+            listing.starts_with("\n\nOwner's notes not done:\n"),
+            "{listing}"
+        );
+        assert_eq!(listing.matches(": not done: ").count(), LISTED_POINTS);
+        assert!(
+            listing.ends_with(&format!("and 3 more in {}", path.display())),
+            "{listing}"
+        );
+        assert!(!listing.contains("not checked"), "{listing}");
+        std::fs::write(
+            &path,
+            format!("## {OWNER_NOTES_HEADING}\n\n- N1 (style): done: yes\n"),
+        )
+        .unwrap();
+        assert_eq!(owner_notes_listing(&path), "");
     }
 
     fn round_said(dir: &std::path::Path, text: &str) -> ReviewRound {

@@ -113,6 +113,17 @@ pub fn decision_names(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Each decision whose note `text` names, as `{decisions.X.note}`;
+/// `{decisions.X}` alone is the answer, not the note.
+#[must_use]
+pub fn note_names(text: &str) -> BTreeSet<String> {
+    fields(text, "{decisions.")
+        .filter_map(|field| field.strip_suffix(".note"))
+        .filter(|name| !name.is_empty() && !name.contains('.'))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// What follows `inputs.` in each well-formed `{inputs.…}` field.
 fn input_fields(text: &str) -> impl Iterator<Item = &str> {
     fields(text, "{inputs.")
@@ -197,6 +208,16 @@ mod tests {
                 "{decisions.a} and {decisions.a-b.note}; {inputs.x} {decisions.} {decisions..note} {decisions.c.d} {decisions.bad name} {decisions.e"
             ),
             BTreeSet::from(["a".to_owned(), "a-b".to_owned()])
+        );
+    }
+
+    #[test]
+    fn note_names_finds_only_notes() {
+        assert_eq!(
+            note_names(
+                "{decisions.a} and {decisions.a-b.note}; {decisions..note} {decisions.c.d.note}"
+            ),
+            BTreeSet::from(["a-b".to_owned()])
         );
     }
 

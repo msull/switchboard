@@ -470,16 +470,35 @@ report them instead. The kinds you will see:
 | Decision | Options | What it means |
 |---|---|---|
 | `lanes` | lane names, comma-separated (`api,web`), or `park` | which repositories the ticket touches; multi-lane projects ask after the investigator's notes, single-lane ones pick their one lane |
-| `finalize` | `finalize`, `revise`, `park` | the plan's review has converged or hit its cap; approve the plan for implementation, or `revise --note "<objection>"` (or `--file <path>`) to send the owner's objection to the planner as the next round, after which the reviewer re-reads and `finalize` is asked again. `revise` without a note exits 64. `--file` refuses the ticket's secret artifacts; what the file holds is saved on the decision and sent to the planner, so it must hold nothing secret |
+| `finalize` | `finalize`, `revise`, `park` | the plan's review has converged or hit its cap; approve the plan for implementation, or `revise --note "<objection>"` (or `--file <path>`) to send the owner's objection to the planner as the next round, after which the reviewer re-reads and `finalize` is asked again. `revise` without a note exits 64; a note on `finalize` goes forward (see below). `--file` refuses the ticket's secret artifacts; what the file holds is saved on the decision and sent to the planner, so it must hold nothing secret |
 | `paused` | `continue`, `park` | the plan review stopped before converging (a reviewer objected past its cap) |
 | `review-code` | `fix`, `accept`, `park` | code reviewers found points; start an implementer on them, take the branch as is, or stop |
 | `review-cap` | `accept`, `more`, `park` | the review rounds hit their cap with points still open; `more` is one more fix and review pass |
 | `message` | `rewrite`, `accept`, `park`, or `accept`, `park` after a rewrite failed | a review folded its fixes and a folded commit's message names something neither the commit nor the tree has; `rewrite` starts an agent that rewords the message with the tree unchanged, `accept` keeps it as written |
-| `inspect` | `proceed`, `rerun`, `park` | the owner's look at a branch before it goes anywhere; `rerun --note "<what to change>"` sends it back to the implementer with the note |
+| `inspect` | `proceed`, `rerun`, `park` | the owner's look at a branch before it goes anywhere; `rerun --note "<what to change>"` sends it back to the implementer with the note; a note on `proceed` goes forward (see below) |
 | `rerun` | `rerun`, `park`, and `check` when tests failed, or `keep` when a review's fold or squash failed | an attempt failed (no result, dirty tree, crash, failing tests, a fold that cannot apply); `rerun` is a fresh attempt, `check` runs the same tests again on the same commit, `keep` completes the stage with the history as it is |
 | `pr` | `recheck`, `park` | no pull request was found for the branch, or it needs attention; `recheck` after the owner fixed it |
 | `refresh` | `recheck`, `park` | the branch is behind its base and the rebase conflicts, with no rebaser left to try, or the worktree is mid-rebase or off its branch; `recheck` after the owner rebased, finished, aborted or checked it out by hand |
 | `merge` | `park` | a confirmation: Dispatch watches the provider and closes the ticket itself when the PR merges; it cannot be answered by hand |
+
+What a note does depends on the answer it is given with:
+
+| Answer | The note |
+|---|---|
+| `finalize` on `finalize`, `continue` on `paused`, `proceed` or `done` on a gate | goes forward: to the top of the next agent stage's prompt (or where a later stage names `{decisions.<name>.note}`) and to every later code review, whose reviewers hold the branch to it; refused, with what to answer instead, when no code review follows and no later stage names it (an agent stage alone does not count) |
+| `revise` on `finalize` | is the objection the planner gets |
+| `rerun` on any decision | goes into the rerun or send-back's prompt |
+| `fix`, `accept`, `more` on a review | scopes the fix pass |
+| `park` | is saved; no agent reads it |
+| `lanes`, `check`, `keep`, `accept` on `rerun`, `recheck`, `reuse`, `fresh`, `rewrite` and `accept` on `message`, `retry`, `relaunch`, `wait`, `released` | is refused (exit 64): nothing reads it |
+
+`decide` says where an accepted note went, `; note goes to: plan,
+review-code` or `; no agent reads this note`, and `show` and the
+`answered` event say the same. Code reviewers report each point of a
+note under `## Owner's notes` as `done`, `not done` (also a point of the
+round) or `not checked` with a reason; the review's summary keeps the
+report, and the try gate's question lists the `not done` and `not
+checked` points.
 
 A supervisor's `decide` on a decision whose name is not in its
 `decides` is refused with exit 1: the refusal is saved on the decision

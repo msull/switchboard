@@ -7325,6 +7325,75 @@ fn dispatch_page_holds_revise_until_a_note_is_written() {
     }));
 }
 
+/// With a note typed, an answer whose note Dispatch would refuse is
+/// disabled, and the card says where the note goes with the others.
+#[test]
+fn dispatch_page_holds_an_answer_whose_note_no_agent_reads() {
+    use switchboard::ports::dispatch::{DecisionView, NoteRouteView};
+    let (mut harness, _) = harness();
+    let mut status = dispatch_status();
+    let route = |answer: &str, goes_to: &[&str], refusal: Option<&str>| NoteRouteView {
+        answer: answer.into(),
+        goes_to: goes_to.iter().map(|s| (*s).to_owned()).collect(),
+        refusal: refusal.map(str::to_owned),
+    };
+    status.tickets[0].decisions = vec![DecisionView {
+        id: "d8".into(),
+        ticket: "t1".into(),
+        stage: "try".into(),
+        name: "tried".into(),
+        question: "Tried it?".into(),
+        options: vec!["done".into(), "rerun".into(), "park".into()],
+        state: "pending".into(),
+        note_routes: vec![
+            route("done", &[], Some("no stage after `try` reads this note")),
+            route("rerun", &["the stage it acts on"], None),
+            route("park", &[], None),
+        ],
+        ..DecisionView::default()
+    }];
+    harness
+        .state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(status)));
+    harness.state_mut().dispatched.clear();
+    harness.run_steps(2);
+    click(&mut harness, "Dispatch");
+    harness.get_by_label("Tried it?");
+    let disabled =
+        |h: &Harness<'_, _>, label: &str| h.get_by_label(label).accesskit_node().is_disabled();
+    assert!(!disabled(&harness, "done"), "no note, nothing refused");
+    assert!(
+        harness
+            .query_by_label("No agent reads a note on park")
+            .is_none()
+    );
+    let field = harness
+        .query_all_by_role(Role::MultilineTextInput)
+        .next()
+        .expect("the note field");
+    field.focus();
+    field.type_text("the tap works");
+    harness.run_steps(2);
+    assert!(disabled(&harness, "done"));
+    assert!(!disabled(&harness, "rerun"));
+    harness.get_by_label("A note with rerun goes to: the stage it acts on");
+    harness.get_by_label("No agent reads a note on park");
+    click(&mut harness, "done");
+    assert!(
+        !actions(&harness)
+            .iter()
+            .any(|a| matches!(a, AppAction::DispatchDecide { .. })),
+        "a refused note is never sent"
+    );
+    click(&mut harness, "park");
+    assert!(actions(&harness).contains(&AppAction::DispatchDecide {
+        ticket: "t1".into(),
+        decision: "d8".into(),
+        answer: "park".into(),
+        note: Some("the tap works".into()),
+    }));
+}
+
 /// `ticket_with_documents` with a plan review of `subject` on stage
 /// `review-plan` and its `finalize` pending.
 fn ticket_with_a_pending_finalize(

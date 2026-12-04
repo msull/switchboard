@@ -3478,6 +3478,9 @@ impl SwitchboardApp {
         if note.is_none() && chosen.iter().any(|c| d.needs_note.iter().any(|n| n == c)) {
             return bad("this answer needs a note");
         }
+        if let Some(why) = crate::core::tickets::note_refusal(d, &chosen, note.as_deref()) {
+            return bad(&why);
+        }
         Ok(Body::Decide {
             ticket: t.id.clone(),
             decision: d.id.clone(),

@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use switchboard_control::valid_set_name;
 
+use crate::NoteUse;
 use crate::history::Commits;
 
 /// What one file's text holds: problems that refuse it, and notes that
@@ -977,6 +978,50 @@ pub fn env_key(name: &str) -> String {
 /// Artifact names Dispatch reads itself, which therefore cannot be
 /// secret.
 const READ_BY_NAME: [&str; 4] = ["plan", "notes", "summary", "checks"];
+
+/// Where a note given with an answer goes, as `Pipeline::note_route`
+/// reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteRoute {
+    /// The stages that read it, in file order; empty for a note no
+    /// agent reads, which is accepted (a `park`).
+    Goes(Vec<String>),
+    /// Refused, with why and what to answer instead.
+    Refused(String),
+}
+
+impl NoteRoute {
+    /// The route as the port carries it, for a note with `answer`.
+    #[must_use]
+    pub fn view(&self, answer: &str) -> dispatch_control::NoteRouteView {
+        match self {
+            Self::Goes(stages) => dispatch_control::NoteRouteView {
+                answer: answer.to_owned(),
+                goes_to: stages.clone(),
+                refusal: None,
+            },
+            Self::Refused(why) => dispatch_control::NoteRouteView {
+                answer: answer.to_owned(),
+                goes_to: Vec::new(),
+                refusal: Some(why.clone()),
+            },
+        }
+    }
+
+    /// `note goes to: a, b`, `no agent reads this note`, or `None` for
+    /// a refusal.
+    #[must_use]
+    pub fn clause(&self) -> Option<String> {
+        match self {
+            Self::Refused(_) => None,
+            Self::Goes(stages) => Some(dispatch_control::goes_clause(stages)),
+        }
+    }
+}
+
+/// The one reader `NoteRoute::Goes` names for an answer whose own action
+/// carries its note.
+const NOTE_ACTED_ON: &str = "the stage it acts on";
 
 /// What a stage is, from which fields it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2378,7 +2423,7 @@ impl Pipeline {
         let mut errors: Vec<String> = p.problems().iter().map(shown).collect();
         errors.extend(p.take_problems().iter().map(shown));
         errors.extend(rules(&p));
-        let warnings = match (
+        let mut warnings = match (
             toml::from_str::<toml::Table>(text),
             toml::Table::try_from(&p),
         ) {
@@ -2388,6 +2433,7 @@ impl Pipeline {
                 .collect(),
             _ => Vec::new(),
         };
+        warnings.extend(p.note_warnings());
         Report { errors, warnings }
     }
 
@@ -2926,6 +2972,184 @@ impl Pipeline {
                     ..
                 }) if check == "pr-merged" => Some(crate::scheduler::DEFAULT_MERGE),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// Where a note given with `answer` to decision `name`, asked at
+    /// `stage`, goes: read off the file alone, so a ticket's frozen copy
+    /// answers it at any launch. `options` are the decision's, for the
+    /// alternative a refusal names.
+    #[must_use]
+    pub fn note_route(
+        &self,
+        stage: &str,
+        name: &str,
+        answer: &str,
+        options: &[String],
+    ) -> NoteRoute {
+        match crate::note_use(name, answer) {
+            NoteUse::Read => NoteRoute::Goes(vec![NOTE_ACTED_ON.to_owned()]),
+            NoteUse::Park => NoteRoute::Goes(Vec::new()),
+            NoteUse::Unread => NoteRoute::Refused(format!(
+                "no agent reads a note on `{answer}` at `{name}`; answer without one"
+            )),
+            NoteUse::Forward => {
+                let goes = self.note_readers(stage, name);
+                if goes.is_empty() {
+                    NoteRoute::Refused(format!(
+                        "no stage after `{stage}` reads this note or reviews the work against it; {}",
+                        self.note_alternative(stage, options)
+                    ))
+                } else {
+                    NoteRoute::Goes(goes)
+                }
+            }
+        }
+    }
+
+    /// The stages after `stage` that read a forward answer's note on
+    /// `name`, in file order: those whose templates name it, the
+    /// default stage, and every code review stage. Empty, so the note is
+    /// refused, when no later stage names it and no code review follows:
+    /// the default stage alone holds nobody to the note.
+    fn note_readers(&self, stage: &str, name: &str) -> Vec<String> {
+        if !self.note_accepted(stage, name) {
+            return Vec::new();
+        }
+        let naming = self.stages_naming_note(stage, name);
+        let default = self
+            .default_note_stage(stage, name)
+            .map(|s| s.name.as_str());
+        self.later_stages(stage)
+            .filter(|s| {
+                naming.contains(&s.name.as_str())
+                    || Some(s.name.as_str()) == default
+                    || s.kind() == StageKind::Review
+            })
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// What a refused forward note could be given with instead, from
+    /// the decision's own options.
+    fn note_alternative(&self, stage: &str, options: &[String]) -> String {
+        let offered = |o: &str| options.iter().any(|x| x == o);
+        if offered("revise") {
+            return "answer `revise --note` instead".to_owned();
+        }
+        if offered("rerun") {
+            let at = self.stages.iter().position(|s| s.name == stage);
+            let back = at.and_then(|i| {
+                self.stages[..=i]
+                    .iter()
+                    .rev()
+                    .find(|s| s.kind() == StageKind::Agent)
+            });
+            return match back {
+                Some(s) => format!(
+                    "answer `rerun --note` instead (sends it back to `{}`)",
+                    s.name
+                ),
+                None => "answer `rerun --note` instead".to_owned(),
+            };
+        }
+        "answer without a note".to_owned()
+    }
+
+    /// The ticket's own copy of the pipeline.
+    pub fn of_ticket(t: &crate::ticket::Ticket) -> Result<Self> {
+        let text = std::fs::read_to_string(&t.pipeline_file)
+            .with_context(|| format!("read {}", t.pipeline_file.display()))?;
+        Self::parse(&text)
+    }
+
+    /// `; note goes to: …` after an answer given with a note, or `; no
+    /// agent reads this note`; empty with no note or a refused one.
+    #[must_use]
+    pub fn note_clause(
+        &self,
+        d: &crate::ticket::Decision,
+        answer: &str,
+        note: Option<&str>,
+    ) -> String {
+        if note.is_none_or(|n| n.trim().is_empty()) {
+            return String::new();
+        }
+        self.note_route(&d.stage, &d.name, answer, &d.options)
+            .clause()
+            .map_or(String::new(), |c| format!("; {c}"))
+    }
+
+    /// The stages after `stage` in file order; none when no stage has
+    /// that name.
+    pub(crate) fn later_stages(&self, stage: &str) -> impl Iterator<Item = &Stage> {
+        let at = self
+            .stages
+            .iter()
+            .position(|s| s.name == stage)
+            .map_or(self.stages.len(), |i| i + 1);
+        self.stages[at..].iter()
+    }
+
+    /// The stages after `stage` whose templates name
+    /// `{decisions.<name>.note}`, in file order.
+    #[must_use]
+    pub fn stages_naming_note(&self, after: &str, name: &str) -> Vec<&str> {
+        self.later_stages(after)
+            .filter(|s| crate::template::note_names(&self.templates_of(s)).contains(name))
+            .map(|s| s.name.as_str())
+            .collect()
+    }
+
+    /// Whether a forward answer's note on `name`, asked at `stage`, is
+    /// accepted: a later stage's templates name it, or a code review
+    /// stage follows to hold the branch to it.
+    fn note_accepted(&self, stage: &str, name: &str) -> bool {
+        !self.stages_naming_note(stage, name).is_empty()
+            || self
+                .later_stages(stage)
+                .any(|s| s.kind() == StageKind::Review)
+    }
+
+    /// The stage a forward answer's note on `name` is put at the top of
+    /// by default: the first agent stage after `stage`, unless its own
+    /// templates name the note, which then places it where the file
+    /// wants it. None when the note is refused, so a refused note is
+    /// never delivered.
+    #[must_use]
+    pub fn default_note_stage(&self, stage: &str, name: &str) -> Option<&Stage> {
+        if !self.note_accepted(stage, name) {
+            return None;
+        }
+        self.later_stages(stage)
+            .find(|s| s.kind() == StageKind::Agent)
+            .filter(|s| !crate::template::note_names(&self.templates_of(s)).contains(name))
+    }
+
+    /// A warning for each human gate whose forward answer would refuse
+    /// a note: nothing after it names the note or reviews the work.
+    #[must_use]
+    pub fn note_warnings(&self) -> Vec<String> {
+        self.stages
+            .iter()
+            .filter_map(|s| match &s.gate {
+                // The lanes gate's answer is the lanes, never `proceed`.
+                Some(Gate::Human {
+                    decision, confirm, ..
+                }) if decision != "lanes" => {
+                    Some((s, decision, if *confirm { "done" } else { "proceed" }))
+                }
+                _ => None,
+            })
+            .filter(|(s, decision, answer)| {
+                matches!(self.note_route(&s.name, decision, answer, &[]), NoteRoute::Refused(_))
+            })
+            .map(|(s, decision, answer)| {
+                format!(
+                    "stage {}: a note on `{answer}` is refused (no later stage reads it or reviews the work); give the gate's note to a stage with {{decisions.{decision}.note}}",
+                    s.name
+                )
             })
             .collect()
     }
@@ -5363,6 +5587,265 @@ without_lane = "base"
         );
         // A workflow writes no summary, so plan review leaves none to take.
         with(&joined("Read {inputs.summary}.")).unwrap();
+    }
+
+    /// A gate on the investigation, a plan, an implement stage,
+    /// `REVIEW` (a code review or nothing) and a try gate, with
+    /// `PLAN_EXTRA` in the plan's prompt and `TRY_EXTRA` in the try
+    /// gate's table.
+    const NOTED: &str = r#"
+version = 1
+
+[project]
+name = "P"
+repo = "git@example.com:o/p.git"
+space = "Dispatch · P"
+
+[source]
+kind = "github"
+repo = "o/p"
+label = "dispatch"
+
+[[lanes]]
+name = "repo"
+path = "."
+
+[operators.agent]
+kind = "claude"
+
+[[stages]]
+name = "investigate"
+operator = "agent"
+writes = ["notes"]
+prompt = "Write {notes}."
+
+[[stages]]
+name = "lead"
+gate = { kind = "human", decision = "decisions" }
+
+[[stages]]
+name = "plan"
+operator = "agent"
+writes = ["plan"]
+prompt = "Plan to {plan}. PLAN_EXTRA"
+
+[[stages]]
+name = "implement"
+operator = "agent"
+prompt = "Implement {inputs.plan}."
+gate = { kind = "command", argv = ["true"], in = "lane" }
+
+REVIEW
+
+[[stages]]
+name = "try"
+gate = { kind = "human", decision = "tried", confirm = true TRY_EXTRA }
+"#;
+
+    const REVIEW: &str = "[[stages]]\nname = \"review-code\"\nreviewers = [\"agent\"]\nimplementer = \"agent\"\ngate = { kind = \"command\", like = \"implement\" }";
+
+    /// `NOTED` with its holes filled.
+    fn noted(review: &str, plan_extra: &str, try_extra: &str) -> String {
+        NOTED
+            .replace("REVIEW", review)
+            .replace("PLAN_EXTRA", plan_extra)
+            .replace("TRY_EXTRA", try_extra)
+    }
+
+    fn opts(o: &[&str]) -> Vec<String> {
+        o.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn goes(stages: &[&str]) -> NoteRoute {
+        NoteRoute::Goes(stages.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_forward_note_goes_to_the_next_agent_and_the_code_reviewers() {
+        let text = |extra: &str| Pipeline::parse(&noted(REVIEW, extra, "")).unwrap();
+        let p = text("");
+        let proceed = opts(&["proceed", "rerun", "park"]);
+        assert_eq!(
+            p.note_route("lead", "decisions", "proceed", &proceed),
+            goes(&["plan", "review-code"])
+        );
+        assert_eq!(
+            p.default_note_stage("lead", "decisions").unwrap().name,
+            "plan"
+        );
+        // The plan stage names the note: listed once, and no paragraph.
+        let p = text("Owner: {decisions.decisions.note}");
+        assert_eq!(
+            p.note_route("lead", "decisions", "proceed", &proceed),
+            goes(&["plan", "review-code"])
+        );
+        assert!(p.default_note_stage("lead", "decisions").is_none());
+        // The answer alone is not the note.
+        let p = text("Lead: {decisions.decisions}");
+        assert_eq!(
+            p.default_note_stage("lead", "decisions").unwrap().name,
+            "plan"
+        );
+        // `park` is accepted and read by no agent; a `rerun` carries its own.
+        assert_eq!(
+            p.note_route("lead", "decisions", "park", &proceed),
+            goes(&[])
+        );
+        assert_eq!(
+            p.note_route("lead", "decisions", "rerun", &proceed),
+            goes(&[NOTE_ACTED_ON])
+        );
+        // A gate with only a later code review still reaches it.
+        assert_eq!(
+            p.note_route(
+                "implement",
+                "finalize",
+                "finalize",
+                &opts(&["finalize", "revise", "park"])
+            ),
+            goes(&["review-code"])
+        );
+        // The try gate has nothing after it.
+        let NoteRoute::Refused(why) =
+            p.note_route("try", "tried", "done", &opts(&["done", "rerun", "park"]))
+        else {
+            panic!("a note on the last gate is refused");
+        };
+        assert!(why.contains("no stage after `try`"), "{why}");
+        assert!(
+            why.contains("`rerun --note` instead (sends it back to `implement`)"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_forward_note_with_no_reader_after_it_is_refused_with_the_alternative() {
+        let p = Pipeline::parse(&noted("", "", "")).unwrap();
+        let NoteRoute::Refused(why) = p.note_route(
+            "implement",
+            "finalize",
+            "finalize",
+            &opts(&["finalize", "revise", "park"]),
+        ) else {
+            panic!("nothing after implement reads the note");
+        };
+        assert!(why.ends_with("answer `revise --note` instead"), "{why}");
+        // No code review and nothing names the lead's note: the next agent
+        // stage alone does not make it accepted, and it gets no paragraph.
+        assert!(matches!(
+            p.note_route("lead", "decisions", "proceed", &opts(&["proceed", "park"])),
+            NoteRoute::Refused(why) if why.contains("no stage after `lead`")
+        ));
+        assert!(p.default_note_stage("lead", "decisions").is_none());
+        assert!(matches!(
+            p.note_route("try", "tried", "done", &opts(&["done", "park"])),
+            NoteRoute::Refused(why) if why.ends_with("answer without a note")
+        ));
+        // A later stage naming the note accepts it without a code review.
+        let p = Pipeline::parse(&noted(
+            "",
+            "",
+            ", question = \"Check {decisions.finalize.note}.\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            p.note_route(
+                "implement",
+                "finalize",
+                "finalize",
+                &opts(&["finalize", "park"])
+            ),
+            goes(&["try"])
+        );
+        for (name, answer) in [
+            ("lanes", "a, b"),
+            ("rerun", "check"),
+            ("rerun", "keep"),
+            ("rerun", "accept"),
+        ] {
+            assert!(
+                matches!(
+                    p.note_route("lead", name, answer, &[]),
+                    NoteRoute::Refused(_)
+                ),
+                "{name} {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_warns_of_a_gate_whose_forward_note_is_refused() {
+        let report = check(&noted("", "", ""));
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(
+            report.warnings,
+            vec![
+                "stage lead: a note on `proceed` is refused (no later stage reads it or reviews the work); give the gate's note to a stage with {decisions.decisions.note}"
+                    .to_owned(),
+                "stage try: a note on `done` is refused (no later stage reads it or reviews the work); give the gate's note to a stage with {decisions.tried.note}"
+                    .to_owned()
+            ]
+        );
+        // A code review after the lead gate accepts its note.
+        let report = check(&noted(REVIEW, "", ""));
+        assert_eq!(report.warnings.len(), 1, "{report:?}");
+        assert!(report.warnings[0].starts_with("stage try:"), "{report:?}");
+        assert_eq!(check(SWITCHBOARD), Report::default());
+    }
+
+    /// `NOTED` with a code review, a try gate answered `proceed`, and
+    /// after it an agent stage that pushes the branch, with `PR_EXTRA`
+    /// in its prompt.
+    fn pushed_after_try(pr_extra: &str) -> String {
+        format!(
+            "{}\n[[stages]]\nname = \"pr\"\noperator = \"agent\"\nprompt = \"Push the branch. {pr_extra}\"\n",
+            noted(REVIEW, "", "").replace(", confirm = true", "")
+        )
+    }
+
+    #[test]
+    fn an_agent_stage_after_a_gate_does_not_by_itself_accept_its_note() {
+        let text = pushed_after_try("");
+        let p = Pipeline::parse(&text).unwrap();
+        let NoteRoute::Refused(why) = p.note_route(
+            "try",
+            "tried",
+            "proceed",
+            &opts(&["proceed", "rerun", "park"]),
+        ) else {
+            panic!("an agent stage alone after the gate reads no note");
+        };
+        assert!(why.contains("no stage after `try`"), "{why}");
+        assert!(
+            why.ends_with("answer `rerun --note` instead (sends it back to `implement`)"),
+            "{why}"
+        );
+        // Never delivered either.
+        assert!(p.default_note_stage("try", "tried").is_none());
+        let report = check(&text);
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(
+            report.warnings,
+            vec![
+                "stage try: a note on `proceed` is refused (no later stage reads it or reviews the work); give the gate's note to a stage with {decisions.tried.note}"
+                    .to_owned()
+            ]
+        );
+
+        // The same pipeline with the later stage naming the note accepts it.
+        let text = pushed_after_try("Owner: {decisions.tried.note}");
+        let p = Pipeline::parse(&text).unwrap();
+        assert_eq!(
+            p.note_route(
+                "try",
+                "tried",
+                "proceed",
+                &opts(&["proceed", "rerun", "park"])
+            ),
+            goes(&["pr"])
+        );
+        assert!(p.default_note_stage("try", "tried").is_none());
+        assert_eq!(check(&text), Report::default());
     }
 
     /// A code review stage in each lane.

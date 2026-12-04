@@ -1,0 +1,13 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I implemented `add_reminder` and `list_reminders` in `src/lib.rs`, but I could not compile or test it: every `cargo` command was blocked pending approval, so the tests have not been run.
+
+What's in the file:
+
+- **`Reminder`**: a public struct with `title: String` and `done: bool`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`**: trims the title, returns `Err("reminder title must not be empty")` if nothing is left, and otherwise appends a reminder with `done: false`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`**: returns the slice in insertion order.
+- **Tests**: one for add (trimming, the default `done: false`, and the empty-title refusal) and one for list order.
+
+Choices I made where the plan was open: the list function returns a borrowed slice rather than a copy, and the error is a `String`. The plan's two steps were identical, so I implemented them once. The code is written to rustfmt defaults and each public item has a one-line doc comment, but I have not run `cargo fmt --check` to confirm.
+
+To verify, run `cargo test` and `cargo fmt --check` in the project directory and approve them if prompted.

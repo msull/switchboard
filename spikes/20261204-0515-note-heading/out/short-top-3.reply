@@ -1,0 +1,19 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote `src/lib.rs`, but I couldn't compile or run the tests. Every `cargo test` and `rustfmt` call was refused as needing approval in this session, so the code is checked by reading only.
+
+What's in the file:
+
+- **`Reminder`** has `title: String` and `done: bool`, with a one-line doc comment on each public item.
+- **`Reminder::tap_done(&mut self)`** is the done tap. It sets `done = true`. I read "the row for a Reminder" as this method on the struct, since the plan has no separate row type.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`** trims the title, refuses an empty one with `"title must not be empty"`, and appends with `done: false`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`** returns the slice in insertion order.
+- No dependencies were added.
+
+Tests (three, as requested):
+- `add_reminder_trims_title_and_refuses_empty` covers the add test, including the empty-title refusal.
+- `list_reminders_returns_insertion_order` covers the list-order test.
+- `reminder_done_tap_marks_it_done` is the test you asked for.
+
+Steps 1 and 2 of the plan are identical, so I implemented them once.
+
+To verify, run `cargo test` and `rustfmt --check src/lib.rs` in the project directory.
