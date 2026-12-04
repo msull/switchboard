@@ -10,6 +10,16 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-04
+
+### Added
+
+- A standing agent keeps what waits on you as items it writes with switchboard-item, and a working-set card lists them by state, shows due times, and lets you answer a question by tapping an option.
+
+### Changed
+
+- A note given with a Dispatch answer now goes to the next agent and to the code reviewers, who hold the branch to it, or is refused with the alternative when no agent would read it; the answer, `show` and the Dispatch page say where the note goes.
+
 ## [0.17.1] - 2026-12-03
 
 ### Changed

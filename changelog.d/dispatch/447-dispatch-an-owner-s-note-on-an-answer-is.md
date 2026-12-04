@@ -1,1 +1,0 @@
-Changed: A note given with a Dispatch answer now goes to the next agent and to the code reviewers, who hold the branch to it, or is refused with the alternative when no agent would read it; the answer, `show` and the Dispatch page say where the note goes.
