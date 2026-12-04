@@ -280,7 +280,8 @@ impl Runner {
             Err(e) => return self.hold_restart(t, Some(&to), &format!("{e:#}"), now_ms),
         };
         let targets = std::mem::take(&mut checked.targets);
-        if let Some(why) = self.reset_heads(t, targets, now_ms)? {
+        let left_out = unchosen_lanes(t, &old);
+        if let Some(why) = self.reset_heads(t, targets, &left_out, now_ms)? {
             return self.hold_restart(t, Some(&to), &why, now_ms);
         }
         // Every lane is chosen again below and asked about afresh, so a
@@ -378,11 +379,13 @@ impl Runner {
     /// it, with `git reset --keep`: every one checked (on its branch, not
     /// mid-rebase, clean) before any moves, then each reset saved on the
     /// intent as it lands, so a restart cut short never moves a branch
-    /// twice. `Some(why)` when the restart must hold.
+    /// twice. `left_out` is the unchosen lanes' worktrees, kept out of
+    /// the tree's read unread. `Some(why)` when the restart must hold.
     fn reset_heads(
         &mut self,
         t: &mut Ticket,
         targets: Vec<Target>,
+        left_out: &[PathBuf],
         now_ms: u64,
     ) -> Result<Option<String>> {
         let done: Vec<String> = t
@@ -418,13 +421,14 @@ impl Runner {
                 return Ok(Some(format!("{} is mid-rebase", target.dir.display())));
             }
             // A clean nested lane is untracked content in the ticket's
-            // tree, so the tree is read with those lanes left out.
+            // tree, so the tree is read with those lanes left out. An
+            // unchosen one is never reset, so it is not read at all.
             let (tree, lanes) = if target.key == "root" {
                 (Some(target.dir.as_path()), nested.clone())
             } else {
                 (None, vec![target.dir.clone()])
             };
-            let changed = crate::git::uncommitted(&*self.git, tree, &lanes)?;
+            let changed = crate::git::uncommitted_leaving(&*self.git, tree, &lanes, left_out)?;
             if !changed.is_empty() {
                 let named: Vec<String> = changed.iter().map(|c| c.display().to_string()).collect();
                 return Ok(Some(format!("changes in {}", named.join(", "))));
@@ -532,6 +536,7 @@ impl Runner {
             .filter(|(x, _)| x.key != "root")
             .map(|(x, _)| x.dir.clone())
             .collect();
+        let left_out = unchosen_lanes(t, old);
         let mut out = Vec::new();
         for (mut target, base) in branches {
             if let Some(head) = entry.and_then(|e| e.heads.get(&target.key)) {
@@ -558,7 +563,7 @@ impl Runner {
                 }
             };
             if may_have_moved {
-                self.at_base(&target, &base, &nested, &unrecorded)?;
+                self.at_base(&target, &base, &nested, &left_out, &unrecorded)?;
             }
             target.to = current;
             out.push(target);
@@ -589,13 +594,16 @@ impl Runner {
     /// Whether a branch with no recorded head may stay where it is
     /// although something after the target can have moved it: not
     /// mid-rebase, no commits beyond `base`, and a clean tree. `nested`
-    /// is the lanes with repositories of their own; `unrecorded` starts
-    /// each refusal. `Err` is the refusal, naming which check failed.
+    /// is the chosen lanes with repositories of their own, `left_out` the
+    /// unchosen ones, kept out of the tree's read unread; `unrecorded`
+    /// starts each refusal. `Err` is the refusal, naming which check
+    /// failed.
     fn at_base(
         &self,
         target: &Target,
         base: &str,
         nested: &[PathBuf],
+        left_out: &[PathBuf],
         unrecorded: &str,
     ) -> Result<(), String> {
         match self.git.rebase_in_progress(&target.dir) {
@@ -625,14 +633,15 @@ impl Runner {
             }
         }
         // A clean nested lane is untracked content in the ticket's
-        // tree, so the tree is read with those lanes left out.
+        // tree, so the tree is read with those lanes left out. An
+        // unchosen one is never reset, so it is not read at all.
         let (tree, lanes) = if target.key == "root" {
             (Some(target.dir.as_path()), nested.to_vec())
         } else {
             (None, vec![target.dir.clone()])
         };
-        let changed =
-            crate::git::uncommitted(&*self.git, tree, &lanes).map_err(|e| format!("{e:#}"))?;
+        let changed = crate::git::uncommitted_leaving(&*self.git, tree, &lanes, left_out)
+            .map_err(|e| format!("{e:#}"))?;
         if !changed.is_empty() {
             let named: Vec<String> = changed.iter().map(|c| c.display().to_string()).collect();
             return Err(format!(
@@ -900,6 +909,18 @@ fn latest_entry<'t>(t: &'t Ticket, stage: &str) -> Option<&'t StageEntry> {
 /// that moves nothing, but that is not one to point at.
 fn can_range(t: &Ticket, old: &Pipeline) -> bool {
     old.cuts_worktrees() && !t.source.is_pull_request()
+}
+
+/// The worktrees of the lanes a ranged restart leaves alone: not
+/// removed, not chosen, with a repository of their own (a lane without
+/// one is a path in the tree, not a nested worktree). Such a lane is
+/// never reset, so the tree's cleanliness check leaves it out unread.
+fn unchosen_lanes(t: &Ticket, p: &Pipeline) -> Vec<PathBuf> {
+    t.lanes
+        .iter()
+        .filter(|l| !l.removed && !l.chosen && p.lane(&l.name).is_some_and(|x| x.repo.is_some()))
+        .map(|l| l.worktree.clone())
+        .collect()
 }
 
 /// Why a pull-request ticket's ranged restart is refused.

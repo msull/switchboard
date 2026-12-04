@@ -1923,6 +1923,20 @@ fn parse_status_z(bytes: &[u8]) -> Vec<PathBuf> {
 /// outer tree. A tree whose directory is already gone is skipped; its
 /// removal only drops git's record of it.
 pub fn uncommitted(git: &dyn Repo, tree: Option<&Path>, lanes: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    uncommitted_leaving(git, tree, lanes, &[])
+}
+
+/// `uncommitted`, with the worktrees in `left_out` (lanes with a
+/// repository of their own, nested in `tree`) also kept out of the
+/// tree's read but never read themselves: what is in them is not asked
+/// about at all. A ranged restart leaves an unchosen lane this way, as
+/// it never resets one.
+pub fn uncommitted_leaving(
+    git: &dyn Repo,
+    tree: Option<&Path>,
+    lanes: &[PathBuf],
+    left_out: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for lane in lanes {
         if !lane.exists() {
@@ -1933,7 +1947,7 @@ pub fn uncommitted(git: &dyn Repo, tree: Option<&Path>, lanes: &[PathBuf]) -> Re
     if let Some(tree) = tree
         && tree.exists()
     {
-        found.extend(tree_changes(git, tree, lanes)?);
+        found.extend(tree_changes(git, tree, &[lanes, left_out].concat())?);
     }
     Ok(found)
 }
@@ -4278,6 +4292,44 @@ mod tests {
         assert_eq!(
             uncommitted(&cli, Some(&tree), &lanes).unwrap(),
             [lane.join("todo.txt")]
+        );
+    }
+
+    #[test]
+    fn a_left_out_lane_is_kept_out_of_the_tree_read_and_never_read_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("t");
+        let chosen = tree.join("backend");
+        let unchosen = tree.join("frontend");
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::create_dir_all(&unchosen).unwrap();
+        let mut fake = FakeRepo::default();
+        fake.changes.insert(
+            tree.clone(),
+            vec![
+                PathBuf::from("backend"),
+                PathBuf::from("frontend"),
+                PathBuf::from("src/lib.rs"),
+            ],
+        );
+        fake.changes
+            .insert(chosen.clone(), vec![PathBuf::from("todo.txt")]);
+        fake.changes
+            .insert(unchosen.clone(), vec![PathBuf::from("wip.txt")]);
+        let found = uncommitted_leaving(
+            &fake,
+            Some(&tree),
+            std::slice::from_ref(&chosen),
+            std::slice::from_ref(&unchosen),
+        )
+        .unwrap();
+        assert_eq!(found, [chosen.join("todo.txt"), tree.join("src/lib.rs")]);
+        // Without the left-out list the unchosen lane is the tree's
+        // untracked content, as the plain `uncommitted` reads it.
+        assert!(
+            uncommitted(&fake, Some(&tree), std::slice::from_ref(&chosen))
+                .unwrap()
+                .contains(&tree.join("frontend"))
         );
     }
 
