@@ -9,6 +9,7 @@ pub mod controller;
 pub mod dispatch;
 pub mod events;
 pub mod host;
+pub mod items;
 pub mod opener;
 pub mod project_config;
 pub mod remote;

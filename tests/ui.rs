@@ -8528,3 +8528,184 @@ fn the_instructions_editor_saves_the_owners_text() {
         AppAction::SaveStandingInstructions { id: i, text } if *i == id && text.contains("Then report.")
     )), "{:?}", actions(&harness));
 }
+
+// --- a standing agent's items card
+
+/// A working set holding `ops`'s items card, `ops` a Claude Code
+/// standing agent whose pane runs when `running`. Its items: two that
+/// need the owner (a question, a to-do), one answered, one waiting past
+/// its due time, and one closed today.
+fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboard::core::SetId) {
+    use switchboard::core::items::{ItemStore, apply};
+    use switchboard_control::{ItemCall, ItemOptionView};
+    let (mut harness, _) = harness_sized(fakes::services(), egui::vec2(1400.0, 1100.0));
+    let mut p = project("Standing agents", at(100));
+    p.root = PathBuf::from(fakes::FakeStanding::ROOT);
+    let mut r = record(p.id, "ops", SessionKind::Agent(AgentKind::ClaudeCode), 0);
+    r.cwd = PathBuf::from(fakes::FakeStanding::ROOT).join("ops");
+    r.standing = Some(switchboard::core::Standing::default());
+    r.activity = switchboard::core::Activity::Working;
+    let id = r.id;
+    let mut ws = Workspace::new(p);
+    ws.sessions = vec![r];
+    let host = if running {
+        vec![HostStatus {
+            id: HostId(id.host_name()),
+            liveness: Liveness::Running {
+                pid: 42,
+                command: "claude".into(),
+            },
+            cwd: None,
+            last_activity: None,
+            title: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    harness
+        .state_mut()
+        .core_mut_for_seeding()
+        .seed(vec![ws], host);
+    let now = SystemTime::now();
+    let question = |title: &str| ItemCall::Open {
+        parent: None,
+        title: title.into(),
+        body: String::new(),
+        options: vec![
+            ItemOptionView {
+                word: "merge".into(),
+                consequence: "it merges".into(),
+                recommended: true,
+            },
+            ItemOptionView {
+                word: "hold".into(),
+                consequence: String::new(),
+                recommended: false,
+            },
+        ],
+        todo: false,
+        links: vec![],
+    };
+    let calls = vec![
+        question("Merge the branch?"),
+        ItemCall::Open {
+            parent: None,
+            title: "Renew the domain".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        },
+        question("Deploy tonight?"),
+        ItemCall::Answer {
+            key: "D3".into(),
+            words: "merge".into(),
+        },
+        question("Rotate the key?"),
+        ItemCall::Wait {
+            key: "D4".into(),
+            due: Some("2001-01-01T00:00:00Z".into()),
+            event: None,
+            next: "rotate it".into(),
+            authorized: true,
+            note: None,
+        },
+        question("Old question"),
+        ItemCall::Drop {
+            key: "D5".into(),
+            note: None,
+        },
+    ];
+    let mut store = ItemStore::default();
+    for call in calls {
+        store = apply(&store, call, now).expect("a valid call").0;
+    }
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(store)),
+    });
+    harness.state_mut().dispatch(AppAction::NewWorkingSet {
+        name: Some("Desk".into()),
+        clone_of: None,
+        with: Some(PinTarget::StandingItems("ops".into())),
+        columns: 24,
+    });
+    let set = harness.state().core().working_sets()[0].id;
+    showing(&mut harness, View::WorkingSet(set));
+    harness.state_mut().dispatched.clear();
+    (harness, set)
+}
+
+#[test]
+fn the_items_card_groups_counts_and_marks_what_is_due() {
+    let (harness, _) = items_harness(true);
+    harness.get_by_label("NEEDS YOU 2");
+    harness.get_by_label("ANSWERED 1");
+    harness.get_by_label("WAITING 1");
+    harness.get_by_label("DONE TODAY 1");
+    harness.get_by_label("Merge the branch?");
+    harness.get_by_label("for you to do");
+    harness.get_by_label("answered \"merge\", not yet carried out");
+    harness.get_by_label("due");
+    harness.get_by_label("then: rotate it");
+    assert!(harness.query_by_label("Old question").is_none());
+}
+
+#[test]
+fn a_tap_on_an_option_dispatches_the_owners_answer() {
+    let (mut harness, _) = items_harness(true);
+    click(&mut harness, "merge (recommended)");
+    assert!(
+        actions(&harness).contains(&AppAction::ItemAnswer {
+            agent: "ops".into(),
+            key: "D1".into(),
+            word: "merge".into(),
+        }),
+        "{:?}",
+        actions(&harness)
+    );
+}
+
+#[test]
+fn an_option_cannot_be_tapped_while_the_agent_is_not_running() {
+    let (mut harness, _) = items_harness(false);
+    let node = harness.get_by_label("merge (recommended)");
+    assert!(node.accesskit_node().is_disabled());
+    node.click();
+    harness.run_steps(2);
+    assert!(
+        !actions(&harness)
+            .iter()
+            .any(|a| matches!(a, AppAction::ItemAnswer { .. })),
+        "{:?}",
+        actions(&harness)
+    );
+}
+
+#[test]
+fn a_to_do_is_tapped_done_and_cannot_be_while_the_agent_is_not_running() {
+    let (mut harness, _) = items_harness(true);
+    click(&mut harness, "done");
+    assert!(
+        actions(&harness).contains(&AppAction::ItemAnswer {
+            agent: "ops".into(),
+            key: "D2".into(),
+            word: "done".into(),
+        }),
+        "{:?}",
+        actions(&harness)
+    );
+
+    let (mut harness, _) = items_harness(false);
+    let node = harness.get_by_label("done");
+    assert!(node.accesskit_node().is_disabled());
+    node.click();
+    harness.run_steps(2);
+    assert!(
+        !actions(&harness)
+            .iter()
+            .any(|a| matches!(a, AppAction::ItemAnswer { .. })),
+        "{:?}",
+        actions(&harness)
+    );
+}

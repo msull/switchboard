@@ -13,6 +13,11 @@ pub struct AgentLaunch {
     pub env: Vec<(String, String)>,
     /// Known before spawn for Claude Code; `None` for Codex until discovered.
     pub resume: Option<ResumeHandle>,
+    /// The `--allowedTools` rule that lets a standing agent run
+    /// `switchboard-item` with no prompt, `Bash(<abs>/switchboard-item:*)`;
+    /// set for Claude Code when the helper is installed. The core adds it
+    /// to a standing record's launch only.
+    pub item_allow: Option<String>,
 }
 
 pub trait AgentLauncher: Send + Sync {

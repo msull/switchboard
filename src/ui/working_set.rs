@@ -342,6 +342,7 @@ fn card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, ruled: bool, item: &Pinne
             }
         }
         PinTarget::File(pid, rel) => file_card(cx, ui, set, *pid, rel),
+        PinTarget::StandingItems(name) => super::items::items_card(cx, ui, set, name),
     }
 }
 
@@ -1128,6 +1129,23 @@ pub fn set_menu(cx: &mut DrawCtx<'_>, ui: &mut Ui, target: &PinTarget) -> bool {
     let (actions, mut chosen) = set_menu_actions(cx.core, ui, target, columns);
     for action in actions {
         cx.dispatch(action);
+    }
+    // A standing agent's items go on a set as a card of their own.
+    if let PinTarget::Session(id) = target
+        && let Some(name) = cx.core.standing_agent_name(*id)
+    {
+        ui.separator();
+        ui.menu_button("Items", |ui| {
+            let items = PinTarget::StandingItems(name);
+            let (actions, picked) = set_menu_actions(cx.core, ui, &items, columns);
+            for action in actions {
+                cx.dispatch(action);
+            }
+            if picked {
+                chosen = true;
+                ui.close();
+            }
+        });
     }
     // A session can also go to a window of its own, from any card.
     if let PinTarget::Session(id) = target {

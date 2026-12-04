@@ -6,7 +6,17 @@
 //! cargo test --locked --test live -- --ignored codex_live --nocapture
 //! cargo test --locked --test live -- --ignored ghostty_live --nocapture
 //! cargo test --locked --test live -- --ignored owner_message_live --nocapture
+//! cargo test --locked --test live -- --ignored item_helper_live --nocapture
 //! ```
+//!
+//! `item_helper_live` starts an interactive haiku session in a tmux pane
+//! on a private `switchboard-test-*` socket, in a throwaway directory
+//! under the already trusted `$HOME/code_repos`, with the flags a standing
+//! launch carries (`--allowedTools "Bash(<abs>/switchboard-item:*)"`), and
+//! a first prompt asking it to run a stub `switchboard-item` as a plain
+//! command. It asserts the stub ran and the pane shows no permission
+//! prompt: what the `-p` spike `20261204-0135-item-helper-allow` could not
+//! measure for an interactive pane.
 //!
 //! `owner_message_live` sends one owner-channel message, headed as
 //! Dispatch types it into a supervisor's pane, to a one-turn haiku
@@ -248,4 +258,97 @@ fn owner_message_live() {
     println!("reply: {reply}");
     assert_eq!(reply["state"], "answered", "{reply}");
     assert!(reply["reply"].as_str().is_some_and(|r| !r.is_empty()));
+}
+
+/// Kills the private tmux server and removes the directory on drop.
+struct LivePane {
+    socket: String,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for LivePane {
+    fn drop(&mut self) {
+        let _ = Command::new("tmux")
+            .args(["-L", &self.socket, "kill-server"])
+            .status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+fn item_helper_live() {
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-item-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane {
+        socket: format!("switchboard-test-{}-item", std::process::id()),
+        dir: dir.clone(),
+    };
+    let ran = dir.join("ran.txt");
+    let helper = dir.join("bin/switchboard-item");
+    std::fs::write(
+        &helper,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\necho D1\n", ran.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let prompt = format!(
+        "Run exactly this shell command once, as it is, then reply with the word done: {} list",
+        helper.display()
+    );
+    let mut cmd = Command::new("tmux");
+    cmd.args([
+        "-L",
+        &pane.socket,
+        "new-session",
+        "-d",
+        "-x",
+        "200",
+        "-y",
+        "50",
+    ])
+    .arg("-c")
+    .arg(&dir)
+    .args([
+        claude.as_str(),
+        "--model",
+        "haiku",
+        "--allowedTools",
+        &format!("Bash({}:*)", helper.display()),
+        "--",
+        &prompt,
+    ]);
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-L", &pane.socket, "capture-pane", "-p"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    while !ran.exists() && std::time::Instant::now() < deadline {
+        let text = screen();
+        assert!(
+            !text.contains("Do you want to proceed"),
+            "a permission prompt appeared:\n{text}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let text = screen();
+    println!("{text}");
+    assert!(ran.exists(), "the helper did not run:\n{text}");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap().trim(), "list");
 }

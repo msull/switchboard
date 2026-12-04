@@ -456,6 +456,30 @@ pub enum Body {
     /// and the AWS method. Plain values are included; secret ones never.
     #[serde(rename = "env.sets")]
     EnvSets,
+    /// One call on a standing agent's items, from `switchboard-item` in
+    /// its own pane: taken only with the session's launch token, and
+    /// only for a standing agent's record. Answered `text` (an opened
+    /// item's key, or what was recorded).
+    #[serde(rename = "session.item")]
+    SessionItem {
+        session: String,
+        token: String,
+        call: ItemCall,
+    },
+    /// A standing agent's items as lines of text, for the helper's
+    /// `list`; `filter` is `"open"` or `"due"`, absent for every item.
+    /// Taken only with the session's launch token.
+    #[serde(rename = "session.items")]
+    SessionItems {
+        session: String,
+        token: String,
+        #[serde(default)]
+        filter: Option<String>,
+    },
+    /// A standing agent's items by its name, with the secret values of
+    /// its project's and its record's sets masked.
+    #[serde(rename = "standing.items")]
+    StandingItems { name: String },
 }
 
 impl Body {
@@ -501,7 +525,9 @@ impl Body {
             | Self::StandingRestart { .. }
             | Self::SessionRun { .. }
             | Self::WorkflowContinue { .. }
-            | Self::WorkflowObject { .. } => Class::NonReplayable,
+            | Self::WorkflowObject { .. }
+            // A repeat of an open would make a second item.
+            | Self::SessionItem { .. } => Class::NonReplayable,
             Self::Projects { .. }
             | Self::Spaces
             | Self::Sets { .. }
@@ -514,7 +540,9 @@ impl Body {
             | Self::OpStatus { .. }
             | Self::SessionScreen { .. }
             | Self::EnvResolve { .. }
-            | Self::EnvSets => Class::Query,
+            | Self::EnvSets
+            | Self::SessionItems { .. }
+            | Self::StandingItems { .. } => Class::Query,
         }
     }
 
@@ -663,6 +691,132 @@ pub struct Pin {
 pub enum PinTarget {
     Session { session: String },
     File { project: String, path: PathBuf },
+}
+
+/// One call `switchboard-item` makes on its agent's items. Keys are
+/// read without case (`d97` is `D97`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum ItemCall {
+    /// A new item, or a child of `parent`. Options make it a question
+    /// for the owner; `todo` makes it something the owner does.
+    Open {
+        #[serde(default)]
+        parent: Option<String>,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        options: Vec<ItemOptionView>,
+        #[serde(default)]
+        todo: bool,
+        #[serde(default)]
+        links: Vec<String>,
+    },
+    /// The owner's answer as they typed it, recorded by the agent.
+    Answer {
+        key: String,
+        words: String,
+    },
+    /// The item waits on a time (`due`, RFC 3339) or an event, and then
+    /// `next` is done; `authorized` says the owner already agreed to it.
+    Wait {
+        key: String,
+        #[serde(default)]
+        due: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        next: String,
+        #[serde(default)]
+        authorized: bool,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Done {
+        key: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Drop {
+        key: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Note {
+        key: String,
+        text: String,
+    },
+}
+
+/// One option of a question item: the word the owner answers with and
+/// what choosing it does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemOptionView {
+    pub word: String,
+    #[serde(default)]
+    pub consequence: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// What an item waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemWaitView {
+    #[serde(default)]
+    pub due_ms: Option<u64>,
+    #[serde(default)]
+    pub event: Option<String>,
+    pub next: String,
+    #[serde(default)]
+    pub authorized: bool,
+}
+
+/// An answer recorded and not yet carried out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemAnswerView {
+    pub words: String,
+    /// `"typed"` or `"tapped"`.
+    pub by: String,
+    pub at_ms: u64,
+}
+
+/// One line of an item's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemHistoryView {
+    pub at_ms: u64,
+    /// `"asked"`, `"answered"`, `"changed"`, `"carried_out"` or `"note"`.
+    pub kind: String,
+    pub text: String,
+}
+
+/// One item of a standing agent's, as `standing.items` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemView {
+    pub key: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// `"needs_answer"`, `"owner_todo"`, `"waiting"`, `"done"` or
+    /// `"dropped"`.
+    pub state: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub options: Vec<ItemOptionView>,
+    #[serde(default)]
+    pub waits_on: Option<ItemWaitView>,
+    /// A waiting item whose due time has passed.
+    #[serde(default)]
+    pub due: bool,
+    #[serde(default)]
+    pub answer: Option<ItemAnswerView>,
+    #[serde(default)]
+    pub history: Vec<ItemHistoryView>,
+    #[serde(default)]
+    pub links: Vec<String>,
+    pub opened_ms: u64,
+    #[serde(default)]
+    pub closed_ms: Option<u64>,
 }
 
 /// Grid units, not pixels.
@@ -956,6 +1110,15 @@ pub enum Reply {
     /// Every environment set, as `env.sets` asked for them.
     EnvSets {
         sets: Vec<EnvSetView>,
+    },
+    /// A command's or query's answer as text for a person or an agent
+    /// to read: an opened item's key, or a list of items.
+    Text {
+        text: String,
+    },
+    /// A standing agent's items, as `standing.items` asked for them.
+    StandingItems {
+        items: Vec<ItemView>,
     },
 }
 
@@ -1275,6 +1438,72 @@ mod tests {
                 token: "t".into(),
             },
             Body::EnvSets,
+            Body::SessionItems {
+                session: "s".into(),
+                token: "t".into(),
+                filter: Some("due".into()),
+            },
+            Body::StandingItems { name: "ops".into() },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Open {
+                    parent: Some("D1".into()),
+                    title: "Merge?".into(),
+                    body: "b".into(),
+                    options: vec![ItemOptionView {
+                        word: "merge".into(),
+                        consequence: "it merges".into(),
+                        recommended: true,
+                    }],
+                    todo: false,
+                    links: vec!["https://example.com".into()],
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Answer {
+                    key: "d1".into(),
+                    words: "merge".into(),
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Wait {
+                    key: "D1".into(),
+                    due: Some("2026-12-04T10:00:00Z".into()),
+                    event: Some("CI".into()),
+                    next: "deploy".into(),
+                    authorized: true,
+                    note: None,
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Done {
+                    key: "D1".into(),
+                    note: Some("n".into()),
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Drop {
+                    key: "D1".into(),
+                    note: None,
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Note {
+                    key: "D1".into(),
+                    text: "t".into(),
+                },
+            },
             Body::EnvSetUpsert {
                 name: "aws-dev".into(),
                 vars: vec![EnvVarView {
@@ -1607,6 +1836,34 @@ mod tests {
     }
 
     #[test]
+    fn an_item_call_is_non_replayable_and_its_reads_are_queries() {
+        let call = Body::SessionItem {
+            session: "s".into(),
+            token: "t".into(),
+            call: ItemCall::Note {
+                key: "D1".into(),
+                text: "x".into(),
+            },
+        };
+        assert_eq!(call.class(), Class::NonReplayable);
+        assert_eq!(call.kind(), "session.item");
+        let list = Body::SessionItems {
+            session: "s".into(),
+            token: "t".into(),
+            filter: None,
+        };
+        assert_eq!(list.class(), Class::Query);
+        let read = Body::StandingItems { name: "ops".into() };
+        assert_eq!(read.class(), Class::Query);
+        assert_eq!(read.kind(), "standing.items");
+        // The verb is the call's tag, so the body's own `kind` is free.
+        let line = Request::new("o", call).to_line();
+        assert!(line.contains(r#""verb":"note""#), "{line}");
+    }
+
+    // One literal per reply variant: the list is long because the wire is.
+    #[allow(clippy::too_many_lines)]
+    #[test]
     fn every_reply_round_trips() {
         let made = vec![Made {
             kind: RecordKind::Session,
@@ -1687,6 +1944,41 @@ mod tests {
                     name: "aws-dev".into(),
                     vars: vec![EnvVarView::default()],
                     aws: Some(AwsMethod::Static),
+                }],
+            },
+            Reply::Text { text: "D1".into() },
+            Reply::StandingItems {
+                items: vec![ItemView {
+                    key: "D1.2".into(),
+                    parent: Some("D1".into()),
+                    state: "waiting".into(),
+                    title: "t".into(),
+                    body: String::new(),
+                    options: vec![ItemOptionView {
+                        word: "go".into(),
+                        consequence: String::new(),
+                        recommended: false,
+                    }],
+                    waits_on: Some(ItemWaitView {
+                        due_ms: Some(5),
+                        event: None,
+                        next: "n".into(),
+                        authorized: false,
+                    }),
+                    due: true,
+                    answer: Some(ItemAnswerView {
+                        words: "go".into(),
+                        by: "tapped".into(),
+                        at_ms: 4,
+                    }),
+                    history: vec![ItemHistoryView {
+                        at_ms: 1,
+                        kind: "asked".into(),
+                        text: "t".into(),
+                    }],
+                    links: vec![],
+                    opened_ms: 1,
+                    closed_ms: None,
                 }],
             },
         ];

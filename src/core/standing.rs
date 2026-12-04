@@ -42,8 +42,10 @@ const CONVENTION: &str = "This directory is your memory, and nothing else carrie
 pub const SILENT_REPLY: &str = "NO_UPDATE";
 
 /// What Switchboard writes above the marker in the instructions file.
+/// `item_helper` is `switchboard-item`'s absolute path when it is
+/// installed; the items paragraph is written only then.
 #[must_use]
-pub fn base_instructions(agent: AgentKind) -> String {
+pub fn base_instructions(agent: AgentKind, item_helper: Option<&Path>) -> String {
     // Codex has no known sign of a turn it opened itself, so the reply
     // could never be hidden there and would only show as the bare token.
     let silent = if agent == AgentKind::ClaudeCode {
@@ -53,9 +55,25 @@ pub fn base_instructions(agent: AgentKind) -> String {
     } else {
         String::new()
     };
+    let items = item_helper.map_or_else(String::new, |helper| items_paragraph(agent, helper));
     format!(
-        "# Standing agent\n\nYou are a standing agent run by Switchboard ({}). You are restarted into fresh sessions in this directory and never resumed.\n\n{CONVENTION}\n\nAt the start of a session read notes.md, handoff.md and the last 40 lines of ledger.md. If any is missing, say which and wait for the owner.\n{silent}",
+        "# Standing agent\n\nYou are a standing agent run by Switchboard ({}). You are restarted into fresh sessions in this directory and never resumed.\n\n{CONVENTION}\n\nAt the start of a session read notes.md, handoff.md and the last 40 lines of ledger.md. If any is missing, say which and wait for the owner.\n{silent}{items}",
         agent.label()
+    )
+}
+
+/// How a standing agent keeps what waits on the owner. The helper runs
+/// unprompted only as a plain command: an allow rule must match every
+/// part of a compound one, so a `cd`, a pipe, `&&` or `;` is not covered.
+fn items_paragraph(agent: AgentKind, helper: &Path) -> String {
+    let h = helper.display();
+    let tap = if agent == AgentKind::ClaudeCode {
+        " The owner may also answer by tapping an option on Switchboard's board, which records the answer and types the same line into this session for them. A to-do they tap done arrives as a line such as \"d98 done\": the owner did it, so close it with done."
+    } else {
+        ""
+    };
+    format!(
+        "\n## Items\n\nAnything that waits on the owner (a question, a decision, something only they can do) or on a time or an event is an item, kept with {h} and never only in your notes. Run it as a plain command, with no cd, pipe, && or ; around it, so it runs without a permission prompt. Each call prints a key such as D97 or a one-line refusal.\n\n- {h} open \"<title>\" --option \"<word>|<what it does>\" [--option ...] [--recommend <word>] [--body <text>] [--link <url>] asks the owner a question; --todo instead of options makes it something the owner does.\n- {h} sub D97 \"<title>\" [same flags] opens a child of D97.\n- {h} answer D97 \"<the owner's words>\" records the owner's answer.\n- {h} wait D97 [--due <RFC 3339 time>] [--on \"<event>\"] --then \"<next step>\" [--authorized] says what D97 waits on and what you do then.\n- {h} done D97 [--note <text>], {h} drop D97 [--note <text>] and {h} note D97 \"<text>\" close or annotate it.\n- {h} list [--open|--due] shows the items; due ones are marked DUE.\n\nAsk the owner with the item's key and its option words, and put the key in your message. A line from the owner that is a key and an option word, such as \"d97 merge\", answers that item: record it with answer, unless the tool says it is already recorded, and then carry it out and close or move the item.{tap} If a permission prompt appears for {h}, tell the owner: a rule in their own settings is asking.\n"
     )
 }
 
@@ -195,7 +213,7 @@ impl AppCore {
     /// removed ones still in their undo window included: the directory
     /// is the identity, and a macOS volume does not tell `Ops` from
     /// `ops`, so the names are compared without case.
-    fn standing_named(&self, name: &str) -> Option<RecordId> {
+    pub(super) fn standing_named(&self, name: &str) -> Option<RecordId> {
         let named = |s: &&SessionRecord| {
             s.standing.is_some()
                 && s.cwd
@@ -351,6 +369,10 @@ impl AppCore {
             )
             .ok_or_else(|| format!("could not make standing agent {name}"))?;
         self.edit_session(id, out, |s| s.standing = Some(Standing::default()));
+        // A remade agent under the same name finds its items.
+        out.push(Effect::LoadItems {
+            agent: crate::core::items::agent_key(name),
+        });
         self.set_standing_seen(id, Some(prepared.hash));
         self.launch_standing(id, false, now, out);
         Ok(id)

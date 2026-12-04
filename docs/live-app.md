@@ -60,7 +60,11 @@ obeyed.
 
 ## The MCP server
 
-`switchboard-mcp` is in the bundle beside `switchboard-ask`. An agent
+`switchboard-mcp` is in the bundle beside `switchboard-ask`, and
+`switchboard-item` beside `switchboard-hook`: a standing agent is taught
+and allowed the latter only when the running app finds it next to its
+own binary, so a bundle without it gives agents no items until it is
+rebuilt and the agent restarted. An agent
 session on the owner laptop runs it as a stdio MCP server
 (`claude mcp add switchboard -- ~/Applications/Switchboard.app/Contents/MacOS/switchboard-mcp`)
 and reaches the agent box through the box's remote port as the headset

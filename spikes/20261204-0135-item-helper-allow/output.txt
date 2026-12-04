@@ -1,0 +1,8 @@
+== no rule
+{"denials":["/Users/sbgragent/code_repos/sb-spike32.1iTLlu/bin/switchboard-item open D1 --title x"],"result":"The command didn't run. The shell returned `This command requires approval`, so the permission layer","is_error":false}
+== helper rule only
+{"denials":[],"result":"The command ran and printed:\n\n```\nitem-ok open D1 --title x\n```","is_error":false}
+== owner flag then helper flag
+{"denials":[],"result":"The command ran and printed:\n\n```\nitem-ok open D1 --title x\n```","is_error":false}
+== owner flag has comma list, helper separate
+{"denials":[],"result":"The command ran and printed:\n\n```\nitem-ok open D1 --title x\n```","is_error":false}

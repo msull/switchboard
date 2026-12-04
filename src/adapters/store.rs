@@ -762,7 +762,10 @@ mod tests {
         store.save_views(&old).unwrap();
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("views.json")).unwrap()).unwrap();
-        assert_eq!(written["schema_version"], serde_json::json!(8));
+        assert_eq!(
+            written["schema_version"],
+            serde_json::json!(VIEWS_SCHEMA_VERSION)
+        );
     }
 
     #[test]

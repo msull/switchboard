@@ -32,6 +32,12 @@ path = "src/bin/switchboard-env.rs"
 name = "switchboard-ask"
 path = "src/bin/switchboard-ask.rs"
 
+# A standing agent's items, opened and changed over the control port;
+# std and the wire crate only.
+[[bin]]
+name = "switchboard-item"
+path = "src/bin/switchboard-item.rs"
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4"

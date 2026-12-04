@@ -36,6 +36,7 @@ impl AppCore {
                         w.project.root.clone(),
                     ));
                 }
+                self.load_all_items(out);
                 for notice in loaded.notices {
                     if notice == StoreError::Locked {
                         self.read_only = true;

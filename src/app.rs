@@ -82,6 +82,8 @@ pub struct Services {
     pub project_config: Box<dyn ProjectConfigReader>,
     /// Standing agents' directories under the data directory.
     pub standing: Box<dyn crate::ports::standing::StandingFiles>,
+    /// Standing agents' items files under the data directory.
+    pub items: Box<dyn crate::ports::items::StandingItems>,
     pub round_files: Box<dyn RoundFiles>,
     /// A branch's commits and files over its base, for the ticket page.
     /// An `Arc` rather than a `Box`: the page hands a clone to the thread
@@ -913,6 +915,16 @@ impl SwitchboardApp {
                     result: s.standing.refresh_base(&dir, agent),
                 })
             }
+            Effect::LoadItems { agent } => Some(AppAction::ItemsLoaded {
+                result: s.items.load(&agent),
+                agent,
+            }),
+            Effect::SaveItems { agent, store, then } => Some(AppAction::ItemsSaved {
+                result: s.items.save(&agent, &store),
+                agent,
+                store,
+                then,
+            }),
             Effect::Kill(host) => {
                 self.host_gen += 1;
                 failed(self.services.host.kill(&host), || {
@@ -2188,6 +2200,7 @@ impl SwitchboardApp {
     fn content_present(&self, key: &ContentKey) -> bool {
         match key {
             ContentKey::File(project, _) => self.core.workspace(*project).is_some(),
+            ContentKey::StandingItems(name) => self.core.standing_record_named(name).is_some(),
             _ => key
                 .record()
                 .is_some_and(|id| self.core.session(id).is_some()),
@@ -2305,7 +2318,7 @@ impl SwitchboardApp {
                 ContentKey::RunOutput(..) => ContentView::Tail {
                     lines: RUN_LINES_CAP,
                 },
-                ContentKey::File(..) => ContentView::Whole,
+                ContentKey::File(..) | ContentKey::StandingItems(_) => ContentView::Whole,
                 // Ticket text and a diff are read once per request,
                 // never watched.
                 ContentKey::TicketText(..) | ContentKey::Diff(..) | ContentKey::Find(_) => continue,
@@ -2330,6 +2343,9 @@ impl SwitchboardApp {
         view: ContentView,
         reply: Option<mpsc::SyncSender<RemoteReply>>,
     ) -> Result<ContentJob, (u16, &'static str, String)> {
+        if let ContentKey::StandingItems(name) = key {
+            return self.standing_items_job(key, name, view, reply);
+        }
         if let ContentKey::File(project, path) = key {
             let Some(workspace) = self.core.workspace(*project) else {
                 return Err((404, "not_found", "no such project".into()));
@@ -2412,15 +2428,56 @@ impl SwitchboardApp {
                 base: base.clone(),
                 relative: relative.clone(),
             },
-            // A file is handled above, and ticket text and a search
-            // have no record.
-            ContentKey::File(..) | ContentKey::TicketText(..) | ContentKey::Find(_) => {
+            // A file and items are handled above, and ticket text and
+            // a search have no record.
+            ContentKey::File(..)
+            | ContentKey::TicketText(..)
+            | ContentKey::Find(_)
+            | ContentKey::StandingItems(_) => {
                 unreachable!("no record")
             }
         };
         Ok(ContentJob {
             key: key.clone(),
             source,
+            view,
+            policies: vec![self.policy_spec(record.project, Some(record))],
+            reply,
+        })
+    }
+
+    /// The job that masks a standing agent's items: a snapshot of them
+    /// with their version, masked with the secrets of the agent's project
+    /// and of its record's sets, as a session's text is. A name with no
+    /// record answers `not_found`, so does a remade agent's before its
+    /// record exists.
+    fn standing_items_job(
+        &self,
+        key: &ContentKey,
+        name: &str,
+        view: ContentView,
+        reply: Option<mpsc::SyncSender<RemoteReply>>,
+    ) -> Result<ContentJob, (u16, &'static str, String)> {
+        let not_found = || (404, "not_found", "no such standing agent".to_owned());
+        let id = self
+            .core
+            .standing_record_named(name)
+            .ok_or_else(not_found)?;
+        let record = self.core.session(id).ok_or_else(not_found)?;
+        let items = self
+            .core
+            .item_views(name, SystemTime::now())
+            .ok_or_else(not_found)?;
+        // The version rides in the value, so a held revision cannot hide
+        // a new item even when the text is the same.
+        let value = serde_json::json!({
+            "agent": name,
+            "version": self.core.items_rev(name),
+            "items": items,
+        });
+        Ok(ContentJob {
+            key: key.clone(),
+            source: Source::Json(value),
             view,
             policies: vec![self.policy_spec(record.project, Some(record))],
             reply,
@@ -4406,6 +4463,19 @@ impl SwitchboardApp {
                 return self.remote_ticket_file(request, ticket, key, reply);
             }
             ("GET", ["files", "find"]) => return self.remote_find(request, reply),
+            ("GET", ["standing", name, "items"]) => {
+                if !crate::core::standing::valid_standing_name(name) {
+                    return Served::Now(self.refuse(
+                        request,
+                        404,
+                        "not_found",
+                        "no such standing agent",
+                        true,
+                    ));
+                }
+                let key = ContentKey::StandingItems(crate::core::items::agent_key(name));
+                return self.remote_content(request, &key, ContentView::Whole, reply);
+            }
             (
                 "GET",
                 [
@@ -4927,7 +4997,7 @@ impl SwitchboardApp {
             "server_id": identity.server_id,
             "server_name": identity.server_name,
             "protocol": REMOTE_PROTOCOL,
-            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel"],
+            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items"],
             "spki_sha256": identity.spki_sha256,
             "version": self.core.version(),
             "limits": {
@@ -5248,6 +5318,11 @@ impl SwitchboardApp {
                 error: Some(reason),
                 ..
             }) => wire::Reply::failed(reason),
+            // A command that answers in words (an opened item's key)
+            // made no record to report.
+            Some(ControlOutcome {
+                text: Some(text), ..
+            }) => wire::Reply::Text { text },
             Some(ControlOutcome { made, .. }) => {
                 let launched = made.iter().any(|m| {
                     m.kind == wire::RecordKind::Session
@@ -5378,8 +5453,45 @@ impl SwitchboardApp {
             wire::Body::EnvSets => wire::Reply::EnvSets {
                 sets: core.env_set_views(),
             },
+            wire::Body::SessionItems {
+                session,
+                token,
+                filter,
+            } => match parse_uuid("session", session) {
+                Ok(id) => match core.items_list(RecordId(id), token, filter.as_deref(), now) {
+                    Ok(text) => wire::Reply::Text { text },
+                    Err(reason) => wire::Reply::failed(reason),
+                },
+                Err(reason) => wire::Reply::failed(reason),
+            },
+            wire::Body::StandingItems { name } => self.standing_items_masked(name, now),
             _ => wire::Reply::failed("not a query"),
         }
+    }
+
+    /// A standing agent's items for `standing.items` on the control
+    /// socket, masked on the frame as `session.screen` is: the reply is
+    /// another program's input, where a secret must never appear.
+    fn standing_items_masked(&self, name: &str, now: SystemTime) -> wire::Reply {
+        let (Some(mut items), Some(id)) = (
+            self.core.item_views(name, now),
+            self.core.standing_record_named(name),
+        ) else {
+            return wire::Reply::failed("no such standing agent");
+        };
+        let policy = match self.resolve_policy(id) {
+            Ok(policy) => policy,
+            Err(reason) => {
+                return wire::Reply::failed(format!(
+                    "the secret set could not be resolved ({reason}); nothing is sent unredacted"
+                ));
+            }
+        };
+        let mask = |s: &mut String| *s = redact(s, &policy.secrets);
+        for item in &mut items {
+            mask_item(item, &mask);
+        }
+        wire::Reply::StandingItems { items }
     }
 
     /// The variables of a session's granted sets, for `switchboard-env`,
@@ -5883,6 +5995,32 @@ fn bound_strings(value: &mut serde_json::Value, longs: &[(&str, usize)]) {
             }
         }
         _ => {}
+    }
+}
+
+/// Every free-text field of an item put through `mask`: what the agent
+/// wrote, which may quote a secret it read.
+fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
+    mask(&mut item.title);
+    mask(&mut item.body);
+    for option in &mut item.options {
+        mask(&mut option.word);
+        mask(&mut option.consequence);
+    }
+    if let Some(wait) = &mut item.waits_on {
+        if let Some(event) = &mut wait.event {
+            mask(event);
+        }
+        mask(&mut wait.next);
+    }
+    if let Some(answer) = &mut item.answer {
+        mask(&mut answer.words);
+    }
+    for entry in &mut item.history {
+        mask(&mut entry.text);
+    }
+    for link in &mut item.links {
+        mask(link);
     }
 }
 

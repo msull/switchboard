@@ -36,7 +36,7 @@ pub fn rule_card(scale_pct: u32) -> (u32, u32) {
 #[must_use]
 pub fn default_size(target: &PinTarget, kind: Option<SessionKind>) -> (u32, u32) {
     match (target, kind) {
-        (PinTarget::File(..), _) => (10, 10),
+        (PinTarget::File(..) | PinTarget::StandingItems(_), _) => (10, 10),
         (PinTarget::Session(_), Some(SessionKind::Command | SessionKind::Service)) => (10, 7),
         (PinTarget::Session(_), _) => SESSION_CARD,
     }

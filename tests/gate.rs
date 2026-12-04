@@ -128,6 +128,9 @@ impl Gate {
             standing: Box::new(switchboard::adapters::standing::StandingDirs::new(
                 self.data_dir.clone(),
             )),
+            items: Box::new(switchboard::adapters::items::ItemFiles::new(
+                self.data_dir.clone(),
+            )),
             round_files: Box::new(switchboard::adapters::round_files::DiskRoundFiles),
             changes: std::sync::Arc::new(switchboard::adapters::git::GitChanges),
             working: std::sync::Arc::new(switchboard::adapters::git::GitChanges),
@@ -730,6 +733,7 @@ fn return_while_in_flight_spawns_once() {
     assert!(step(&mut core, &mut spawns, AppAction::ReturnToSession(id), 4).is_empty());
     assert!(step(&mut core, &mut spawns, AppAction::ReturnToSession(id), 5).is_empty());
     let launch = AgentLaunch {
+        item_allow: None,
         argv: vec!["claude".into()],
         env: Vec::new(),
         resume: Some(ResumeHandle::ClaudeCode {
