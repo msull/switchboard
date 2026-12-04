@@ -43,7 +43,15 @@ env:
 jobs:
   # It runs the pre-commit hook's commands as they are, with no
   # flaky-test retry. Actions are pinned as in ci.yml.
+  #
+  # Skipped on Dependabot's pull requests: nearly every one touches
+  # `Cargo.lock`, so each would queue for a runner, and when GitHub has
+  # none the job is cancelled after fifteen minutes in the queue. The
+  # push to main after the merge still runs it. The branch name is the
+  # test, not the actor, so it stays skipped after someone else updates
+  # the branch; `head_ref` is empty on a push and on a run by hand.
   macos:
+    if: ${{ !startsWith(github.head_ref, 'dependabot/') }}
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
