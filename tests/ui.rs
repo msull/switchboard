@@ -8651,49 +8651,148 @@ fn the_items_card_groups_counts_and_marks_what_is_due() {
     assert!(harness.query_by_label("Old question").is_none());
 }
 
+fn sent_items(harness: &Harness<'static, SwitchboardApp>) -> Vec<AppAction> {
+    actions(harness)
+        .into_iter()
+        .filter(|a| {
+            matches!(
+                a,
+                AppAction::ItemsSend { .. } | AppAction::ItemAnswer { .. }
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn a_tap_on_an_option_dispatches_the_owners_answer() {
+fn chosen_options_are_sent_together_in_card_order() {
     let (mut harness, _) = items_harness(true);
-    click(&mut harness, "merge (recommended)");
     assert!(
-        actions(&harness).contains(&AppAction::ItemAnswer {
+        harness
+            .get_by_label("Send 0 answers")
+            .accesskit_node()
+            .is_disabled()
+    );
+    // The to-do first, the question second: the card's order wins.
+    click(&mut harness, "done");
+    click(&mut harness, "merge (recommended)");
+    assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
+    let chosen = harness.get_by_label("merge (recommended)");
+    assert_eq!(
+        chosen.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    click(&mut harness, "Send 2 answers");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
             agent: "ops".into(),
-            key: "D1".into(),
-            word: "merge".into(),
-        }),
-        "{:?}",
-        actions(&harness)
+            answers: vec![("D1".into(), "merge".into()), ("D2".into(), "done".into())],
+        }]
     );
 }
 
 #[test]
-fn an_option_cannot_be_tapped_while_the_agent_is_not_running() {
+fn a_chosen_option_is_taken_back_or_changed_by_another_tap() {
+    let (mut harness, _) = items_harness(true);
+    click(&mut harness, "merge (recommended)");
+    harness.get_by_label("Send 1 answer");
+    click(&mut harness, "merge (recommended)");
+    assert!(
+        harness
+            .get_by_label("Send 0 answers")
+            .accesskit_node()
+            .is_disabled()
+    );
+    click(&mut harness, "merge (recommended)");
+    click(&mut harness, "hold");
+    click(&mut harness, "Send 1 answer");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
+            agent: "ops".into(),
+            answers: vec![("D1".into(), "hold".into())],
+        }]
+    );
+}
+
+#[test]
+fn an_option_cannot_be_chosen_while_the_agent_is_not_running() {
     let (mut harness, _) = items_harness(false);
     let node = harness.get_by_label("merge (recommended)");
     assert!(node.accesskit_node().is_disabled());
     node.click();
     harness.run_steps(2);
+    let send = harness.get_by_label("Send 0 answers");
+    assert!(send.accesskit_node().is_disabled());
+    send.click();
+    harness.run_steps(2);
+    assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
+}
+
+#[test]
+fn a_chosen_option_waits_out_a_stop_and_is_sent_when_the_agent_runs_again() {
+    let (mut harness, _) = items_harness(true);
+    let ops = harness.state().core().workspaces()[0].sessions[0].id;
+    let pane = |liveness| HostStatus {
+        id: HostId(ops.host_name()),
+        liveness,
+        cwd: None,
+        last_activity: None,
+        title: None,
+    };
+    click(&mut harness, "merge (recommended)");
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostListed(vec![pane(Liveness::Exited {
+            code: Some(0),
+        })]));
+    harness.run_steps(2);
+    let chosen = harness.get_by_label("merge (recommended)");
+    assert!(chosen.accesskit_node().is_disabled());
+    assert_eq!(
+        chosen.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    let send = harness.get_by_label("Send 1 answer");
+    assert!(send.accesskit_node().is_disabled());
+    send.click();
+    harness.run_steps(2);
+    assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
+
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostListed(vec![pane(Liveness::Running {
+            pid: 43,
+            command: "claude".into(),
+        })]));
+    harness.run_steps(2);
     assert!(
-        !actions(&harness)
-            .iter()
-            .any(|a| matches!(a, AppAction::ItemAnswer { .. })),
-        "{:?}",
-        actions(&harness)
+        !harness
+            .get_by_label("Send 1 answer")
+            .accesskit_node()
+            .is_disabled()
+    );
+    click(&mut harness, "Send 1 answer");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
+            agent: "ops".into(),
+            answers: vec![("D1".into(), "merge".into())],
+        }]
     );
 }
 
 #[test]
-fn a_to_do_is_tapped_done_and_cannot_be_while_the_agent_is_not_running() {
+fn a_to_do_is_chosen_done_and_cannot_be_while_the_agent_is_not_running() {
     let (mut harness, _) = items_harness(true);
     click(&mut harness, "done");
-    assert!(
-        actions(&harness).contains(&AppAction::ItemAnswer {
+    click(&mut harness, "Send 1 answer");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
             agent: "ops".into(),
-            key: "D2".into(),
-            word: "done".into(),
-        }),
-        "{:?}",
-        actions(&harness)
+            answers: vec![("D2".into(), "done".into())],
+        }]
     );
 
     let (mut harness, _) = items_harness(false);
@@ -8701,11 +8800,5 @@ fn a_to_do_is_tapped_done_and_cannot_be_while_the_agent_is_not_running() {
     assert!(node.accesskit_node().is_disabled());
     node.click();
     harness.run_steps(2);
-    assert!(
-        !actions(&harness)
-            .iter()
-            .any(|a| matches!(a, AppAction::ItemAnswer { .. })),
-        "{:?}",
-        actions(&harness)
-    );
+    assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
 }

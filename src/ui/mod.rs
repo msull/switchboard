@@ -257,6 +257,9 @@ pub struct UiState {
     /// the ask each was typed for; apart from `input_drafts`, which a
     /// send the owner makes clears.
     pub ask_drafts: HashMap<RecordId, (SystemTime, String)>,
+    /// Options chosen on an items card and not yet sent: `(agent as
+    /// drawn, item key)` to the option word. Send takes them all at once.
+    pub item_staged: crate::core::items::Staged,
     /// Prompts primed for a session's Prompt Box editor (a clone's or a
     /// discard's, or an editor Send that found no pane, from the core; or
     /// one whose write failed, which the app puts back), taken when that
@@ -392,6 +395,7 @@ impl Default for UiState {
             input_drafts: HashMap::new(),
             sending: HashSet::new(),
             ask_drafts: HashMap::new(),
+            item_staged: HashMap::new(),
             primed: HashMap::new(),
             terminals: HashMap::new(),
             applied_theme: None,

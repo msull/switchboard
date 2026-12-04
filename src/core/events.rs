@@ -98,6 +98,13 @@ impl AppCore {
             .map(|s| s.id)
     }
 
+    /// The activity moved, so the marks that stood for the turn before
+    /// it no longer apply.
+    fn turn_moved(&mut self, id: RecordId) {
+        self.started.retain(|r| *r != id);
+        self.answer_typed.retain(|r| *r != id);
+    }
+
     fn apply_event(&mut self, id: RecordId, event: SessionEvent, now: Clock, out: &mut Out) {
         let Some(record) = self.session(id) else {
             return;
@@ -146,7 +153,7 @@ impl AppCore {
         // An event that leaves the activity alone leaves the `Working`
         // the `SessionStart` set, so the mark must stay with it.
         if change.is_some() {
-            self.started.retain(|r| *r != id);
+            self.turn_moved(id);
         }
         if event.kind == EventKind::SessionStart && !turn_open {
             self.started.push(id);
@@ -214,7 +221,7 @@ impl AppCore {
             );
         }
         if stopped {
-            self.deliver_answer(id, out);
+            self.deliver_at_stop(id, out);
         }
         if brief {
             self.release_brief(id, false, out);

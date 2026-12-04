@@ -5265,11 +5265,31 @@ edit it except through the helper.
   the agent's items on a working set: Needs you, Answered (not yet
   carried out), Waiting (a passed due time marked `due`) and a count
   done today. A question's options are buttons, and a to-do has one,
-  `done`; a tap records the answer `Tapped` and saves it, then types
-  `d<n> <word>` into the pane (`d98 done` for a to-do, which the agent
-  carries out by closing it). A tap is refused, the button disabled with the reason, while the agent is
-  not running, is at a prompt or the trust question, is Codex, or the
-  item already has an answer. The card survives its agent's removal and
+  `done`. A tap chooses an option (a draft in `UiState`, never on the
+  record; a second tap takes it back, a tap on another option changes
+  it), and `Send N answers` sends every chosen one at once
+  (`AppAction::ItemsSend`, #455): each is recorded `Tapped` in one save,
+  then the pane gets one line, the typed forms joined,
+  `d5 file, d6 no, d7 file` (`d98 done` for a to-do, which the agent
+  carries out by closing it). One line has no line break, so it goes as
+  typed keys, never as a paste. One answer that cannot be taken refuses
+  the whole Send, names its key, and leaves the choices standing. A Send
+  while a turn runs is held (`AppCore::held_items`) and typed at the
+  turn's `Stop` or the next host list that finds the agent between
+  turns; a second Send meanwhile joins the same line, and the card says
+  the answers are recorded and wait. An option is refused, the button
+  disabled with the reason, while the agent is not running, is at a
+  prompt or the trust question, is Codex, or the item already has an
+  answer. A chosen option that is disabled for a while stays chosen
+  (`ItemBoard::staged_answers`); while one is, Send is disabled and its
+  hover names the first such key and its reason. A choice is dropped
+  only when its row no longer waits on the owner unanswered or its
+  word is gone. An option word holds no space and no comma, so the line
+  parses one way. The base text teaches the line of several to every
+  agent, since the owner can type it too: each named item answered on
+  its own, in order, carried out in one turn with one report, an item
+  that moved since left alone (spike
+  `20261204-1704-batch-answer-line`). The card survives its agent's removal and
   is left out of the wire's `pins`; a set sync from a device keeps it.
 - **A removed agent.** `standing.remove` trashes the record and leaves
   the items file; an agent made again under the name (once the remove's
@@ -5294,8 +5314,16 @@ Known gaps:
 - No headset window and no web page draw the items yet; the route and
   the content key are there for them.
 - Codex shows its options only as text in its own reply.
-- A crash between a tap's save and the keys reaching the pane keeps the
-  answer recorded but never typed; the agent sees it on its next `list`.
+- A crash between a Send's save and the keys reaching the pane keeps the
+  answers recorded but never typed; the agent sees them on its next
+  `list`. A held line is not on the record either, so a restart drops it
+  the same way.
+- A running agent learns the line of several answers only at its next
+  Restart, which rewrites the base text; one started before reads the
+  old text, which teaches one answer per line (assumed, not measured).
+- No headset or web surface chooses or sends answers.
+- An option word with a comma, opened before commas were refused,
+  cannot be sent from the card; the owner types it instead.
 - A `.bak` read in place of an unreadable file is logged, not shown.
 
 ## Open questions

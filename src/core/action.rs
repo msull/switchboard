@@ -683,11 +683,21 @@ pub enum AppAction {
         result: Result<(), String>,
         then: crate::core::items::ItemsThen,
     },
-    /// The owner tapped `word` on the item `key` of `agent`'s board.
+    /// The owner answers the item `key` of `agent`'s board with `word`:
+    /// an [`AppAction::ItemsSend`] of one answer. The card sends through
+    /// `ItemsSend`; this stays because the contract is extended
+    /// additively, and core tests use it.
     ItemAnswer {
         agent: String,
         key: String,
         word: String,
+    },
+    /// The owner sends the answers chosen on `agent`'s board, `(key,
+    /// word)` in the card's order: recorded together and typed as one
+    /// line.
+    ItemsSend {
+        agent: String,
+        answers: Vec<(String, String)>,
     },
     Tick,
     /// One command from the control port, run quietly under its
@@ -1404,6 +1414,15 @@ pub struct AppCore {
     /// How many times each agent's items were installed: the version
     /// the remote port serves them at. Transient.
     pub(super) items_revs: std::collections::BTreeMap<String, u64>,
+    /// A line of the owner's item answers per agent record, recorded and
+    /// waiting for the pane to be between turns. Transient: a restart
+    /// drops it, and the answers stay on the record.
+    pub(super) held_items: Vec<(RecordId, String)>,
+    /// Records whose answered ask was just typed, before the hook event
+    /// that opens its turn is read: `Activity` still says `Idle`, so a
+    /// held line of item answers must not follow it. Cleared by the next
+    /// event that moves the activity. Transient.
+    pub(super) answer_typed: Vec<RecordId>,
 }
 
 impl AppCore {
@@ -1511,7 +1530,8 @@ impl AppCore {
             | AppAction::RemoveStanding(_) => self.standing_action(action, now, &mut out),
             AppAction::ItemsLoaded { .. }
             | AppAction::ItemsSaved { .. }
-            | AppAction::ItemAnswer { .. } => self.items_action(action, now, &mut out),
+            | AppAction::ItemAnswer { .. }
+            | AppAction::ItemsSend { .. } => self.items_action(action, now, &mut out),
             AppAction::Tick => self.tick(now, &mut out),
             AppAction::SetEnvSetup { open } => {
                 self.env_setup_until = open.then_some(now.mono + ENV_SETUP_WINDOW);
@@ -2644,6 +2664,7 @@ impl AppCore {
         self.prompted.retain(|r| !gone(*r));
         self.relayed.retain(|r| !gone(*r));
         self.started.retain(|r| !gone(*r));
+        self.answer_typed.retain(|r| !gone(*r));
         self.spawned_at.retain(|(r, _)| !gone(*r));
         self.typed.retain(|(r, ..)| !gone(*r));
         self.standing_hashes.retain(|(r, _)| !gone(*r));

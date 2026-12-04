@@ -16285,10 +16285,11 @@ fn a_new_project_lands_in_the_active_space_or_the_first_real_one() {
 
 mod items {
     use super::*;
-    use crate::core::ControlAction;
     use crate::core::items::{
-        DONE_WORD, HistoryKind, ItemState, ItemStore, ItemsThen, agent_key, typed_answer,
+        AnsweredBy, DONE_WORD, HistoryKind, ItemState, ItemStore, ItemsThen, agent_key,
+        typed_answer, typed_batch,
     };
+    use crate::core::{Ask, AskKind, ControlAction};
     use crate::ports::host::SpawnSpec;
     use switchboard_control::{ItemCall, ItemOptionView};
 
@@ -16407,6 +16408,8 @@ mod items {
     #[test]
     fn an_item_lives_from_question_to_done_with_its_history_in_order() {
         let (mut core, id) = core_with(agent(), true);
+        // Between turns, so the line is typed as soon as it is saved.
+        core.session_mut(id).unwrap().activity = Activity::Idle;
         assert_eq!(call_ok(&mut core, id, "o1", question("Merge?"), 10), "D1");
         // The tap: recorded first, typed after the record is on disk.
         let effects = core.dispatch(
@@ -16545,6 +16548,318 @@ mod items {
         assert_eq!(call_ok(&mut fresh, id2, "g", question("three"), 20), "D3");
     }
 
+    fn todo(title: &str) -> ItemCall {
+        ItemCall::Open {
+            parent: None,
+            title: title.into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+        }
+    }
+
+    fn send(core: &mut AppCore, answers: &[(&str, &str)], at: u64) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::ItemsSend {
+                agent: "ops".into(),
+                answers: answers
+                    .iter()
+                    .map(|(k, w)| ((*k).to_owned(), (*w).to_owned()))
+                    .collect(),
+            },
+            Clock::at(at),
+        )
+    }
+
+    fn typed(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SendAnswer { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_is_saved_once_then_typed_as_one_line() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", todo("Rotate the key"), 11);
+        let effects = send(&mut core, &[("D1", "merge"), ("D2", "done")], 20);
+        assert!(typed(&effects).is_empty(), "{effects:?}");
+        let sent = finish(&mut core, &effects, Ok(()));
+        assert_eq!(
+            sent,
+            vec![Effect::SendAnswer {
+                host: HostId(id.host_name()),
+                text: "d1 merge, d2 done".into(),
+            }]
+        );
+        let after = store(&core);
+        for key in ["D1", "D2"] {
+            let item = after.item(key).unwrap();
+            assert_eq!(item.answer.as_ref().unwrap().by, AnsweredBy::Tapped);
+            let answered = item
+                .history
+                .iter()
+                .filter(|h| h.kind == HistoryKind::Answered)
+                .count();
+            assert_eq!(answered, 1, "{key}");
+        }
+        assert!(!core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH).held);
+    }
+
+    #[test]
+    fn one_answer_that_cannot_be_taken_refuses_the_batch() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        call_ok(&mut core, id, "c", todo("Renew"), 12);
+        call_ok(
+            &mut core,
+            id,
+            "d",
+            ItemCall::Answer {
+                key: "D2".into(),
+                words: "wait".into(),
+            },
+            13,
+        );
+        call_ok(
+            &mut core,
+            id,
+            "e",
+            ItemCall::Done {
+                key: "D3".into(),
+                note: None,
+            },
+            14,
+        );
+        let before = store(&core);
+        for (answers, named) in [
+            (vec![("D1", "merge"), ("D2", "merge")], "D2"),
+            (vec![("D1", "merge"), ("D3", "done")], "D3"),
+            (vec![("D1", "merge"), ("D1", "wait")], "D1"),
+            (vec![("D1", "a,b")], "D1"),
+            (vec![("D1", "nope")], "D1"),
+        ] {
+            let effects = send(&mut core, &answers, 20);
+            assert!(effects.is_empty(), "{answers:?}: {effects:?}");
+            assert_eq!(store(&core), before, "{answers:?}");
+            let notice = core.notices().last().expect("notice");
+            assert!(notice.is_error, "{answers:?}");
+            assert!(
+                notice.text.starts_with(&format!("{named} not sent")),
+                "{answers:?}: {}",
+                notice.text
+            );
+            assert!(notice.text.contains("nothing was sent"), "{}", notice.text);
+        }
+        // Nothing to send does nothing.
+        assert!(send(&mut core, &[], 21).is_empty());
+    }
+
+    #[test]
+    fn a_send_mid_turn_is_held_until_the_stop() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        let effects = send(&mut core, &[("D1", "merge")], 20);
+        let after = finish(&mut core, &effects, Ok(()));
+        assert!(typed(&after).is_empty(), "{after:?}");
+        assert!(store(&core).item("D1").unwrap().answer.is_some());
+        let board = core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH);
+        assert!(board.held);
+        assert_eq!(board.answered[0].key, "D1");
+        // A second send while held joins the same line.
+        let effects = send(&mut core, &[("D2", "wait")], 22);
+        let after = finish(&mut core, &effects, Ok(()));
+        assert!(typed(&after).is_empty(), "{after:?}");
+        let stop = EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        };
+        let at_stop = core.dispatch(hook(id, stop.clone(), 30_000), Clock::at(30_000));
+        assert_eq!(typed(&at_stop), vec!["d1 merge, d2 wait".to_owned()]);
+        assert!(
+            !core
+                .item_board("ops", Clock::at(31_000).wall, UNIX_EPOCH)
+                .held
+        );
+        // Sent once: neither the next turn's end nor a host list repeats it.
+        core.dispatch(
+            hook(id, EventKind::PromptSubmitted, 35_000),
+            Clock::at(35_000),
+        );
+        let again = core.dispatch(hook(id, stop, 40_000), Clock::at(40_000));
+        assert!(typed(&again).is_empty(), "{again:?}");
+        let listed = core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(41_000));
+        assert!(typed(&listed).is_empty(), "{listed:?}");
+    }
+
+    #[test]
+    fn an_answered_ask_goes_out_first_and_the_held_line_waits_for_the_next_stop() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let effects = send(&mut core, &[("D1", "merge")], 20);
+        finish(&mut core, &effects, Ok(()));
+        core.session_mut(id).unwrap().asking = Some(Ask {
+            answer: Some("yes".into()),
+            kind: AskKind::Confirm,
+            ..Ask::note("go?", Clock::at(21).wall)
+        });
+        let stop = EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        };
+        let first = core.dispatch(hook(id, stop.clone(), 30_000), Clock::at(30_000));
+        assert_eq!(typed(&first).len(), 1, "{first:?}");
+        assert!(!typed(&first)[0].contains("d1 merge"), "{first:?}");
+        assert!(
+            core.item_board("ops", Clock::at(31_000).wall, UNIX_EPOCH)
+                .held
+        );
+        // A host list before the answer's prompt event is read must not
+        // type the line behind the answer.
+        let early = core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(32_000));
+        assert!(typed(&early).is_empty(), "{early:?}");
+        // The answer starts a turn; its own end types the line.
+        core.dispatch(
+            hook(id, EventKind::PromptSubmitted, 35_000),
+            Clock::at(35_000),
+        );
+        let second = core.dispatch(hook(id, stop, 40_000), Clock::at(40_000));
+        assert_eq!(typed(&second), vec!["d1 merge".to_owned()]);
+    }
+
+    #[test]
+    fn a_held_line_whose_pane_is_gone_is_dropped_and_the_answers_stay() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let effects = send(&mut core, &[("D1", "merge")], 20);
+        finish(&mut core, &effects, Ok(()));
+        let listed = core.dispatch(AppAction::HostListed(vec![]), Clock::at(30));
+        assert!(typed(&listed).is_empty(), "{listed:?}");
+        let notice = core.notice().expect("notice");
+        assert!(notice.text.contains("not running"), "{}", notice.text);
+        assert!(!core.item_board("ops", Clock::at(31).wall, UNIX_EPOCH).held);
+        assert!(store(&core).item("D1").unwrap().answer.is_some());
+        // A pane at a prompt and a Codex pane refuse a send outright.
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        core.session_mut(id).unwrap().activity = Activity::WaitingOnYou;
+        assert!(send(&mut core, &[("D1", "merge")], 20).is_empty());
+        let (mut core, id) = core_with(codex(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        assert!(send(&mut core, &[("D1", "merge")], 20).is_empty());
+        assert!(store(&core).item("D1").unwrap().answer.is_none());
+    }
+
+    #[test]
+    fn a_staged_answer_waits_out_a_disabled_option_and_goes_with_its_row() {
+        use crate::core::items::{Staged, StagedSend};
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        let mut staged = Staged::new();
+        staged.insert(("ops".into(), "D2".into()), "wait".into());
+        staged.insert(("ops".into(), "D1".into()), "merge".into());
+        staged.insert(("other".into(), "D1".into()), "merge".into());
+        let board = |core: &AppCore| core.item_board("ops", Clock::at(20).wall, UNIX_EPOCH);
+        let both = vec![("D1".into(), "merge".into()), ("D2".into(), "wait".into())];
+        // At a prompt the draft is kept and the first key blocks the Send.
+        core.session_mut(id).unwrap().activity = Activity::WaitingOnYou;
+        assert_eq!(
+            board(&core).staged_answers("ops", &mut staged),
+            StagedSend {
+                answers: both.clone(),
+                blocked: Some(("D1".into(), "at a prompt")),
+            }
+        );
+        assert_eq!(staged.len(), 3);
+        // Not running: still kept.
+        core.dispatch(AppAction::HostListed(vec![]), Clock::at(21));
+        let send = board(&core).staged_answers("ops", &mut staged);
+        assert_eq!(send.answers, both);
+        assert_eq!(send.blocked, Some(("D1".into(), "not running")));
+        // Running between turns again: nothing blocks.
+        core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(22));
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        assert_eq!(
+            board(&core).staged_answers("ops", &mut staged),
+            StagedSend {
+                answers: both,
+                blocked: None,
+            }
+        );
+        // A row answered elsewhere, and a word no longer offered, go.
+        call_ok(
+            &mut core,
+            id,
+            "c",
+            ItemCall::Answer {
+                key: "D1".into(),
+                words: "wait".into(),
+            },
+            23,
+        );
+        staged.insert(("ops".into(), "D2".into()), "gone".into());
+        let send = board(&core).staged_answers("ops", &mut staged);
+        assert_eq!(send, StagedSend::default());
+        assert_eq!(staged.len(), 1, "another agent's draft stays: {staged:?}");
+    }
+
+    #[test]
+    fn a_typed_answer_mark_is_set_once_and_goes_with_its_project() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        let ask = |at: u64| Ask {
+            answer: Some("yes".into()),
+            kind: AskKind::Confirm,
+            ..Ask::note("go?", Clock::at(at).wall)
+        };
+        core.session_mut(id).unwrap().asking = Some(ask(10));
+        assert!(core.deliver_answer(id, &mut crate::core::action::Out::default()));
+        core.session_mut(id).unwrap().asking = Some(ask(11));
+        assert!(core.deliver_answer(id, &mut crate::core::action::Out::default()));
+        assert_eq!(core.answer_typed, vec![id]);
+        let project = core.workspaces[0].project.id;
+        core.dispatch(AppAction::RemoveProject(project), Clock::at(30));
+        assert!(core.answer_typed.is_empty());
+    }
+
+    #[test]
+    fn a_batch_line_joins_typed_answers_and_an_option_has_no_comma() {
+        assert_eq!(
+            typed_batch(&[
+                ("D5".into(), "file".into()),
+                ("d6".into(), "no".into()),
+                ("D7".into(), "file".into()),
+            ]),
+            "d5 file, d6 no, d7 file"
+        );
+        assert_eq!(typed_batch(&[("D1".into(), "merge".into())]), "d1 merge");
+        let (mut core, id) = core_with(agent(), true);
+        let comma = ItemCall::Open {
+            parent: None,
+            title: "Pick".into(),
+            body: String::new(),
+            options: vec![ItemOptionView {
+                word: "a,b".into(),
+                consequence: String::new(),
+                recommended: false,
+            }],
+            todo: false,
+            links: vec![],
+        };
+        let refused = call_ok(&mut core, id, "a", comma, 10);
+        assert!(refused.contains("no spaces or commas"), "{refused}");
+    }
+
     #[test]
     fn a_locked_store_refuses_item_calls_and_taps_and_writes_nothing() {
         let (mut core, id) = core_with(agent(), true);
@@ -16621,7 +16936,7 @@ mod items {
         let (mut core, id) = core_with(agent(), false);
         call_ok(&mut core, id, "a", question("q"), 10);
         assert_eq!(core.item_tap_gate("ops", "D1"), Err("not running"));
-        // Running and working: allowed, the line queues.
+        // Running and working: allowed, the line is held.
         let (mut core, id) = core_with(agent(), true);
         call_ok(&mut core, id, "a", question("q"), 10);
         assert_eq!(core.item_tap_gate("ops", "d1"), Ok(id));
@@ -16748,7 +17063,7 @@ mod items {
             word: "done".into(),
         };
         assert!(core.dispatch(tapped.clone(), Clock::at(14)).is_empty());
-        core.session_mut(id).unwrap().activity = Activity::Working;
+        core.session_mut(id).unwrap().activity = Activity::Idle;
         // Saved first, typed only once the record is on disk.
         let effects = core.dispatch(tapped, Clock::at(20));
         assert!(
