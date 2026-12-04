@@ -1,0 +1,11 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote the implementation in `src/lib.rs`, but I could not compile or run the tests. Every `cargo` and `rustfmt` command was blocked by an approval prompt, and I did not try to bypass it. Run `cargo test` to confirm.
+
+What's in the file:
+
+- `pub struct Reminder { pub title: String, pub done: bool }`, with `Debug`, `Clone`, `PartialEq`, `Eq`.
+- `add_reminder(reminders: &mut Vec<Reminder>, title: &str) -> Result<(), String>` trims the title, returns `Err("reminder title must not be empty")` if nothing is left, and otherwise pushes a not-done reminder.
+- `list_reminders(reminders: &[Reminder]) -> &[Reminder]` returns the stored reminders in insertion order.
+- Two tests in a `#[cfg(test)]` module: one covers add (trimming and the empty-title error), one covers list order.
+
+I chose the `Vec` as a parameter because the plan names no other storage. No dependencies were added, and the public items have one-line doc comments.

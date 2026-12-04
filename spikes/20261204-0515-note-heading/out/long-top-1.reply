@@ -1,0 +1,16 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote `src/lib.rs` with the two additions, but I could not run the tests. Both `cargo test` attempts were blocked by a permission prompt I can't approve from here.
+
+The file has:
+
+- **`Reminder`** with `title: String` and `done: bool`, plus `tap_done(&mut self)`, which sets `done = true`. That is the done tap on the row.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`**: trims the title, refuses an empty one with an error string, and stores the reminder as not done.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`**: returns reminders in insertion order.
+- **Three tests**:
+  - `add_reminder_trims_and_stores_title`: the add test.
+  - `list_reminders_keeps_insertion_order`: the list-order test.
+  - `reminder_done_tap_marks_it_done`: the test you asked for.
+
+The 60 repeated steps in the plan all describe the same module, so I implemented it once. The code has no dependencies and each public item has a one-line doc comment. I formatted it by hand to rustfmt style, but I have not run `cargo fmt --check`.
+
+To verify, run `cargo test` in the project directory. Approving the cargo command, or running it yourself, would settle whether the tests pass.

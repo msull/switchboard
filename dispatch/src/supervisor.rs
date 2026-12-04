@@ -96,7 +96,10 @@ saying why, sends the ticket back to the agent stage before the gate, to run aga
 stage's services are stopped and started again first and nothing is deployed again. Choose it \
 when the work could not be judged, for example when the notes' first line, shown in the \
 question, says nothing could be tested. `park` stops the ticket. A merge gate's lists \
-`recheck`, which sends the ticket back through the `pr-checks` stage before it, and `park`.";
+`recheck`, which sends the ticket back through the `pr-checks` stage before it, and `park`. \
+A note on `proceed` or `done` goes to the next agent stage and the code reviewers, and is \
+refused where no code review follows the gate and no later stage names the note; a note on \
+`park` is read by no agent.";
 
 /// The seed: everything the session needs to start, written to
 /// `seed.md`. Pure: the caller gives the paths, and `ask` when

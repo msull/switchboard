@@ -1,0 +1,16 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote `src/lib.rs`, but I could not compile or run it. Both `cargo test` and `cargo fmt --check` were refused as requiring approval, so the code is checked by reading only.
+
+What's in the file:
+- **`Reminder`** has `pub title: String` and `pub done: bool`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`** trims the title and refuses an empty one with `"title must not be empty"`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`** returns reminders in insertion order.
+- **`reminder_done_tap(&mut [Reminder], index) -> Result<(), String>`** is the done tap. It sets `done = true` on the row at `index`, and returns an error if there is no row there.
+- **Tests:** `add_trims_title_and_refuses_empty` (the add test), `list_returns_insertion_order` (the list-order test), and `reminder_done_tap_marks_it_done`, as you asked.
+
+Choices I made:
+- The plan's Step 1 and Step 2 are identical, so I implemented them once.
+- The "done tap" is a plain function keyed by row index, since there is no UI in this crate.
+- The crate has no `main.rs`, and I added no dependencies.
+
+To check it, run `cargo test` and `cargo fmt --check` in the project directory. Please approve those commands, or run them yourself.

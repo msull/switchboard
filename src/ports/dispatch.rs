@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 pub use dispatch_control::{
     AttemptUsage, AttemptView, Body, BuildId, ChecksView, DecisionView, EventView, EventsView,
-    EvidenceView, LaneView, PathsView, PlanRevision, PlanRoundView, ProjectView, PullRequestView,
-    Reply, ReviewRoundView, RewriteView, ServiceView, SessionUsage, StageUsage, StaleWhy, Status,
-    SupervisorView, TicketView, Tokens, UsageSource, UsageView, WorktreesView, nudged, stale,
+    EvidenceView, LaneView, NoteRouteView, PathsView, PlanRevision, PlanRoundView, ProjectView,
+    PullRequestView, Reply, ReviewRoundView, RewriteView, ServiceView, SessionUsage, StageUsage,
+    StaleWhy, Status, SupervisorView, TicketView, Tokens, UsageSource, UsageView, WorktreesView,
+    nudged, stale,
 };
 
 pub trait DispatchPort: Send {

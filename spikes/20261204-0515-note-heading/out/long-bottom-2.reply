@@ -1,0 +1,18 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote `src/lib.rs` with `Reminder`, `add_reminder`, `list_reminders`, the `done` tap, and three tests. I could not compile or run them: `cargo test` was blocked by a permission prompt in this session, so the code is checked by reading only.
+
+What's in the file:
+- **`Reminder`** has `title: String` and `done: bool`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`** trims the title and returns an error string if it's empty.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`** returns the reminders in insertion order.
+- **`Reminder::mark_done(&mut self)`** is the row's `done` tap and sets `done = true`.
+- **Tests:** `add_trims_title_and_refuses_empty`, `list_returns_insertion_order`, and `reminder_done_tap_marks_it_done`.
+
+Choices I made where the plan was open:
+- The list is passed in as a `&mut Vec<Reminder>` rather than kept in a global or wrapper type.
+- `list_reminders` returns the slice directly, since the Vec already keeps insertion order.
+- The "done tap" is a method on `Reminder` rather than a separate function.
+
+Nothing is committed, since this directory is not a git repository.
+
+To verify, run `cargo test` in the project directory (and `cargo fmt --check`). If you approve the command here, I can run it.

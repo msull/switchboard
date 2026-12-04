@@ -161,6 +161,18 @@ mod tests {
         )
     }
 
+    /// The one warning `file`'s lone gate draws: nothing after it reads
+    /// a note on its `proceed`.
+    const INSPECT_NOTE: &str = "stage inspect: a note on `proceed` is refused (no later stage reads it or reviews the work); give the gate's note to a stage with {decisions.inspect.note}";
+
+    /// `file`'s report with no error: only its gate's note warning.
+    fn clean() -> Report {
+        Report {
+            errors: Vec::new(),
+            warnings: vec![INSPECT_NOTE.to_owned()],
+        }
+    }
+
     fn at(path: &str) -> Target {
         Target {
             path: PathBuf::from(path),
@@ -173,13 +185,15 @@ mod tests {
         let github = file("Orchard", GITHUB);
         let pr = file("Orchard", "kind = \"pull-request\"\n");
         let manual = file("Orchard", "kind = \"manual\"\n");
-        assert_eq!(check_file(&at("Orchard.toml"), &github), Report::default());
-        assert_eq!(check_file(&at("Orchard.pr.toml"), &pr), Report::default());
+        assert_eq!(check_file(&at("Orchard.toml"), &github), clean());
+        assert_eq!(check_file(&at("Orchard.pr.toml"), &pr), clean());
+        assert_eq!(check_file(&at("Orchard.held.toml"), &github), clean());
+        assert_eq!(check_file(&at("Orchard.toml"), &manual), clean());
+        // A warning, not an error: the report still reads ok.
         assert_eq!(
-            check_file(&at("Orchard.held.toml"), &github),
-            Report::default()
+            render(Path::new("Orchard.toml"), &clean()),
+            format!("Orchard.toml\n  warning: {INSPECT_NOTE}\nok, 1 warning")
         );
-        assert_eq!(check_file(&at("Orchard.toml"), &manual), Report::default());
         assert_eq!(
             check_file(&at("p/Orchard.pr.toml"), &github).errors,
             [
@@ -205,10 +219,7 @@ mod tests {
             check_file(&by_project, &text).errors,
             ["the pipeline file names project \"Pear\", not \"Orchard\""]
         );
-        assert_eq!(
-            check_file(&at("/d/pipelines/Orchard.toml"), &text),
-            Report::default()
-        );
+        assert_eq!(check_file(&at("/d/pipelines/Orchard.toml"), &text), clean());
     }
 
     #[test]
@@ -269,7 +280,27 @@ mod tests {
                 path: path.clone(),
                 project: None,
             });
-            assert_eq!(report, Report::default(), "{}", path.display());
+            assert_eq!(report.errors, Vec::<String>::new(), "{}", path.display());
+            // A gate with nothing after it to read a note is the one
+            // warning an example may draw: `dispatch check` tells the
+            // owner where a note would be refused.
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .all(|w| w.contains("is refused (no later stage reads it")),
+                "{}: {:?}",
+                path.display(),
+                report.warnings
+            );
+            // Neither the inspect gate's nor the tried gate's note is named
+            // by a later stage, and no code review follows either: the
+            // `try` agent after `inspect` does not by itself accept it.
+            if path.ends_with("Orchard.pr.toml") || path.ends_with("Orchard.toml") {
+                assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+                assert!(report.warnings[0].starts_with("stage inspect: a note on `proceed`"));
+                assert!(report.warnings[1].starts_with("stage tried: a note on `done`"));
+            }
             checked += 1;
         }
         assert!(checked >= 3, "only {checked} examples found");

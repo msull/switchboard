@@ -14,7 +14,7 @@ use crate::core::dispatch::{parked, revisable, ticket_source, ticket_stage};
 use crate::core::{
     AppAction, RunnerStanding, SupervisorState, TicketOnly, TicketSort, View, WaitingAgent,
 };
-use crate::ports::dispatch::{DecisionView, ProjectView, TicketView};
+use crate::ports::dispatch::{DecisionView, NoteRouteView, ProjectView, TicketView};
 
 /// The console pane's height on the overview.
 const CONSOLE_HEIGHT: f32 = 280.0;
@@ -611,7 +611,6 @@ pub(super) fn decision_card(
     ticket: Option<&TicketView>,
     with_ticket: bool,
 ) {
-    let p = theme::palette(ui);
     theme::surface(ui)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -630,19 +629,7 @@ pub(super) fn decision_card(
             }
             question(cx, ui, d);
             if d.state != "pending" {
-                let by = d
-                    .answered_by
-                    .as_ref()
-                    .map_or(String::new(), |by| format!(" by {by}"));
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}{by}",
-                        d.state,
-                        d.answer.clone().unwrap_or_default()
-                    ))
-                    .text_style(theme::meta())
-                    .color(p.n700),
-                );
+                answered_line(ui, d);
                 return;
             }
             if d.multiple {
@@ -676,7 +663,14 @@ pub(super) fn decision_card(
                     let recommended = d.recommendation.as_deref() == Some(option);
                     // Dispatch refuses these without a note, so the card
                     // never sends one bare.
-                    let enabled = note.is_some() || !d.needs_note.contains(option);
+                    // And refuses a note no agent would read, so the card
+                    // never sends one it would refuse.
+                    let refusal = note
+                        .as_ref()
+                        .and_then(|_| route_of(d, option))
+                        .and_then(|r| r.refusal.clone());
+                    let enabled =
+                        (note.is_some() || !d.needs_note.contains(option)) && refusal.is_none();
                     let clicked = ui
                         .add_enabled_ui(enabled, |ui| {
                             if recommended {
@@ -691,7 +685,11 @@ pub(super) fn decision_card(
                         } else {
                             "Answer with this"
                         })
-                        .on_disabled_hover_text(format!("Write the note first: {option} needs one"))
+                        .on_disabled_hover_text(
+                            refusal.clone().unwrap_or_else(|| {
+                                format!("Write the note first: {option} needs one")
+                            }),
+                        )
                         .clicked();
                     if clicked {
                         forget_decision(cx, d);
@@ -704,7 +702,56 @@ pub(super) fn decision_card(
                     }
                 }
             });
+            if note.is_some() {
+                note_routes(ui, d);
+            }
         });
+}
+
+/// An answered card's line: the answer, who gave it, and where its
+/// note went, said as `show` says it.
+fn answered_line(ui: &mut Ui, d: &DecisionView) {
+    let p = theme::palette(ui);
+    let by = d
+        .answered_by
+        .as_ref()
+        .map_or(String::new(), |by| format!(" by {by}"));
+    let goes = d
+        .note
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .and(d.note_routes.first())
+        .and_then(NoteRouteView::clause)
+        .map_or(String::new(), |c| format!("; {c}"));
+    ui.label(
+        RichText::new(format!(
+            "{}: {}{by}{goes}",
+            d.state,
+            d.answer.clone().unwrap_or_default()
+        ))
+        .text_style(theme::meta())
+        .color(p.n700),
+    );
+}
+
+/// The route of a note given with `option`, when the runner sent one.
+fn route_of<'a>(d: &'a DecisionView, option: &str) -> Option<&'a NoteRouteView> {
+    d.note_routes.iter().find(|r| r.answer == option)
+}
+
+/// Under the note box, where the note would go with each option that
+/// takes it: `A note with proceed goes to: plan, review-code`, or `no
+/// agent reads a note on park`.
+fn note_routes(ui: &mut Ui, d: &DecisionView) {
+    let p = theme::palette(ui);
+    for r in d.note_routes.iter().filter(|r| r.refusal.is_none()) {
+        let line = if r.goes_to.is_empty() {
+            format!("No agent reads a note on {}", r.answer)
+        } else {
+            format!("A note with {} goes to: {}", r.answer, r.goes_to.join(", "))
+        };
+        ui.label(RichText::new(line).text_style(theme::meta()).color(p.n700));
+    }
 }
 
 /// The card's own note box; the trimmed note when it has text.

@@ -424,9 +424,10 @@ pub fn between(
         attempt_events(&mut out, new, a, before, at_ms);
     }
     revision_events(&mut out, old, new, at_ms);
+    let pipeline = noted_pipeline(old, new);
     for d in &new.decisions {
         let before = old.decisions.iter().find(|x| x.id == d.id);
-        decision_events(&mut out, new, d, before, at_ms);
+        decision_events(&mut out, new, d, before, at_ms, pipeline.as_ref());
     }
     for lane in &new.lanes {
         let before = old.lanes.iter().find(|x| x.name == lane.name);
@@ -982,12 +983,36 @@ fn evidence_events(
     }
 }
 
+/// The ticket's pipeline copy when a decision was answered with a note
+/// in this write: read only then, so a write that answers nothing reads
+/// no file.
+fn noted_pipeline(old: &Ticket, new: &Ticket) -> Option<crate::pipeline::Pipeline> {
+    let noted = new
+        .decisions
+        .iter()
+        .any(|d| newly_noted(d, old.decisions.iter().find(|x| x.id == d.id)));
+    noted
+        .then(|| crate::pipeline::Pipeline::of_ticket(new).ok())
+        .flatten()
+}
+
+/// Whether `d` was answered in this write with a non-blank note.
+fn newly_noted(d: &Decision, before: Option<&Decision>) -> bool {
+    let answered_before = before.is_some_and(|b| matches!(b.state, DecisionState::Answered { .. }));
+    !answered_before
+        && matches!(&d.state, DecisionState::Answered { note: Some(n), .. } if !n.trim().is_empty())
+}
+
+/// A decision's events. `p`, the ticket's pipeline copy, gives an
+/// answer's note the clause that says where it goes; `None` leaves the
+/// clause off.
 fn decision_events(
     out: &mut Vec<Event>,
     t: &Ticket,
     d: &Decision,
     before: Option<&Decision>,
     at_ms: u64,
+    p: Option<&crate::pipeline::Pipeline>,
 ) {
     if before.is_none() {
         out.push(Event::of_decision(
@@ -1006,6 +1031,7 @@ fn decision_events(
     } = &d.state
         && !answered_before
     {
+        let goes = p.map_or(String::new(), |p| p.note_clause(d, answer, note.as_deref()));
         let note = note.as_ref().map_or(String::new(), |n| format!(" — {n}"));
         out.push(Event {
             actor: scheduler::bound_by_table(by).then(|| by.clone()),
@@ -1014,7 +1040,7 @@ fn decision_events(
                 at_ms,
                 Kind::Answered,
                 d,
-                format!("{} by {by}: {answer}{note}", d.name),
+                format!("{} by {by}: {answer}{note}{goes}", d.name),
             )
         });
     }
@@ -2358,6 +2384,44 @@ mod tests {
         let mut cancelled = raised.clone();
         cancelled.decisions[0].state = DecisionState::Cancelled;
         assert_eq!(kinds(Some(&raised), &cancelled), [Kind::DecisionCancelled]);
+    }
+
+    #[test]
+    fn an_answered_note_says_where_it_goes_when_the_pipeline_is_read() {
+        let p = crate::pipeline::two_lanes(
+            "[[stages]]\nname = \"plan\"\noperator = \"agent\"\nprompt = \"p\"\n\n[[stages]]\nname = \"implement\"\noperator = \"agent\"\nprompt = \"i {decisions.finalize.note}\"\n",
+        );
+        let t = ticket();
+        let mut d = decision("d1");
+        let before = d.clone();
+        d.state = DecisionState::Answered {
+            answer: "finalize".into(),
+            note: Some("go".into()),
+            by: "you".into(),
+            at_ms: 4,
+            acted: false,
+        };
+        let text = |d: &Decision, p: Option<&crate::pipeline::Pipeline>| {
+            let mut out = Vec::new();
+            decision_events(&mut out, &t, d, Some(&before), 5, p);
+            out.pop().unwrap().text
+        };
+        assert_eq!(
+            text(&d, Some(&p)),
+            "finalize by you: finalize — go; note goes to: implement"
+        );
+        assert_eq!(text(&d, None), "finalize by you: finalize — go");
+        d.state = DecisionState::Answered {
+            answer: "park".into(),
+            note: Some("later".into()),
+            by: "you".into(),
+            at_ms: 4,
+            acted: false,
+        };
+        assert_eq!(
+            text(&d, Some(&p)),
+            "finalize by you: park — later; no agent reads this note"
+        );
     }
 
     #[test]

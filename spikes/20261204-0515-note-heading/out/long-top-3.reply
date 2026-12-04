@@ -1,0 +1,11 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+I wrote `src/lib.rs` with the reminders module and three tests, but I have not compiled or run them. The sandbox refused `cargo test` and a direct `rustc` build until they were approved. Once you approve, run `cargo test` to confirm.
+
+What's in the file:
+- **`Reminder`** has `title: String` and `done: bool`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`** trims the title and refuses an empty one with an error string.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`** returns reminders in insertion order.
+- **`mark_done(&mut [Reminder], usize) -> Result<(), String>`** is the `done` tap from your addition. It sets `done = true` on the reminder at that index and errors if the index is out of range. The plan didn't name it, so `mark_done` is my choice; there's no UI in this crate, so it's a plain function.
+- **Tests:** `add_reminder_stores_trimmed_title`, `list_reminders_returns_insertion_order`, and `reminder_done_tap_marks_it_done`.
+
+Steps 1–60 of the plan all repeated the same requirements, so I implemented them once. No dependencies were added, and the public items have one-line doc comments. I did not commit anything.

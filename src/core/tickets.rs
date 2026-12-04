@@ -33,6 +33,31 @@ pub struct TicketDecision {
     pub answered_by: Option<String>,
     pub answered_ms: Option<u64>,
     pub needs_note: Vec<String>,
+    /// Where a note with each option goes, or went with the answer.
+    pub note_routes: Vec<TicketNoteRoute>,
+}
+
+/// Where a note given with `answer` goes: the stages that read it, or
+/// why it is refused. Neither is a note no agent reads (a `park`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct TicketNoteRoute {
+    pub answer: String,
+    pub goes_to: Vec<String>,
+    pub refusal: Option<String>,
+}
+
+/// Why Dispatch would refuse `note` with the chosen answers of `d`, as
+/// the decision's routes say; `None` with no note, or a note it takes.
+/// Checked before a device's answer is sent, as a missing note is.
+#[must_use]
+pub fn note_refusal(d: &DecisionView, chosen: &[&str], note: Option<&str>) -> Option<String> {
+    if note.is_none_or(|n| n.trim().is_empty()) {
+        return None;
+    }
+    d.note_routes
+        .iter()
+        .filter(|r| chosen.contains(&r.answer.as_str()))
+        .find_map(|r| r.refusal.clone())
 }
 
 impl From<&DecisionView> for TicketDecision {
@@ -52,6 +77,15 @@ impl From<&DecisionView> for TicketDecision {
             answered_by: d.answered_by.clone(),
             answered_ms: d.answered_ms,
             needs_note: d.needs_note.clone(),
+            note_routes: d
+                .note_routes
+                .iter()
+                .map(|r| TicketNoteRoute {
+                    answer: r.answer.clone(),
+                    goes_to: r.goes_to.clone(),
+                    refusal: r.refusal.clone(),
+                })
+                .collect(),
         }
     }
 }

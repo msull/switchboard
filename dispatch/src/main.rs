@@ -12,7 +12,7 @@ use dispatch::events::{self, Burst, Event, For, Kind, base_name, clock, short};
 use dispatch::git::{GitCli, yyyymmdd};
 use dispatch::github::Gh;
 use dispatch::health;
-use dispatch::pipeline::{DeployWait, Lane};
+use dispatch::pipeline::{DeployWait, Lane, Pipeline};
 use dispatch::port::SocketPort;
 use dispatch::report::{self, TicketReport};
 use dispatch::scheduler::{BY_SUPERVISOR, Runner, attempt_label, kept_branches};
@@ -377,8 +377,12 @@ fn write_health(runner: &Runner, pid: u32, started_ms: u64, pass: Instant) {
 fn decide(ticket: &str, decision: &str, answer: &str, note: Option<&str>) -> Result<()> {
     let runner = offline_runner()?;
     let d = runner.decide(ticket, decision, answer, note, now_ms())?;
+    let t = runner.load_ticket(ticket)?;
+    let goes = runner
+        .pipeline_of(&t)
+        .map_or(String::new(), |p| p.note_clause(&d, answer, note));
     say!(
-        "{ticket} {}: {answer} (the runner acts on it on its next pass)",
+        "{ticket} {}: {answer} (the runner acts on it on its next pass){goes}",
         d.id
     );
     Ok(())
@@ -1105,7 +1109,7 @@ fn show(args: &[&str]) -> Result<()> {
         }
     }
     print_attempts(&view)?;
-    print_answered(&t)?;
+    print_answered(&t, pipeline.as_ref())?;
     print_pending(&view)?;
     let p = &view.paths;
     say!("files:");
@@ -1313,7 +1317,7 @@ fn nudged_clause(n: usize) -> String {
 
 /// The answered decisions with who answered, and every answer a
 /// supervisor gave that was refused.
-fn print_answered(t: &Ticket) -> Result<()> {
+fn print_answered(t: &Ticket, p: Option<&Pipeline>) -> Result<()> {
     let answered: Vec<_> = t
         .decisions
         .iter()
@@ -1327,10 +1331,11 @@ fn print_answered(t: &Ticket) -> Result<()> {
             answer, by, note, ..
         } = &d.state
         {
+            let goes = p.map_or(String::new(), |p| p.note_clause(d, answer, note.as_deref()));
             let note = note.as_ref().map_or(String::new(), |n| format!(" — {n}"));
             let made_at = dispatch::serve::decision_made_at(t, d);
             say!(
-                "  {} [{}] {}: answered {answer} by {by}{}{note}",
+                "  {} [{}] {}: answered {answer} by {by}{}{note}{goes}",
                 d.id,
                 d.stage,
                 d.name,
@@ -2017,5 +2022,57 @@ mod tests {
             t.decisions[0].state = answered(by);
             assert_eq!(decide_hint(&event, &t), None, "answered by {by}");
         }
+    }
+
+    #[test]
+    fn an_answer_s_note_clause_names_its_readers_and_is_left_off_without_a_note() {
+        let p = Pipeline::parse(
+            r#"
+version = 1
+[project]
+name = "P"
+root = "/tmp/p"
+space = "S"
+[source]
+kind = "github"
+repo = "o/r"
+label = "dispatch"
+[[lanes]]
+name = "repo"
+path = "."
+[operators.a]
+kind = "claude"
+[[stages]]
+name = "lead"
+gate = { kind = "human", decision = "lead" }
+[[stages]]
+name = "plan"
+operator = "a"
+prompt = "p {decisions.lead.note}"
+"#,
+        )
+        .unwrap();
+        let d = Decision {
+            id: "d1".into(),
+            stage: "lead".into(),
+            name: "lead".into(),
+            kind: DecisionKind::Permission,
+            question: "Go?".into(),
+            options: vec!["proceed".into(), "park".into()],
+            recommendation: None,
+            attempt: None,
+            state: DecisionState::Pending,
+            made_ms: 0,
+            refusals: Vec::new(),
+        };
+        assert_eq!(
+            p.note_clause(&d, "proceed", Some("x")),
+            "; note goes to: plan"
+        );
+        assert_eq!(
+            p.note_clause(&d, "park", Some("x")),
+            "; no agent reads this note"
+        );
+        assert_eq!(p.note_clause(&d, "proceed", None), "");
     }
 }

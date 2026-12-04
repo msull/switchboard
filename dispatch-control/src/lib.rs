@@ -1313,6 +1313,43 @@ pub struct DecisionView {
     /// The pull request head an answer was given at, when the lane of
     /// the attempt it is about has moved to a new one since.
     pub made_at_head: Option<String>,
+    /// Where a note given with each answer goes: one entry per option of
+    /// a pending decision, the one answer of an answered one. Empty from
+    /// a runner that predates it, or whose pipeline copy is unreadable.
+    pub note_routes: Vec<NoteRouteView>,
+}
+
+/// Where a note given with `answer` goes. Neither `goes_to` nor
+/// `refusal` is a note no agent reads (a `park`), which is accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteRouteView {
+    pub answer: String,
+    /// The stages that read the note, in pipeline order.
+    pub goes_to: Vec<String>,
+    /// Why a note with this answer is refused, and what to answer
+    /// instead.
+    pub refusal: Option<String>,
+}
+
+impl NoteRouteView {
+    /// The clause an answer's printers append: `note goes to: a, b`, or
+    /// `no agent reads this note`. `None` for a refused note.
+    #[must_use]
+    pub fn clause(&self) -> Option<String> {
+        self.refusal.is_none().then(|| goes_clause(&self.goes_to))
+    }
+}
+
+/// The clause for a note that is accepted: `note goes to: a, b`, or `no
+/// agent reads this note` when no stage reads it.
+#[must_use]
+pub fn goes_clause(goes_to: &[String]) -> String {
+    if goes_to.is_empty() {
+        "no agent reads this note".to_owned()
+    } else {
+        format!("note goes to: {}", goes_to.join(", "))
+    }
 }
 
 /// One socket line as a request or reply.

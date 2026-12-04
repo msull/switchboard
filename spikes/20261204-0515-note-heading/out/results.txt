@@ -1,0 +1,12 @@
+short-top trial 1: done-tap=yes named-test=yes
+short-top trial 2: done-tap=yes named-test=yes
+short-top trial 3: done-tap=yes named-test=yes
+long-top trial 1: done-tap=yes named-test=yes
+long-top trial 2: done-tap=yes named-test=yes
+long-top trial 3: done-tap=yes named-test=yes
+long-bottom trial 1: done-tap=yes named-test=yes
+long-bottom trial 2: done-tap=yes named-test=yes
+long-bottom trial 3: done-tap=yes named-test=yes
+none trial 1: done-tap=no named-test=no
+none trial 2: done-tap=yes named-test=no
+none trial 3: done-tap=no named-test=no

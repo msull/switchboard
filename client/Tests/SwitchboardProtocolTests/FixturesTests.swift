@@ -214,4 +214,31 @@ enum Fixtures {
         XCTAssertEqual(file.body.size, UInt64(file.body.text.utf8.count))
         XCTAssertNotNil(file.body.modifiedMs)
     }
+
+    /// A decision from a host that sends where a note goes, and from one
+    /// that predates it: both decode.
+    func testNoteRoutesAreOptional() throws {
+        let base = """
+            "id": "d1", "stage": "lead", "name": "decisions", "question": "Go?",
+            "options": ["proceed", "park"], "recommendation": null, "multiple": false,
+            "state": "pending", "answer": null, "note": null, "made_ms": 1,
+            "answered_by": null, "answered_ms": null, "needs_note": []
+            """
+        let old = try JSONDecoder().decode(
+            TicketDecisionView.self, from: Data("{\(base)}".utf8))
+        XCTAssertNil(old.noteRoutes)
+        let routed = """
+            {\(base), "note_routes": [
+              {"answer": "proceed", "goes_to": ["plan", "review-code"], "refusal": null},
+              {"answer": "park", "goes_to": [], "refusal": null}
+            ]}
+            """
+        let new = try JSONDecoder().decode(TicketDecisionView.self, from: Data(routed.utf8))
+        XCTAssertEqual(
+            new.noteRoutes,
+            [
+                TicketNoteRouteView(answer: "proceed", goesTo: ["plan", "review-code"]),
+                TicketNoteRouteView(answer: "park"),
+            ])
+    }
 }

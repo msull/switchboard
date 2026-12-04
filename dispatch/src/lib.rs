@@ -133,6 +133,45 @@ pub fn needs_note(name: &str, answer: &str) -> bool {
     matches!((name, answer), ("finalize", "revise"))
 }
 
+/// What becomes of a note given with an answer, by the arm of the
+/// runner's answer loop that acts on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteUse {
+    /// The answer's own action carries the note to an agent: a revision,
+    /// a rerun or send-back, a review's fix pass.
+    Read,
+    /// The answer moves the ticket on and its action reads no note; the
+    /// note goes forward to the stages after the gate, if any reads it.
+    Forward,
+    /// The ticket parks; no agent reads the note.
+    Park,
+    /// Nothing reads the note.
+    Unread,
+}
+
+/// What becomes of a note given with `answer` to decision `name`. The
+/// arms follow `act_on_answers` in the scheduler, in its order, since
+/// that is where a note is read; a new answer there needs a line here.
+#[must_use]
+#[allow(clippy::match_same_arms)] // the loop's order, arm for arm
+pub fn note_use(name: &str, answer: &str) -> NoteUse {
+    use NoteUse::{Forward, Park, Read, Unread};
+    match (name, answer) {
+        ("lanes", _) | ("rerun", "check" | "keep" | "accept") | (_, "recheck") => Unread,
+        ("finalize", "finalize") | ("paused", "continue") => Forward,
+        ("finalize", "revise") => Read,
+        (
+            "review-code" | "review-cap" | dispatch_control::RESOLUTION,
+            "fix" | "accept" | "more",
+        ) => Read,
+        ("message", "accept" | "rewrite") => Unread,
+        (_, "proceed" | "done") => Forward,
+        (_, "rerun") => Read,
+        (_, "park") => Park,
+        _ => Unread,
+    }
+}
+
 /// The command line's usage, printed on a usage error (exit 64).
 pub const USAGE: &str = "usage:
   dispatch take <project> <issue-number>   make a ticket from an issue and queue it
@@ -210,6 +249,77 @@ mod tests {
                 guide.contains(&format!("dispatch {verb}")),
                 "the guide never names `dispatch {verb}`"
             );
+        }
+    }
+
+    /// Every option list Dispatch builds, each answer classified: a new
+    /// answer, or a new list, shows here as a row to decide.
+    #[test]
+    fn every_answer_dispatch_offers_has_a_note_use() {
+        use super::NoteUse::{Forward, Park, Read, Unread};
+        use super::note_use;
+        let table: &[(&str, &[(&str, super::NoteUse)])] = &[
+            (
+                "finalize",
+                &[("finalize", Forward), ("revise", Read), ("park", Park)],
+            ),
+            ("paused", &[("continue", Forward), ("park", Park)]),
+            (
+                "rerun",
+                &[
+                    ("rerun", Read),
+                    ("check", Unread),
+                    ("keep", Unread),
+                    ("accept", Unread),
+                    ("park", Park),
+                ],
+            ),
+            ("pr", &[("recheck", Unread), ("park", Park)]),
+            ("refresh", &[("recheck", Unread), ("park", Park)]),
+            ("merge", &[("recheck", Unread), ("park", Park)]),
+            (
+                "branch",
+                &[("reuse", Unread), ("fresh", Unread), ("park", Park)],
+            ),
+            ("lanes", &[("web, api", Unread), ("park", Unread)]),
+            (
+                "review-cap",
+                &[("accept", Read), ("more", Read), ("park", Park)],
+            ),
+            (
+                "review-code",
+                &[("fix", Read), ("accept", Read), ("park", Park)],
+            ),
+            (
+                "resolution",
+                &[("fix", Read), ("accept", Read), ("park", Park)],
+            ),
+            (
+                "message",
+                &[("rewrite", Unread), ("accept", Unread), ("park", Park)],
+            ),
+            ("lost-send", &[("rerun", Read), ("park", Park)]),
+            ("stuck", &[("wait", Unread), ("released", Unread)]),
+            ("service", &[("retry", Unread), ("park", Park)]),
+            ("relaunch", &[("relaunch", Unread), ("park", Park)]),
+            (
+                "deploy-ok",
+                &[
+                    ("proceed", Forward),
+                    ("rerun", Read),
+                    ("park", Park),
+                    ("relaunch", Unread),
+                ],
+            ),
+            (
+                "tried",
+                &[("done", Forward), ("rerun", Read), ("park", Park)],
+            ),
+        ];
+        for (name, answers) in table {
+            for (answer, want) in *answers {
+                assert_eq!(note_use(name, answer), *want, "{name} {answer}");
+            }
         }
     }
 }

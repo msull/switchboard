@@ -1,0 +1,14 @@
+Warning: this sign-in ends between 2026-12-05 and 2026-12-08 (in 1 day at the earliest). Renewing it does not move those dates. Run claude auth login before then, or use claude setup-token for unattended jobs.
+The code is written in `src/lib.rs`, but I haven't compiled or run the tests. My `cargo test` call was blocked for approval, so the code is unverified.
+
+What's in the file:
+
+- **`Reminder`**: a public struct with `title: String` and `done: bool`.
+- **`add_reminder(&mut Vec<Reminder>, &str) -> Result<(), String>`**: trims the title, refuses an empty one with `"title must not be empty"`, and stores new reminders with `done = false`.
+- **`list_reminders(&[Reminder]) -> &[Reminder]`**: returns reminders in insertion order.
+- **`mark_done(&mut [Reminder], usize) -> Result<(), String>`**: the `done` tap from your addition. It sets `done = true` at the given index and errors if the index is out of range. The plan didn't name this function, so I chose the name and the index-based signature.
+- **Tests**: `add_trims_title_and_refuses_empty`, `list_returns_insertion_order`, and `reminder_done_tap_marks_it_done`, which is the test you asked for by name. The add test covers both trimming and the empty-title refusal in one test, to match "one test for add."
+
+No dependencies were added. Public items have one-line doc comments, and I formatted by hand to rustfmt defaults without running rustfmt.
+
+To verify, run `cargo test` in the project directory and approve the command if prompted.
