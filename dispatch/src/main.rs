@@ -182,18 +182,19 @@ fn command(args: &[&str]) -> Result<()> {
         ["evidence", ticket, stage @ ..] if stage.len() <= 1 => {
             evidence(ticket, stage.first().copied())
         }
-        ["restart", ticket, stage @ ..] if stage.len() <= 1 => {
-            restart(ticket, stage.first().copied(), None)
-        }
-        [
-            "restart",
-            ticket,
-            stage @ ..,
-            flag @ ("--note" | "--file"),
-            value,
-        ] if stage.len() <= 1 => {
-            let note = note_arg(ticket, flag, value)?;
-            restart(ticket, stage.first().copied(), Some(&note))
+        ["restart", rest @ ..] => {
+            let a = match dispatch::restart::parse_args(rest) {
+                Ok(a) => a,
+                Err(why) => {
+                    eprintln!("dispatch restart: {why}");
+                    usage();
+                }
+            };
+            let note = match &a.note {
+                Some((flag, value)) => Some(note_arg(&a.ticket, flag, value)?),
+                None => None,
+            };
+            restart(&a, note.as_deref())
         }
         ["worktrees", rest @ ..] => worktrees(rest),
         ["events", rest @ ..] => events(rest),
@@ -593,9 +594,17 @@ fn note_arg(ticket: &str, flag: &str, value: &str) -> Result<String> {
 /// Restart a ticket through Switchboard, as a park would run: its
 /// processes are read back as gone before anything moves, so this takes
 /// the real port.
-fn restart(ticket: &str, stage: Option<&str>, note: Option<&str>) -> Result<()> {
+///
+/// `--dry-run` prints what each mode would do and writes nothing.
+fn restart(a: &dispatch::restart::RestartArgs, note: Option<&str>) -> Result<()> {
+    let (ticket, stage) = (a.ticket.as_str(), a.stage.as_deref());
+    if a.dry_run {
+        let plan = offline_runner()?.restart_plan(ticket, stage, note, a.mode)?;
+        say!("{}", plan.to_string().trim_end());
+        return Ok(());
+    }
     let mut runner = runner()?;
-    let t = runner.restart(ticket, stage, note, now_ms())?;
+    let t = runner.restart(ticket, stage, note, a.mode, now_ms())?;
     let standing = if matches!(t.state, TicketState::Parking { .. }) {
         "restarting (the runner finishes it on its next pass)".to_owned()
     } else {
@@ -621,11 +630,23 @@ fn restart(ticket: &str, stage: Option<&str>, note: Option<&str>) -> Result<()> 
     {
         say!("  note: {}", line.trim());
     }
+    let keep = r.mode == Some(dispatch::ticket::RestartMode::Keep);
+    if keep {
+        say!("  kept every branch where it is");
+    }
     for (stage, n) in &r.discarded {
-        say!("  discarded {stage}/{n}");
+        if keep {
+            say!("  superseded {stage}/{n}");
+        } else {
+            say!("  discarded {stage}/{n}");
+        }
     }
     for h in &r.reset {
-        say!("  reset {h}");
+        if let Some(saved) = &h.saved_as {
+            say!("  reset {h} (the old head is kept as {saved})");
+        } else {
+            say!("  reset {h}");
+        }
     }
     for lane in &r.setup_again {
         say!("  setup runs again in lane {lane}");

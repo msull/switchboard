@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 34;
+pub const RECORD_VERSION: u32 = 35;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -653,6 +653,13 @@ pub fn migrate(mut value: Value) -> Value {
         // defaults; no existing field changes meaning. A build that
         // would drop them must refuse the record, or a lane's moves to
         // a new head would be forgotten and `head` read as where it is.
+        //
+        // 34 to 35: a restart and its intent gain `mode`, and a head
+        // reset `saved_as`, all absent from their serde defaults; an
+        // intent without a mode applies as a discard, which is what it
+        // always was. Nothing is transformed. A build that would drop
+        // them must refuse the record, or a keep restart would be read
+        // as a discard and reset the branches it was told to keep.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1767,8 +1774,10 @@ mod tests {
                 key: "root".into(),
                 from: "head0002".into(),
                 to: "head0001".into(),
+                saved_as: None,
             }],
             note: None,
+            mode: None,
         });
         t.entered.push(crate::ticket::StageEntry {
             stage: "plan".into(),
@@ -1781,8 +1790,31 @@ mod tests {
         let written: Value = read_json(&path).unwrap();
         assert_eq!(written["version"], RECORD_VERSION);
         assert_eq!(written["restart"]["reset"][0]["to"], "head0001");
+        assert!(
+            written["restart"].get("mode").is_none()
+                && written["restart"]["reset"][0].get("saved_as").is_none(),
+            "absent fields are not written"
+        );
         assert_eq!(written["entered"][0]["heads"]["root"], "head0001");
         assert_eq!(read_ticket(&path).unwrap(), t);
+    }
+
+    /// A ranged intent from before modes reads with none, which the
+    /// apply takes as a discard.
+    #[test]
+    fn a_version_thirty_four_restart_reads_without_a_mode() {
+        let intent = r#""restart": {"stage": "plan", "made_ms": 5000, "reset": [{"key": "root", "from": "head0002", "to": "head0001"}]},"#;
+        let text = TICKET_V0
+            .replacen('{', "{\n  \"version\": 34,", 1)
+            .replacen('{', &format!("{{\n  {intent}"), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, text).unwrap();
+        let t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        let intent = t.restart.unwrap();
+        assert_eq!(intent.mode, None);
+        assert_eq!(intent.reset[0].saved_as, None);
     }
 
     #[test]

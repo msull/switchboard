@@ -226,11 +226,18 @@ fn capability_sections(out: &mut String, runner: bool, restart: bool, exe_text: 
         let _ = write!(
             out,
             "## Restarts\n\nYou may restart one of this project's tickets with \
-             `{exe_text} restart <ticket> [<stage>] [--note <text> | --file <path>]`, and only when the owner named that ticket \
+             `{exe_text} restart <ticket> [<stage>] [--keep | --discard] [--dry-run] \
+             [--note <text> | --file <path>]`, and only when the owner named that ticket \
              for a restart, or when the ticket was handed to you to take to done and its pull \
-             request at `merge` cannot merge because it conflicts. A restart of a ticket that \
+             request at `merge` cannot merge because it conflicts. A restart to an earlier \
+             stage needs `--keep` (build on the work on the branch) or `--discard` (put the \
+             branches back to where they were as the ticket entered that stage); `--dry-run` \
+             shows what each would do and changes nothing. Use the mode the owner named; when \
+             the owner named none, run `--dry-run` and ask the owner which, never choose \
+             yourself. A restart of a ticket that \
              is running a deploy is refused; retry it when that stage ends, never ask the owner \
-             to force it. In your report, say what you restarted, at which stage, and why.\n\n",
+             to force it. In your report, say what you restarted, at which stage, in which \
+             mode, and why.\n\n",
         );
     }
 }
@@ -674,36 +681,36 @@ pub fn permit(actor: &Actor, args: &[&str], data: &DataDir) -> Result<()> {
             // command reports without a refusal to save.
             _ => Ok(()),
         },
-        // A note rides along without changing what is restarted, so
-        // the capability is checked on what is left.
-        Some(Rule::Restart) => {
-            let target = restart_target(args);
-            match target {
-                [capability, ticket, stage @ ..] if stage.len() <= 1 => {
-                    own_ticket(ticket)?;
-                    if may_own().iter().any(|m| m == capability) {
-                        Ok(())
-                    } else {
-                        Err(capability_refused(capability, target[1..].join(" ")))
-                    }
+        // A note, a mode and `--dry-run` ride along without changing
+        // what is restarted, so the capability is checked on what is
+        // left: `may = ["restart"]` covers both modes.
+        Some(Rule::Restart) => match restart_target(args) {
+            Some(target) => {
+                own_ticket(&target[1])?;
+                if may_own().iter().any(|m| *m == target[0]) {
+                    Ok(())
+                } else {
+                    Err(capability_refused(&target[0], target[1..].join(" ")))
                 }
-                // A malformed restart is the usage error's, never saved.
-                _ => Ok(()),
             }
-        }
+            // A malformed restart is the usage error's, never saved.
+            None => Ok(()),
+        },
         Some(Rule::Worktrees) if args.len() == 1 => Ok(()),
         Some(Rule::Supervisor) if args.len() == 2 => Ok(()),
         Some(Rule::Worktrees | Rule::Supervisor) => Err(refused(&args.join(" "))),
     }
 }
 
-/// A restart's arguments without a trailing `--note <text>` or
-/// `--file <path>`, which say nothing about what is restarted.
-fn restart_target<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
-    match args {
-        [rest @ .., "--note" | "--file", _] => rest,
-        _ => args,
-    }
+/// A restart's verb, ticket and stage, without the note, mode and
+/// `--dry-run`, which say nothing about what is restarted; `None` for
+/// a command line `dispatch restart` refuses as a usage error.
+fn restart_target(args: &[&str]) -> Option<Vec<String>> {
+    let (verb, rest) = args.split_first()?;
+    let parsed = crate::restart::parse_args(rest).ok()?;
+    let mut target = vec![(*verb).to_owned(), parsed.ticket];
+    target.extend(parsed.stage);
+    Some(target)
 }
 
 /// What `dispatch supervisor` shows of a project's supervisor.
@@ -1244,10 +1251,17 @@ mod tests {
         let s = seed_of(&sup);
         assert!(
             s.contains(
-                "`/opt/bin/dispatch restart <ticket> [<stage>] [--note <text> | --file <path>]`"
+                "`/opt/bin/dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] \
+                 [--note <text> | --file <path>]`"
             ),
             "{s}"
         );
+        assert!(
+            s.contains("A restart to an earlier stage needs `--keep`"),
+            "{s}"
+        );
+        assert!(s.contains("Use the mode the owner named"), "{s}");
+        assert!(s.contains("ask the owner which"), "{s}");
         assert!(s.contains("say what you restarted"), "{s}");
         assert!(!s.contains("You may not restart a ticket"), "{s}");
         assert!(s.contains("You may not move the worktrees"), "{s}");

@@ -336,6 +336,39 @@ before its rewrite are offered `rerun | check | park`, so `check` runs
 the new gate on the same head; any other attempt, a finished code
 review included, is offered `rerun | park`.
 
+A restart to an earlier stage takes a mode. `--discard` is the reset
+described above. `--keep` leaves every branch where it is: no head is
+reset, no entry is written (a later `--discard` still goes back to the
+heads the ticket first entered the stage with), and it is allowed on a
+ticket from pull requests whose branches moved and in a project that
+works in place, since it moves nothing. Every completed attempt in the
+range is cancelled as `superseded by restart at <stage>`, except the
+`lanes` gate's, whose answer stands with every lane as chosen, since
+the work kept was built on it; a restart that should choose the lanes
+again is `--discard`. The target's agent is sent back with the note, or
+without one with "restarted to build on the work already on the
+branch", and its first prompt opens with a paragraph: the note, that
+the branch already holds the earlier work, the previous attempt's notes
+and each superseded later stage's notes or review summary, and, where
+the stage after a folding code review has a commit limit, to amend the
+last commit or add a `fixup!` commit rather than a plainly named one
+(`Fold` keeps a plainly named commit as its own; `One` squashes every
+commit). Each later stage then runs again when the ticket reaches it,
+without a `rerun` question; a human gate asks its question again. A
+restart to an earlier stage that names neither mode is refused when its
+discard would cancel a completed agent, review or workflow attempt or
+move a branch, or is itself refused; the refusal lists what each mode
+would do and says to add `--keep` or `--discard`. One that would do
+neither goes ahead as a discard. A held restart carried on keeps its
+mode, and once it has reset a branch another mode is refused.
+`--dry-run` prints the same listing for the mode named, or both, and
+writes nothing; with a restart held it says it is advisory, since the
+apply checks again. Before a discard moves a branch, its head is kept
+under `refs/dispatch/restart/<ticket>/<asked ms>-<root or lane>` (the
+reflog alone keeps an unreachable commit for about 30 days); a ref
+that cannot be written holds the restart with nothing moved, and the
+reset names the ref. Nothing pushes these refs.
+
 `dispatch restart <ticket> [<stage>] --note <text>` (or `--file
 <path>`, read as `decide --file` reads one) hands the target stage's
 next agent a note, as a human gate's send-back does: each context the
@@ -416,6 +449,10 @@ older records.
 Version 30 adds a service record's `process`, the process of the
 lane's `serve` list it runs, and `group`, its pane's process group as
 read while it ran; both are absent in older records.
+Version 35 adds a restart's and a restart intent's `mode` (`keep` or
+`discard`) and a head reset's `saved_as`, the ref its old head was kept
+under; all are absent in older records, and a ranged intent without a
+mode applies as a discard.
 
 A project's record (`projects/<project>.json`) holds, besides its
 space, set and queue, its supervisor (see "Supervisor"): `supervisor`
@@ -889,7 +926,12 @@ notes when it wrote any; other contexts keep their results. A gate
 whose context that stage never ran in (a root gate after a `joined`
 tester) sends back every context the stage completed. The services of
 the stage it returns to are stopped and started again, with a fresh
-`before` on a new port, before its agent launches. A `rerun` answer to
+`before` on a new port, before its agent launches. The stages between
+that stage and the gate are superseded in the contexts sent back and
+the gate's own: their completed attempts are cancelled as `superseded
+by rerun from <gate>`, their services stopped, and each runs again on
+the new head, without a `rerun` question, before the gate asks again
+(a code review between them reviews the new work). A `rerun` answer to
 an agent stage's `rerun` question carries its own note the same way,
 and without one, the note that sent the attempt back. A gate with
 `confirm = true` is "you did this": its answers are `done` and `park`,

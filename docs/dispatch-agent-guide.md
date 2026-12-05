@@ -41,9 +41,10 @@ dispatch resume <ticket> [--no-rerun]             a parked ticket back to active
 dispatch close <ticket> [--reason <text>] [--drop-evidence]
                                                   a ticket closed, its trees removed (its branches are kept; close lists them);
                                                   --drop-evidence removes its evidence directories now
-dispatch restart <ticket> [<stage>] [--note <text> | --file <path>]
-                                                  a ticket at its stage, or an earlier one, under the live pipeline; later work
-                                                  discarded; a note goes to the stage's next agent
+dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] [--note <text> | --file <path>]
+                                                  a ticket at its stage, or an earlier one, under the live pipeline; at an
+                                                  earlier stage --keep builds on the branches, --discard puts them back;
+                                                  --dry-run shows what each would do; a note goes to the stage's next agent
 dispatch health [--timeout <secs>] [--stale <secs>] [--verbose] [--json]   is the runner alive and getting on; run it first
 dispatch runner stop|start|restart                stop or start the runner the app runs; restart waits for the new pid
 dispatch show <ticket> [--json]                   one ticket: stage, lanes, attempts, rounds, decisions, files
@@ -650,19 +651,34 @@ change depends on the key:
   (when the owner delegated that), run `dispatch restart <ticket>`, then
   answer the `rerun` question `check` to run the new checks on the same
   work (or `rerun` for a fresh agent). Answering `check` without the
-  restart runs the old copy. Name a stage (`dispatch restart <ticket>
-  plan`) to go back to it and discard the later work; the branches go
-  back to where they were as the ticket entered that stage. A ticket
-  from pull requests goes back only when no branch moved since it
-  entered that stage, since someone else's branches are never reset. A
-  restart launches no agent by itself unless it gave `--note`, which
-  reruns the stage's agent with the note (never `check`) and tells it
-  where the previous attempt's notes are: `dispatch restart <ticket> try
-  --note "seeded; scenarios 3-9 untried"` sends the tester back with
-  what to cover. A note is refused at a stage without an agent or one
-  the ticket never ran. If the ticket was parked, or its deploy wrote a
-  secret, the restart goes through `deploy` again first, behind a
-  `rerun` question; the note waits for the tester.
+  restart runs the old copy. Name a stage to go back to it, and say what
+  happens to the later work: `--keep` when the note is "build on top"
+  (`dispatch restart <ticket> implement --keep --note "also handle the
+  empty field"`: implement gets the note and builds on what is on the
+  branch, and every later stage runs again without asking), `--discard`
+  to throw the later work away (the branches go back to where they were
+  as the ticket entered that stage; the discarded heads are kept under
+  `refs/dispatch/restart/<ticket>/...`). A bare restart to an earlier
+  stage is refused when it would discard an agent's work or move a
+  branch, listing what each mode would do; run it with `--dry-run`
+  first to read that without changing anything. Keep is allowed on a
+  ticket from pull requests and resets nothing; a discard there goes
+  back only when no branch moved since it entered that stage, since
+  someone else's branches are never reset. Under a code review that
+  folds (`Fold`), a plainly named new commit stays its own: the keep
+  prompt tells the agent to amend or add a `fixup!` commit; under
+  `One`, every commit is squashed anyway. A keep restart to a stage
+  with an agent reruns that agent, telling it to build on the branch
+  (with the note, if one was given). Otherwise a restart launches no
+  agent by itself unless it gave `--note`, which reruns the stage's
+  agent with the note (never `check`) and tells it where the previous
+  attempt's notes are: `dispatch restart <ticket> try --keep --note
+  "seeded; scenarios 3-9 untried"` sends the tester back with what to
+  cover, with the branch as it is. A note is refused at a stage
+  without an agent or one the ticket never ran. If the ticket was
+  parked, or its deploy wrote a secret, the restart goes through
+  `deploy` again first, behind a `rerun` question; the note waits for
+  the tester.
 - A lane's `setup` runs once per worktree, before the first stage
   that serves the lane or runs in it (its `before`, `serve` and agent
   wait for it; a `root` or `joined` stage sets up every chosen lane,

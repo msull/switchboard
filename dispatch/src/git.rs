@@ -295,6 +295,10 @@ pub trait Repo: Send {
     /// head is not `expected_from`, or when git would lose a change in
     /// the tree. Local; nothing is fetched or pushed.
     fn reset_branch(&mut self, dir: &Path, to: &str, expected_from: &str) -> Result<()>;
+    /// The ref `name` in the repository at `dir` set to `commit`, so the
+    /// commit stays reachable after its branch moves away: a no-op when
+    /// the ref already names it. Local; nothing is fetched or pushed.
+    fn keep_ref(&mut self, dir: &Path, name: &str, commit: &str) -> Result<()>;
     /// Whether `remote`'s copy of the branch checked out at `dir`, as
     /// last fetched or pushed, holds a commit of `base..head`. No fetch.
     fn published(&self, dir: &Path, remote: &str, base: &str, head: &str) -> Result<bool>;
@@ -1662,6 +1666,12 @@ impl Repo for GitCli {
         Ok(())
     }
 
+    fn keep_ref(&mut self, dir: &Path, name: &str, commit: &str) -> Result<()> {
+        output(git_in(dir).args(["update-ref", "-m", "dispatch: restart", name, commit]))
+            .with_context(|| format!("write {name} in {}", dir.display()))?;
+        Ok(())
+    }
+
     fn published(&self, dir: &Path, remote: &str, base: &str, head: &str) -> Result<bool> {
         let branch = output(git_in(dir).args(["symbolic-ref", "--short", "HEAD"]))?;
         let remote_ref = format!("refs/remotes/{remote}/{branch}");
@@ -2211,6 +2221,10 @@ pub struct FakeRepo {
     pub resets: Vec<(PathBuf, String, String)>,
     /// The next `reset_branch` fails with this, once, as git refusing.
     pub fail_reset: Option<String>,
+    /// Refs written by `keep_ref`: dir, name, commit.
+    pub kept_refs: Vec<(PathBuf, String, String)>,
+    /// The next `keep_ref` fails with this, once.
+    pub fail_keep_ref: Option<String>,
     /// Branches the remote already holds: dir, base, head. Asked of any
     /// other range, a tree is not published.
     pub published: Vec<(PathBuf, String, String)>,
@@ -2921,6 +2935,16 @@ impl Repo for FakeRepo {
             .push((dir.to_path_buf(), to.to_owned(), expected_from.to_owned()));
         Ok(())
     }
+    fn keep_ref(&mut self, dir: &Path, name: &str, commit: &str) -> Result<()> {
+        if let Some(why) = self.fail_keep_ref.take() {
+            bail!("{why}");
+        }
+        let entry = (dir.to_path_buf(), name.to_owned(), commit.to_owned());
+        if !self.kept_refs.contains(&entry) {
+            self.kept_refs.push(entry);
+        }
+        Ok(())
+    }
     fn published(&self, dir: &Path, _remote: &str, base: &str, head: &str) -> Result<bool> {
         Ok(self
             .published
@@ -3192,6 +3216,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn reset_branch(&mut self, dir: &Path, to: &str, expected_from: &str) -> Result<()> {
         self.lock().unwrap().reset_branch(dir, to, expected_from)
+    }
+    fn keep_ref(&mut self, dir: &Path, name: &str, commit: &str) -> Result<()> {
+        self.lock().unwrap().keep_ref(dir, name, commit)
     }
     fn published(&self, dir: &Path, remote: &str, base: &str, head: &str) -> Result<bool> {
         self.lock().unwrap().published(dir, remote, base, head)
@@ -4804,6 +4831,24 @@ mod tests {
         cli.reset_branch(&wt, &base, &one).unwrap();
         assert_eq!(cli.head(&wt).unwrap(), base);
         assert!(cli.is_clean(&wt).unwrap());
+    }
+
+    #[test]
+    fn keep_ref_holds_a_commit_its_branch_was_reset_away_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        let one = commit(&wt, "a", "1\n", &["-m", "one"]);
+        let mut cli = GitCli::default();
+        let name = "refs/dispatch/restart/1/5000-docs-site";
+        cli.keep_ref(&wt, name, &one).unwrap();
+        cli.keep_ref(&wt, name, &one).unwrap();
+        cli.reset_branch(&wt, &base, &one).unwrap();
+        assert_eq!(
+            output(git_in(&wt).args(["rev-parse", name])).unwrap(),
+            one,
+            "the ref still names the commit the branch left"
+        );
+        assert!(cli.keep_ref(&wt, "refs/dispatch/bad..name", &one).is_err());
     }
 
     #[test]
