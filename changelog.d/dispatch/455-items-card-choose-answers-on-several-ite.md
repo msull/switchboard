@@ -1,1 +1,0 @@
-Added: Items card: choose answers on several items and send them together as one line, "d5 file, d6 no"; a send mid-turn waits until the agent is between turns, and an agent picks up the new instructions at its next Restart.
