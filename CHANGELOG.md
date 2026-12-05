@@ -10,6 +10,12 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-04
+
+### Added
+
+- Items card: choose answers on several items and send them together as one line, "d5 file, d6 no"; a send mid-turn waits until the agent is between turns, and an agent picks up the new instructions at its next Restart.
+
 ## [0.18.1] - 2026-12-04
 
 ### Fixed
