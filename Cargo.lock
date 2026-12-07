@@ -1221,6 +1221,7 @@ dependencies = [
  "env_logger",
  "log",
  "regex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",

@@ -99,16 +99,25 @@ fn with_actor(mut runner: Runner) -> Runner {
     runner
 }
 
-/// The command a printed `decide` line starts with. A supervisor's only
-/// permission matches the full path, so its lines carry that path; the
-/// owner types `dispatch`.
-fn decide_command() -> String {
+/// `dispatch <words>` as a printed line names it. A supervisor's
+/// permission matches only the full path, so its lines carry that path;
+/// the owner types `dispatch`.
+fn printed_command(words: &str) -> String {
+    let typed = || format!("dispatch {words}");
     match actor() {
-        Actor::Owner | Actor::Agent(_) => "dispatch decide".to_owned(),
-        Actor::Supervisor(_) => std::env::current_exe().map_or_else(
-            |_| "dispatch decide".to_owned(),
-            |exe| format!("{} decide", exe.display()),
-        ),
+        Actor::Owner | Actor::Agent(_) => typed(),
+        Actor::Supervisor(_) => std::env::current_exe()
+            .map_or_else(|_| typed(), |exe| format!("{} {words}", exe.display())),
+    }
+}
+
+/// Whether this command's actor may restart the runner itself: the
+/// owner, or a supervisor whose table's `may` lists `runner`.
+fn may_restart(data: &DataDir) -> bool {
+    match actor() {
+        Actor::Owner => true,
+        Actor::Supervisor(project) => supervisor::may(data, project).iter().any(|c| c == "runner"),
+        Actor::Agent(_) => false,
     }
 }
 
@@ -133,14 +142,33 @@ fn command(args: &[&str]) -> Result<()> {
     let data = DataDir::from_env()?;
     let actor = supervisor::actor(&data)?;
     if let Err(e) = supervisor::permit(ACTOR.get_or_init(|| actor), args, &data) {
-        if let Some(refused) = e.downcast_ref::<supervisor::CapabilityRefused>()
-            && let Err(save) = save_refusal(refused)
-        {
-            // The refusal is the answer; a record that will not take it
-            // is only logged.
-            log::warn!("{}: refusal not saved: {save:#}", refused.project);
+        if let Some(refused) = e.downcast_ref::<supervisor::CapabilityRefused>() {
+            if health::mismatch(&data, &dispatch::own_build()).is_some() {
+                // A runner of another version may not read the record
+                // this would write.
+                log::warn!(
+                    "{}: the supervisor was refused `dispatch {}`; not saved: the running \
+                     runner is another version",
+                    refused.project,
+                    refused.command()
+                );
+            } else if let Err(save) = save_refusal(refused) {
+                // The refusal is the answer; a record that will not take
+                // it is only logged.
+                log::warn!("{}: refusal not saved: {save:#}", refused.project);
+            }
         }
         return Err(e);
+    }
+    // Before the route, so before a `--file` is read or Switchboard is
+    // asked: nothing of the command happens. No flag overrides it.
+    if health::writes(args)
+        && let Some(m) = health::mismatch(&data, &dispatch::own_build())
+    {
+        anyhow::bail!(
+            "{}",
+            m.line(&printed_command("runner restart"), may_restart(&data))
+        );
     }
     match args {
         ["take", project, "pr", specs @ ..] => take_prs(project, specs),
@@ -214,6 +242,8 @@ fn command(args: &[&str]) -> Result<()> {
 
 /// A command refused for want of a capability, kept on the project's
 /// record so the owner sees what the supervisor tried, and logged.
+/// `command` skips it, and only logs, when the running runner is another
+/// version.
 fn save_refusal(refused: &supervisor::CapabilityRefused) -> Result<()> {
     log::warn!(
         "{}: the supervisor was refused `dispatch {}`",
@@ -425,7 +455,7 @@ fn decisions() -> Result<()> {
                 d.recommendation
                     .as_ref()
                     .map_or(String::new(), |r| format!(" (suggested: {r})")),
-                decide_command(),
+                printed_command("decide"),
                 t.id,
                 d.id
             );
@@ -1023,7 +1053,7 @@ fn wait(args: &[&str]) -> Result<()> {
 
 /// `events::decide_hint` as this binary runs `decide`.
 fn decide_hint(e: &Event, t: &Ticket) -> Option<String> {
-    events::decide_hint(e, t, &decide_command())
+    events::decide_hint(e, t, &printed_command("decide"))
 }
 
 /// `show`'s lines for a document a per-lane stage writes once per lane.
@@ -1407,7 +1437,7 @@ fn print_pending(view: &dispatch_control::TicketView) -> Result<()> {
             d.recommendation
                 .as_ref()
                 .map_or(String::new(), |r| format!(" (suggested: {r})")),
-            decide_command(),
+            printed_command("decide"),
             view.id,
             d.id
         );
@@ -1775,7 +1805,7 @@ fn brief(args: &[&str]) -> Result<()> {
     let f = Flags::parse(args, &[], &[]);
     let project = f.one();
     let runner = offline_runner()?;
-    let mut view = dispatch::brief::build(&runner, project, &decide_command(), now_ms())?;
+    let mut view = dispatch::brief::build(&runner, project, &printed_command("decide"), now_ms())?;
     // The runner has no port; the standing is one query of its own,
     // and an app that cannot be reached reads `unknown`.
     let mut port = SocketPort::from_env().ok();
