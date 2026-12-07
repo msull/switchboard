@@ -18,12 +18,16 @@ public struct TicketsView: View {
             if model.tickets.isEmpty {
                 VStack {
                     Spacer()
-                    Text(empty).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Text((model.store.ticketNotes + [empty]).joined(separator: "\n"))
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
             } else {
                 List {
+                    ForEach(model.store.ticketNotes, id: \.self) { note in
+                        Text(note).font(.caption).foregroundStyle(.secondary)
+                    }
                     ForEach(model.tickets) { item in
                         NavigationLink(value: item.ref) {
                             TicketRow(item: item, showHost: model.ticketFilterChoices.hosts.count > 1)

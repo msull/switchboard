@@ -229,7 +229,10 @@ struct SideSlotPane: View {
                 }
             case .document(let ref):
                 header(ref.path.split(separator: "/").last.map(String.init) ?? ref.path)
+                // A link can put one file where another was: each is a view
+                // of its own, so the one replaced lets go of its watch.
                 FileWindowView(model: model, request: FileWindowRequest(id: inner, ref: ref), embedded: true)
+                    .id(ref)
             case .session(let ref):
                 header(model.store.sessions.first { $0.ref == ref }?.session.name ?? "Session")
                 CardWindowView(model: model, request: CardWindowRequest(id: inner, ref: ref), embedded: true)
@@ -730,6 +733,43 @@ public enum DiffMarks {
             out[start..<end].backgroundColor = tint.opacity(0.35)
         }
         return out
+    }
+}
+
+/// A link tapped in a card that can open in more than one place: a web
+/// page, or a file the agent named with the line it named.
+enum AskedLink: Equatable {
+    case web(URL)
+    case file(FileRef, line: Int?)
+
+    /// The link `url` is, for a card on `serverID` whose session is in
+    /// `project`; nil for a link the system should open. A file link
+    /// that names another project is read in that one.
+    static func asked(_ url: URL, serverID: ServerID, project: String?) -> AskedLink? {
+        if let link = FileLinks.parse(url) {
+            guard let project = link.project ?? project else { return nil }
+            return .file(FileRef(serverID: serverID, projectID: project, path: link.path), line: link.line)
+        }
+        return WebAddress.isWeb(url) ? .web(url) : nil
+    }
+
+    /// What the chooser is headed with: the page, or the file's name
+    /// and line.
+    var title: String {
+        switch self {
+        case .web(let url): return WebAddress.label(url)
+        case .file(let ref, let line):
+            let name = ref.path.split(separator: "/").last.map(String.init) ?? ref.path
+            return line.map { "\(name), line \($0)" } ?? name
+        }
+    }
+
+    /// The link as a side pane's content.
+    var pane: SidePane {
+        switch self {
+        case .web(let url): return .web(url)
+        case .file(let ref, _): return .document(ref)
+        }
     }
 }
 

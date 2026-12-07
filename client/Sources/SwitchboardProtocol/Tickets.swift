@@ -414,11 +414,17 @@ public struct TicketsBody: Decodable, Sendable, Equatable {
     public let connected: Bool
     public let projects: [TicketProjectView]
     public var tickets: [TicketView]
+    /// Closed tickets the host left out so the list fits a reply, the
+    /// longest settled first; absent when it left none.
+    public let dropped: Int?
 
-    public init(connected: Bool, projects: [TicketProjectView] = [], tickets: [TicketView] = []) {
+    public init(
+        connected: Bool, projects: [TicketProjectView] = [], tickets: [TicketView] = [], dropped: Int? = nil
+    ) {
         self.connected = connected
         self.projects = projects
         self.tickets = tickets
+        self.dropped = dropped
     }
 }
 

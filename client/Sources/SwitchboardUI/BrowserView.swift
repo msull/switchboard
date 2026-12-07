@@ -666,12 +666,18 @@ public final class BrowserModel {
     /// when one is on screen, else a new one; and the line to show,
     /// which the window reads from `lineRequests`.
     public func fileWindowRequest(for ref: FileRef, line: Int?) -> FileWindowRequest {
+        showFile(ref, line: line)
+        return FileWindowRequest.open(on: ref, among: openFiles) ?? FileWindowRequest(ref: ref)
+    }
+
+    /// `ref` is being shown, in a window or a side pane: remember it as
+    /// opened, and ask whatever shows it for `line` when one was named.
+    public func showFile(_ ref: FileRef, line: Int?) {
         if let line {
             let n = (lineRequests[ref]?.n ?? 0) + 1
             lineRequests[ref] = LineRequest(line: line, n: n)
         }
         noteOpened(ref)
-        return FileWindowRequest.open(on: ref, among: openFiles) ?? FileWindowRequest(ref: ref)
     }
 
     /// The files opened on this device, last opened first.

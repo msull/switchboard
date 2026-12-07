@@ -166,7 +166,8 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   sent with each turn (`LinkView`), made links in the answer, the
   messages and the last response (`FileLinks`, a `switchboard-file:`
   URL per link, which the card's `openURL` handler takes), and a tap
-  opens the file in a file window (`FileWindowView`, one per
+  asks whether the file goes in a side pane or opens in a file window
+  (`FileWindowView`, one per
   request, brought forward when the file is already open: Markdown as
   the agent's prose, anything else by numbered line with the line the
   link named scrolled to and marked, watched while open so an edit on
@@ -210,8 +211,9 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   host's `files.find`, asked a moment after the typing stops), the page
   a typed address names (`WebAddress.parse`) and the pages opened
   before (`PresentationState.recentPages`), and the running sessions,
-  this project's first; a web link tapped in a card asks where to open
-  it (either pane, a web window, Safari), and a page is pinned to a
+  this project's first; a link tapped in a card asks where to open it
+  (`AskedLink`: either pane or a window of its own, and Safari for a web
+  link), and a page is pinned to a
   board as a `BoardItem.web` tile from its bar, the board's "Add page"
   or a link dropped on the board; the
   presentation model (`ViewMode`, `CardWindowRequest`, `CardStanding`,
