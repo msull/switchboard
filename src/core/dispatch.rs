@@ -431,7 +431,7 @@ pub(crate) const RUNNER_GATE_RUNS: &str =
     "a gate is running, perhaps a deploy the restart would cut short; restart once it ends";
 
 /// Whether an attempt is starting or running.
-fn attempt_open(a: &AttemptView) -> bool {
+pub(super) fn attempt_open(a: &AttemptView) -> bool {
     matches!(a.state.as_str(), "starting" | "running")
 }
 
@@ -1488,6 +1488,9 @@ impl AppCore {
     /// stale runner changes nothing, so a restart's brief gap keeps the
     /// guard.
     fn restart_stale_runner(&mut self, now: Clock, out: &mut Out) {
+        if self.host_restarting.is_some() {
+            return;
+        }
         let Some(why) = self.runner_stale() else {
             return;
         };
@@ -1944,6 +1947,9 @@ impl AppCore {
     /// the two look alike, so a queued Start is dropped and stops coming
     /// back, with a notice that a second Start is the fix.
     fn runner_let_go(&mut self, answered: bool, now: Clock, out: &mut Out) {
+        if self.host_restarting.is_some() {
+            return;
+        }
         let stop = self.dispatch.runner_stop;
         let Some(since) = stop.since() else {
             return;

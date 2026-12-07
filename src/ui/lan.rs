@@ -1,7 +1,8 @@
 //! The local network notice: a toast in the main window, a button in
 //! the Settings menu while there is a finding, and the dialog both
 //! open. The words are the core's (`AppCore::lan_lines`); this only
-//! draws them.
+//! draws them. For a server that outlived its app the dialog opens the
+//! restart confirmation, which alone dispatches the restart.
 
 use egui::{Context, RichText, Ui};
 
@@ -56,7 +57,9 @@ pub fn show(cx: &mut DrawCtx<'_>, ctx: &Context) {
     if !cx.state.lan_dialog {
         return;
     }
-    let lines = cx.core.lan_lines();
+    let lines = cx.core.lan_lines(std::time::SystemTime::now());
+    let offers_restart = cx.core.lan_offers_restart();
+    let can_restart = cx.core.host_restart_refusal().is_none();
     if lines.is_empty() {
         cx.state.lan_dialog = false;
         return;
@@ -69,6 +72,16 @@ pub fn show(cx: &mut DrawCtx<'_>, ctx: &Context) {
             ui.add(egui::Label::new(line.as_str()).wrap());
         }
         ui.horizontal(|ui| {
+            if offers_restart
+                && ui
+                    .add_enabled_ui(can_restart, |ui| theme::ghost(ui, "Restart tmux server…"))
+                    .inner
+                    .on_hover_text("Says what it ends before anything is restarted")
+                    .clicked()
+            {
+                cx.state.confirm_host_restart = true;
+                keep = false;
+            }
             if theme::ghost_muted(ui, "Close").clicked() {
                 keep = false;
             }

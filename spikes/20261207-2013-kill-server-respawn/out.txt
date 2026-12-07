@@ -1,0 +1,11 @@
+tmux 3.8
+no client, 1 pane: ok=100/100 new_pid=100/100 failed=0 old_pane_alive_after_respawn=0/100 kill_ms_max=43
+no client, 30 panes: ok=20/20 new_pid=20/20 failed=0 old_pane_alive_after_respawn=0/20 kill_ms_max=6
+attached client, 30 panes: ok=20/20 new_pid=20/20 failed=0 old_pane_alive_after_respawn=0/20 kill_ms_max=6
+stopped client, 3 panes: ok=0/5 new_pid=0/0 failed=5 old_pane_alive_after_respawn=0/5 kill_ms_max=6
+  5x rc=1 stderr='server exited unexpectedly' sessions=[]
+respawn rc=0 after 41 ms
+  at respawn: slow-exit pane alive=True HUP-ignoring pane alive=True
+  slow-exit pane gone after 1575 ms
+  signals it received: ['SIGHUP']
+  HUP-ignoring pane alive=True

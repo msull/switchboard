@@ -1,0 +1,5 @@
++0s: old server alive=True list-sessions rc=1 'server exited unexpectedly' spawn rc=1 'server exited unexpectedly'
++2s: old server alive=True list-sessions rc=1 'server exited unexpectedly' spawn rc=1 'server exited unexpectedly'
++5s: old server alive=True list-sessions rc=1 'server exited unexpectedly' spawn rc=1 'server exited unexpectedly'
++15s: old server alive=False list-sessions rc=1 'no server running on /private/tmp/tmux-501/switchboard-test-spike463-57812' spawn rc=0 ''
+client resumed: old server alive=False spawn rc=1

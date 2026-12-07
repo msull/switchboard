@@ -35,6 +35,10 @@ obeyed.
   the runner types into a supervisor's pane headed `Owner message <id>
   (from mcp:<device>)` and the host logs, and ticket decisions, which
   Dispatch stamps `mcp:<device>` and holds to the supervisor's table.
+- **Never send `host.restart` to the owner's app.** It ends every
+  session on the owner's tmux server. Restarting it is the owner's
+  click; try it only against a test build on a `switchboard-test-*`
+  socket.
 - **Never resume an agent.** A resume spends a turn; the owner decides.
   If a kill stops an agent, say which one and leave it. Through
   `switchboard-mcp`, `resume` sends only with `confirm: true`, which an

@@ -2935,7 +2935,8 @@ differently:
   repeated but superseded by a redraw of the current queue, whose
   layout may differ from the lost one's.
 - *Non-replayable* (`session.send`, `session.resume`,
-  `workflow.continue`, `workflow.object`, and `dispatch.runner` with `restart`, which a
+  `workflow.continue`, `workflow.object`, `host.restart`, which a repeat
+  would end every session again, and `dispatch.runner` with `restart`, which a
   repeat would stop a second time; its `stop` and `start` are
   idempotent): a repeat
   can spend money twice. A lost reply to one is not repeated; it is a
@@ -3001,6 +3002,13 @@ Commands:
   starts a fresh session there (never a resume; non-replayable);
   `standing.remove {session}` kills it and removes the record, keeping
   the directory. Both refuse a session that is not a standing agent
+- `host.restart` → `persisted`: restart the app's tmux server. Every
+  session, shell, command and service ends, approved autostart services
+  start again, and no agent is resumed. Refused unless the owner chose
+  Allow from the control port in the app's Restart tmux server
+  confirmation within five minutes, and then accepted once. A caller in
+  a session on that server may be ended before it reads the reply; the
+  operations log keeps a lost reply from being repeated
 - `service.new {project, name, argv, env}` → `session`: a service
   record Dispatch owns, killed and removed by it; whether it is
   listening is Dispatch's probe, not Switchboard's reply. Not built:

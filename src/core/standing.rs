@@ -444,6 +444,10 @@ impl AppCore {
         let Some(host) = self.running_host(id) else {
             return;
         };
+        // Still owed: a pane the restart is ending takes nothing.
+        if self.host_restarting() {
+            return;
+        }
         if confirm {
             self.brief_sent.push(id);
         } else {

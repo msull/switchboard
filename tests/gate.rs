@@ -1552,6 +1552,94 @@ fn autostart_service_starts_and_agent_does_not() {
     assert!(app.core().notices().iter().all(|n| !n.is_error));
 }
 
+/// The tmux server's pid, straight from tmux.
+fn server_pid(gate: &Gate) -> Option<u32> {
+    let out = Command::new("tmux")
+        .args(["-L", &gate.socket, "-f"])
+        .arg(&gate.tmux_conf)
+        .args(["display-message", "-p", "#{pid}"])
+        .output()
+        .expect("tmux display-message");
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Restarting the server from the app: every pane ends, the old server
+/// exits, and of an agent with a resume handle, a shell and a user-made
+/// autostart service, only the service comes back, on a new server. The
+/// agent's pane is a `sleep` under its host name, so no agent runs.
+#[test]
+fn restarting_the_server_brings_back_only_autostart_services() {
+    let Some(gate) = Gate::new() else { return };
+    let work = gate.work_dir("work");
+    let mut ws = Workspace::new(project(&work));
+    let service = SessionRecord {
+        launch: Launch::Command {
+            command: "sleep 60".into(),
+            shell: "/bin/sh".into(),
+        },
+        autostart: true,
+        ..record(ws.project.id, "svc", SessionKind::Service, &work)
+    };
+    let mut agent = record(
+        ws.project.id,
+        "claude",
+        SessionKind::Agent(AgentKind::ClaudeCode),
+        &work,
+    );
+    let handle = ResumeHandle::ClaudeCode {
+        session_id: Uuid::new_v4(),
+        transcript: Some(gate.data_dir.join("transcript.jsonl")),
+    };
+    agent.resume = Some(handle.clone());
+    let shell = record(ws.project.id, "sh", SessionKind::Shell, &work);
+    let (svc, cl, sh) = (service.id, agent.id, shell.id);
+    ws.sessions = vec![service, agent, shell];
+    gate.store().save(&ws).unwrap();
+    for (id, command) in [(cl, Some(vec!["sleep".into(), "60".into()])), (sh, None)] {
+        gate.host
+            .spawn(&SpawnSpec {
+                id: HostId(id.host_name()),
+                cwd: work.clone(),
+                command,
+                env: Vec::new(),
+                scrollback: None,
+            })
+            .unwrap();
+    }
+
+    let mut app = gate.started();
+    wait_until(
+        &mut app,
+        "three panes running",
+        Duration::from_secs(10),
+        QUICK,
+        |app| [svc, cl, sh].iter().all(|id| is_running(app, *id)),
+    );
+    let old = server_pid(&gate).expect("a server");
+
+    app.dispatch(AppAction::RestartHost);
+    app.settle_host();
+    assert!(!app.core().host_restarting());
+    wait_until(
+        &mut app,
+        "the service back on a new server",
+        Duration::from_secs(10),
+        QUICK,
+        |app| is_running(app, svc),
+    );
+    let new = server_pid(&gate).expect("a new server");
+    assert_ne!(new, old);
+    let listed = gate.list();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id.0, svc.host_name());
+    let record = app.core().session(cl).unwrap();
+    assert_eq!(record.resume.as_ref(), Some(&handle));
+    assert_eq!(app.core().card_state(cl), CardState::NotRunning);
+    assert_eq!(app.core().card_state(sh), CardState::NotRunning);
+    assert!(!app.core().is_in_flight(cl));
+    assert!(app.core().notices().iter().all(|n| !n.is_error));
+}
+
 /// Measures: what each tmux call the frame used to wait on costs, per
 /// call, at 1, 10 and 30 sessions, for the numbers `docs/design.md` and a
 /// pull request quote. It asserts nothing and spends nothing. A multi-line

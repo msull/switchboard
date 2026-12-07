@@ -158,6 +158,10 @@ pub struct FakeHostState {
     pub fail_server_pid: Option<String>,
     /// How many times `server_pid` was asked.
     pub server_pid_asked: usize,
+    /// How many times `shut_down` was called.
+    pub shutdowns: usize,
+    /// `shut_down` fails with this message (a server that would not exit).
+    pub fail_shutdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,6 +233,15 @@ impl ProcessHost for FakeHost {
         }
     }
     fn kill(&self, _id: &HostId) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn shut_down(&self) -> std::io::Result<()> {
+        let mut state = self.state();
+        state.shutdowns += 1;
+        if let Some(e) = &state.fail_shutdown {
+            return Err(std::io::Error::other(e.clone()));
+        }
+        state.statuses.clear();
         Ok(())
     }
     fn attach_command(&self, id: &HostId) -> Vec<String> {

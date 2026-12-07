@@ -40,6 +40,8 @@ pub use dispatch::{
 };
 pub use env::{Resolved, ResolvedVar, SecretScope, SetsResolved, Source, resolve_sets, token_hash};
 pub use model::*;
-pub use reconcile::{RECORD_ID_ENV, RECORD_TOKEN_ENV};
+pub use reconcile::{
+    DispatchCost, LiveCounts, RECORD_ID_ENV, RECORD_TOKEN_ENV, RestartCost, RunnerAfterRestart,
+};
 pub use sessions::can_fork;
 pub use workflow::{round_paths, round_status, snapshot_dir};

@@ -11,7 +11,9 @@ use std::time::SystemTime;
 
 use switchboard_control as wire;
 
-use super::action::{AppAction, Out, RULE_COLUMNS, TYPED_HOLD};
+use super::action::{
+    AppAction, HOST_RESTART_LOCKED, HOST_RESTARTING, Out, RULE_COLUMNS, TYPED_HOLD,
+};
 use super::env::{SecretScope, valid_set_name, valid_var_name};
 use super::{
     Activity, AgentKind, AppCore, Ask, AskKind, AwsMethod, Clock, DISPATCH_WORKFLOW_PREFIX,
@@ -208,6 +210,9 @@ pub enum ControlAction {
         set: String,
         remove: bool,
     },
+    /// Restart the tmux server, as the owner's confirmation does; only
+    /// while the owner has allowed it (`SetHostRestartUnlock`).
+    RestartHost,
 }
 
 /// Who an `env.grant` names.
@@ -623,6 +628,16 @@ impl AppCore {
                 }
                 Vec::new()
             }
+            ControlAction::RestartHost => {
+                if self.host_restart_until.is_some_and(|t| now.mono < t) {
+                    // Used up by this one command, whatever it does.
+                    self.host_restart_until = None;
+                    self.restart_host(now, out);
+                } else {
+                    self.error(HOST_RESTART_LOCKED);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -829,6 +844,9 @@ impl AppCore {
         };
         if s.kind != SessionKind::Agent(AgentKind::ClaudeCode) {
             return Err("not a Claude Code session".to_owned());
+        }
+        if self.host_restarting() {
+            return Err(HOST_RESTARTING.to_owned());
         }
         if self.at_trust_prompt(id) {
             return Err("at a prompt (trust)".to_owned());
@@ -1348,6 +1366,7 @@ fn control_kind(action: &ControlAction) -> String {
         ControlAction::EnvSetUpsert { .. } => "env.set.upsert",
         ControlAction::EnvSecretStore { .. } => "env.secret.store",
         ControlAction::EnvGrant { .. } => "env.grant",
+        ControlAction::RestartHost => "host.restart",
     }
     .to_owned()
 }
@@ -1672,6 +1691,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 set,
                 remove,
             },
+            wire::Body::HostRestart => Self::RestartHost,
             other => return Err(format!("{} is a query, not a command", other.kind())),
         })
     }

@@ -437,13 +437,16 @@ pub(super) fn ask_answer(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
                 draft.clear();
             }
             let blank = draft.trim().is_empty();
+            // The core refuses an answer while the server restarts, so
+            // the draft is kept for after.
+            let can_send = !blank && !cx.core.host_restarting();
             let mut submit = false;
             // Right to left, so the field takes what the button leaves.
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     super::action_spacing(ui);
                     let send = ui
-                        .add_enabled_ui(!blank, |ui| theme::secondary(ui, "Send answer"))
+                        .add_enabled_ui(can_send, |ui| theme::secondary(ui, "Send answer"))
                         .inner
                         .clicked();
                     let response = ui.add_sized(
@@ -452,7 +455,7 @@ pub(super) fn ask_answer(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
                     );
                     let enter =
                         response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    submit = !blank && (send || enter);
+                    submit = can_send && (send || enter);
                 });
             });
             // After the row, whose closure holds `draft` borrowed from

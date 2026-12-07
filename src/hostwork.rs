@@ -1,7 +1,8 @@
 //! Calls to the process host that must not stall the frame: polls and
-//! pane writes run here, each on one of two worker threads, and their
-//! answers wait on a channel for `logic` to drain. Nothing here touches
-//! the core; the app turns each answer into an action that already exists.
+//! pane writes run here, each on one of two worker threads, and a server
+//! shutdown on a thread of its own. Their answers wait on a channel for
+//! `logic` to drain. Nothing here touches the core; the app turns each
+//! answer into an action.
 //!
 //! Two lanes, so a capture of thirty panes never delays a send. Each is
 //! one thread reading one FIFO channel: every write goes through a single
@@ -16,7 +17,8 @@ use std::time::Duration;
 use crate::core::{Composer, RecordId};
 use crate::ports::host::{HostId, HostStatus, ProcessHost};
 
-/// The longest `wait_done` waits for a job that should take milliseconds.
+/// The longest `wait_done` waits for an answer. A lane's job takes
+/// milliseconds and a shutdown gives up on its server well inside this.
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Why a pane is being read, which decides where the text goes.
@@ -87,6 +89,8 @@ pub enum Done {
         write: PaneWrite,
         result: Result<(), String>,
     },
+    /// The server was shut down (`ProcessHost::shut_down`), or not.
+    ShutDown(Result<(), String>),
 }
 
 enum ReadJob {
@@ -102,9 +106,13 @@ pub struct HostWork {
     done: Receiver<Done>,
     /// Filled on the first `logic`; empty in tests, which drain by hand.
     wake: Arc<OnceLock<egui::Context>>,
+    /// The host and the way back, for a shutdown's own thread.
+    host: Arc<dyn ProcessHost>,
+    answers: Answers,
     list_out: bool,
     captures_out: bool,
     writes_out: usize,
+    shutdown_out: bool,
 }
 
 impl HostWork {
@@ -125,16 +133,37 @@ impl HostWork {
         let read_answers = answers.clone();
         std::thread::spawn(move || read_lane(&*read_host, &read_jobs, &read_answers));
         let write_host = Arc::clone(host);
-        std::thread::spawn(move || write_lane(&*write_host, &write_jobs, &answers));
+        let write_answers = answers.clone();
+        std::thread::spawn(move || write_lane(&*write_host, &write_jobs, &write_answers));
         Self {
             reads,
             writes,
             done,
             wake,
+            host: Arc::clone(host),
+            answers,
             list_out: false,
             captures_out: false,
             writes_out: 0,
+            shutdown_out: false,
         }
+    }
+
+    /// Shut the server down on a thread of its own, on neither lane: a
+    /// hung tmux child would hold a lane with no timeout, and the panes a
+    /// queued write targets are about to end anyway. Answers with
+    /// `Done::ShutDown`. Whether it was started (not while one is out).
+    pub fn shut_down(&mut self) -> bool {
+        if self.shutdown_out {
+            return false;
+        }
+        let host = Arc::clone(&self.host);
+        let answers = self.answers.clone();
+        std::thread::spawn(move || {
+            answers.send(Done::ShutDown(guarded(|| host.shut_down())));
+        });
+        self.shutdown_out = true;
+        true
     }
 
     /// Give the workers the context to wake the frame with.
@@ -190,10 +219,11 @@ impl HostWork {
     /// The next answer, waiting for it; `None` once nothing is out.
     ///
     /// # Panics
-    /// If a job is out and no answer comes within `WAIT_LIMIT`, because a
-    /// lane died outside `guarded`; hanging would hide that.
+    /// If a job is out and no answer comes within `WAIT_LIMIT`: a thread
+    /// died outside `guarded` or a tmux command hung, and waiting on
+    /// would hide that.
     pub fn wait_done(&mut self) -> Option<Done> {
-        if !self.list_out && !self.captures_out && self.writes_out == 0 {
+        if !self.list_out && !self.captures_out && self.writes_out == 0 && !self.shutdown_out {
             return None;
         }
         let done = self
@@ -209,6 +239,7 @@ impl HostWork {
             Done::Listed { .. } => self.list_out = false,
             Done::Captured(_) => self.captures_out = false,
             Done::Wrote { .. } => self.writes_out = self.writes_out.saturating_sub(1),
+            Done::ShutDown(_) => self.shutdown_out = false,
         }
     }
 }
@@ -438,6 +469,21 @@ mod tests {
         assert!(panes[0].1.is_err());
         assert!(work.list(1, false));
         assert!(matches!(work.wait_done(), Some(Done::Listed { .. })));
+    }
+
+    #[test]
+    fn a_shutdown_answers_while_a_slow_write_is_still_out() {
+        let fake = FakeHost::default();
+        fake.state().delay = Duration::from_millis(300);
+        let mut work = work(&fake);
+        work.write(line("a", "slow")).unwrap();
+        assert!(work.shut_down());
+        assert!(!work.shut_down(), "one is out");
+        let first = work.wait_done().expect("an answer");
+        assert!(matches!(first, Done::ShutDown(Ok(()))), "{first:?}");
+        assert_eq!(fake.state().shutdowns, 1);
+        assert!(matches!(work.wait_done(), Some(Done::Wrote { .. })));
+        assert!(work.wait_done().is_none());
     }
 
     #[test]

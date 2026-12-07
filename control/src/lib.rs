@@ -393,6 +393,14 @@ pub enum Body {
     /// paid turn, so it is never repeated by recovery.
     #[serde(rename = "standing.restart")]
     StandingRestart { session: String },
+    /// Restart the app's tmux server: every session, shell, command and
+    /// service it runs ends, approved autostart services start again,
+    /// and no agent is resumed. Refused unless the owner has allowed it
+    /// from the app's confirmation in the last five minutes, and then
+    /// once only. A caller inside a session may be ended before it reads
+    /// the reply. Never repeated by recovery.
+    #[serde(rename = "host.restart")]
+    HostRestart,
     /// Start a new run of a command session that is not running: the
     /// dead pane is cleared and the command launched fresh. Only a
     /// runnable record (user-made, or an approved project entry) is
@@ -546,6 +554,8 @@ impl Body {
             | Self::SessionPrompt { .. }
             | Self::SessionResume { .. }
             | Self::StandingRestart { .. }
+            // A repeat would end every session again.
+            | Self::HostRestart
             | Self::SessionRun { .. }
             | Self::WorkflowContinue { .. }
             | Self::WorkflowObject { .. }
@@ -1849,6 +1859,16 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req.body, Body::SessionClone { env_sets, .. } if env_sets.is_empty()));
+    }
+
+    #[test]
+    fn a_host_restart_line_parses_and_is_never_replayed() {
+        let req = Request::parse(r#"{"op":"h","kind":"host.restart"}"#).unwrap();
+        assert_eq!(req.body, Body::HostRestart);
+        assert_eq!(req.body.kind(), "host.restart");
+        assert_eq!(req.body.class(), Class::NonReplayable);
+        assert!(req.body.is_command());
+        round_trip_request(Body::HostRestart);
     }
 
     #[test]
