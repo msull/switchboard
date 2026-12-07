@@ -5436,6 +5436,72 @@ Known gaps:
 - No start method that keeps the grant across an update is built; a
   helper app or a launchd agent that owns the server is untested.
 
+## Items read back, amended and exported (2026-12-07)
+
+Built (#467, spike `20261207-2015-item-detail-size`): an agent reads one
+item back whole, keeps a long markdown detail on it, amends an open one,
+lists closed items or searches them, and exports them.
+
+- **The record.** `ITEMS_SCHEMA_VERSION` 2. `Item` gains `detail` and
+  `detail_left_out` (both default, so no migrate step; an older build
+  reads the file and refuses to write it). The detail is cut to
+  `DETAIL_MAX` (16,000 characters) at the last whitespace before the
+  cap, else hard; blank lines at the start and whitespace at the end
+  are trimmed. A whole file of 60 such items saves in about 9 ms. An
+  item stored with no `asked` line is read with one made from its
+  opening; nothing is written.
+- **Amend.** `ItemCall::Amend` changes an open item's title, body,
+  detail or options (`--recommend` alone moves the mark). Its options
+  cannot change while an answer is recorded and not yet carried out;
+  the title, body and detail can. One `changed` history line,
+  `amended: ...`, keeps the earlier title, options and body whole and
+  an earlier detail's length only. The state, the answer and the links
+  are untouched.
+- **The reply.** An `open`, `sub` or `amend` carrying a detail answers a
+  second line, `detail stored: N characters` or `detail cut: kept K of
+  T characters`. A helper that sent a detail on `open` and gets the bare
+  key back is talking to an older app, which dropped the field: it says
+  the detail was not stored and to add it with `amend` after a restart,
+  never to open the item again.
+- **Reads.** `session.items.read` (a query, a kind of its own so an
+  older app refuses it rather than answering a plain list) carries
+  `ItemRead::Show`, `List` (closed, oldest close first, `--since` a
+  local date; `--search` over title, body, detail, the current answer
+  and every history line) and `Export` (markdown, every written text in
+  a block quote so a heading or fence in it stays inside; or JSON).
+  Every helper read, the plain `list` included, renders from views
+  masked with the agent's project and record sets
+  (`AppCore::agent_items`, then `mask_item`, which now covers the
+  detail), and is refused when the set cannot be resolved. `show` puts
+  the owner's answer (typed or tapped, and when it was carried out) and
+  the close note first and the detail last. Export is the token
+  holder's own items only.
+- **Instructions.** The base text teaches `show`, `amend`, the closed
+  and searched lists, `export` and `--detail-file`: anything longer
+  than one line goes in a file, a close carries a note, `show` comes
+  before acting on a late answer, and an export is private.
+
+Known gaps:
+
+- Running agents learn the new commands only at a Restart, which is the
+  owner's to do.
+- A staged, unsent choice on the board survives an amend of that
+  option's text.
+- Masking covers only set values, and finds only a whole one. The
+  detail cut can split a value holding a space or a line break, or any
+  value when there is no whitespace to cut at. The existing hard cuts
+  of other fields (`cut`: body, notes, consequences and the rest) can
+  split any value. Answer lines stored before this change hold escaped
+  quotes.
+- The file only grows; at about 500 full details a save is about 25 ms
+  on the frame.
+- Not measured: the frame cost with a real secret set, whether a fresh
+  agent reads `show` correctly, and whether `export > file` runs
+  without a permission prompt. Whether a multi-line quoted `--body`
+  raises a permission prompt is unsettled, so the base text sends
+  anything multi-line to `--detail-file`, which works either way.
+- The board does not draw the detail.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

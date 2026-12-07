@@ -663,6 +663,7 @@ fn item_open(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         todo: options.is_empty(),
         options,
         links: Vec::new(),
+        detail: String::new(),
     };
     let (store, _key) = crate::core::items::apply(&store, call, std::time::SystemTime::now())?;
     let result = app.services().items.save(&agent, &store);

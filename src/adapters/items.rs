@@ -128,6 +128,7 @@ mod tests {
             }],
             todo: false,
             links: vec![],
+            detail: String::new(),
         };
         apply(
             &ItemStore::default(),
@@ -147,6 +148,19 @@ mod tests {
         files.save("Ops", &store).unwrap();
         assert!(dir.path().join("standing-items/ops.json").exists());
         assert_eq!(files.load("ops").unwrap(), Some(store));
+    }
+
+    #[test]
+    fn a_detail_round_trips_at_the_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ItemFiles::new(dir.path());
+        let mut store = one_item();
+        store.items[0].detail = "## Why\n\n\"quoted\" and long".into();
+        store.items[0].detail_left_out = 7;
+        files.save("ops", &store).unwrap();
+        let read = files.load("ops").unwrap().unwrap();
+        assert_eq!(read, store);
+        assert_eq!(read.schema_version, ITEMS_SCHEMA_VERSION);
     }
 
     #[test]

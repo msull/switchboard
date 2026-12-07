@@ -1,0 +1,13 @@
+[package]
+name = "item-detail-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+switchboard = { path = "../.." }
+switchboard-control = { path = "../../control" }
+serde_json = "1"
+tempfile = "3"
+
+[workspace]
