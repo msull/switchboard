@@ -837,6 +837,22 @@ pub enum AppAction {
     /// Put the staged bundle in place and relaunch.
     InstallUpdate,
     UpdateInstallFailed(String),
+
+    /// The tmux server was already running when this instance started,
+    /// with this pid: programs under it may have lost local network
+    /// access. Ignored by a read-only instance.
+    HostServerOutlived(u32),
+    /// The server's pid as a host poll read it, `None` for no server:
+    /// a different one ends the finding of `HostServerOutlived`.
+    HostServerChecked(Option<u32>),
+    /// A session's connect to `target` was refused with `EHOSTUNREACH`;
+    /// `control` says whether `/usr/bin/nc` reached it.
+    LanRefused {
+        target: String,
+        control: bool,
+    },
+    /// Hide the local network toast for this run.
+    DismissLanNotice,
 }
 
 /// Work the shell performs on the core's behalf.
@@ -1423,6 +1439,14 @@ pub struct AppCore {
     /// held line of item answers must not follow it. Cleared by the next
     /// event that moves the activity. Transient.
     pub(super) answer_typed: Vec<RecordId>,
+    /// What is known about local network access under the tmux server.
+    /// Transient: every start asks again.
+    pub(super) lan: Option<super::lan::LanFinding>,
+    /// The tmux socket's name, for the restart instructions, once the
+    /// local network watch is on: the app then asks whether the server
+    /// outlived its app and warns before an update. Set once before
+    /// start.
+    pub(super) host_socket: Option<String>,
 }
 
 impl AppCore {
@@ -1561,6 +1585,10 @@ impl AppCore {
             | AppAction::UpdateDownloaded(_)
             | AppAction::InstallUpdate
             | AppAction::UpdateInstallFailed(_) => self.update_action(action, now, &mut out),
+            AppAction::HostServerOutlived(_)
+            | AppAction::HostServerChecked(_)
+            | AppAction::LanRefused { .. }
+            | AppAction::DismissLanNotice => self.lan_action(action),
 
             AppAction::StartWorkflow { .. }
             | AppAction::ShowWorkflow(_)

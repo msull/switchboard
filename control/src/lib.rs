@@ -480,6 +480,17 @@ pub enum Body {
     /// its project's and its record's sets masked.
     #[serde(rename = "standing.items")]
     StandingItems { name: String },
+    /// A program in the session's pane (`switchboard-mcp`) had a connect
+    /// to `target` (`host:port`) refused with `EHOSTUNREACH`; `control`
+    /// says whether `/usr/bin/nc` reached the same address. Taken only
+    /// with the session's launch token.
+    #[serde(rename = "session.lan-refused")]
+    SessionLanRefused {
+        session: String,
+        token: String,
+        target: String,
+        control: bool,
+    },
 }
 
 impl Body {
@@ -500,6 +511,7 @@ impl Body {
             | Self::SessionNotes { .. }
             | Self::SessionWaiting { .. }
             | Self::SessionAsk { .. }
+            | Self::SessionLanRefused { .. }
             | Self::SessionTrust { .. }
             | Self::SessionMove { .. }
             | Self::ProjectRename { .. }
@@ -1638,6 +1650,22 @@ mod tests {
         let req =
             Request::parse(r#"{"op":"a","kind":"session.ask","session":"s","token":"t"}"#).unwrap();
         assert!(matches!(req.body, Body::SessionAsk { message: None, .. }));
+    }
+
+    #[test]
+    fn a_lan_refusal_round_trips_and_is_idempotent() {
+        let body = Body::SessionLanRefused {
+            session: "s".into(),
+            token: "t".into(),
+            target: "192.0.2.1:43187".into(),
+            control: true,
+        };
+        let line = Request::new("a", body.clone()).to_line();
+        assert!(line.contains(r#""kind":"session.lan-refused""#), "{line}");
+        let req = Request::parse(line.trim_end()).unwrap();
+        assert_eq!(req.body, body);
+        assert_eq!(req.body.class(), Class::Idempotent);
+        assert_eq!(req.body.kind(), "session.lan-refused");
     }
 
     #[test]

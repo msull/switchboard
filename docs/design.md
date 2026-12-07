@@ -4279,6 +4279,16 @@ release is on offer its notes come first, marked not installed, with its
 the newest release is fetched, so the sections between the running
 version and it appear in the view after the update installs them.
 
+An update does **not** keep local network access for certain for the
+sessions under the surviving tmux server: the server outlives the app,
+and the relaunched app is not the one that started it, so programs
+under it may be refused the local network until the server is
+restarted. While an update is ready and sessions run, the Settings menu
+and both "Restart to update" hovers say so and how many sessions a
+restart would end (`AppCore::lan_update_warning`); the update is never
+blocked. After the relaunch the app flags the surviving server ("Local
+network after a relaunch").
+
 ## Token and time accounting (2026-10-20)
 
 `dispatch report` and the ticket page's Usage tab show every session a
@@ -5341,6 +5351,90 @@ Known gaps:
 - An option word with a comma, opened before commas were refused,
   cannot be sent from the card; the owner types it instead.
 - A `.bak` read in place of an unreadable file is logged, not shown.
+
+## Local network after a relaunch (2026-12-07)
+
+Built (#444): the app says when programs under its tmux server may have
+lost local network access, what a server restart would end, and warns of
+it before an update. Nothing is restarted, and how the server is started
+does not change.
+
+macOS charges a local network connect to the "responsible" app, and a
+tmux server that outlives the app instance that started it can leave
+the non-Apple programs in its panes refused with `EHOSTUNREACH` (errno
+65, "No route to host") while `/usr/bin/nc` and `ssh` to the same
+address succeed. It is not universal. The owner has seen it here after
+updates, and the one relaunch without an update (2 Dec) kept working for
+an hour, for reasons not known. Other projects (muxify, tuios) report it
+as soon as the starting app exits, with no new build, so the app does not
+tie it to a version change.
+macOS offers no API that says whether a process has access, so the app
+reports what it can know:
+
+- **A server that outlived its app.** `ProcessHost::server_pid` (tmux:
+  `display-message -p '#{pid}'`, which never starts a server; no server
+  is `None`) is asked in `SwitchboardApp::start` right after the store
+  loads, before anything can spawn. A server already there was started
+  by an earlier instance: `AppAction::HostServerOutlived(pid)`, ignored
+  by a read-only instance, whose other instance may own the server.
+  While that finding stands the host poll's read lane reads the pid too
+  (`HostWork::list`'s `ask_server`, under the same `host_gen` guard),
+  and `HostServerChecked` with a different pid or none ends the finding.
+  The watch is on only when `main.rs` calls `watch_local_network` on
+  macOS.
+- **A refused connect.** `switchboard-mcp`'s connect notes an address
+  whose dial failed with `HostUnreachable` (loopback aside); only if the
+  whole connect then fails does `mcp::lan` run `/usr/bin/nc -z -G 3` on
+  it, as the control, and send `session.lan-refused` (`Idempotent`,
+  with the pane's launch token, to `control.sock`) with whether `nc`
+  reached it. At most once a minute per process, only inside a
+  Switchboard pane, only on macOS; a failure to send is ignored and the
+  agent's tool result is unchanged. The core checks the token, strips
+  control characters and cuts the target at 80 characters
+  (`ControlAction::LanRefused`, `AppAction::LanRefused`). A proven
+  refusal (the control got through) is never replaced by an unproven
+  one, and the first proven one brings back a dismissed toast.
+
+The finding (`core::lan::LanFinding`) is transient, never on a record:
+every start asks the host again, so a relaunch finds the state again,
+and a dismissal lasts one run. The main window shows it as a toast that
+does not expire, with "What to do…" and "Dismiss"; the Settings menu
+has "Local network…" while there is one. The dialog says why, what was
+reported, to check System Settings, Privacy & Security, Local Network,
+and, only for a server that outlived its app, that restarting it is the
+likely cure (not a certain one), what it ends (running sessions by kind
+in every space, counts only, with how many are mid-turn or waiting),
+and how: quit Switchboard, `tmux -L <socket> kill-server` from a
+terminal outside it, open it again. A refusal under this instance's own
+server gets no cure, since a restart would not change who started it.
+
+Known gaps:
+
+- A Codex session's `switchboard-mcp` reports nothing: Codex does not
+  pass the pane's variables to its MCP children by default. Nor does a
+  pane running an older `switchboard-mcp`.
+- Only `switchboard-mcp` reports: another program's refusal (a Homebrew
+  Python) stays unseen; the outlived-server flag covers it.
+- TCP only; a scoped IPv6 link-local address reaches `nc` without its
+  scope, so its control may fail and the refusal reads as unproven.
+- Not run, since each needs a signed, granted bundle, a Local Network
+  change or a LAN connect from this Mac: a real denial, an in-place
+  update of a signed and granted bundle, a byte-identical reinstall,
+  and the `nc` control against a refused connect. None gates the
+  feature. At the next release, note whether the toast shows, whether
+  a paired call fails, and whether the failing call raises the proven
+  wording.
+- On a test build (test data directory, `switchboard-test-444`
+  socket): a launch with no server flagged nothing; a relaunch over the
+  shell the first launch left logged `tmux server <pid> was running
+  before this start`. Screenshots of the window came out blank (no
+  screen recording grant where it ran), so the toast, the dialog's
+  counts and the clearing after `kill-server` were checked only in the
+  headless and core tests.
+- No restart button: the restart from the app (#463) was not merged
+  when this was built, so the dialog describes the restart instead.
+- No start method that keeps the grant across an update is built; a
+  helper app or a launchd agent that owns the server is untested.
 
 ## Open questions
 

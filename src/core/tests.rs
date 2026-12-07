@@ -17501,3 +17501,255 @@ mod items {
         );
     }
 }
+
+mod lan {
+    use super::*;
+    use crate::core::lan::{LanRefusal, RestartCost};
+    use crate::core::{ControlAction, token_hash};
+
+    fn at(core: &mut AppCore, action: AppAction) -> Vec<Effect> {
+        core.dispatch(action, Clock::at(10))
+    }
+
+    fn refused(core: &mut AppCore, target: &str, control: bool) {
+        at(
+            core,
+            AppAction::LanRefused {
+                target: target.into(),
+                control,
+            },
+        );
+    }
+
+    #[test]
+    fn an_outlived_server_is_a_finding_with_no_effects() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        let effects = at(&mut core, AppAction::HostServerOutlived(500));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(core.lan_outlived(), Some(500));
+        assert_eq!(
+            core.lan_toast().as_deref(),
+            Some("Programs under the running tmux server may have lost local network access")
+        );
+    }
+
+    #[test]
+    fn a_read_only_instance_ignores_an_outlived_server() {
+        let mut core = AppCore::new();
+        core.dispatch(
+            AppAction::StoreLoaded(Err(StoreError::Locked)),
+            Clock::at(0),
+        );
+        at(&mut core, AppAction::HostServerOutlived(500));
+        assert_eq!(core.lan_finding(), None);
+    }
+
+    #[test]
+    fn the_same_server_keeps_the_finding_and_another_or_none_clears_it() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        at(&mut core, AppAction::HostServerOutlived(500));
+        at(&mut core, AppAction::HostServerChecked(Some(500)));
+        assert_eq!(core.lan_outlived(), Some(500));
+        at(&mut core, AppAction::HostServerChecked(Some(501)));
+        assert_eq!(core.lan_finding(), None, "a new server");
+
+        at(&mut core, AppAction::HostServerOutlived(500));
+        refused(&mut core, "192.0.2.1:1", true);
+        at(&mut core, AppAction::HostServerChecked(None));
+        assert_eq!(
+            core.lan_finding(),
+            None,
+            "no server: the report was about it"
+        );
+    }
+
+    #[test]
+    fn a_check_leaves_a_report_only_finding_alone() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        refused(&mut core, "192.0.2.1:1", false);
+        at(&mut core, AppAction::HostServerChecked(None));
+        at(&mut core, AppAction::HostServerChecked(Some(9)));
+        assert!(core.lan_finding().is_some_and(|f| f.refused.is_some()));
+        assert_eq!(core.lan_outlived(), None);
+    }
+
+    #[test]
+    fn a_proven_refusal_is_not_downgraded_and_undismisses_once() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        refused(&mut core, "192.0.2.1:1", false);
+        assert_eq!(
+            core.lan_toast().as_deref(),
+            Some("A session could not reach 192.0.2.1:1")
+        );
+        at(&mut core, AppAction::DismissLanNotice);
+        assert_eq!(core.lan_toast(), None);
+        refused(&mut core, "192.0.2.2:2", false);
+        assert_eq!(
+            core.lan_toast(),
+            None,
+            "an unproven one leaves it dismissed"
+        );
+
+        refused(&mut core, "192.0.2.3:3", true);
+        assert_eq!(
+            core.lan_toast().as_deref(),
+            Some("A session was refused the local network")
+        );
+        at(&mut core, AppAction::DismissLanNotice);
+        refused(&mut core, "192.0.2.4:4", true);
+        assert_eq!(
+            core.lan_toast(),
+            None,
+            "only the first proven one undismisses"
+        );
+        refused(&mut core, "192.0.2.5:5", false);
+        assert_eq!(
+            core.lan_finding().unwrap().refused,
+            Some(LanRefusal {
+                target: "192.0.2.4:4".into(),
+                control: true
+            }),
+            "never replaced by an unproven one"
+        );
+    }
+
+    /// A core with one running Claude Code agent holding token `t`.
+    fn with_agent() -> (AppCore, RecordId) {
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        let mut r = record(p.id, agent(), 0);
+        r.token_hash = Some(token_hash("t"));
+        let id = r.id;
+        w.sessions.push(r);
+        let (core, _) = loaded(vec![w], vec![running(id)]);
+        (core, id)
+    }
+
+    fn report(core: &mut AppCore, id: RecordId, token: &str, target: &str) -> Option<String> {
+        at(
+            core,
+            AppAction::Control {
+                op: "lan".into(),
+                action: ControlAction::LanRefused {
+                    id,
+                    token: token.into(),
+                    target: target.into(),
+                    control: true,
+                },
+            },
+        );
+        core.take_control_outcome("lan").unwrap().error
+    }
+
+    #[test]
+    fn a_report_needs_the_sessions_token() {
+        let (mut core, id) = with_agent();
+        assert_eq!(
+            report(&mut core, id, "wrong", "192.0.2.1:1").as_deref(),
+            Some("token does not match")
+        );
+        assert_eq!(core.lan_finding(), None);
+        assert_eq!(report(&mut core, id, "t", "192.0.2.1:1"), None);
+        assert!(core.lan_finding().is_some());
+    }
+
+    #[test]
+    fn a_reported_target_is_cleaned_and_cut() {
+        let (mut core, id) = with_agent();
+        let long = format!("\x1b[31m192.0.2.1:1\n{}", "x".repeat(200));
+        report(&mut core, id, "t", &long);
+        let target = core.lan_finding().unwrap().refused.clone().unwrap().target;
+        assert!(!target.chars().any(char::is_control), "{target:?}");
+        assert!(target.starts_with("[31m192.0.2.1:1x"), "{target:?}");
+        assert_eq!(
+            target.chars().count(),
+            crate::core::lan::LAN_TARGET_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn restart_cost_counts_running_sessions_by_kind_with_working_and_waiting() {
+        let kinds = [
+            agent(),
+            agent(),
+            codex(),
+            SessionKind::Shell,
+            SessionKind::Service,
+            SessionKind::Command,
+            SessionKind::Shell,
+        ];
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        for (i, kind) in kinds.iter().enumerate() {
+            w.sessions
+                .push(record(p.id, *kind, u32::try_from(i).unwrap()));
+        }
+        w.sessions[0].activity = Activity::Working;
+        w.sessions[1].activity = Activity::WaitingOnYou;
+        let ids: Vec<RecordId> = w.sessions.iter().map(|s| s.id).collect();
+        // The last shell is not running.
+        let host: Vec<HostStatus> = ids[..6].iter().map(|id| running(*id)).collect();
+        let (core, _) = loaded(vec![w], host);
+        let cost = core.restart_cost();
+        assert_eq!(
+            (cost.agents, cost.shells, cost.services, cost.commands),
+            (3, 1, 1, 1)
+        );
+        assert_eq!(cost.total(), 6);
+        assert_eq!(cost.waiting, 1);
+        // The Codex agent has no hooks, so a running one counts as busy.
+        assert_eq!(cost.working, 2, "{cost:?}");
+        assert_eq!(
+            loaded(vec![], vec![]).0.restart_cost(),
+            RestartCost::default()
+        );
+    }
+
+    #[test]
+    fn the_dialog_gives_cost_and_cure_only_for_an_outlived_server() {
+        let (mut core, _) = with_agent();
+        core.watch_local_network("switchboard-test-444");
+        refused(&mut core, "192.0.2.1:1", true);
+        let lines = core.lan_lines().join("\n");
+        assert!(lines.contains("while /usr/bin/nc reached it"), "{lines}");
+        assert!(!lines.contains("Restarting"), "{lines}");
+        assert!(!lines.contains("kill-server"), "{lines}");
+
+        let (mut core, _) = with_agent();
+        refused(&mut core, "192.0.2.1:1", false);
+        let lines = core.lan_lines().join("\n");
+        assert!(lines.contains("may just be unreachable"), "{lines}");
+        assert!(!lines.contains("Restarting"), "{lines}");
+
+        let (mut core, _) = with_agent();
+        core.watch_local_network("switchboard-test-444");
+        at(&mut core, AppAction::HostServerOutlived(7));
+        let lines = core.lan_lines().join("\n");
+        assert!(
+            lines.contains("already running when Switchboard started"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("It ends 1 running session: 1 agent, 0 shells"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("tmux -L switchboard-test-444 kill-server"),
+            "{lines}"
+        );
+        assert!(lines.contains("Local Network"), "{lines}");
+    }
+
+    #[test]
+    fn the_update_warning_needs_the_watch_and_a_running_session() {
+        let (mut core, _) = with_agent();
+        assert_eq!(core.lan_update_warning(), None, "watch off");
+        core.watch_local_network("switchboard");
+        let warning = core.lan_update_warning().unwrap();
+        assert!(warning.contains("ends 1 running session."), "{warning}");
+
+        let (mut idle, _) = loaded(vec![], vec![]);
+        idle.watch_local_network("switchboard");
+        assert_eq!(idle.lan_update_warning(), None, "nothing running");
+    }
+}

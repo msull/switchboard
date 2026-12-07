@@ -129,7 +129,10 @@ or on a time or an event, written only through `switchboard-item`'s
 calls and a tap on the board; removing the agent keeps it, and an agent
 made again under the name finds it). Sessions run
 on a private tmux server (`tmux -L switchboard`), never on your default
-one. Nothing is written into a project directory except what the Config
+one. The server outlives the app; a server left from an earlier run
+may have lost local network access for the programs under it (macOS
+charges it to the app that started the server), so the app says so at
+start, with what restarting the server would end. Nothing is written into a project directory except what the Config
 editor saves on your click. Secret values live in the login Keychain,
 never in these files, under the accounts `global/<VAR>`,
 `project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
@@ -336,7 +339,15 @@ Dev aids, all environment variables:
   --spki <key> --code <code>`; `switchboard-mcp hosts` lists the paired
   hosts and `switchboard-mcp forget <name>` drops one. When an address
   other than the first listed one answers a tool call, it moves to the
-  front of the host's `addresses`.
+  front of the host's `addresses`. When no address answers and one was
+  refused with "No route to host", which is how macOS refuses a program
+  the local network, a `switchboard-mcp` on macOS inside a Switchboard
+  pane runs `/usr/bin/nc -z` on it as a control and tells the app on
+  `control.sock` with the pane's launch token (`session.lan-refused`),
+  both at most once a minute; the tool's result is the same either way.
+  Anywhere else it does neither. A
+  Codex session reports nothing, since Codex does not pass the pane's
+  variables to its MCP children.
 - `DISPATCH_DATA_DIR=<dir>`: where the Dispatch page looks for
   `dispatch.sock` and where its console opens (the `dispatch` binary
   reads the same variable). Tickets' trees go under
@@ -398,7 +409,9 @@ Dev aids, all environment variables:
   `pop-out`, `close-pop-out`, `files-root`, `zoom`, `place-pop-out`,
   `place-card`, `new-workspace`, `workspace`, `workspace-global`,
   `move-project`, `move-working-set`, `controller`,
-  `open-terminal`, `update-check on|off`, `prompt-box`, `theme`, `sleep`,
+  `open-terminal`, `update-check on|off`, `lan-refused <host:port>
+  reached|failed` (a refused connect as `switchboard-mcp` reports it),
+  `prompt-box`, `theme`, `sleep`,
   `standing-new <name> [claude|codex]`, `standing-restart <name>`,
   `item-open <agent> <title> | <word>=<consequence> ...` (an item on a
   standing agent's board, a to-do when no option is given, saved as
@@ -443,6 +456,7 @@ src/core/
   workflow.rs            plan review runs: reviewer and planner rounds as a state machine over records
   control.rs             the control port's commands run quietly under an operation id; read models in the wire's shapes; `ready_for_prompt`, the one verdict `session.prompt` and a view's `prompt_refusal` share
   remote.rs              the remote port's state: the host's identity and paired devices as loaded, the pairing window with its code, scope, agent mark and failure counts per source address (three lock an address out until the window is reopened), a device's scope and revocation; `invite_url`, the page's URL with the code, key and id in its fragment that the QR carries
+  lan.rs                 whether programs under the tmux server may have lost local network access: a server that outlived its app, a refused connect `switchboard-mcp` reported (proven when `/usr/bin/nc` got through), the running sessions a server restart would end, the dialog's words and the update's warning; transient, never on a record
   updates.rs             the app's version and its update: the scheduled check, daily, with jitter (off when the setting says so), a newer release offered, downloaded on a click and installed on another; semantic versions, pre-releases never offered
   changelog.rs           the CHANGELOG.md this binary was built with, compiled in, as sections of titled groups; a found release's notes the same way with the release footer dropped; the sections at or below the running version
   tickets.rs             Dispatch's tickets as the remote port says them: each ticket's summary with its standing worded as the Mac's page words it, its decisions, and alone its body, attempts and lanes (the checks log listed once); one value for the port's fingerprint and its replies; and whether an attempt ran with grants (its checks, or a session that holds sets)
@@ -482,7 +496,7 @@ src/adapters/
   ghostty.rs             open, reveal, Ghostty window launch and raise
   fakes.rs               test doubles for every port
 src/app.rs               SwitchboardApp: owns core + adapters; runs effects; polls events and asks `hostwork` for host polls and pane writes, draining its answers each `logic` pass; answers control-port queries (`session.screen` with the project's secret values redacted); serves the remote port (the views on the frame, a screen through the content worker with the policy resolved on the frame, the watch set, the revision per content key, and the control scope's `send`, `resume`, `trust`, a command's `run` and a new project below the home directory through the control socket's `serve` so the op is the idempotency key; for a device the owner paired as an agent, the owner channel to a supervisor and its decisions, closes and parks stamped `mcp:<device>`; a project's brief and a ticket's report from Dispatch, masked; a browser's token as the cookie named for the server id, a cookie-only write or upgrade held to the page's `Origin`, `/pair` with `transport: "cookie"`, and `/me`)
-src/hostwork.rs          the host work off the frame: a read lane (host lists, pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel; answers wait on a channel for `logic`
+src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel; answers wait on a channel for `logic`
 src/cadence.rs           when the frame loop ticks and polls: every call and once a second while visible, every 5 s while hidden, a hook wake reading the event log at once and listing the host at most once a second (pure, times injected)
 src/content.rs           the app's content caches and the port's content worker: parsed transcripts with the handle and file time each was read at (`ConversationCache`), read by the views through `DrawCtx`; `ContentWorker`, the one thread that reads content for a device (a pane's full window hashed as the source version; a Claude Code transcript parsed masked and kept on the worker by handle, file version and policy, served as a page of turns by number with the head of each tool call's text, as one turn whole, or as the last response, the three sharing one key; a run's log tail with the overlap that masks a value on the window's edge; a pinned file whole, cached by its version; a session's edited files with their counts against the checkout's base, made once per transcript version, and one file's diff, masked line by line; a ticket's text handed over as JSON, masked in every string before it is serialized under the union of its holders' policies, cached by its input and policy) and polls the watched keys every two seconds; the policy resolved on the worker from what the frame hands it (`PolicySpec`, `resolve_policy`), cached per spec; `redact`, the content keys, the policy with its fingerprint, the page, turn, tail and file caps, the versions and the watch set's bounds (128 keys, a minute idle); a path under another project's root placed there (`Roots::place`), and the search over every project's files (`files.find`), each root's listing kept half a minute
 src/script.rs            SWITCHBOARD_SCRIPT dev aid
@@ -492,8 +506,9 @@ src/ui/
   prompt_box.rs          the Prompt Box editor per agent session, one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
   theme.rs               the look: color tokens per theme, Source Serif 4, type scale, shared widgets (dot, kicker, buttons)
   rail.rs                left project rail (brand, All sessions, Dispatch with its pending decisions, projects with dots, Go to, Settings); a session's neighbours beside it; its list scrolls between a fixed head and Go to / Settings
-  switcher.rs            Settings menu and the toasts (notice, host error)
+  switcher.rs            Settings menu and the toasts (notice, host error, the local network notice)
   updates.rs             the version and the update's state in the Settings menu, its What's new button, and the rail's item while a release waits on a click
+  lan.rs                 the local network notice: a main-window toast that does not expire, "Local network…" in the Settings menu while there is a finding, and the dialog with the core's words
   whats_new.rs           the What's new dialog: a found release's notes marked not installed, then the built-in changelog from the running version down
   board.rs               one project's board: run bar, agent and shell cards, command and service rows, pinned documents, notes
   files.rs               Files tab of the side panel: lazy tree (from the project root or a directory chosen as its top), fuzzy finder, bottom preview pane, right-click hand-offs
@@ -550,7 +565,7 @@ scripts/release.sh       the signed, notarized bundle and its SHA-256 attached t
 assets/Switchboard.entitlements  what the hardened runtime lets a signed bundle do: Apple Events (System Events raises a Ghostty window) and the microphone
 CHANGELOG.md             every released user-visible change by version; written only by a bump
 changelog.d/             one fragment per branch, `<branch>.md`, of `Added:`, `Changed:` or `Fixed:` lines, folded into CHANGELOG.md by a bump (`README.md` there has the format)
-mcp/                     switchboard-mcp, an MCP server an agent session runs on stdio to watch and drive paired hosts through their remote port (std, rustls, tungstenite; no app): `pin.rs` the pinned TLS client, a copy of `pinned_client` in `src/adapters/remote.rs` (a fix to one goes to the other), `http.rs` one HTTPS exchange over it, dialing each stored address's results IPv4 first (unscoped IPv6 link-local dropped) with a 3 s connect timeout and saying which stored address answered, `config.rs` the paired hosts in a private `hosts.json`, `events.rs` one shared event subscription per host for `wait`, `run` and `ask_supervisor`, `tools.rs` the tools (reads, `wait`, `new_session`, `run` of approved commands, `decide`, `close_ticket`, `ask_supervisor`, `dispatch report|park`, `resume` behind `confirm`, `add_project`; no raw send, no shell), `server.rs` the JSON-RPC loop answering `initialize` and `server/discover`, `pair.rs` and `main.rs` the `pair`, `hosts` and `forget` commands
+mcp/                     switchboard-mcp, an MCP server an agent session runs on stdio to watch and drive paired hosts through their remote port (std, rustls, tungstenite; no app): `pin.rs` the pinned TLS client, a copy of `pinned_client` in `src/adapters/remote.rs` (a fix to one goes to the other), `http.rs` one HTTPS exchange over it, dialing each stored address's results IPv4 first (unscoped IPv6 link-local dropped) with a 3 s connect timeout and saying which stored address answered, `lan.rs` a connect that failed whole after a dial refused with `EHOSTUNREACH` told to the app as `session.lan-refused` with `/usr/bin/nc`'s answer as the control (macOS, inside a pane, once a minute), `config.rs` the paired hosts in a private `hosts.json`, `events.rs` one shared event subscription per host for `wait`, `run` and `ask_supervisor`, `tools.rs` the tools (reads, `wait`, `new_session`, `run` of approved commands, `decide`, `close_ticket`, `ask_supervisor`, `dispatch report|park`, `resume` behind `confirm`, `add_project`; no raw send, no shell), `server.rs` the JSON-RPC loop answering `initialize` and `server/discover`, `pair.rs` and `main.rs` the `pair`, `hosts` and `forget` commands
 client/                  the Swift client (docs/remote-client.md §7): `SwitchboardProtocol` (the wire views as Codable, qualified refs, the envelope, the event frame and resource keys), `SwitchboardTransport` (HTTPS and the events WebSocket with the SPKI-pinning delegate, Bonjour browsing), `SwitchboardClientCore` (known servers, credentials, one connection actor per host that subscribes before it snapshots and reconciles events by revision, holds reference-counted screen watches that are resent after a reconnect, the unified store), `SwitchboardUI` (SwiftUI browser and server views), the `switchboard-remote` command-line browser, tests, `Fixtures/` shared with `tests/remote.rs`, and the apps: `project.yml` (xcodegen writes the git-ignored Xcode project from it), `Apps/SwitchboardVision/` (the visionOS entry, thin over `SwitchboardUI`: the main window with list, grid and focus layouts and the filters, the card window group, the prompt window and the keys panel placed as the virtual keyboard is), `scripts/sim.sh` (build, run and screenshot on the simulator), `scripts/device.sh` (build, install and launch on a paired headset); docs/live-app.md is the guide to working on the live app and the headset
 control/                 switchboard-control: the control port's wire contract (`session.run` starts a new run of a runnable command, requests, replies, views, a session's transcript path among them; `session.resume` resumes an agent without a terminal and never launches fresh; `session.prompt` types a prompt only into a Claude Code agent between turns, else fails naming why) and a blocking client; std + serde only
 dispatch-control/        dispatch-control: the wire contract of Dispatch's own port (a project's brief as a view, an agent's owner-channel message to a supervisor and where it stands, park, a ticket's report, a decide or close stamped with an agent's `by`, tickets as views, a ticket's events after a cursor, decide, queue, take, resume, close, worktrees, a project's supervisor and `supervisor-fresh`, a ticket's `usage`: tokens by model and each session's time), how a bring-up reads, the build a runner started with (`BuildId`) and whether it is stale against the file on disk (`stale`), and a blocking client; std + serde only

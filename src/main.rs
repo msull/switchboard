@@ -85,8 +85,8 @@ fn controller(ctx: &egui::Context) -> SerialController {
 
 /// The private tmux server, on `SWITCHBOARD_TMUX_SOCKET` or the
 /// default socket, with the app's configuration written beside the
-/// data.
-fn tmux_host(data_dir: &std::path::Path) -> TmuxHost {
+/// data; and the socket's name.
+fn tmux_host(data_dir: &std::path::Path) -> (TmuxHost, String) {
     let tmux_conf = data_dir.join("tmux.conf");
     TmuxHost::write_default_config(&tmux_conf).expect("write tmux config");
     let socket = std::env::var("SWITCHBOARD_TMUX_SOCKET")
@@ -95,7 +95,7 @@ fn tmux_host(data_dir: &std::path::Path) -> TmuxHost {
     if let Err(e) = host.apply_options() {
         log::warn!("tmux options: {e}");
     }
-    host
+    (host, socket)
 }
 
 /// Where the window was last seen, if that display is attached, fitted
@@ -186,7 +186,7 @@ fn main() -> eframe::Result {
     );
     std::fs::create_dir_all(&data_dir).expect("create data directory");
 
-    let host = tmux_host(&data_dir);
+    let (host, socket) = tmux_host(&data_dir);
 
     // The hook helper lives next to this binary.
     let hook_bin = std::env::current_exe()
@@ -273,6 +273,11 @@ fn main() -> eframe::Result {
             };
             let mut app = SwitchboardApp::with_services(services);
             app.ui_state.item_helper = item_helper;
+            // Local Network privacy is macOS's; `cfg!` keeps the call
+            // compiled everywhere, so the Linux job still checks it.
+            if cfg!(target_os = "macos") {
+                app.watch_local_network(&socket);
+            }
             app.start();
             listen(&mut app, &cc.egui_ctx);
             listen_remote(&mut app, &cc.egui_ctx);

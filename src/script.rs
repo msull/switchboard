@@ -91,6 +91,7 @@ const EXTRA_LINES: &[&str] = &[
     "undo-discard",
     "open-terminal",
     "update-check",
+    "lan-refused",
     "prompt-box",
     "theme",
     "sleep",
@@ -481,6 +482,21 @@ fn turn_of(
     Ok((id, before, prompt))
 }
 
+/// A refused connect as `switchboard-mcp` would report it: whether
+/// `/usr/bin/nc` `reached` the target or `failed` too.
+fn lan_refused(app: &mut SwitchboardApp, target: &str, control: &str) -> Result<(), String> {
+    let control = match control {
+        "reached" => true,
+        "failed" => false,
+        _ => return Err("bad control: reached|failed".into()),
+    };
+    app.dispatch(AppAction::LanRefused {
+        target: target.to_owned(),
+        control,
+    });
+    Ok(())
+}
+
 /// The working-set lines (show it, put a session on it by name, put a
 /// file on it by project and relative path), the message dialog, the
 /// theme, and sleep: what did not fit in `step`.
@@ -491,6 +507,7 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
             app.dispatch(AppAction::SetOpenTerminalOnLaunch(*on == "on"));
         }
         ["update-check", on] => app.dispatch(AppAction::SetCheckForUpdates(*on == "on")),
+        ["lan-refused", target, control] => lan_refused(app, target, control)?,
         ["prompt-box", on] => app.dispatch(AppAction::SetPromptBox(*on == "on")),
         ["clone-session", name, turn] => {
             let (id, before, prompt) = turn_of(app, name, turn)?;

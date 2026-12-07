@@ -5,6 +5,7 @@
 //!
 //! - `pin`: the TLS client that trusts one key, copied from the app.
 //! - `http`: one HTTPS exchange over it.
+//! - `lan`: a connect refused with `EHOSTUNREACH`, told to the app.
 //! - `config`: the paired hosts, a private file in the config dir.
 //! - `events`: one shared event subscription per host, for `wait`.
 //! - `tools`: what an agent can ask, each mapped to the port.
@@ -17,6 +18,8 @@ pub mod config;
 pub mod events;
 /// One pinned HTTPS exchange.
 pub mod http;
+/// A refused local network connect, reported to the app.
+pub mod lan;
 /// The command line's pairing, listing and forgetting.
 pub mod pair;
 /// The pinned TLS client.

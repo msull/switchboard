@@ -10,6 +10,7 @@
 //! ends a connect to a silent address (spike 30), so a connect has a
 //! short one of its own.
 
+use std::cell::Cell;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::sync::Arc;
@@ -117,14 +118,54 @@ type Dial<'a> = &'a dyn Fn(&SocketAddr, Duration) -> io::Result<TcpStream>;
 /// A TLS connection to the first of `addresses` that answers, pinned
 /// to `spki_sha256`, with `timeout` on every read and write and
 /// `CONNECT_TIMEOUT` on each connect; and the stored address that
-/// answered.
+/// answered. When none answers and one was refused with
+/// `EHOSTUNREACH`, the app is told (`lan::report`).
 pub fn connect(
     addresses: &[String],
     spki_sha256: &str,
     timeout: Duration,
 ) -> Result<(Tls, String), Failure> {
     let config: Arc<ClientConfig> = pinned_client(spki_sha256).map_err(Failure::Io)?;
-    connect_with(addresses, &config, timeout, &TcpStream::connect_timeout)
+    connect_reporting(
+        addresses,
+        &config,
+        timeout,
+        &TcpStream::connect_timeout,
+        &crate::lan::report,
+    )
+}
+
+/// `connect_with`, noting an address whose connect failed with
+/// `EHOSTUNREACH` (loopback aside: no privacy rule covers it), and
+/// handing the last one noted to `report` only if the whole connect
+/// failed. The note is a `Cell` because `dial` is an `Fn`, which may
+/// only borrow what it captures shared, and a `Cell` can be written
+/// through a shared borrow.
+fn connect_reporting(
+    addresses: &[String],
+    config: &Arc<ClientConfig>,
+    timeout: Duration,
+    dial: Dial<'_>,
+    report: &dyn Fn(SocketAddr),
+) -> Result<(Tls, String), Failure> {
+    let refused: Cell<Option<SocketAddr>> = Cell::new(None);
+    let noting = |addr: &SocketAddr, t: Duration| {
+        let result = dial(addr, t);
+        if let Err(e) = &result
+            && e.kind() == io::ErrorKind::HostUnreachable
+            && !addr.ip().is_loopback()
+        {
+            refused.set(Some(*addr));
+        }
+        result
+    };
+    let result = connect_with(addresses, config, timeout, &noting);
+    if result.is_err()
+        && let Some(addr) = refused.get()
+    {
+        report(addr);
+    }
+    result
 }
 
 fn connect_with(
@@ -315,5 +356,104 @@ mod tests {
             Failure::Io("[fe80::1]:1: no address that can be dialed".into())
         );
         assert_eq!(*dialed.borrow(), Vec::new());
+    }
+
+    /// A dial that answers each address from `answers`, a refused
+    /// connect for any not listed, and records what `report` was told.
+    fn reported(
+        addresses: &[&str],
+        answers: &dyn Fn(&SocketAddr) -> io::Result<TcpStream>,
+    ) -> (Result<(), Failure>, Vec<SocketAddr>) {
+        let config = pinned_client(&"ab".repeat(32)).unwrap();
+        let told = RefCell::new(Vec::new());
+        let addresses: Vec<String> = addresses.iter().map(|a| (*a).to_owned()).collect();
+        let dial = |a: &SocketAddr, _: Duration| answers(a);
+        let result = connect_reporting(&addresses, &config, TIMEOUT, &dial, &|a| {
+            told.borrow_mut().push(a);
+        })
+        .map(drop);
+        (result, told.into_inner())
+    }
+
+    fn unreachable(_: &SocketAddr) -> io::Result<TcpStream> {
+        Err(io::ErrorKind::HostUnreachable.into())
+    }
+
+    #[test]
+    fn a_refused_lan_connect_is_reported_once_when_nothing_answers() {
+        let (result, told) = reported(&["192.0.2.1:7", "192.0.2.2:7"], &unreachable);
+        assert!(result.is_err());
+        assert_eq!(told, ["192.0.2.2:7".parse().unwrap()], "one report");
+    }
+
+    #[test]
+    fn other_errors_and_loopback_are_not_reported() {
+        let (_, told) = reported(&["192.0.2.1:7"], &|_| {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(told, Vec::new());
+        let (_, told) = reported(&["192.0.2.1:7"], &|_| Err(io::ErrorKind::TimedOut.into()));
+        assert_eq!(told, Vec::new());
+        let (_, told) = reported(&["127.0.0.1:7", "[::1]:7"], &unreachable);
+        assert_eq!(told, Vec::new());
+    }
+
+    /// A TLS server on loopback with a fresh key, answering one
+    /// handshake; and the pin of its key.
+    fn tls_server() -> (SocketAddr, String) {
+        use rcgen::PublicKeyData as _;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin = crate::pin::sha256_hex(&key.subject_public_key_info());
+        let der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], der.into())
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            let mut s = rustls::StreamOwned::new(conn, tcp);
+            while s.conn.is_handshaking() {
+                if s.conn.complete_io(&mut s.sock).is_err() {
+                    return;
+                }
+            }
+            // Hold the connection until the client has its end.
+            let _ = s.read(&mut [0; 1]);
+        });
+        (addr, pin)
+    }
+
+    #[test]
+    fn a_refusal_is_not_reported_when_a_later_address_answers() {
+        let (server, pin) = tls_server();
+        let config = pinned_client(&pin).unwrap();
+        let told = RefCell::new(Vec::new());
+        let dial = |a: &SocketAddr, t: Duration| {
+            if a.ip().is_loopback() {
+                TcpStream::connect_timeout(&server, t)
+            } else {
+                Err(io::ErrorKind::HostUnreachable.into())
+            }
+        };
+        let addresses = ["192.0.2.1:7".to_owned(), server.to_string()];
+        let (_, answered) = connect_reporting(&addresses, &config, TIMEOUT, &dial, &|a| {
+            told.borrow_mut().push(a);
+        })
+        .unwrap();
+        assert_eq!(answered, server.to_string());
+        assert_eq!(*told.borrow(), Vec::new());
     }
 }
