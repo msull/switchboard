@@ -79,6 +79,17 @@ conflicts. A restart of a ticket running a deploy is refused; retry it
 when that stage ends. Its report says what it restarted, at which
 stage, and why.
 
+A command that writes (`take`, `decide`, `park`, `resume`, `close`,
+`subscribe`, `unsubscribe`, `restart` without `--dry-run`, `report` with
+`--refresh`, `queue` with ticket ids) is refused with exit 1 while the
+running runner is another version than the `dispatch` you typed: the
+line names both versions and says nothing was written. A supervisor
+whose `may` lists `runner` runs the restart the line names, then the
+command again; otherwise it reports the line to the owner. A supervisor
+never stops a runner started in a terminal, which the line also names.
+If the same line comes back after a restart, the `dispatch` you typed is
+not the app's copy: use the full path under "The command".
+
 ## Projects and what they take
 
 A project is a pipeline file the owner keeps; `dispatch status` lists
@@ -504,7 +515,9 @@ checked` points.
 A supervisor's `decide` on a decision whose name is not in its
 `decides` is refused with exit 1: the refusal is saved on the decision
 (`show` lists it under `refused:`), logged as a `refused` event, and
-the decision still waits on the owner.
+the decision still waits on the owner. That is unless the running
+runner is another version; then the command gets the version refusal
+and nothing is saved.
 
 ```
 dispatch decide 3e0dcacd d2 proceed

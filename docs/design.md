@@ -2472,7 +2472,9 @@ long-lived Claude Code session that watches its tickets
   `--resume` and `--kill`, any verb not on the list
   (`supervisor::SUPERVISOR_VERBS`, held to `USAGE` by a test), and any
   other project. A `decide` outside `decides` saves a `Refusal` on the
-  decision and logs a `refused` event, and its message names the
+  decision and logs a `refused` event (unless the running runner is
+  another version; then the command gets the version refusal and
+  nothing is saved), and its message names the
   owner's two routes (`supervisor::OWNER_ROUTES`). The answer's `by`, a
   ticket's `state_by`, its source's `taken_by` and an event's `actor`
   say `supervisor`.
@@ -2574,7 +2576,8 @@ Known gaps:
 - A refused `resume`, `restart`, `runner`, `worktrees` or `supervisor`
   is an exit and a message, not an event, since no ticket carries it;
   a refused `runner stop`, `start` or `restart`, and a refused
-  `restart <ticket>`, are kept on the project's record.
+  `restart <ticket>`, are kept on the project's record, unless the
+  running runner is another version; then it is only logged.
 - Project refusals are not in `dispatch-control`'s `SupervisorView`,
   so the app does not show them; only `dispatch supervisor <project>`
   does.
@@ -2781,7 +2784,24 @@ binary was 0.6.0 or later.)
   by version only: the CLI may be another copy of the binary than the
   runner's (a development build beside the bundled one), and only the app
   knows which file a restart runs. It never changes `ok` or the exit code. `dispatch brief` prints the
-  same line.
+  same line. A command that writes a record (`health::writes`: `take`,
+  `decide`, `park`, `resume`, `close`, `subscribe`, `unsubscribe`,
+  `restart` without `--dry-run`, `report` with `--refresh`, `queue` with
+  ticket ids, `worktrees` with an argument, `supervisor` with `--fresh`,
+  `--resume` or `--kill`) is refused, before its route and with no
+  override, while the running runner is another version
+  (`health::mismatch`): `runner.json`'s build differs by the same rule,
+  and a connect to `dispatch.sock` does not fail with "not found" or
+  "refused". A connect is used rather than `ps` on the recorded pid,
+  which a sandbox can stop and a reused pid fools; one that cannot tell
+  keeps the refusal. The line names
+  `dispatch runner restart` and, for a runner started in a terminal,
+  the `dispatch run` to stop first with its last recorded pid. Two gaps:
+  a starting runner binds the socket before `recover` but writes
+  `runner.json` after it, so for those seconds the file's version is the
+  previous runner's, and a write whose version matches that previous
+  runner goes through; and the check is made before the writer lock, so
+  a runner started between the two is not seen.
 - **At run time.** `Vars::render_checked` refuses a pipeline template
   that names a `{decisions.X}` or `{decisions.X.note}` with no value:
   every decision a gate asks is set, empty while unanswered, so a
@@ -2805,7 +2825,8 @@ would touch each caller for a pairing the channel's order already holds.
 
 Not built: a pass-boundary handshake with the runner; the attempt key on
 `DecisionView`, so the owner-wait match need not be by stage; a content
-hash in `BuildId`.
+hash in `BuildId`; a version refusal that sees a starting runner before
+it writes `runner.json`, or one made under the writer lock.
 
 ## Bracketed paste in the embedded terminal (2026-10-05)
 

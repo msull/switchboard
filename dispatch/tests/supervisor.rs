@@ -2405,3 +2405,100 @@ fn an_agents_decision_is_held_to_the_supervisor_table_and_logged_as_its() {
     let answered = all.iter().find(|e| e.kind == Kind::Answered).unwrap();
     assert_eq!(answered.actor.as_deref(), Some("mcp:laptop"));
 }
+
+// --- a runner of another version
+
+/// A runner recorded at `version` with this test's pid; the listener on
+/// `dispatch.sock` it returns makes it the running one while it lives.
+fn running_runner(env: &Env, version: &str) -> std::os::unix::net::UnixListener {
+    recorded_runner(env, version);
+    let socket = env.data.root.join(dispatch_control::SOCKET_FILE);
+    let _ = std::fs::remove_file(&socket);
+    std::os::unix::net::UnixListener::bind(socket).unwrap()
+}
+
+/// `runner.json` rewritten with `version`.
+fn recorded_runner(env: &Env, version: &str) {
+    let file = dispatch::health::RunnerFile {
+        pid: std::process::id(),
+        build: dispatch_control::BuildId {
+            version: version.into(),
+            ..dispatch_control::BuildId::default()
+        },
+        ..dispatch::health::RunnerFile::default()
+    };
+    std::fs::write(
+        env.data.root.join(dispatch::health::RUNNER_FILE),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_write_beside_a_runner_of_another_version_is_refused() {
+    let mut env = Env::new();
+    let t = env.take(ORCHARD, 1);
+    let d = env.ask(&t.id, "inspect");
+    let _listener = running_runner(&env, "0.0.1");
+    let files = [
+        env.data.ticket_file(&t.id),
+        env.data.project_file(ORCHARD),
+        dispatch::events::log_path(&env.data),
+    ];
+    let read = || -> Vec<Vec<u8>> { files.iter().map(|f| std::fs::read(f).unwrap()).collect() };
+    let before = read();
+    let out = env.cli(None, &["decide", &t.id, &d, "inspect"]);
+    refused(
+        &out,
+        &format!(
+            "this dispatch is {}, the running runner 0.0.1: nothing written",
+            dispatch::VERSION
+        ),
+    );
+    refused(&out, "restart the runner: dispatch runner restart");
+    assert!(read() == before, "a refused write changed a record");
+    // Reads are not refused for the version.
+    for args in [
+        &["status"][..],
+        &["queue", ORCHARD],
+        &["restart", &t.id, "--dry-run"],
+    ] {
+        let out = env.cli(None, args);
+        assert!(
+            !stderr(&out).contains("nothing written"),
+            "{args:?}: {out:?}"
+        );
+    }
+    recorded_runner(&env, dispatch::VERSION);
+    accepted(&env.cli(None, &["decide", &t.id, &d, "inspect"]));
+    assert!(!env.ticket(&t.id).decisions[0].pending());
+}
+
+#[test]
+fn a_supervisor_is_told_who_restarts_the_runner() {
+    let mut env = Env::new();
+    env.seat(ORCHARD, SUPERVISOR);
+    let t = env.take(ORCHARD, 1);
+    let d = env.ask(&t.id, "inspect");
+    let _listener = running_runner(&env, "0.0.1");
+    let path = format!("{} runner restart", env!("CARGO_BIN_EXE_dispatch"));
+    // A decision outside `decides` gets the version refusal, and nothing
+    // is saved on it.
+    let out = env.cli(Some(SUPERVISOR), &["decide", &t.id, &d, "inspect"]);
+    refused(
+        &out,
+        &format!("ask the owner to restart the runner: {path}"),
+    );
+    assert!(env.ticket(&t.id).decisions[0].refusals.is_empty());
+    // A capability refusal is still the answer, but not saved.
+    let out = env.cli(Some(SUPERVISOR), &["runner", "restart"]);
+    refused(&out, "unless its table's `may` lists `runner`");
+    assert_eq!(refusals(&env, ORCHARD), Vec::<String>::new());
+    let text = pipeline(ORCHARD, &["finalize"]).replace(
+        "decides = [\"finalize\"]",
+        "decides = [\"finalize\"]\nmay = [\"runner\"]",
+    );
+    std::fs::write(env.data.pipeline(ORCHARD), text).unwrap();
+    let out = env.cli(Some(SUPERVISOR), &["decide", &t.id, &d, "inspect"]);
+    refused(&out, &format!("; restart the runner: {path} ("));
+}

@@ -2,7 +2,9 @@
 //! providers did, kept in memory by the runner and written after every
 //! pass to `<data>/runner.json`, and `check`, which reads that file and
 //! asks both sockets whether they answer. Not a record: the file is a
-//! status, replaced whole.
+//! status, replaced whole. Also the rule that refuses a command that
+//! writes a record beside a runner of another version (`writes`,
+//! `mismatch`), which is read from that file.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -371,6 +373,105 @@ pub fn build_line(runner: Option<&BuildId>, cli: &BuildId) -> String {
             cli.label(),
             why.text()
         ),
+    }
+}
+
+/// Whether the command `args` (the words after `dispatch`) writes a
+/// record from this process. A runner of another version may not read
+/// what it would write, so `command` refuses these beside one. `run` is
+/// not here: `runner.lock` already stops a second runner. Most verbs are
+/// matched by their first words alone, so a malformed one may get the
+/// version refusal before its usage error.
+#[must_use]
+pub fn writes(args: &[&str]) -> bool {
+    match args {
+        [
+            "take" | "decide" | "park" | "resume" | "close" | "subscribe" | "unsubscribe" | "worktrees",
+            _,
+            ..,
+        ]
+        // `queue <project>` reads; with ticket ids it reorders.
+        | ["queue", _, _, ..] => true,
+        // `--refresh` records the transcripts a ticket lacks.
+        ["report", rest @ ..] => rest.contains(&"--refresh"),
+        ["restart", rest @ ..] => crate::restart::parse_args(rest).is_ok_and(|a| !a.dry_run),
+        ["supervisor", rest @ ..] => rest
+            .iter()
+            .any(|w| matches!(*w, "--fresh" | "--resume" | "--kill")),
+        _ => false,
+    }
+}
+
+/// A runner of another version than this command, recorded in
+/// `runner.json` and listening on `dispatch.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// This command's version.
+    pub cli: String,
+    /// The runner's version; blank when it predates recorded builds.
+    pub runner: String,
+    /// The pid `runner.json` last recorded.
+    pub pid: u32,
+}
+
+impl Mismatch {
+    /// The refusal: both versions, that nothing was written, and how the
+    /// runner is restarted. `restart` is the command to type;
+    /// `may_restart` is false for a caller who must ask the owner. A
+    /// runner started in a terminal answers the restart command with
+    /// "stop it first", and `runner.json` does not say which kind this
+    /// is, so the line names both.
+    #[must_use]
+    pub fn line(&self, restart: &str, may_restart: bool) -> String {
+        let runner = if self.runner.is_empty() {
+            "an unrecorded version"
+        } else {
+            &self.runner
+        };
+        format!(
+            "this dispatch is {}, the running runner {runner}: nothing written; {}: {restart} \
+             (one started in a terminal: stop that `dispatch run` first; last recorded pid {})",
+            self.cli,
+            if may_restart {
+                "restart the runner"
+            } else {
+                "ask the owner to restart the runner"
+            },
+            self.pid
+        )
+    }
+}
+
+/// A runner of another version than `cli`, if one runs. The version is
+/// `runner.json`'s, compared by the rule `build_line` uses, so a blank
+/// build is another version. "Runs" is a connect to `dispatch.sock`,
+/// which every runner binds before its first pass: only `NotFound` and
+/// `ConnectionRefused` mean no runner, and any other error keeps the
+/// mismatch, so a probe that cannot tell never lets a write through.
+/// The connect is made only once the versions differ.
+///
+/// A starting runner binds the socket before `recover` but writes
+/// `runner.json` only after it, so for those seconds the file still
+/// names the previous runner's version.
+#[must_use]
+pub fn mismatch(data: &DataDir, cli: &BuildId) -> Option<Mismatch> {
+    let file = read_runner_file(data)?;
+    stale(&file.build, &cli.version, None)?;
+    let socket = data.root.join(dispatch_control::SOCKET_FILE);
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            None
+        }
+        _ => Some(Mismatch {
+            cli: cli.version.clone(),
+            runner: file.build.version,
+            pid: file.pid,
+        }),
     }
 }
 
@@ -753,6 +854,162 @@ mod tests {
             "clone P@frontend: ended; the next poll takes it up"
         );
         assert_eq!(after.lines.len(), before.lines.len() + 3);
+    }
+
+    #[test]
+    fn every_verb_is_classed_as_read_or_write() {
+        let write: &[&[&str]] = &[
+            &["take", "P", "12"],
+            &["take", "P", "pr", "repo#3"],
+            &["decide", "t1", "d1", "go"],
+            &["park", "t1"],
+            &["resume", "t1"],
+            &["close", "t1"],
+            &["subscribe", "t1"],
+            &["unsubscribe", "t1"],
+            &["restart", "t1"],
+            &["restart", "t1", "ready", "--keep"],
+            &["queue", "P", "t2", "t1"],
+            &["worktrees", "/tmp/wt"],
+            &["worktrees", "--migrate"],
+            &["report", "t1", "--refresh"],
+            &["report", "--project", "P", "--refresh"],
+            &["supervisor", "P", "--fresh"],
+            &["supervisor", "P", "--resume"],
+            &["supervisor", "P", "--kill", "--reason", "x"],
+        ];
+        let read: &[&[&str]] = &[
+            &["restart", "t1", "--dry-run"],
+            &["restart"],
+            &["restart", "t1", "--keep", "--discard"],
+            &["queue", "P"],
+            &["worktrees"],
+            &["supervisor", "P"],
+            &["run"],
+            &["run", "--once"],
+            &["runner", "restart"],
+            &["decisions"],
+            &["status"],
+            &["events", "t1"],
+            &["wait", "t1"],
+            &["show", "t1"],
+            &["evidence", "t1"],
+            &["report", "t1"],
+            &["tail", "t1"],
+            &["health"],
+            &["brief", "P"],
+            &["check", "P"],
+            &["subscriptions", "P"],
+            &["decide"],
+            &["take"],
+        ];
+        for args in write {
+            assert!(writes(args), "{args:?} writes");
+        }
+        for args in read {
+            assert!(!writes(args), "{args:?} reads");
+        }
+        // A new verb has to be placed in one list or the other.
+        for (verb, _) in crate::supervisor::SUPERVISOR_VERBS {
+            assert!(
+                write.iter().chain(read).any(|a| a[0] == *verb),
+                "class `{verb}` as a read or a write"
+            );
+        }
+    }
+
+    /// A Unix stream socket bound to `path` that never listens, so no
+    /// copy of its descriptor anywhere can accept a connection.
+    fn bound_never_listening(path: &Path) -> rustix::fd::OwnedFd {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, socket};
+        let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        bind(&fd, &SocketAddrUnix::new(path).unwrap()).unwrap();
+        fd
+    }
+
+    #[test]
+    fn a_mismatch_needs_another_version_and_a_listener() {
+        let dir = tempfile::Builder::new()
+            .prefix("dm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let data = DataDir::new(dir.path());
+        let cli = build("0.8.1", 2_000, 900);
+        let socket = dir.path().join(dispatch_control::SOCKET_FILE);
+        let recorded = |runner: &BuildId| {
+            let file = RunnerFile {
+                pid: 4121,
+                build: runner.clone(),
+                ..RunnerFile::default()
+            };
+            std::fs::write(
+                dir.path().join(RUNNER_FILE),
+                serde_json::to_vec(&file).unwrap(),
+            )
+            .unwrap();
+        };
+        assert_eq!(mismatch(&data, &cli), None, "no runner.json");
+        let listener = UnixListener::bind(&socket).unwrap();
+        recorded(&build("0.8.1", 1_000, 800));
+        assert_eq!(mismatch(&data, &cli), None, "the same version");
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        recorded(&build("0.8.0", 1_000, 800));
+        assert_eq!(mismatch(&data, &cli), None, "no socket");
+        // A runner that died leaves its socket file behind. The file is
+        // made by a socket that is bound but never listens: a listener
+        // dropped here can live on in a process another test spawns at
+        // that moment, which inherits its descriptor, and connecting to
+        // that is rightly a running runner.
+        drop(bound_never_listening(&socket));
+        assert!(socket.exists());
+        assert_eq!(mismatch(&data, &cli), None, "a socket left behind");
+        std::fs::remove_file(&socket).unwrap();
+        let _listener = UnixListener::bind(&socket).unwrap();
+        assert_eq!(
+            mismatch(&data, &cli),
+            Some(Mismatch {
+                cli: "0.8.1".into(),
+                runner: "0.8.0".into(),
+                pid: 4121
+            })
+        );
+        recorded(&BuildId::default());
+        assert_eq!(
+            mismatch(&data, &cli).map(|m| m.runner),
+            Some(String::new()),
+            "a blank build is another version"
+        );
+    }
+
+    #[test]
+    fn the_line_names_both_versions_and_who_restarts() {
+        let m = Mismatch {
+            cli: "0.20.0".into(),
+            runner: "0.19.0".into(),
+            pid: 4121,
+        };
+        assert_eq!(
+            m.line("dispatch runner restart", true),
+            "this dispatch is 0.20.0, the running runner 0.19.0: nothing written; \
+             restart the runner: dispatch runner restart (one started in a terminal: \
+             stop that `dispatch run` first; last recorded pid 4121)"
+        );
+        let asked = m.line("/A/dispatch runner restart", false);
+        assert!(
+            asked.contains("; ask the owner to restart the runner: /A/dispatch runner restart ("),
+            "{asked}"
+        );
+        let blank = Mismatch {
+            runner: String::new(),
+            ..m
+        }
+        .line("dispatch runner restart", true);
+        assert!(
+            blank.starts_with("this dispatch is 0.20.0, the running runner an unrecorded version:"),
+            "{blank}"
+        );
+        assert!(blank.ends_with("last recorded pid 4121)"), "{blank}");
     }
 
     fn failures_for_folding() -> Vec<Failure> {

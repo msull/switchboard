@@ -557,7 +557,8 @@ pub const CAPABILITIES: &[&str] = &["runner", "restart"];
 
 /// A command refused because the supervisor's table does not give it
 /// the capability. Unlike the other refusals it is saved on the
-/// project's record, so the owner sees it was tried.
+/// project's record, so the owner sees it was tried, unless the running
+/// runner is another version; then it is only logged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityRefused {
     /// The supervisor's project.
@@ -638,8 +639,9 @@ pub fn permit(actor: &Actor, args: &[&str], data: &DataDir) -> Result<()> {
     };
     let decides_own = || own.map(|o| decides(data, o)).unwrap_or_default();
     let may_own = || own.map(|o| may(data, o)).unwrap_or_default();
-    // A capability refusal is saved on the supervisor's project; an
-    // agent has none to save it on, so it is a plain refusal.
+    // A capability refusal is saved on the supervisor's project (only
+    // logged beside a runner of another version); an agent has none to
+    // save it on, so it is a plain refusal.
     let capability_refused = |capability: &str, action: String| -> anyhow::Error {
         match own {
             Some(own) => CapabilityRefused {

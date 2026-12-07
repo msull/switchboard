@@ -454,6 +454,30 @@ Version 35 adds a restart's and a restart intent's `mode` (`keep` or
 under; all are absent in older records, and a ranged intent without a
 mode applies as a discard.
 
+A runner cannot read a record that a newer build wrote at a higher
+record version, and one record it cannot read takes its whole `status`
+down. The command line does not try to tell whether the two builds'
+record versions differ: a command of its that writes a record is refused
+while the running runner is another app version: `take`, `decide`,
+`park`, `resume`, `close`, `subscribe`, `unsubscribe`, `restart` without
+`--dry-run`, `report` with `--refresh`, `queue <project> <ticket>...`,
+`worktrees <path|--migrate>` and `supervisor <project>
+--fresh|--resume|--kill`. The version is `runner.json`'s `build`,
+compared with this command's as `health`'s build line compares them; a
+blank build is another version. "Running" is a connect to
+`dispatch.sock`, which every runner binds before its first pass: only
+"not found" and "refused" mean no runner, and a connect that fails any
+other way keeps the refusal. The refusal names both versions, says
+nothing was written, and names `dispatch runner restart` (the full path
+for a supervisor), and for a runner started in a terminal the `dispatch
+run` to stop first with the pid `runner.json` last recorded; a caller
+who may not restart the runner is told to ask the owner. It exits 1
+before the command reads a `--file` or calls Switchboard, and no flag
+overrides it. Reads are never refused, and neither are `run`, which
+`runner.lock` already stops, and the `runner` verbs, which are how it is
+fixed. The app's verbs and the MCP `decide` need no check: they send a
+request over `dispatch.sock`, and the runner writes with its own build.
+
 A project's record (`projects/<project>.json`) holds, besides its
 space, set and queue, its supervisor (see "Supervisor"): `supervisor`
 is `{project, workspace, current, past, intent, op, error}`. `current`
@@ -493,7 +517,8 @@ and `actor` when they apply. `actor` is `supervisor` on a `taken`,
 session caused, and absent for the owner; the text of the first four
 ends `(by supervisor)`. `refused` is a supervisor's answer to a
 decision outside its `decides`, saved on the decision, which still
-waits. `by` and `conflicts` are only on
+waits, unless the running runner is another version; then the command
+gets the version refusal and nothing is saved. `by` and `conflicts` are only on
 `refreshed`: `conflicts` is 0 for `git`, and is absent for a `rebaser`,
 `hand` or `stopped` bring-up with no conflict recorded.
 There is one writer, `store::write_ticket_stamped`, at the one place a
@@ -3118,7 +3143,8 @@ request at `merge` conflicts, and says in its report what it restarted
 and why. The owner always has every capability. Without one, the
 command is refused, and the refusal is saved on the project's record
 (`supervision.refusals`, the last 20) and shown by `dispatch supervisor
-<project>`. `dispatch run` stays the owner's whatever `may` says. Either
+<project>`, unless the running runner is another version; then it is
+only logged. `dispatch run` stays the owner's whatever `may` says. Either
 way a `stop` or `restart` of the runner is refused while a ticket has an
 open attempt of a gate-only command stage (a deploy), since the kill
 would cut its command short; a supervisor's `restart <ticket>` is
@@ -3278,7 +3304,8 @@ variable set, which its allow rule does not cover; and a refused
 `resume`, `restart`, `runner`, `worktrees` or `supervisor` is an exit
 and a message, not an event, since no ticket carries it (a refused
 `runner stop`, `start` or `restart`, and a refused `restart <ticket>`,
-are kept on the project's record; a malformed `runner` or `restart` is
+are kept on the project's record, unless the running runner is another
+version, when they are only logged; a malformed `runner` or `restart` is
 a usage error and is not).
 
 ## Surfacing
