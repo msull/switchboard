@@ -255,9 +255,18 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: WorkflowId) {
     // The owner's note sits above the columns, so its height is never
     // what is left over once the panes are split.
     if !run.state.waiting() && run.planner.is_some() {
-        let draft = &mut cx.state.review_views.entry(run.id).or_default().note;
         let field = egui::Id::unique(("review-note", run.id));
-        if feedback_block(ui, draft, field, "Your own feedback for the planner", "") {
+        // The core refuses it while the server restarts; the draft stays.
+        let can_send = !cx.core.host_restarting();
+        let draft = &mut cx.state.review_views.entry(run.id).or_default().note;
+        if feedback_block(
+            ui,
+            draft,
+            field,
+            "Your own feedback for the planner",
+            "",
+            can_send,
+        ) {
             let text = draft.trim().to_owned();
             draft.clear();
             cx.dispatch(AppAction::UserFeedback { run: run.id, text });
@@ -649,8 +658,9 @@ fn exchange_column(
 
 /// The owner's feedback: a box that scrolls rather than grows, with
 /// "Send my feedback", `meta` and the shortcut beside it. True when the
-/// owner sends a draft that is not blank, by the button or Cmd+Enter;
-/// the caller sends `draft.trim()` and clears it. Returning a `bool`
+/// owner sends a draft that is not blank, by the button or Cmd+Enter,
+/// and `can_send` holds; the caller then sends `draft.trim()` and
+/// clears it. Otherwise the draft stays as typed. Returning a `bool`
 /// rather than dispatching here keeps this `&mut` borrow of the draft
 /// (which lives in `cx.state`) from overlapping the caller's `&mut cx`.
 pub(super) fn feedback_block(
@@ -659,6 +669,7 @@ pub(super) fn feedback_block(
     field: egui::Id,
     hint: &str,
     meta: &str,
+    can_send: bool,
 ) -> bool {
     let p = theme::palette(ui);
     let mut send = false;
@@ -699,7 +710,7 @@ pub(super) fn feedback_block(
             },
         );
         ui.vertical(|ui| {
-            let ready = !draft.trim().is_empty();
+            let ready = can_send && !draft.trim().is_empty();
             if ui
                 .add_enabled_ui(ready, |ui| theme::secondary(ui, "Send my feedback"))
                 .inner
@@ -713,7 +724,7 @@ pub(super) fn feedback_block(
             ui.label(theme::meta_text(ui, "⌘↩ sends"));
         });
     });
-    send && !draft.trim().is_empty()
+    send && can_send && !draft.trim().is_empty()
 }
 
 /// A file's body through the preview cache; a missing file is a note.

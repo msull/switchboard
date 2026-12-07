@@ -1954,6 +1954,49 @@ fn the_session_page_answers_a_text_ask() {
     assert!(!harness.state().ui_state.ask_drafts.contains_key(&id));
 }
 
+/// Mark the core mid-restart without running the shutdown, so the
+/// state holds for the frames a test needs.
+fn hold_restarting(harness: &mut Harness<'static, SwitchboardApp>) {
+    harness
+        .state_mut()
+        .core_mut_for_seeding()
+        .dispatch(AppAction::RestartHost, switchboard::core::Clock::at(3));
+    assert!(harness.state().core().host_restarting());
+    harness.run_steps(2);
+}
+
+/// While the tmux server restarts the core refuses an answer, so Send
+/// is off and what was typed stays.
+#[test]
+fn a_typed_answer_is_kept_while_the_tmux_server_restarts() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    seed_ask_with(&mut harness, id, "which branch?", |s| {
+        s.asking.as_mut().unwrap().kind = AskKind::Text;
+    });
+    showing(&mut harness, View::Session(id));
+    let field = harness
+        .query_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder() == Some("Your answer"))
+        .expect("the answer field");
+    field.focus();
+    field.type_text("main");
+    harness.run_steps(2);
+    hold_restarting(&mut harness);
+    harness.state_mut().dispatched.clear();
+    click(&mut harness, "Send answer");
+    assert!(actions(&harness).is_empty(), "{:?}", actions(&harness));
+    assert_eq!(
+        harness
+            .state()
+            .ui_state
+            .ask_drafts
+            .get(&id)
+            .map(|(_, t)| t.as_str()),
+        Some("main")
+    );
+}
+
 /// Text typed for one ask never answers the next: a new ask starts
 /// with an empty field.
 #[test]
@@ -5054,6 +5097,55 @@ fn the_settings_menu_unlocks_and_locks_environment_setup() {
     assert!(harness.state().core().env_setup_until().is_none());
 }
 
+/// The first line of the restart confirmation; its title is no node.
+const RESTART_BODY: &str =
+    "Every session, shell, command and service Switchboard runs on this Mac ends.";
+
+/// The restart's confirmation says what ends, who waits, and what
+/// Dispatch does before anything happens; Cancel does nothing and the
+/// button dispatches the restart.
+#[test]
+fn the_settings_menu_restarts_the_tmux_server_after_saying_what_ends() {
+    use switchboard::ports::dispatch::AttemptView;
+    let (mut harness, ids) = harness();
+    let mut status = dispatch_status();
+    status.tickets[1].attempts.push(AttemptView {
+        stage: "investigate".into(),
+        n: 1,
+        kind: "agent".into(),
+        state: "running".into(),
+        ..AttemptView::default()
+    });
+    harness
+        .state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(status)));
+    showing(&mut harness, View::Board(ids.alpha));
+    harness.state_mut().dispatched.clear();
+    click(&mut harness, "Settings");
+    click(&mut harness, "Restart tmux server…");
+    for line in [
+        "Every session, shell, command and service Switchboard runs on this Mac ends.",
+        "Running now: 1 shell.",
+        "Waiting on you",
+        "· server",
+        "No agent is resumed.",
+        "A runner is up that the app's runner service is not running. The restart does not \
+         start it again; one in a session here ends with it.",
+        "1 open attempt on:",
+        "· #9 Roster import",
+    ] {
+        harness.get_by_label(line);
+    }
+    click(&mut harness, "Cancel");
+    assert!(harness.query_by_label(RESTART_BODY).is_none());
+    assert!(!actions(&harness).contains(&AppAction::RestartHost));
+    click(&mut harness, "Settings");
+    click(&mut harness, "Restart tmux server…");
+    click(&mut harness, "Restart tmux server");
+    assert!(actions(&harness).contains(&AppAction::RestartHost));
+    assert!(harness.query_by_label(RESTART_BODY).is_none());
+}
+
 #[test]
 fn the_settings_menu_turns_the_prompt_box_off_and_on() {
     let (mut harness, ids) = harness();
@@ -5298,6 +5390,25 @@ fn the_review_plan_dialog_offers_only_the_newest_eight_files() {
     // Rows scrolled out of view stay in the tree, so this is the cap.
     harness.get_by_label("/nowhere/docs/plan-22.md");
     assert!(harness.query_by_label("/nowhere/docs/plan-21.md").is_none());
+}
+
+/// The review's own feedback is refused while the tmux server
+/// restarts, so Send is off and the draft stays.
+#[test]
+fn review_feedback_is_kept_while_the_tmux_server_restarts() {
+    let (mut harness, ids) = harness();
+    let source = seed_claude(&mut harness, &ids);
+    let run = seed_review(&mut harness, &ids, source);
+    showing(&mut harness, View::Workflow(run));
+    type_into(&mut harness, "Your feedback", "Split step 3");
+    hold_restarting(&mut harness);
+    harness.state_mut().dispatched.clear();
+    click(&mut harness, "Send my feedback");
+    assert!(actions(&harness).is_empty(), "{:?}", actions(&harness));
+    assert_eq!(
+        harness.state().ui_state.review_views[&run].note,
+        "Split step 3"
+    );
 }
 
 #[test]
@@ -8810,7 +8921,8 @@ fn a_to_do_is_chosen_done_and_cannot_be_while_the_agent_is_not_running() {
 const OUTLIVED: &str = "Programs under the running tmux server may have lost local network access";
 
 /// A server that outlived its app: a toast that opens a dialog naming
-/// what a restart ends, and a Dismiss that leaves the Settings button.
+/// what a restart ends, with a button that opens the restart's own
+/// confirmation, and a Dismiss that leaves the Settings button.
 #[test]
 fn an_outlived_server_shows_a_toast_a_dialog_with_the_cost_and_a_settings_button() {
     let (mut harness, _) = harness();
@@ -8828,17 +8940,51 @@ fn an_outlived_server_shows_a_toast_a_dialog_with_the_cost_and_a_settings_button
     harness.get_by_label_contains(
         "It ends 1 running session: 0 agents, 1 shell, 0 services, 0 commands; 0 mid-turn, 1 waiting on you.",
     );
-    harness.get_by_label_contains("tmux -L switchboard-test-444 kill-server");
+    assert!(harness.query_by_label_contains("kill-server").is_none());
     harness.get_by_label_contains("Privacy & Security, Local Network");
     click(&mut harness, "Close");
-    assert!(harness.query_by_label_contains("kill-server").is_none());
+    assert!(harness.query_by_label("Restart tmux server…").is_none());
 
     click(&mut harness, "Dismiss");
     assert!(actions(&harness).contains(&AppAction::DismissLanNotice));
     assert!(harness.query_by_label(OUTLIVED).is_none());
     click(&mut harness, "Settings");
     click(&mut harness, "Local network…");
-    harness.get_by_label_contains("kill-server");
+    harness.get_by_label_contains("already running when Switchboard started");
+}
+
+/// The Local network dialog's restart button opens the confirmation the
+/// Settings menu opens, and never restarts anything itself.
+#[test]
+fn the_local_network_dialog_opens_the_restart_confirmation() {
+    let (mut harness, _) = harness();
+    harness
+        .state_mut()
+        .watch_local_network("switchboard-test-444");
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostServerOutlived(7));
+    harness.run_steps(2);
+    harness.state_mut().dispatched.clear();
+    click(&mut harness, "What to do…");
+    click(&mut harness, "Restart tmux server…");
+    assert!(!actions(&harness).contains(&AppAction::RestartHost));
+    assert!(harness.state().ui_state.confirm_host_restart);
+    // The confirmation is drawn before the Local network dialog, so it
+    // opens a frame later, and a new window sits out its sizing frame.
+    harness.run_steps(2);
+    harness.get_by_label(
+        "Every session, shell, command and service Switchboard runs on this Mac ends.",
+    );
+    assert!(
+        harness
+            .query_by_label_contains("already running when Switchboard started")
+            .is_none(),
+        "the Local network dialog gives way"
+    );
+    click(&mut harness, "Cancel");
+    assert!(!actions(&harness).contains(&AppAction::RestartHost));
+    assert!(harness.query_by_label(RESTART_BODY).is_none());
 }
 
 /// The notice and its dialog belong to the main window: popping
@@ -8897,6 +9043,7 @@ fn a_reported_refusal_without_an_outlived_server_gives_no_cure() {
         assert!(harness.query_by_label_contains("Restarting").is_none());
         assert!(harness.query_by_label_contains("kill-server").is_none());
         assert!(harness.query_by_label_contains("It ends").is_none());
+        assert!(harness.query_by_label("Restart tmux server…").is_none());
     }
 }
 

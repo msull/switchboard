@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use crate::core::action::{AppCore, Clock, Effect, Flight, FlightKind, Out, View};
+use crate::core::action::{AppCore, Clock, Effect, Flight, FlightKind, HOST_RESTARTING, Out, View};
 use crate::core::model::{
     Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, DispatchRole, Launch,
     ProjectId, RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
@@ -101,6 +101,9 @@ impl AppCore {
     /// Starts a record from scratch: agents get a composed launch (Codex
     /// waits its turn), everything else spawns its own `Launch`.
     pub(super) fn launch_fresh(&mut self, id: RecordId, now: Clock, out: &mut Out) {
+        if self.refused_while_restarting(id, "start") {
+            return;
+        }
         let Some(record) = self.session(id) else {
             return;
         };
@@ -151,7 +154,7 @@ impl AppCore {
     /// The launch reported back (well or badly): the interrupted mark
     /// comes off. Only a marked record is touched, so a plain launch's
     /// failure saves nothing.
-    fn clear_pending_launch(&mut self, id: RecordId, out: &mut Out) {
+    pub(super) fn clear_pending_launch(&mut self, id: RecordId, out: &mut Out) {
         if self.session(id).is_some_and(|s| s.pending_launch) {
             self.edit_session(id, out, |s| s.pending_launch = false);
         }
@@ -200,7 +203,7 @@ impl AppCore {
         });
     }
 
-    fn end_flight(&mut self, id: RecordId) -> Option<Flight> {
+    pub(super) fn end_flight(&mut self, id: RecordId) -> Option<Flight> {
         let pos = self.in_flight.iter().position(|f| f.id == id)?;
         Some(self.in_flight.remove(pos))
     }
@@ -438,7 +441,8 @@ impl AppCore {
     /// typed into it starts the next turn. A permission prompt or a
     /// failed stop is not: keys there would answer the dialog.
     pub(super) fn between_turns(&self, id: RecordId) -> bool {
-        self.is_running(id)
+        self.host_restarting.is_none()
+            && self.is_running(id)
             && self.session(id).is_some_and(|s| match s.activity {
                 Activity::Idle => true,
                 Activity::Working => self.started.contains(&id),
@@ -458,6 +462,9 @@ impl AppCore {
         now: Clock,
         out: &mut Out,
     ) {
+        if self.refused_while_restarting(id, "answer") {
+            return;
+        }
         if !self.is_running(id) {
             let name = self.session_name(id);
             self.error_about(id, format!("{name} is not running; return to it first"));
@@ -517,8 +524,25 @@ impl AppCore {
     /// The notice for an action that needs the host while it is
     /// unavailable: `cannot <verb> <name>: <reason>`.
     pub(super) fn host_unavailable(&self, verb: &str, name: &str) -> Option<String> {
-        let reason = self.host_error.as_ref()?;
+        let reason = if self.host_restarting.is_some() {
+            HOST_RESTARTING
+        } else {
+            self.host_error.as_deref()?
+        };
         Some(format!("cannot {verb} {name}: {reason}"))
+    }
+
+    /// While the server restarts the old panes still read as running, so
+    /// whatever would launch a record or type at its pane asks this
+    /// first. Whether it refused, with `host_unavailable`'s notice.
+    pub(super) fn refused_while_restarting(&mut self, id: RecordId, verb: &str) -> bool {
+        if self.host_restarting.is_none() {
+            return false;
+        }
+        if let Some(text) = self.host_unavailable(verb, &self.session_name(id)) {
+            self.error_about(id, text);
+        }
+        true
     }
 
     pub(super) fn transcript_checked(

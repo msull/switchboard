@@ -951,6 +951,14 @@ impl SwitchboardApp {
                 store,
                 then,
             }),
+            Effect::ShutDownHost => {
+                // A list asked for before the kill must not land after it.
+                self.host_gen += 1;
+                if !self.host_work.shut_down() {
+                    log::warn!("a tmux server shutdown is already out");
+                }
+                None
+            }
             Effect::Kill(host) => {
                 self.host_gen += 1;
                 failed(self.services.host.kill(&host), || {
@@ -1206,6 +1214,17 @@ impl SwitchboardApp {
                 }
             }
             Done::Wrote { write, result } => self.drain_wrote(write, result),
+            Done::ShutDown(result) => {
+                // A list asked for while the old server was going says
+                // nothing about the new one.
+                self.host_gen += 1;
+                if result.is_ok() {
+                    // Their tmux clients were attached to the old server.
+                    self.ui_state.terminals.clear();
+                    self.ui_state.snapshots.clear();
+                }
+                self.dispatch(AppAction::HostShutDown { result });
+            }
         }
     }
 
@@ -6690,6 +6709,32 @@ mod tests {
         );
         app.settle_host();
         assert_eq!(app.ui_state.captions[&id], "the last line");
+    }
+
+    /// A restart does not wait in the write lane: with a slow write
+    /// still out, the shutdown answers and the reconcile runs first, and
+    /// the panes are gone from the board.
+    #[test]
+    fn a_restart_is_answered_before_a_slow_write_lands() {
+        let host = fakes::FakeHost::default();
+        let (mut app, id, _) = app_with_a_pane(&host);
+        host.state().delay = Duration::from_millis(400);
+        app.dispatch(AppAction::SendInput {
+            id,
+            text: "slow".into(),
+        });
+        app.dispatch(AppAction::RestartHost);
+        assert!(app.core.host_restarting());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.core.host_restarting() {
+            assert!(std::time::Instant::now() < deadline, "no shutdown answer");
+            app.drain_host_work();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host.state().written.is_empty(), "the write has not landed");
+        assert_eq!(host.state().shutdowns, 1);
+        assert!(!app.core.is_running(id));
+        app.settle_host();
     }
 
     /// A slow poll is not queued behind itself.

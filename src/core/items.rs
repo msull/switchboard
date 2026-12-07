@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use switchboard_control as wire;
 
-use super::action::{AppAction, AppCore, Clock, Effect, Out};
+use super::action::{AppAction, AppCore, Clock, Effect, HOST_RESTARTING, Out};
 use super::model::{Activity, AgentKind, RecordId, SessionKind};
 
 /// Schema of an items file. A reader takes older versions; the adapter
@@ -1679,6 +1679,9 @@ impl AppCore {
     /// # Errors
     /// The reason a tap is not offered.
     pub fn item_tap_gate(&self, agent: &str, key: &str) -> Result<RecordId, &'static str> {
+        if self.host_restarting() {
+            return Err(HOST_RESTARTING);
+        }
         let id = self.standing_named(agent).ok_or("not running")?;
         let record = self.session(id).ok_or("not running")?;
         if record.kind != SessionKind::Agent(AgentKind::ClaudeCode) {

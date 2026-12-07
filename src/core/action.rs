@@ -280,6 +280,21 @@ pub enum AppAction {
     SetEnvSetup {
         open: bool,
     },
+    /// The owner confirmed a restart of the tmux server: every session
+    /// ends, the server is shut down off the frame, and the reconcile
+    /// runs on `HostShutDown`. No agent is resumed.
+    RestartHost,
+    /// `Effect::ShutDownHost` finished: the old server has exited, or
+    /// the reason it may not have.
+    HostShutDown {
+        result: Result<(), String>,
+    },
+    /// Open or close the window in which the control port's
+    /// `host.restart` is accepted. It lasts `HOST_RESTART_WINDOW`, is
+    /// used up by one restart, and is never saved.
+    SetHostRestartUnlock {
+        open: bool,
+    },
     /// The app put a fresh launch token in the record's next spawn;
     /// `hash` is its SHA-256 in hex, what `env.resolve` checks.
     RecordTokenIssued {
@@ -1041,6 +1056,9 @@ pub enum Effect {
     OpenPath(PathBuf),
     /// Drop what the host kept for a removed record (scrollback on disk).
     Forget(HostId),
+    /// End every session and wait, off the frame, for the tmux server to
+    /// exit (reports `AppAction::HostShutDown`).
+    ShutDownHost,
     StoreSecret {
         account: String,
         value: String,
@@ -1136,6 +1154,15 @@ pub const ENV_SETUP_WINDOW: Duration = Duration::from_mins(5);
 /// `session.prompt`, unless a submitted prompt clears it first: a
 /// draft the owner left longer than this is pasted over.
 pub const TYPED_HOLD: Duration = Duration::from_mins(1);
+/// How long the control port's `host.restart` stays allowed once the
+/// owner opens it. `HOST_RESTART_LOCKED` says this length in words.
+pub const HOST_RESTART_WINDOW: Duration = Duration::from_mins(5);
+/// Why `host.restart` is refused outside the window.
+pub const HOST_RESTART_LOCKED: &str = "restarting the tmux server is locked: choose Restart tmux server in Switchboard's settings menu and Allow from the control port, then send this again within five minutes";
+/// Why a launch or a pane write is refused while the server restarts.
+pub const HOST_RESTARTING: &str = "the tmux server is restarting";
+/// Why a review that waited on an agent is paused by a restart.
+pub const HOST_RESTART_PAUSE: &str = "the tmux server was restarted";
 /// Why `switchboard-env`'s setup commands are refused outside the window.
 pub const ENV_SETUP_LOCKED: &str = "environment setup is locked: choose Unlock environment setup in Switchboard's settings menu, then run this again within five minutes";
 
@@ -1396,6 +1423,13 @@ pub struct AppCore {
     /// Until when, on the clock's `mono`, `switchboard-env`'s setup
     /// commands are accepted. Transient: a restart closes it.
     pub(super) env_setup_until: Option<Duration>,
+    /// A restart of the tmux server is under way, and how the Dispatch
+    /// runner stood at the click. Transient: an app that
+    /// dies meanwhile starts into the ordinary reconcile.
+    pub(super) host_restarting: Option<super::reconcile::RunnerAfterRestart>,
+    /// Until when, on the clock's `mono`, the control port's
+    /// `host.restart` is accepted. Transient, and used up by one restart.
+    pub(super) host_restart_until: Option<Duration>,
     /// Who this installation is to a remote device; `None` until the
     /// app has loaded or made it.
     pub(super) identity: Option<Identity>,
@@ -1442,10 +1476,10 @@ pub struct AppCore {
     /// What is known about local network access under the tmux server.
     /// Transient: every start asks again.
     pub(super) lan: Option<super::lan::LanFinding>,
-    /// The tmux socket's name, for the restart instructions, once the
-    /// local network watch is on: the app then asks whether the server
-    /// outlived its app and warns before an update. Set once before
-    /// start.
+    /// The tmux socket's name once the local network watch is on. Only
+    /// its presence is read: while it is set the app asks whether the
+    /// server outlived its app and warns before an update. Set once
+    /// before start.
     pub(super) host_socket: Option<String>,
 }
 
@@ -1476,7 +1510,15 @@ impl AppCore {
             AppAction::SaveFinished(_, Ok(())) => {}
             AppAction::Failed(text) => self.error(text),
             AppAction::HostUnavailable(reason) => self.host_error = reason,
+            // While the server restarts the old panes stay in the
+            // snapshot, so the reconcile after it keeps their last output.
+            AppAction::HostListed(_) if self.host_restarting.is_some() => {}
             AppAction::HostListed(statuses) => self.host_listed(statuses, now, &mut out),
+            AppAction::RestartHost => self.restart_host(now, &mut out),
+            AppAction::HostShutDown { result } => self.host_shut_down(result, now, &mut out),
+            AppAction::SetHostRestartUnlock { open } => {
+                self.host_restart_until = open.then_some(now.mono + HOST_RESTART_WINDOW);
+            }
 
             AppAction::ShowSwitchboard => self.show(View::Switchboard, now, &mut out),
             AppAction::ShowWorkingSet(_)
@@ -1735,7 +1777,9 @@ impl AppCore {
             AppAction::SendMessage { id, text, from } => {
                 // The editor emptied itself when it queued the text, so a
                 // send that finds no pane hands the text back.
-                if from == Composer::Editor && self.running_host(id).is_none() {
+                if from == Composer::Editor
+                    && (self.host_restarting() || self.running_host(id).is_none())
+                {
                     self.primed.push((id, text.clone()));
                 }
                 self.send_to_pane(id, out, |host| Effect::SendMessage {
@@ -2399,6 +2443,9 @@ impl AppCore {
     fn tick(&mut self, now: Clock, out: &mut Out) {
         self.expire_notices(now);
         self.update_tick(now, out);
+        if self.host_restart_until.is_some_and(|t| t <= now.mono) {
+            self.host_restart_until = None;
+        }
         if self.env_setup_until.is_some_and(|t| t <= now.mono) {
             self.env_setup_until = None;
         }
@@ -3036,6 +3083,16 @@ impl AppCore {
     pub fn env_setup_until(&self) -> Option<Duration> {
         self.env_setup_until
     }
+    /// Until when the control port's `host.restart` is accepted.
+    #[must_use]
+    pub fn host_restart_until(&self) -> Option<Duration> {
+        self.host_restart_until
+    }
+    /// Whether a restart of the tmux server is under way.
+    #[must_use]
+    pub fn host_restarting(&self) -> bool {
+        self.host_restarting.is_some()
+    }
     /// Every environment set for `env.sets`: plain values included,
     /// secret ones never.
     #[must_use]
@@ -3485,7 +3542,10 @@ impl AppCore {
     /// pane ends the chance to undo a discard; one that finds no pane
     /// does not.
     fn send_to_pane(&mut self, id: RecordId, out: &mut Out, effect: impl FnOnce(HostId) -> Effect) {
-        if self.host_status(id).is_some() && self.session(id).is_some_and(|s| s.discard.is_some()) {
+        if !self.host_restarting()
+            && self.host_status(id).is_some()
+            && self.session(id).is_some_and(|s| s.discard.is_some())
+        {
             self.edit_session(id, out, |s| s.discard = None);
         }
         self.aim_at_pane(id, out, effect);
@@ -3498,6 +3558,9 @@ impl AppCore {
         out: &mut Out,
         effect: impl FnOnce(HostId) -> Effect,
     ) {
+        if self.refused_while_restarting(id, "send to") {
+            return;
+        }
         if let Some(host) = self.running_host(id) {
             out.push(effect(host));
         } else {

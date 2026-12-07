@@ -73,6 +73,8 @@ pub trait ProcessHost: Send + Sync {
         self.write_line(id, text)
     }
     fn kill(&self, id: &HostId) -> std::io::Result<()>;
+    /// Ends every session and returns once the server has exited.
+    fn shut_down(&self) -> std::io::Result<()>;
     /// The argv an external terminal runs to attach to this session.
     fn attach_command(&self, id: &HostId) -> Vec<String>;
     /// The pid of the server that hosts the sessions, or `None` when no

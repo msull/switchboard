@@ -179,6 +179,22 @@ pub fn round_status(run: &WorkflowRun, round: &Round) -> &'static str {
 impl AppCore {
     /// The workflows' transitions, split out of `dispatch` for length.
     pub(super) fn workflow_action(&mut self, action: AppAction, now: Clock, out: &mut Out) {
+        // Each of these prompts an agent, or sets the run waiting on one.
+        let prompts = matches!(
+            action,
+            AppAction::ContinueWorkflow(_)
+                | AppAction::RaiseWorkflowCap { .. }
+                | AppAction::HandOffWorkflow { .. }
+                | AppAction::UserFeedback { .. }
+                | AppAction::ObjectWorkflow { .. }
+        );
+        if prompts
+            && self.host_restarting()
+            && let Some(text) = self.host_unavailable("continue", "a review")
+        {
+            self.error(text);
+            return;
+        }
         match action {
             AppAction::StartWorkflow {
                 source,
@@ -928,7 +944,13 @@ impl AppCore {
 
     // --- user controls
 
-    fn pause_workflow(&mut self, id: WorkflowId, reason: &str, now: Clock, out: &mut Out) {
+    pub(super) fn pause_workflow(
+        &mut self,
+        id: WorkflowId,
+        reason: &str,
+        now: Clock,
+        out: &mut Out,
+    ) {
         self.halt_workflow(id, RunState::Paused(reason.to_owned()), now, out);
     }
 

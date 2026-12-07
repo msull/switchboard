@@ -6549,6 +6549,57 @@ mod workflow {
             "/p/plan.md /p/plan.feedback-2.md /p/plan.response-2.md 2/4 No further feedback."
         );
     }
+
+    /// A restart pauses a run that waits on an agent, so the file that
+    /// lands afterwards prompts no one, and Continue stays the owner's.
+    #[test]
+    fn a_host_restart_pauses_a_waiting_review_and_its_file_resumes_no_one() {
+        use crate::core::action::HOST_RESTART_PAUSE;
+        let (mut core, run, _, reviewer, planner) = started();
+        core.dispatch(
+            AppAction::HostListed(vec![running(reviewer), running(planner)]),
+            Clock::at(200),
+        );
+        let path = run_of(&core).awaited_file().unwrap().clone();
+        let e = core.dispatch(AppAction::RestartHost, Clock::at(300));
+        assert!(e.iter().any(|e| matches!(e, Effect::ShutDownHost)));
+        assert_eq!(
+            run_of(&core).state,
+            RunState::Paused(HOST_RESTART_PAUSE.into())
+        );
+        let e = core.dispatch(AppAction::ContinueWorkflow(run), Clock::at(350));
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(
+            run_of(&core).state,
+            RunState::Paused(HOST_RESTART_PAUSE.into())
+        );
+        core.dispatch(AppAction::HostShutDown { result: Ok(()) }, Clock::at(400));
+        for i in 0..SETTLE_PROBES {
+            let e = core.dispatch(
+                AppAction::RoundFileProbed {
+                    run,
+                    path: path.clone(),
+                    found: probed("No further feedback.", 9),
+                },
+                Clock::at(500 + u64::from(i)),
+            );
+            assert!(
+                !e.iter().any(|e| matches!(
+                    e,
+                    Effect::SendInput { .. }
+                        | Effect::Spawn { .. }
+                        | Effect::PrepareLaunch { .. }
+                        | Effect::PrepareResume { .. }
+                        | Effect::CheckTranscript { .. }
+                )),
+                "{e:?}"
+            );
+        }
+        assert_eq!(
+            run_of(&core).state,
+            RunState::Paused(HOST_RESTART_PAUSE.into())
+        );
+    }
 }
 
 // --- runs: one record per execution of a command
@@ -11807,6 +11858,225 @@ mod dispatch_page {
         t.attempts.last_mut().unwrap().secret = vec!["personas".into()];
         assert!(!core.artifact_read_due(&t, &path));
     }
+
+    /// The app's runner, set to come back and up, is queued behind a
+    /// Stop at the restart's end: it launches on the first silent status
+    /// past `RUNNER_LET_GO`, as the old one may still hold the lock.
+    #[test]
+    fn a_host_restart_brings_the_apps_runner_back_once_the_old_one_lets_go() {
+        use crate::core::RunnerAfterRestart;
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        let id = runner_up(&mut core);
+        core.dispatch(AppAction::DispatchStatus(Some(status(None))), Clock::at(5));
+        assert_eq!(core.runner_after_restart(), RunnerAfterRestart::ComesBack);
+        core.dispatch(AppAction::RestartHost, Clock::at(10_000));
+        // Statuses while the server goes are not the old runner letting go.
+        let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(14_000));
+        assert_eq!(spawns(&e, id), 0);
+        let e = core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(15_000),
+        );
+        assert_eq!(spawns(&e, id), 0, "the old runner may still hold the lock");
+        assert!(core.session(id).unwrap().autostart);
+        let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(16_000));
+        assert_eq!(spawns(&e, id), 0, "a silence before RUNNER_LET_GO");
+        let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(18_500));
+        assert_eq!(spawns(&e, id), 1);
+        let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(20_000));
+        assert_eq!(spawns(&e, id), 0, "launched once");
+    }
+
+    /// A Start queued at the click is neither launched nor given up on
+    /// while the server goes.
+    #[test]
+    fn a_host_restart_holds_a_queued_runner_start() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        let id = runner_up(&mut core);
+        core.dispatch(AppAction::DispatchRunnerStop, Clock::at(1_000));
+        core.dispatch(AppAction::DispatchRunnerStart, Clock::at(1_100));
+        core.dispatch(AppAction::RestartHost, Clock::at(2_000));
+        // An answer past `RUNNER_LET_GO` would drop the start and turn
+        // autostart off.
+        core.dispatch(
+            AppAction::DispatchStatus(Some(status(None))),
+            Clock::at(20_000),
+        );
+        assert!(matches!(
+            core.dispatch_state().runner_stop,
+            RunnerStop::StartWhenStopped { .. }
+        ));
+        assert!(core.session(id).unwrap().autostart);
+        assert_eq!(notices_with(&core, RUNNER_STILL_ANSWERS), 0);
+    }
+
+    #[test]
+    fn a_host_restart_leaves_a_stale_runner_alone() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        runner_up(&mut core);
+        core.dispatch(AppAction::RestartHost, Clock::at(1_000));
+        let old = stale_status(BuildId::default(), None);
+        let e = core.dispatch(AppAction::DispatchStatus(Some(old)), Clock::at(2_000));
+        assert_eq!(kills(&e), 0);
+        assert_eq!(notices_with(&core, "Restarting the runner"), 0);
+    }
+
+    #[test]
+    fn a_runner_stopped_or_started_while_the_server_restarts_stays_so() {
+        for stop in [
+            AppAction::DispatchRunnerStop,
+            AppAction::SetAutostart(RecordId::new(), false),
+        ] {
+            let (mut core, _) = loaded(vec![], vec![]);
+            configured(&mut core, "/opt/sb/dispatch");
+            let id = runner_up(&mut core);
+            core.dispatch(AppAction::RestartHost, Clock::at(1_000));
+            let stop = match stop {
+                AppAction::SetAutostart(_, on) => AppAction::SetAutostart(id, on),
+                other => other,
+            };
+            core.dispatch(stop, Clock::at(1_100));
+            core.dispatch(AppAction::HostShutDown { result: Ok(()) }, Clock::at(2_000));
+            let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(20_000));
+            assert_eq!(spawns(&e, id), 0);
+            assert!(!core.session(id).unwrap().autostart);
+        }
+
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        let id = runner_up(&mut core);
+        core.dispatch(AppAction::SetAutostart(id, false), Clock::at(5));
+        core.dispatch(AppAction::RestartHost, Clock::at(1_000));
+        core.dispatch(AppAction::DispatchRunnerStart, Clock::at(1_100));
+        core.dispatch(AppAction::HostShutDown { result: Ok(()) }, Clock::at(2_000));
+        let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(20_000));
+        assert_eq!(spawns(&e, id), 1);
+    }
+
+    /// No host list ever succeeded, so the restart's own is the first:
+    /// the runner still waits for the old one to let go.
+    #[test]
+    fn a_host_restart_before_the_first_list_still_waits_for_the_runner() {
+        let mut core = AppCore::new();
+        core.dispatch(AppAction::StoreLoaded(Ok(Loaded::default())), Clock::at(0));
+        configured(&mut core, "/opt/sb/dispatch");
+        core.dispatch(AppAction::DispatchRunnerStart, Clock::at(2));
+        let id = core.runner().expect("a runner");
+        core.dispatch(AppAction::Spawned { id, result: Ok(()) }, Clock::at(3));
+        core.dispatch(AppAction::RestartHost, Clock::at(10_000));
+        let e = core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(11_000),
+        );
+        assert_eq!(spawns(&e, id), 0);
+        let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(20_000));
+        assert_eq!(spawns(&e, id), 1);
+    }
+
+    #[test]
+    fn a_host_restart_leaves_a_runner_set_not_to_come_back_down() {
+        use crate::core::RunnerAfterRestart;
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        let id = runner_up(&mut core);
+        core.dispatch(AppAction::SetAutostart(id, false), Clock::at(5));
+        assert_eq!(core.runner_after_restart(), RunnerAfterRestart::StaysDown);
+        core.dispatch(AppAction::RestartHost, Clock::at(10_000));
+        let e = core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(11_000),
+        );
+        assert_eq!(spawns(&e, id), 0);
+        for at in [12_000, 15_000, 30_000] {
+            let e = core.dispatch(AppAction::DispatchStatus(None), Clock::at(at));
+            assert_eq!(spawns(&e, id), 0);
+        }
+        assert!(!core.session(id).unwrap().autostart);
+    }
+
+    /// A runner answers that the app's service is not running: a start
+    /// would be answered and dropped, clearing autostart, so none is
+    /// queued and the record is left as it was.
+    #[test]
+    fn a_host_restart_starts_nothing_while_an_outside_runner_answers() {
+        use crate::core::RunnerAfterRestart;
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        let id = runner_up(&mut core);
+        core.dispatch(AppAction::HostListed(vec![]), Clock::at(5));
+        core.dispatch(AppAction::DispatchStatus(Some(status(None))), Clock::at(6));
+        assert_eq!(core.runner_standing(), RunnerStanding::Outside);
+        assert!(core.session(id).unwrap().autostart);
+        let cost = core.restart_cost(Clock::at(7).wall);
+        assert_eq!(
+            cost.dispatch.map(|d| d.runner),
+            Some(RunnerAfterRestart::NotRunByApp)
+        );
+        core.dispatch(AppAction::RestartHost, Clock::at(10_000));
+        let e = core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(11_000),
+        );
+        assert_eq!(spawns(&e, id), 0);
+        assert_eq!(core.dispatch_state().runner_stop, RunnerStop::None);
+        for (at, answered) in [
+            (12_000, true),
+            (15_000, false),
+            (20_000, true),
+            (30_000, false),
+        ] {
+            let st = answered.then(|| status(None));
+            let e = core.dispatch(AppAction::DispatchStatus(st), Clock::at(at));
+            assert_eq!(spawns(&e, id), 0);
+        }
+        assert!(core.session(id).unwrap().autostart, "autostart left on");
+        assert!(
+            !core
+                .notices()
+                .iter()
+                .any(|n| n.text == RUNNER_STILL_ANSWERS),
+            "{:?}",
+            core.notices()
+        );
+    }
+
+    /// The confirmation's Dispatch part: the runner's fate, and each
+    /// ticket with an open attempt by number and title.
+    #[test]
+    fn the_restart_cost_names_the_open_attempts_and_their_tickets() {
+        use crate::core::RunnerAfterRestart;
+        let (mut core, _) = loaded(vec![], vec![]);
+        configured(&mut core, "/opt/sb/dispatch");
+        runner_up(&mut core);
+        let mut st = status(None);
+        st.tickets[0].attempts[0].state = "running".into();
+        let mut keyed = st.tickets[0].clone();
+        keyed.id = "t2".into();
+        keyed.number = None;
+        keyed.key = Some("ABC-9".into());
+        keyed.title = "Keyed".into();
+        keyed.attempts.push(keyed.attempts[0].clone());
+        let mut bare = keyed.clone();
+        bare.id = "t3".into();
+        bare.key = None;
+        bare.title = "Bare".into();
+        bare.attempts.truncate(1);
+        let mut idle = st.tickets[0].clone();
+        idle.id = "t4".into();
+        idle.attempts[0].state = "complete".into();
+        st.tickets.extend([keyed, bare, idle]);
+        core.dispatch(AppAction::DispatchStatus(Some(st)), Clock::at(5));
+        let dispatch = core.restart_cost(Clock::at(6).wall).dispatch.unwrap();
+        assert_eq!(dispatch.runner, RunnerAfterRestart::ComesBack);
+        assert_eq!(dispatch.open_attempts, 4);
+        assert_eq!(
+            dispatch.tickets,
+            ["#104 One file per entry", "ABC-9 Keyed", "t3 Bare"]
+        );
+    }
 }
 
 // --- environment sets: resolution, the setup window, grants and tokens
@@ -16786,6 +17056,37 @@ mod items {
         assert_eq!(typed(&second), vec!["d1 merge".to_owned()]);
     }
 
+    /// While the server restarts the pane still reads as running: a held
+    /// line and an answered ask stay where they are, and a new send is
+    /// refused with nothing stored.
+    #[test]
+    fn nothing_held_is_typed_while_the_server_restarts() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        let effects = send(&mut core, &[("D1", "merge")], 20);
+        finish(&mut core, &effects, Ok(()));
+        core.session_mut(id).unwrap().asking = Some(Ask {
+            answer: Some("yes".into()),
+            kind: AskKind::Confirm,
+            ..Ask::note("go?", Clock::at(21).wall)
+        });
+        core.dispatch(AppAction::RestartHost, Clock::at(25));
+        let stop = EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        };
+        let at_stop = core.dispatch(hook(id, stop, 30_000), Clock::at(30_000));
+        assert!(typed(&at_stop).is_empty(), "{at_stop:?}");
+        assert!(core.session(id).unwrap().asking.is_some());
+        assert!(
+            core.item_board("ops", Clock::at(31_000).wall, UNIX_EPOCH)
+                .held
+        );
+        assert!(send(&mut core, &[("D2", "wait")], 32_000).is_empty());
+        assert!(store(&core).item("D2").unwrap().answer.is_none());
+    }
+
     #[test]
     fn a_held_line_whose_pane_is_gone_is_dropped_and_the_answers_stay() {
         let (mut core, id) = core_with(agent(), true);
@@ -18094,8 +18395,9 @@ mod items {
 
 mod lan {
     use super::*;
-    use crate::core::lan::{LanRefusal, RestartCost};
+    use crate::core::lan::LanRefusal;
     use crate::core::{ControlAction, token_hash};
+    use crate::core::{LiveCounts, RestartCost};
 
     fn at(core: &mut AppCore, action: AppAction) -> Vec<Effect> {
         core.dispatch(action, Clock::at(10))
@@ -18280,17 +18582,22 @@ mod lan {
         // The last shell is not running.
         let host: Vec<HostStatus> = ids[..6].iter().map(|id| running(*id)).collect();
         let (core, _) = loaded(vec![w], host);
-        let cost = core.restart_cost();
+        let cost = core.restart_cost(Clock::at(10).wall);
         assert_eq!(
-            (cost.agents, cost.shells, cost.services, cost.commands),
-            (3, 1, 1, 1)
+            cost.live,
+            LiveCounts {
+                agents: 3,
+                shells: 1,
+                commands: 1,
+                services: 1,
+            }
         );
-        assert_eq!(cost.total(), 6);
-        assert_eq!(cost.waiting, 1);
+        assert_eq!(cost.live.total(), 6);
+        assert_eq!(cost.waiting.len(), 1);
         // The Codex agent has no hooks, so a running one counts as busy.
-        assert_eq!(cost.working, 2, "{cost:?}");
+        assert_eq!(cost.mid_turn.len(), 2, "{cost:?}");
         assert_eq!(
-            loaded(vec![], vec![]).0.restart_cost(),
+            loaded(vec![], vec![]).0.restart_cost(Clock::at(10).wall),
             RestartCost::default()
         );
     }
@@ -18300,21 +18607,21 @@ mod lan {
         let (mut core, _) = with_agent();
         core.watch_local_network("switchboard-test-444");
         refused(&mut core, "192.0.2.1:1", true);
-        let lines = core.lan_lines().join("\n");
+        let lines = core.lan_lines(Clock::at(10).wall).join("\n");
         assert!(lines.contains("while /usr/bin/nc reached it"), "{lines}");
         assert!(!lines.contains("Restarting"), "{lines}");
         assert!(!lines.contains("kill-server"), "{lines}");
 
         let (mut core, _) = with_agent();
         refused(&mut core, "192.0.2.1:1", false);
-        let lines = core.lan_lines().join("\n");
+        let lines = core.lan_lines(Clock::at(10).wall).join("\n");
         assert!(lines.contains("may just be unreachable"), "{lines}");
         assert!(!lines.contains("Restarting"), "{lines}");
 
         let (mut core, _) = with_agent();
         core.watch_local_network("switchboard-test-444");
         at(&mut core, AppAction::HostServerOutlived(7));
-        let lines = core.lan_lines().join("\n");
+        let lines = core.lan_lines(Clock::at(10).wall).join("\n");
         assert!(
             lines.contains("already running when Switchboard started"),
             "{lines}"
@@ -18323,11 +18630,47 @@ mod lan {
             lines.contains("It ends 1 running session: 1 agent, 0 shells"),
             "{lines}"
         );
-        assert!(
-            lines.contains("tmux -L switchboard-test-444 kill-server"),
-            "{lines}"
-        );
+        // The dialog's button is the way to restart now, not a terminal.
+        assert!(!lines.contains("kill-server"), "{lines}");
+        assert!(core.lan_offers_restart());
         assert!(lines.contains("Local Network"), "{lines}");
+    }
+
+    #[test]
+    fn only_an_outlived_server_offers_the_restart() {
+        let (mut core, _) = with_agent();
+        core.watch_local_network("switchboard-test-444");
+        refused(&mut core, "192.0.2.1:1", true);
+        assert!(!core.lan_offers_restart(), "this run's own server");
+        at(&mut core, AppAction::HostServerOutlived(7));
+        assert!(core.lan_offers_restart());
+    }
+
+    #[test]
+    fn a_restart_from_the_app_clears_the_outlived_finding() {
+        let (mut core, _) = with_agent();
+        core.watch_local_network("switchboard-test-444");
+        at(&mut core, AppAction::HostServerOutlived(7));
+        let effects = at(&mut core, AppAction::RestartHost);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::ShutDownHost)),
+            "{effects:?}"
+        );
+        at(&mut core, AppAction::HostShutDown { result: Ok(()) });
+        // The poll asks for the pid while the finding stands; the old
+        // server is gone, so it answers none, or a new server's pid.
+        assert_eq!(core.lan_outlived(), Some(7));
+        at(&mut core, AppAction::HostServerChecked(None));
+        assert_eq!(core.lan_finding(), None);
+        assert!(!core.lan_offers_restart());
+
+        let (mut core, _) = with_agent();
+        core.watch_local_network("switchboard-test-444");
+        at(&mut core, AppAction::HostServerOutlived(7));
+        at(&mut core, AppAction::RestartHost);
+        at(&mut core, AppAction::HostShutDown { result: Ok(()) });
+        at(&mut core, AppAction::HostServerChecked(Some(8)));
+        assert_eq!(core.lan_finding(), None, "a new server is this run's");
     }
 
     #[test]
@@ -18341,5 +18684,412 @@ mod lan {
         let (mut idle, _) = loaded(vec![], vec![]);
         idle.watch_local_network("switchboard");
         assert_eq!(idle.lan_update_warning(), None, "nothing running");
+    }
+}
+
+// --- restarting the tmux server
+
+mod host_restart {
+    use super::*;
+    use crate::core::action::{HOST_RESTART_LOCKED, HOST_RESTARTING};
+    use crate::core::model::{Definition, Run};
+    use crate::core::{Ask, AskKind, Composer, ControlAction, LiveCounts};
+
+    fn shutdowns(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::ShutDownHost))
+            .count()
+    }
+
+    struct Fixture {
+        core: AppCore,
+        pid: ProjectId,
+        working: RecordId,
+        waiting: RecordId,
+        shell: RecordId,
+        approved: RecordId,
+        unapproved: RecordId,
+        plain: RecordId,
+    }
+
+    /// A working agent and one waiting on the owner, both resumable; a
+    /// shell; and three running services: a user-made autostart one, a
+    /// file entry asking for autostart without approval, and one without
+    /// autostart that has an open run.
+    fn fixture() -> Fixture {
+        let p = project("p");
+        let pid = p.id;
+        let mut w = Workspace::new(p);
+        let mut working = record(pid, agent(), 0);
+        working.name = "builder".into();
+        working.resume = Some(claude_handle());
+        working.activity = Activity::Working;
+        let mut waiting = record(pid, agent(), 1);
+        waiting.name = "asker".into();
+        waiting.resume = Some(claude_handle());
+        waiting.activity = Activity::WaitingOnYou;
+        let shell = record(pid, SessionKind::Shell, 2);
+        let mut approved = record(pid, SessionKind::Service, 3);
+        approved.name = "web".into();
+        approved.autostart = true;
+        let mut unapproved = record(pid, SessionKind::Service, 4);
+        unapproved.name = "db".into();
+        unapproved.source = Some(Definition {
+            name: "db".into(),
+            hash: "h".into(),
+            autostart: true,
+            ..Definition::default()
+        });
+        let mut plain = record(pid, SessionKind::Service, 5);
+        plain.name = "worker".into();
+        plain.runs.push(Run {
+            n: 1,
+            started: Clock::at(0).wall,
+            ended: None,
+            exit: None,
+            log: "x-r1.vt".into(),
+            artifacts: Vec::new(),
+        });
+        let ids = [
+            working.id,
+            waiting.id,
+            shell.id,
+            approved.id,
+            unapproved.id,
+            plain.id,
+        ];
+        w.sessions
+            .extend([working, waiting, shell, approved, unapproved, plain]);
+        let mut host: Vec<HostStatus> = ids.iter().map(|id| running(*id)).collect();
+        host[2].last_activity = Some(Clock::at(50_000).wall);
+        let (core, effects) = loaded(vec![w], host);
+        assert!(spawns(&effects).is_empty());
+        Fixture {
+            core,
+            pid,
+            working: ids[0],
+            waiting: ids[1],
+            shell: ids[2],
+            approved: ids[3],
+            unapproved: ids[4],
+            plain: ids[5],
+        }
+    }
+
+    #[test]
+    fn a_restart_ends_everything_and_starts_only_approved_autostart_services() {
+        let Fixture {
+            mut core,
+            working,
+            waiting,
+            shell,
+            approved,
+            unapproved,
+            plain,
+            ..
+        } = fixture();
+        let e = core.dispatch(AppAction::RestartHost, Clock::at(100_000));
+        assert_eq!(shutdowns(&e), 1);
+        assert!(spawns(&e).is_empty());
+        assert!(!e.iter().any(|e| matches!(e, Effect::Kill(_))));
+        assert!(core.host_restarting());
+        // A list while the server goes changes nothing.
+        let e = core.dispatch(AppAction::HostListed(vec![]), Clock::at(101_000));
+        assert!(e.is_empty(), "{e:?}");
+        assert!(core.is_running(working));
+        let e = core.dispatch(AppAction::RestartHost, Clock::at(101_500));
+        assert_eq!(shutdowns(&e), 0, "one at a time");
+
+        let e = core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(102_000),
+        );
+        assert!(!core.host_restarting());
+        let started: Vec<RecordId> = spawns(&e)
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Spawn { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [approved]);
+        assert!(!e.iter().any(|e| matches!(
+            e,
+            Effect::PrepareLaunch { .. }
+                | Effect::PrepareResume { .. }
+                | Effect::CheckTranscript { .. }
+        )));
+        for id in [working, waiting, shell, unapproved, plain] {
+            assert!(!core.is_running(id));
+            assert!(core.host_status(id).is_none());
+            assert_eq!(core.card_state(id), CardState::NotRunning);
+        }
+        for id in [working, waiting] {
+            assert!(core.session(id).unwrap().resume.is_some(), "handle kept");
+        }
+        assert_eq!(
+            core.session(shell).unwrap().last_seen,
+            Clock::at(50_000).wall,
+            "last output kept"
+        );
+        let run = core.session(plain).unwrap().last_run().unwrap();
+        assert!(run.ended.is_some());
+        assert_eq!(run.exit, None);
+        // The next poll is ordinary and starts nothing more.
+        let e = core.dispatch(AppAction::HostListed(vec![]), Clock::at(103_000));
+        assert!(spawns(&e).is_empty());
+    }
+
+    #[test]
+    fn a_failed_shutdown_starts_nothing_and_says_so() {
+        let Fixture { mut core, .. } = fixture();
+        core.dispatch(AppAction::RestartHost, Clock::at(100_000));
+        let e = core.dispatch(
+            AppAction::HostShutDown {
+                result: Err("the tmux server (pid 9) has not exited".into()),
+            },
+            Clock::at(102_000),
+        );
+        assert!(spawns(&e).is_empty());
+        assert!(!core.host_restarting());
+        let notice = core.notice().unwrap();
+        assert!(notice.is_error);
+        assert!(notice.text.contains("has not exited"), "{}", notice.text);
+        assert!(notice.text.contains("restart again"), "{}", notice.text);
+    }
+
+    #[test]
+    fn a_read_only_or_hostless_instance_refuses() {
+        let mut core = AppCore::new();
+        core.dispatch(
+            AppAction::StoreLoaded(Err(StoreError::Locked)),
+            Clock::at(0),
+        );
+        let e = core.dispatch(AppAction::RestartHost, Clock::at(1));
+        assert_eq!(shutdowns(&e), 0);
+        assert!(!core.host_restarting());
+        assert!(
+            core.notices()
+                .iter()
+                .any(|n| n.text.contains("cannot restart the tmux server"))
+        );
+
+        let Fixture { mut core, .. } = fixture();
+        core.dispatch(
+            AppAction::HostUnavailable(Some("tmux not found".into())),
+            Clock::at(1),
+        );
+        let e = core.dispatch(AppAction::RestartHost, Clock::at(2));
+        assert_eq!(shutdowns(&e), 0);
+        assert!(core.notice().unwrap().text.contains("tmux not found"));
+    }
+
+    #[test]
+    fn a_launch_while_the_server_restarts_is_refused() {
+        let Fixture {
+            mut core,
+            pid,
+            working,
+            ..
+        } = fixture();
+        core.dispatch(AppAction::RestartHost, Clock::at(100_000));
+        let (_, e) = new_session(&mut core, pid, SessionKind::Shell, Launch::Shell);
+        assert!(spawns(&e).is_empty());
+        let (_, e) = new_session(&mut core, pid, agent(), Launch::Argv(vec![]));
+        assert!(!e.iter().any(|e| matches!(e, Effect::PrepareLaunch { .. })));
+        assert!(
+            core.notices()
+                .iter()
+                .any(|n| n.text.contains(HOST_RESTARTING))
+        );
+        core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(102_000),
+        );
+        let e = core.dispatch(AppAction::ReturnToSession(working), Clock::at(103_000));
+        assert!(
+            e.iter()
+                .any(|e| matches!(e, Effect::CheckTranscript { .. })),
+            "a click resumes as before: {e:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_is_typed_into_a_pane_while_the_server_restarts() {
+        let Fixture {
+            mut core,
+            working,
+            waiting,
+            ..
+        } = fixture();
+        let asked = Clock::at(5).wall;
+        {
+            let record = core.session_mut(waiting).unwrap();
+            record.activity = Activity::Idle;
+            record.asking = Some(Ask {
+                kind: AskKind::Confirm,
+                ..Ask::note("go?", asked)
+            });
+        }
+        core.dispatch(AppAction::RestartHost, Clock::at(100_000));
+        for action in [
+            AppAction::AnswerAsk {
+                id: waiting,
+                at: asked,
+                answer: "yes".into(),
+            },
+            AppAction::SendInput {
+                id: working,
+                text: "hi".into(),
+            },
+            AppAction::SendMessage {
+                id: working,
+                text: "draft".into(),
+                from: Composer::Editor,
+            },
+            AppAction::Interrupt(working),
+        ] {
+            let e = core.dispatch(action, Clock::at(101_000));
+            assert!(e.is_empty(), "{e:?}");
+            let notice = core.notice().unwrap();
+            assert!(notice.text.contains(HOST_RESTARTING), "{}", notice.text);
+        }
+        let ask = core.session(waiting).unwrap().asking.as_ref().unwrap();
+        assert_eq!(ask.answer, None, "the question stands");
+        assert_eq!(core.take_primed(), [(working, "draft".to_owned())]);
+        for action in [
+            ControlAction::SendInput {
+                id: working,
+                text: "hi".into(),
+            },
+            ControlAction::Prompt {
+                id: waiting,
+                text: "hi".into(),
+            },
+        ] {
+            let e = core.dispatch(
+                AppAction::Control {
+                    op: "send".into(),
+                    action,
+                },
+                Clock::at(102_000),
+            );
+            assert!(
+                !e.iter().any(|e| matches!(e, Effect::SendInput { .. })),
+                "{e:?}"
+            );
+            let error = core.take_control_outcome("send").unwrap().error;
+            assert!(error.unwrap().contains(HOST_RESTARTING));
+        }
+    }
+
+    #[test]
+    fn a_queued_codex_launch_is_dropped() {
+        let (mut core, pid, _) = with_records(&[], |_| None);
+        let (first, _) = new_session(&mut core, pid, codex(), Launch::Argv(vec![]));
+        let (second, _) = new_session(&mut core, pid, codex(), Launch::Argv(vec![]));
+        assert!(core.queued_codex(second));
+        core.dispatch(AppAction::RestartHost, Clock::at(8_000));
+        assert!(!core.queued_codex(second));
+        assert!(!core.is_in_flight(second));
+        let e = core.dispatch(
+            AppAction::LaunchPrepared {
+                id: first,
+                result: Err("gone".into()),
+            },
+            Clock::at(8_100),
+        );
+        assert!(
+            !e.iter()
+                .any(|e| matches!(e, Effect::PrepareLaunch { id, .. } if *id == second))
+        );
+    }
+
+    fn control(core: &mut AppCore, at: u64) -> (Vec<Effect>, Option<String>) {
+        let op = format!("op-{at}");
+        let e = core.dispatch(
+            AppAction::Control {
+                op: op.clone(),
+                action: ControlAction::RestartHost,
+            },
+            Clock::at(at),
+        );
+        (e, core.take_control_outcome(&op).expect("an outcome").error)
+    }
+
+    #[test]
+    fn the_control_port_restarts_only_inside_the_owners_window_and_once() {
+        let Fixture { mut core, .. } = fixture();
+        let (e, error) = control(&mut core, 1_000);
+        assert_eq!(shutdowns(&e), 0);
+        assert_eq!(error.as_deref(), Some(HOST_RESTART_LOCKED));
+        core.dispatch(
+            AppAction::SetHostRestartUnlock { open: true },
+            Clock::at(2_000),
+        );
+        assert!(core.host_restart_until().is_some());
+        let (e, error) = control(&mut core, 3_000);
+        assert_eq!(error, None);
+        assert_eq!(shutdowns(&e), 1);
+        assert!(core.host_restart_until().is_none(), "used up");
+        core.dispatch(AppAction::HostShutDown { result: Ok(()) }, Clock::at(4_000));
+        let (e, error) = control(&mut core, 5_000);
+        assert_eq!(shutdowns(&e), 0);
+        assert_eq!(error.as_deref(), Some(HOST_RESTART_LOCKED));
+    }
+
+    #[test]
+    fn the_control_window_expires_on_tick() {
+        let Fixture { mut core, .. } = fixture();
+        core.dispatch(
+            AppAction::SetHostRestartUnlock { open: true },
+            Clock::at(1_000),
+        );
+        core.dispatch(AppAction::Tick, Clock::at(1_000 + 299_000));
+        assert!(core.host_restart_until().is_some());
+        core.dispatch(AppAction::Tick, Clock::at(1_000 + 300_000));
+        assert!(core.host_restart_until().is_none());
+        let (e, error) = control(&mut core, 302_000);
+        assert_eq!(shutdowns(&e), 0);
+        assert_eq!(error.as_deref(), Some(HOST_RESTART_LOCKED));
+        core.dispatch(
+            AppAction::SetHostRestartUnlock { open: true },
+            Clock::at(303_000),
+        );
+        core.dispatch(
+            AppAction::SetHostRestartUnlock { open: false },
+            Clock::at(303_500),
+        );
+        assert!(core.host_restart_until().is_none(), "locked by hand");
+    }
+
+    #[test]
+    fn the_restart_cost_counts_and_names_what_ends() {
+        let Fixture { mut core, .. } = fixture();
+        let cost = core.restart_cost(Clock::at(60_000).wall);
+        assert_eq!(
+            cost.live,
+            LiveCounts {
+                agents: 2,
+                shells: 1,
+                commands: 0,
+                services: 3,
+            }
+        );
+        assert_eq!(cost.mid_turn, ["builder"]);
+        assert_eq!(cost.waiting, ["asker"]);
+        assert_eq!(cost.starts_again, ["web"]);
+        assert_eq!(cost.reviews_paused, 0);
+        assert!(cost.dispatch.is_none(), "no runner, none answers");
+        // Nothing runs after the restart.
+        core.dispatch(AppAction::RestartHost, Clock::at(100_000));
+        core.dispatch(
+            AppAction::HostShutDown { result: Ok(()) },
+            Clock::at(102_000),
+        );
+        let cost = core.restart_cost(Clock::at(103_000).wall);
+        assert_eq!(cost.live.total(), 0);
+        assert!(cost.mid_turn.is_empty() && cost.waiting.is_empty());
     }
 }

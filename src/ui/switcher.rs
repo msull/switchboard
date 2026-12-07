@@ -70,6 +70,7 @@ pub fn settings_menu(
                 cx.state.remote_dialog = Some(super::remote::RemoteDraft::open(cx.core));
                 ui.close();
             }
+            restart_host_item(cx, ui);
             // `switchboard-env`'s setup commands are accepted only while
             // this is open, so an agent cannot grant itself credentials.
             let unlocked = cx.core.env_setup_until().is_some();
@@ -313,4 +314,18 @@ pub fn toasts(cx: &mut DrawCtx<'_>, ctx: &Context, window: Option<RecordId>) {
                 cx.dispatch(AppAction::DismissNotice);
             }
         });
+}
+
+/// Opens the restart confirmation; off while a restart would be refused.
+fn restart_host_item(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
+    let can_restart = cx.core.host_restart_refusal().is_none();
+    if ui
+        .add_enabled_ui(can_restart, |ui| theme::ghost(ui, "Restart tmux server…"))
+        .inner
+        .on_hover_text("Ends every session, then starts approved autostart services again")
+        .clicked()
+    {
+        cx.state.confirm_host_restart = true;
+        ui.close();
+    }
 }

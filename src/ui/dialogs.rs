@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use egui::{Context, RichText, Ui};
 
 use super::{DrawCtx, GAP, theme};
-use crate::core::{AgentKind, AppAction, Launch, Project, ProjectId, SessionKind, SpaceId};
+use crate::core::{
+    AgentKind, AppAction, Launch, Project, ProjectId, RestartCost, RunnerAfterRestart, SessionKind,
+    SpaceId,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct AddProjectDraft {
@@ -88,6 +91,144 @@ pub fn show(cx: &mut DrawCtx<'_>, ctx: &Context) {
     message_links(cx, ctx);
     delete_set(cx, ctx);
     space_editor(cx, ctx);
+    confirm_host_restart(cx, ctx);
+}
+
+/// `1 agent`, `3 shells`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The confirmation before the tmux server restarts: what ends, what
+/// starts again, and what Dispatch does about it, worked out afresh each
+/// frame. Mid-turn work is listed, never a reason to refuse.
+fn confirm_host_restart(cx: &mut DrawCtx<'_>, ctx: &Context) {
+    if !cx.state.confirm_host_restart {
+        return;
+    }
+    let cost = cx.core.restart_cost(std::time::SystemTime::now());
+    let unlocked = cx.core.host_restart_until().is_some();
+    let ready = cx.core.host_restart_refusal().is_none();
+    let mut done = false;
+    dialog(ctx, "Restart the tmux server", |ui| {
+        ui.set_max_width(520.0);
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| host_restart_cost_lines(ui, &cost));
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            let label = if unlocked {
+                "Lock"
+            } else {
+                "Allow from the control port (5 min)"
+            };
+            if theme::ghost(ui, label)
+                .on_hover_text("Lets one host.restart over control.sock do this, once")
+                .clicked()
+            {
+                cx.dispatch(AppAction::SetHostRestartUnlock { open: !unlocked });
+            }
+            if unlocked {
+                ui.label(RichText::new("allowed once").color(p.n600));
+            }
+        });
+        let (confirmed, cancelled) = dialog_actions(ui, "Restart tmux server", ready);
+        if confirmed {
+            cx.dispatch(AppAction::RestartHost);
+            done = true;
+        }
+        if cancelled {
+            done = true;
+        }
+    });
+    if done || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        cx.state.confirm_host_restart = false;
+    }
+}
+
+/// The body of the restart confirmation.
+fn host_restart_cost_lines(ui: &mut Ui, cost: &RestartCost) {
+    let p = theme::palette(ui);
+    let list = |ui: &mut Ui, names: &[String]| {
+        for name in names {
+            ui.label(format!("· {name}"));
+        }
+    };
+    ui.label("Every session, shell, command and service Switchboard runs on this Mac ends.");
+    let live = cost.live;
+    if live.total() == 0 {
+        ui.label(RichText::new("Nothing is running now.").color(p.n600));
+    } else {
+        let parts: Vec<String> = [
+            (live.agents, "agent", "agents"),
+            (live.shells, "shell", "shells"),
+            (live.commands, "command", "commands"),
+            (live.services, "service", "services"),
+        ]
+        .into_iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, one, many)| count(n, one, many))
+        .collect();
+        ui.label(format!("Running now: {}.", parts.join(", ")));
+    }
+    if !cost.mid_turn.is_empty() {
+        ui.label(theme::strong_text("Mid-turn"));
+        list(ui, &cost.mid_turn);
+        ui.label("A turn in progress is cut off and may be lost; the session can be resumed.");
+    }
+    if !cost.waiting.is_empty() {
+        ui.label(theme::strong_text("Waiting on you"));
+        list(ui, &cost.waiting);
+    }
+    let runner_back = cost
+        .dispatch
+        .as_ref()
+        .is_some_and(|d| d.runner == RunnerAfterRestart::ComesBack);
+    if cost.starts_again.is_empty() {
+        // The runner is a service too, named under Dispatch below.
+        ui.label(if runner_back {
+            "Starts again: no other services."
+        } else {
+            "Starts again: none of the services."
+        });
+    } else {
+        ui.label(format!("Starts again: {}.", cost.starts_again.join(", ")));
+    }
+    ui.label("No agent is resumed.");
+    if cost.reviews_paused > 0 {
+        ui.label(format!(
+            "{} until you continue them.",
+            count(cost.reviews_paused, "review pauses", "reviews pause")
+        ));
+    }
+    ui.label("A process that ignores hang-up keeps running.");
+    let Some(dispatch) = &cost.dispatch else {
+        return;
+    };
+    ui.label(theme::strong_text("Dispatch"));
+    ui.label(match dispatch.runner {
+        RunnerAfterRestart::ComesBack => "Dispatch runner: comes back by itself.",
+        RunnerAfterRestart::NotRunByApp => {
+            "A runner is up that the app's runner service is not running. The restart does not \
+             start it again; one in a session here ends with it."
+        }
+        RunnerAfterRestart::StaysDown => "Dispatch runner: does not come back.",
+    });
+    if dispatch.open_attempts > 0 {
+        ui.label(format!(
+            "{} on:",
+            count(dispatch.open_attempts, "open attempt", "open attempts")
+        ));
+        list(ui, &dispatch.tickets);
+    }
+    if dispatch.runner != RunnerAfterRestart::StaysDown {
+        ui.label(
+            "An attempt whose agent is cut off fails or is held and asks you before it runs \
+             again. Lost checks start again by themselves, and a runner that is up goes on \
+             scheduling, which can start paid agent runs without a click.",
+        );
+    }
 }
 
 /// Name a new space, or rename the active one. Enter or the button

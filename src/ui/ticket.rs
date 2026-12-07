@@ -177,7 +177,7 @@ fn plan_feedback(cx: &mut DrawCtx<'_>, ui: &mut Ui, d: &DecisionView) {
                 .entry(d.id.clone())
                 .or_default();
             let hint = "What the planner should change; Dispatch sends it as the next round";
-            if super::workflow::feedback_block(ui, draft, field, hint, &meta) {
+            if super::workflow::feedback_block(ui, draft, field, hint, &meta, true) {
                 send = Some(draft.trim().to_owned());
             }
         });

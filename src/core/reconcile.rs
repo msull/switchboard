@@ -2,11 +2,17 @@
 //! list go in; card states come out, and the only launches are trusted
 //! `autostart` services whose pane is gone. Agents are never resumed
 //! here: a resume costs money, so it waits for a click.
+//!
+//! A restart of the tmux server lives here too: what it would end, the
+//! refusal, and the same reconcile over the empty server that follows.
 
-use crate::core::action::{AppCore, Clock, Effect, FlightKind, Out, View};
+use std::time::SystemTime;
+
+use crate::core::action::{AppCore, Clock, Effect, FlightKind, HOST_RESTART_PAUSE, Out, View};
+use crate::core::dispatch::{RunnerStanding, RunnerStop, attempt_open, ticket_source};
 use crate::core::model::{
-    AgentKind, Launch, ProjectId, RUNS_KEPT, RecordId, Run, SavedView, SessionKind, SessionRecord,
-    Space, SpaceId, VIEWS_SCHEMA_VERSION,
+    AgentKind, CardState, Launch, ProjectId, RUNS_KEPT, RecordId, Run, SavedView, SessionKind,
+    SessionRecord, Space, SpaceId, VIEWS_SCHEMA_VERSION,
 };
 use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
 use crate::ports::store::{Loaded, StoreError};
@@ -16,6 +22,70 @@ use crate::ports::store::{Loaded, StoreError};
 const QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub use switchboard_control::{RECORD_ID_ENV, RECORD_TOKEN_ENV};
+
+/// What a restart of the tmux server does to the Dispatch runner, as
+/// seen at the click while the snapshot still holds the old panes. Only
+/// `NotRunByApp` binds the restart's end, which reads the record's
+/// autostart again, so a Stop or Start made meanwhile stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerAfterRestart {
+    /// The app's runner service is set to come back, and its pane is
+    /// live or no runner answers: a start is queued for when the old
+    /// one has let go.
+    ComesBack,
+    /// A runner answers that the app's service is not running; nothing
+    /// is started, since a start would be answered and dropped.
+    NotRunByApp,
+    /// No runner comes back.
+    StaysDown,
+}
+
+/// Running panes by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveCounts {
+    pub agents: usize,
+    pub shells: usize,
+    pub commands: usize,
+    pub services: usize,
+}
+
+impl LiveCounts {
+    /// Every running pane, whatever its kind.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.agents + self.shells + self.commands + self.services
+    }
+}
+
+/// What the Dispatch part of the confirmation says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchCost {
+    pub runner: RunnerAfterRestart,
+    /// How many attempts are starting or running, as of the last status.
+    pub open_attempts: usize,
+    /// Each ticket with an open attempt: `#463 title`.
+    pub tickets: Vec<String>,
+}
+
+/// What a restart of the tmux server would end and start, for the
+/// confirmation. Worked out each frame from the core; never saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartCost {
+    /// Running panes by kind.
+    pub live: LiveCounts,
+    /// Agents in a turn, starting, or holding background work, by name.
+    pub mid_turn: Vec<String>,
+    /// Sessions waiting on the owner, by name.
+    pub waiting: Vec<String>,
+    /// The services that start again by themselves, by name; the runner
+    /// is left to `dispatch`.
+    pub starts_again: Vec<String>,
+    /// Review runs waiting on an agent, which the restart pauses.
+    pub reviews_paused: usize,
+    /// Shown when a runner record exists, a runner answers or an attempt
+    /// is open.
+    pub dispatch: Option<DispatchCost>,
+}
 
 impl AppCore {
     pub(super) fn store_loaded(&mut self, result: Result<Loaded, StoreError>, out: &mut Out) {
@@ -183,7 +253,7 @@ impl AppCore {
         }
         if self.store_loaded && !self.reconciled {
             self.reconciled = true;
-            self.autostart_services(now, out);
+            self.autostart_services(None, now, out);
         }
     }
 
@@ -207,11 +277,14 @@ impl AppCore {
         }
     }
 
-    fn autostart_services(&mut self, now: Clock, out: &mut Out) {
+    /// Launch every trusted autostart service whose pane is gone, but
+    /// `skip`: after a server restart the runner's own decision stands.
+    fn autostart_services(&mut self, skip: Option<RecordId>, now: Clock, out: &mut Out) {
         let cold: Vec<_> = self
             .workspaces
             .iter()
             .flat_map(|w| &w.sessions)
+            .filter(|s| Some(s.id) != skip)
             .filter(|s| s.kind == SessionKind::Service && s.effective_autostart())
             .filter(|s| self.host_status(s.id).is_none() && !self.is_in_flight(s.id))
             .map(|s| s.id)
@@ -230,6 +303,9 @@ impl AppCore {
         now: Clock,
         out: &mut Out,
     ) {
+        if self.refused_while_restarting(id, "start") {
+            return;
+        }
         let Some(record) = self.session(id) else {
             return;
         };
@@ -315,6 +391,169 @@ impl AppCore {
         if let Some(find) = find {
             out.push(find);
         }
+    }
+}
+
+impl AppCore {
+    /// What becomes of the Dispatch runner if the server restarts now.
+    #[must_use]
+    pub fn runner_after_restart(&self) -> RunnerAfterRestart {
+        let live = matches!(
+            self.runner_standing(),
+            RunnerStanding::Up { .. } | RunnerStanding::Starting
+        );
+        let answers = self.dispatch.connected;
+        let returns = self
+            .runner()
+            .and_then(|id| self.session(id))
+            .is_some_and(SessionRecord::effective_autostart);
+        if returns && (live || !answers) {
+            RunnerAfterRestart::ComesBack
+        } else if answers && !live {
+            RunnerAfterRestart::NotRunByApp
+        } else {
+            RunnerAfterRestart::StaysDown
+        }
+    }
+
+    /// The running panes by kind, over every space.
+    #[must_use]
+    pub fn live_counts(&self) -> LiveCounts {
+        let mut live = LiveCounts::default();
+        for s in self.workspaces.iter().flat_map(|w| &w.sessions) {
+            if self.is_running(s.id) {
+                match s.kind {
+                    SessionKind::Agent(_) => live.agents += 1,
+                    SessionKind::Shell => live.shells += 1,
+                    SessionKind::Command => live.commands += 1,
+                    SessionKind::Service => live.services += 1,
+                }
+            }
+        }
+        live
+    }
+
+    /// What a restart of the tmux server would end and start now, over
+    /// every space. `wall` decides whether background work still holds
+    /// an agent.
+    #[must_use]
+    pub fn restart_cost(&self, wall: SystemTime) -> RestartCost {
+        let mut cost = RestartCost {
+            live: self.live_counts(),
+            ..RestartCost::default()
+        };
+        let runner = self.runner();
+        for s in self.workspaces.iter().flat_map(|w| &w.sessions) {
+            let running = self.is_running(s.id);
+            let card = self.card_state(s.id);
+            if card == CardState::WaitingOnYou {
+                cost.waiting.push(s.name.clone());
+            } else if matches!(s.kind, SessionKind::Agent(_))
+                && running
+                && (matches!(card, CardState::Working | CardState::Starting)
+                    || s.held_until().is_some_and(|t| t > wall))
+            {
+                cost.mid_turn.push(s.name.clone());
+            }
+            if s.kind == SessionKind::Service && s.effective_autostart() && Some(s.id) != runner {
+                cost.starts_again.push(s.name.clone());
+            }
+        }
+        cost.reviews_paused = self.workflows().filter(|r| r.state.waiting()).count();
+        let mut open_attempts = 0;
+        let mut tickets = Vec::new();
+        for t in &self.dispatch.status.tickets {
+            let open = t.attempts.iter().filter(|a| attempt_open(a)).count();
+            if open == 0 {
+                continue;
+            }
+            open_attempts += open;
+            let source = ticket_source(t);
+            let name = if source.is_empty() { &t.id } else { &source };
+            tickets.push(format!("{name} {}", t.title));
+        }
+        if runner.is_some() || self.dispatch.connected || open_attempts > 0 {
+            cost.dispatch = Some(DispatchCost {
+                runner: self.runner_after_restart(),
+                open_attempts,
+                tickets,
+            });
+        }
+        cost
+    }
+
+    /// Why a restart of the tmux server would be refused now, if it
+    /// would: this instance does not own the server, there is no host,
+    /// or one is under way.
+    #[must_use]
+    pub fn host_restart_refusal(&self) -> Option<String> {
+        if self.read_only {
+            return Some("cannot restart the tmux server: another Switchboard owns it".to_owned());
+        }
+        self.host_unavailable("restart", "the tmux server")
+    }
+
+    /// The owner's confirmed restart. Waiting reviews pause so no file
+    /// arriving later prompts an agent, queued Codex launches are
+    /// dropped, and the runner's standing is read before the snapshot
+    /// loses its pane. The saves go out ahead of the shutdown.
+    pub(super) fn restart_host(&mut self, now: Clock, out: &mut Out) {
+        if let Some(why) = self.host_restart_refusal() {
+            self.error(why);
+            return;
+        }
+        let waiting: Vec<_> = self
+            .workflows()
+            .filter(|r| r.state.waiting())
+            .map(|r| r.id)
+            .collect();
+        for id in waiting {
+            self.pause_workflow(id, HOST_RESTART_PAUSE, now, out);
+        }
+        for id in std::mem::take(&mut self.codex_queue) {
+            self.end_flight(id);
+            self.clear_pending_launch(id, out);
+            self.first_prompts.retain(|(r, _)| *r != id);
+        }
+        self.host_restarting = Some(self.runner_after_restart());
+        self.host_restart_until = None;
+        out.push(Effect::ShutDownHost);
+    }
+
+    /// The shutdown's answer. Gone: the reconcile over an empty server,
+    /// with the other trusted autostart services launched and the runner
+    /// queued if its record still says to come back. Not gone: nothing starts.
+    pub(super) fn host_shut_down(&mut self, result: Result<(), String>, now: Clock, out: &mut Out) {
+        let Some(at_click) = self.host_restarting.take() else {
+            return;
+        };
+        if let Err(e) = result {
+            self.error(format!(
+                "the old tmux server has not exited ({e}); restart again once it has"
+            ));
+            return;
+        }
+        // This list must launch nothing itself, even as the first one to
+        // succeed: the runner waits below.
+        self.reconciled = true;
+        self.host_listed(Vec::new(), now, out);
+        self.prompted.clear();
+        let comes_back = at_click != RunnerAfterRestart::NotRunByApp
+            && self
+                .runner()
+                .and_then(|id| self.session(id))
+                .is_some_and(SessionRecord::effective_autostart);
+        if comes_back {
+            // Queued behind a Stop, so it launches on the first silent
+            // status after `RUNNER_LET_GO`: the old runner may still hold
+            // `runner.lock`.
+            self.dispatch.runner_stop = RunnerStop::Stopping { since: now.mono };
+            self.runner_start(now, out);
+        } else {
+            self.dispatch.runner_stop = RunnerStop::None;
+        }
+        self.autostart_services(self.runner(), now, out);
+        self.info("The tmux server was restarted; no agent was resumed", now);
     }
 }
 

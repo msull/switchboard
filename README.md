@@ -76,7 +76,9 @@ approvals of defined commands live inside these records),
 window's frame, for a launch with no terminal to log to),
 `operations.log` and `control.sock` (the control port: every command
 another process sent, its reply, and the socket it came in on; see
-`docs/dispatch.md`),
+`docs/dispatch.md`; its `host.restart` restarts the tmux server only
+within five minutes of the owner choosing Allow from the control port in
+the Restart tmux server confirmation, and once),
 `identity.json` (the remote port's identity: the server id, its display
 name, the self-signed certificate and its key hash, and whether the
 port listens on the local network and on which port; the certificate's
@@ -134,7 +136,8 @@ on a private tmux server (`tmux -L switchboard`), never on your default
 one. The server outlives the app; a server left from an earlier run
 may have lost local network access for the programs under it (macOS
 charges it to the app that started the server), so the app says so at
-start, with what restarting the server would end. Nothing is written into a project directory except what the Config
+start, with what restarting the server would end and a button that opens
+the restart's confirmation. Nothing is written into a project directory except what the Config
 editor saves on your click. Secret values live in the login Keychain,
 never in these files, under the accounts `global/<VAR>`,
 `project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
@@ -397,7 +400,10 @@ Dev aids, all environment variables:
   `new-codex`, `new-service`, `show-board`, `show-session`, `show-document`,
   `show-file`, `files`, `side-position`, `terminal`, `select-file`,
   `set-env`, `set-secret`, `dotenv`, `environment`, `config`,
-  `env-setup unlock|lock`, `pairing <code>|close`, `pairing-agent <code>`, `remote-devices`,
+  `env-setup unlock|lock`, `restart-tmux-server` (the confirmation),
+  `restart-tmux-server confirm` (restarts the server and waits for the old
+  one to exit), `restart-tmux-server unlock|lock` (the control port's
+  `host.restart` window), `pairing <code>|close`, `pairing-agent <code>`, `remote-devices`,
   `remote-listen lan|loopback <port>`,
   `send`, `interrupt`, `return`, `kill`, `remove`, `approve`, `revoke`, `side`,
   `switchboard`, `working-set`, `new-working-set`, `clone-working-set`,
@@ -447,7 +453,7 @@ src/lib.rs               module tree and the layering rules
 src/core/
   model.rs               durable data model (Project, SessionRecord, ResumeHandle, CardState)
   action.rs              AppAction, Effect, Clock, AppCore::dispatch, read model for the UI
-  reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs
+  reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs; the tmux server restart, what it ends (`restart_cost`, which the local network dialog's counts read too) and its refusal
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
   standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`)
   items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time or an event), a Send of several answers recorded in one save before its one line is typed, held until the agent is between turns, and refused whole when one answer cannot be taken (`item_send`, `item_tap_gate`, `typed_batch`), the board's groups (`item_board`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
@@ -460,7 +466,7 @@ src/core/
   workflow.rs            plan review runs: reviewer and planner rounds as a state machine over records
   control.rs             the control port's commands run quietly under an operation id; read models in the wire's shapes; `ready_for_prompt`, the one verdict `session.prompt` and a view's `prompt_refusal` share
   remote.rs              the remote port's state: the host's identity and paired devices as loaded, the pairing window with its code, scope, agent mark and failure counts per source address (three lock an address out until the window is reopened), a device's scope and revocation; `invite_url`, the page's URL with the code, key and id in its fragment that the QR carries
-  lan.rs                 whether programs under the tmux server may have lost local network access: a server that outlived its app, a refused connect `switchboard-mcp` reported (proven when `/usr/bin/nc` got through), the running sessions a server restart would end, the dialog's words and the update's warning; transient, never on a record
+  lan.rs                 whether programs under the tmux server may have lost local network access: a server that outlived its app, a refused connect `switchboard-mcp` reported (proven when `/usr/bin/nc` got through), the dialog's words with what a server restart would end and whether it offers one, and the update's warning; transient, never on a record
   updates.rs             the app's version and its update: the scheduled check, daily, with jitter (off when the setting says so), a newer release offered, downloaded on a click and installed on another; semantic versions, pre-releases never offered
   changelog.rs           the CHANGELOG.md this binary was built with, compiled in, as sections of titled groups; a found release's notes the same way with the release footer dropped; the sections at or below the running version
   tickets.rs             Dispatch's tickets as the remote port says them: each ticket's summary with its standing worded as the Mac's page words it, its decisions, and alone its body, attempts and lanes (the checks log listed once); one value for the port's fingerprint and its replies; and whether an attempt ran with grants (its checks, or a session that holds sets)
@@ -500,7 +506,7 @@ src/adapters/
   ghostty.rs             open, reveal, Ghostty window launch and raise
   fakes.rs               test doubles for every port
 src/app.rs               SwitchboardApp: owns core + adapters; runs effects; polls events and asks `hostwork` for host polls and pane writes, draining its answers each `logic` pass; answers control-port queries (`session.screen` with the project's secret values redacted); serves the remote port (the views on the frame, a screen through the content worker with the policy resolved on the frame, the watch set, the revision per content key, and the control scope's `send`, `resume`, `trust`, a command's `run` and a new project below the home directory through the control socket's `serve` so the op is the idempotency key; for a device the owner paired as an agent, the owner channel to a supervisor and its decisions, closes and parks stamped `mcp:<device>`; a project's brief and a ticket's report from Dispatch, masked; a browser's token as the cookie named for the server id, a cookie-only write or upgrade held to the page's `Origin`, `/pair` with `transport: "cookie"`, and `/me`)
-src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel; answers wait on a channel for `logic`
+src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel, and a server shutdown on a thread of its own; answers wait on a channel for `logic`
 src/cadence.rs           when the frame loop ticks and polls: every call and once a second while visible, every 5 s while hidden, a hook wake reading the event log at once and listing the host at most once a second (pure, times injected)
 src/content.rs           the app's content caches and the port's content worker: parsed transcripts with the handle and file time each was read at (`ConversationCache`), read by the views through `DrawCtx`; `ContentWorker`, the one thread that reads content for a device (a pane's full window hashed as the source version; a Claude Code transcript parsed masked and kept on the worker by handle, file version and policy, served as a page of turns by number with the head of each tool call's text, as one turn whole, or as the last response, the three sharing one key; a run's log tail with the overlap that masks a value on the window's edge; a pinned file whole, cached by its version; a session's edited files with their counts against the checkout's base, made once per transcript version, and one file's diff, masked line by line; a ticket's text handed over as JSON, masked in every string before it is serialized under the union of its holders' policies, cached by its input and policy) and polls the watched keys every two seconds; the policy resolved on the worker from what the frame hands it (`PolicySpec`, `resolve_policy`), cached per spec; `redact`, the content keys, the policy with its fingerprint, the page, turn, tail and file caps, the versions and the watch set's bounds (128 keys, a minute idle); a path under another project's root placed there (`Roots::place`), and the search over every project's files (`files.find`), each root's listing kept half a minute
 src/script.rs            SWITCHBOARD_SCRIPT dev aid
@@ -512,7 +518,7 @@ src/ui/
   rail.rs                left project rail (brand, All sessions, Dispatch with its pending decisions, projects with dots, Go to, Settings); a session's neighbours beside it; its list scrolls between a fixed head and Go to / Settings
   switcher.rs            Settings menu and the toasts (notice, host error, the local network notice)
   updates.rs             the version and the update's state in the Settings menu, its What's new button, and the rail's item while a release waits on a click
-  lan.rs                 the local network notice: a main-window toast that does not expire, "Local network…" in the Settings menu while there is a finding, and the dialog with the core's words
+  lan.rs                 the local network notice: a main-window toast that does not expire, "Local network…" in the Settings menu while there is a finding, and the dialog with the core's words and, for a server that outlived its app, a button that opens the restart confirmation
   whats_new.rs           the What's new dialog: a found release's notes marked not installed, then the built-in changelog from the running version down
   board.rs               one project's board: run bar, agent and shell cards, command and service rows, pinned documents, notes
   files.rs               Files tab of the side panel: lazy tree (from the project root or a directory chosen as its top), fuzzy finder, bottom preview pane, right-click hand-offs
@@ -537,7 +543,7 @@ src/ui/
   switchboard.rs         every session across projects, waiting first
   items.rs               a standing agent's items card on a working set: Needs you, Answered, Waiting (due ones marked) and Done today, options chosen (a to-do's `done` the same way) and sent together as one line by `Send N answers`, a choice kept while its option is disabled and Send disabled with the first such key and its reason, and a note while a sent line waits for the agent to be between turns
   working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
-  dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs
+  dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs
 web/                     the remote port's web page, no build step and no dependency: `index.html`, `app.css`, `app.js` (pair from the invite URL's fragment into a cookie, list sessions live by default and waiting first, narrowed by state, kind, project and a name search and sorted four ways, the choices kept in `localStorage`, a Claude Code session's conversation by turn with earlier turns on request, a command's or service's runs with the chosen run's output and its files by name, or any other session's screen, a reply under `control`, polling hastened by the events socket; its routes in one table the host test reads), and `app.test.js` (its pure parts under `node --test`, run by `adapters::web`'s tests: without node they fail on CI and print `SKIPPED:` elsewhere)
 tests/ui.rs              headless flows via egui_kittest with fakes

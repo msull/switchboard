@@ -190,6 +190,8 @@ pub struct UiState {
     /// The project whose new supervisor session awaits confirmation: it
     /// kills the current one.
     pub confirm_supervisor_fresh: Option<String>,
+    /// The confirmation for restarting the tmux server is open.
+    pub confirm_host_restart: bool,
     /// Run logs read from disk, by record and run, with the file time
     /// they were read at.
     pub run_logs: HashMap<(RecordId, u32), (Option<SystemTime>, String)>,
@@ -373,6 +375,7 @@ impl Default for UiState {
             confirm_cleanup: None,
             confirm_close_ticket: None,
             confirm_supervisor_fresh: None,
+            confirm_host_restart: false,
             run_logs: HashMap::new(),
             run_selected: HashMap::new(),
             run_modes: HashMap::new(),
@@ -791,6 +794,7 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
         || cx.state.confirm_cleanup.is_some()
         || cx.state.confirm_close_ticket.is_some()
         || cx.state.confirm_supervisor_fresh.is_some()
+        || cx.state.confirm_host_restart
         || cx.state.raw_message.is_some()
         || cx.state.message_links.is_some()
         || cx.state.delete_set.is_some()

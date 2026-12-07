@@ -1114,7 +1114,7 @@ public struct ServersView: View {
 
     public var body: some View {
         List {
-            Section("Known hosts") {
+            Section {
                 ForEach(model.store.hosts) { host in
                     VStack(alignment: .leading) {
                         HStack {
@@ -1143,6 +1143,10 @@ public struct ServersView: View {
                         .buttonStyle(.borderless)
                     }
                 }
+            } header: {
+                Text("Known hosts")
+            } footer: {
+                Text("Restarting the tmux server is done on the Mac.")
             }
             Section("Discovered") {
                 if model.discovered.isEmpty {

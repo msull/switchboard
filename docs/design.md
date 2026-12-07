@@ -5409,8 +5409,8 @@ Known gaps:
 
 Built (#444): the app says when programs under its tmux server may have
 lost local network access, what a server restart would end, and warns of
-it before an update. Nothing is restarted, and how the server is started
-does not change.
+it before an update. Nothing restarts without the owner's confirmation,
+and how the server is started does not change.
 
 macOS charges a local network connect to the "responsible" app, and a
 tmux server that outlives the app instance that started it can leave
@@ -5455,11 +5455,17 @@ does not expire, with "What to do…" and "Dismiss"; the Settings menu
 has "Local network…" while there is one. The dialog says why, what was
 reported, to check System Settings, Privacy & Security, Local Network,
 and, only for a server that outlived its app, that restarting it is the
-likely cure (not a certain one), what it ends (running sessions by kind
-in every space, counts only, with how many are mid-turn or waiting),
-and how: quit Switchboard, `tmux -L <socket> kill-server` from a
-terminal outside it, open it again. A refusal under this instance's own
-server gets no cure, since a restart would not change who started it.
+likely cure (not a certain one) and what it ends (running sessions by
+kind in every space, counts only, with how many are mid-turn or
+waiting, from the same `AppCore::restart_cost` the restart's
+confirmation lists by name). It then offers "Restart tmux server…",
+which closes the dialog and opens the restart's own confirmation (next
+section): the same UI state the Settings menu's button sets, so the
+restart is dispatched only from there. A restart from the app ends the
+finding, since the new server is this run's: the next host poll reads
+no server or a new pid (`HostServerChecked`). A refusal under this
+instance's own server gets no cure and no button, since a restart would
+not change who started it.
 
 Known gaps:
 
@@ -5484,8 +5490,6 @@ Known gaps:
   screen recording grant where it ran), so the toast, the dialog's
   counts and the clearing after `kill-server` were checked only in the
   headless and core tests.
-- No restart button: the restart from the app (#463) was not merged
-  when this was built, so the dialog describes the restart instead.
 - No start method that keeps the grant across an update is built; a
   helper app or a launchd agent that owns the server is untested.
 
@@ -5554,6 +5558,83 @@ Known gaps:
   raises a permission prompt is unsettled, so the base text sends
   anything multi-line to `--detail-file`, which works either way.
 - The board does not draw the detail.
+
+## Restarting the tmux server (2026-12-07)
+
+After an update, the panes of the old tmux server could lose Local
+Network access ("no route to host"), and restarting the server by hand,
+so that the running app was again responsible for it, restored the access
+(issue #444, the owner's observations). Settings
+now has "Restart tmux server…". Nothing about it is saved: the record
+ids, host names and resume handles are what bring the sessions back,
+and an app that dies mid-restart starts into the ordinary reconcile,
+which is the same end state.
+
+The confirmation is worked out each frame from
+`AppCore::restart_cost`: the running panes by kind; agents mid-turn
+(working, starting, or held by background work) and sessions waiting
+on the owner, by name; the services that start again; the reviews it
+pauses; and, when a runner record exists, a runner answers or an
+attempt is open, what becomes of the Dispatch runner
+(`runner_after_restart`, the same function the restart decides by) and
+the tickets with an open attempt. It says that a turn in progress is
+cut off and may be lost, and that the session can be resumed; whether
+the partial reply survives was not settled. It does not say a new runner
+starts the lost attempts again: a cut-off agent fails its attempt or
+holds its stage, which asks the owner; only lost checks restart by
+themselves, and a runner that is up goes on scheduling. Mid-turn work is
+listed, never a reason to refuse.
+
+`RestartHost` pauses every review run waiting on an agent (a file
+landing later would otherwise prompt, or resume, the next agent), drops
+queued Codex launches, decides the runner's fate while the snapshot
+still holds its pane, and emits `ShutDownHost`. `TmuxHost::shut_down`
+reads the server's pid, sends `kill-server`, and waits up to 30 s for
+that pid to be gone; neither `kill-server` returning nor "server exited
+unexpectedly" proves exit (the kill-server spike held a server 22 s
+behind an unresponsive client). It runs on a thread of its own, on
+neither host lane. Until it answers, host lists are ignored (the old
+panes stay in the snapshot, so the reconcile keeps their last output),
+launches are refused, and so is whatever would type at one of those
+panes or set a review waiting on one (an answer waiting on a turn's end
+is held, not typed), and the runner's let-go and stale restart do
+nothing. `HostShutDown` then lists the empty host, closes the open runs,
+queues the runner behind a Stop when its record still says to come back,
+so a Stop or Start made meanwhile stands (it launches on the
+first silent status past `RUNNER_LET_GO`, since the old runner may hold
+`runner.lock`), and launches the other approved autostart services. No
+agent is resumed. A runner the app's service is not running gets no
+start, which would be answered and would clear `autostart`. A failed
+shutdown starts nothing and says to restart again once the old server
+has exited.
+
+The control port's `host.restart` is refused unless the owner opened a
+five-minute window from the confirmation, and the window is used up by
+one restart. Paired devices get no route; the web page and the headset's
+hosts list say the restart is done on the Mac.
+
+Known gaps:
+
+- A process that ignores SIGHUP survives the kill, as do checks, command
+  reviewers and first clones in their own process groups, and a slow one
+  may still run when its service starts again (such a service may still
+  hold its port).
+- A tmux command that never answers leaves the restart pending until the
+  app quits.
+- A runner slower to exit than `RUNNER_LET_GO` drops the queued start
+  with `RUNNER_STILL_ANSWERS` and clears autostart, as the runner's own
+  Restart does.
+- The window guards the op, not the machine: an owner-side process can
+  already end sessions with `session.kill` or `tmux`.
+- A write still queued behind a hung one can reach a restarted service's
+  pane, the existing gap for a kill and respawn under one name.
+- The Local network dialog (#444, above) opens this confirmation for
+  a server that outlived its app; its toast and the update warning do
+  not offer the restart.
+- No drain form that moves sessions to a second server: the socket name
+  is fixed (`TmuxHost::default_socket`), so a second server needs a
+  socket field on every record and a schema bump, and would leave two
+  Local Network states.
 
 ## Open questions
 

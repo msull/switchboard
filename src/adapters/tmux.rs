@@ -51,6 +51,10 @@ set -g set-titles on
 set -g set-titles-string \"#{pane_title}\"
 ";
 
+/// How long `shut_down` waits for the old server to exit. A client that
+/// did not answer held a killed server for 22 s in the kill-server spike.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+
 /// Gap between typed text and the Enter that submits it.
 const ENTER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
@@ -134,14 +138,37 @@ impl TmuxHost {
         started.map(|_| ())
     }
 
-    /// Kill the whole server on this socket. For tests; the app never does
-    /// this because the server is what keeps sessions alive.
+    /// Kill the whole server on this socket, ending every session. Its
+    /// return proves nothing about the server's exit: the app restarts
+    /// the server through `shut_down`, which waits for that, and tests
+    /// call this to clean up.
     pub fn kill_server(&self) -> io::Result<()> {
         match self.run(&["kill-server"]) {
             Ok(_) => Ok(()),
             Err(e) if is_no_server(&e) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// The running server's pid, as the server answers it. With none
+    /// there the error is tmux's own, for the caller to read.
+    fn read_server_pid(&self) -> io::Result<u32> {
+        let out = self.run(&["display-message", "-p", "#{pid}"])?;
+        out.trim()
+            .parse()
+            .map_err(|_| io::Error::other(format!("unreadable server pid {:?}", out.trim())))
+    }
+
+    /// Wait until `done` holds, up to `SHUTDOWN_WAIT`.
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + SHUTDOWN_WAIT;
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
     }
 
     /// Re-apply the options a running server may have started without.
@@ -423,14 +450,46 @@ impl ProcessHost for TmuxHost {
     /// `display-message -p` answers from the server and, unlike
     /// `new-session` or `start-server`, never starts one.
     fn server_pid(&self) -> io::Result<Option<u32>> {
-        match self.run(&["display-message", "-p", "#{pid}"]) {
-            Ok(out) => {
-                out.trim().parse().map(Some).map_err(|_| {
-                    io::Error::other(format!("unreadable server pid {:?}", out.trim()))
-                })
-            }
+        match self.read_server_pid() {
+            Ok(pid) => Ok(Some(pid)),
             Err(e) if is_no_server(&e) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Neither `kill-server` returning nor "server exited unexpectedly"
+    /// proves the server is gone: a client that does not answer held one
+    /// for seconds in the spike. So the old server's pid is watched until
+    /// it is gone, or, when it could not be read, the socket until no
+    /// server answers on it at all.
+    fn shut_down(&self) -> io::Result<()> {
+        // Not `server_pid`, which reads a server on its way out as none.
+        let pid = match self.read_server_pid() {
+            Ok(pid) => Some(pid),
+            Err(e) if is_absent(&e) => return Ok(()),
+            Err(e) => {
+                log::warn!("could not read the tmux server's pid: {e}");
+                None
+            }
+        };
+        if let Err(e) = self.kill_server() {
+            log::warn!("tmux kill-server: {e}");
+        }
+        if let Some(pid) = pid {
+            return if Self::wait_for(|| !process_alive(pid)) {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "the tmux server (pid {pid}) has not exited"
+                )))
+            };
+        }
+        let gone =
+            Self::wait_for(|| matches!(self.run(&["list-sessions"]), Err(e) if is_absent(&e)));
+        if gone {
+            Ok(())
+        } else {
+            Err(io::Error::other("the tmux server has not exited"))
         }
     }
 
@@ -515,6 +574,28 @@ fn is_no_server(e: &io::Error) -> bool {
     msg.contains("no server running")
         || msg.contains("error connecting")
         || msg.contains("server exited unexpectedly")
+}
+
+/// No server at all on the socket. Unlike `is_no_server`, a server still
+/// on its way out ("server exited unexpectedly") does not count.
+fn is_absent(e: &io::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("no server running") || msg.contains("error connecting")
+}
+
+/// Whether a process with this pid still exists. Signal 0 checks without
+/// sending anything; only "no such process" means gone.
+fn process_alive(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
 }
 
 fn is_not_found(e: &io::Error) -> bool {
@@ -1392,5 +1473,27 @@ mod tests {
         s.host.spawn(&shell_spec("b", dir.path(), None)).unwrap();
         let second = s.host.server_pid().unwrap().expect("a server again");
         assert_ne!(first, second, "a new server, a new pid");
+    }
+
+    /// `shut_down` returns only once the old server's process is gone,
+    /// and a later spawn starts a new one; with no server it is a no-op.
+    #[test]
+    fn shut_down_waits_for_the_old_server_to_exit() {
+        let Some(s) = server() else { return };
+        let host = &s.host;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(host.shut_down().is_ok(), "no server is fine");
+        host.spawn(&shell_spec("a", dir.path(), None)).unwrap();
+        host.spawn(&shell_spec("b", dir.path(), None)).unwrap();
+        let old = host.server_pid().unwrap().expect("a server runs");
+        assert!(process_alive(old));
+        host.shut_down().unwrap();
+        assert!(!process_alive(old), "server {old} still runs");
+        assert!(host.list().unwrap().is_empty());
+        host.spawn(&shell_spec("a", dir.path(), None)).unwrap();
+        let new = host.server_pid().unwrap().expect("a new server");
+        assert_ne!(new, old);
+        host.shut_down().unwrap();
+        assert!(host.shut_down().is_ok(), "again, with none running");
     }
 }

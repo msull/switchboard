@@ -25,6 +25,21 @@ pub fn run(app: &mut SwitchboardApp, text: &str) {
     }
 }
 
+/// The first words of the lines `settings_step` takes.
+const SETTINGS_WORDS: &[&str] = &[
+    "set-env",
+    "set-secret",
+    "dotenv",
+    "environment",
+    "config",
+    "env-setup",
+    "pairing",
+    "pairing-agent",
+    "remote-devices",
+    "remote-listen",
+    "restart-tmux-server",
+];
+
 /// The working-set width the script's set lines use, in grid units.
 const COLUMNS: u32 = 24;
 
@@ -748,13 +763,7 @@ fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
             let (id, root) = project(app, p)?;
             app.ui_state.files.entry(id).or_default().selected = Some(root.join(rel));
         }
-        [
-            "set-env" | "set-secret" | "dotenv" | "environment" | "config" | "env-setup"
-            | "pairing" | "pairing-agent" | "remote-devices" | "remote-listen",
-            ..,
-        ] => {
-            env_step(app, w)?;
-        }
+        [first, ..] if SETTINGS_WORDS.contains(first) => settings_step(app, w)?,
         ["show-session", n] => {
             let id = session(app, n)?;
             app.dispatch(AppAction::ShowSession(id));
@@ -804,8 +813,9 @@ fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// The environment lines, split out of `step` for length.
-fn env_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+/// The environment, pairing, remote port and tmux server restart lines,
+/// split out of `step` for length.
+fn settings_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         ["set-env", p, pair] => {
             let (id, _) = project(app, p)?;
@@ -855,6 +865,17 @@ fn env_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         }
         ["env-setup", verb @ ("unlock" | "lock")] => {
             app.dispatch(AppAction::SetEnvSetup {
+                open: *verb == "unlock",
+            });
+        }
+        ["restart-tmux-server"] => app.ui_state.confirm_host_restart = true,
+        // Waits for the old server to exit, so later lines see the result.
+        ["restart-tmux-server", "confirm"] => {
+            app.dispatch(AppAction::RestartHost);
+            app.settle_host();
+        }
+        ["restart-tmux-server", verb @ ("unlock" | "lock")] => {
+            app.dispatch(AppAction::SetHostRestartUnlock {
                 open: *verb == "unlock",
             });
         }

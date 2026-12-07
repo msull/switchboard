@@ -12,8 +12,9 @@
 //! The finding is transient: every start asks the host afresh, so a
 //! relaunch finds the state again and a dismissal lasts one run.
 
+use std::time::SystemTime;
+
 use super::action::{AppAction, AppCore};
-use super::{CardState, SessionKind};
 
 /// The most characters of a reported target kept.
 pub const LAN_TARGET_MAX_CHARS: usize = 80;
@@ -39,28 +40,6 @@ pub struct LanFinding {
     pub dismissed: bool,
 }
 
-/// Running sessions in every space, which a server restart would end.
-/// Counts only, so no session name crosses a space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RestartCost {
-    pub agents: usize,
-    pub shells: usize,
-    pub services: usize,
-    pub commands: usize,
-    /// Running sessions mid-turn.
-    pub working: usize,
-    /// Running sessions waiting on the owner.
-    pub waiting: usize,
-}
-
-impl RestartCost {
-    /// Every running session.
-    #[must_use]
-    pub fn total(&self) -> usize {
-        self.agents + self.shells + self.services + self.commands
-    }
-}
-
 /// `n` and the noun, plural unless `n` is one.
 fn count(n: usize, noun: &str) -> String {
     if n == 1 {
@@ -80,8 +59,8 @@ fn clean_target(target: &str) -> String {
 
 impl AppCore {
     /// Turn the watch on: the app asks for the server at start, and the
-    /// update flow warns. `socket` is the tmux socket's name, for the
-    /// restart instructions. Set once, before `start`, like the version.
+    /// update flow warns. `socket` is the tmux socket's name. Set once,
+    /// before `start`, like the version.
     pub fn watch_local_network(&mut self, socket: impl Into<String>) {
         self.host_socket = Some(socket.into());
     }
@@ -154,29 +133,6 @@ impl AppCore {
         });
     }
 
-    /// The running sessions a server restart would end.
-    #[must_use]
-    pub fn restart_cost(&self) -> RestartCost {
-        let mut cost = RestartCost::default();
-        for s in self.workspaces.iter().flat_map(|w| &w.sessions) {
-            if !self.is_running(s.id) {
-                continue;
-            }
-            match s.kind {
-                SessionKind::Agent(_) => cost.agents += 1,
-                SessionKind::Shell => cost.shells += 1,
-                SessionKind::Service => cost.services += 1,
-                SessionKind::Command => cost.commands += 1,
-            }
-            match self.card_state(s.id) {
-                CardState::Working => cost.working += 1,
-                CardState::WaitingOnYou => cost.waiting += 1,
-                _ => {}
-            }
-        }
-        cost
-    }
-
     /// The toast's one line, while there is a finding not dismissed.
     #[must_use]
     pub fn lan_toast(&self) -> Option<String> {
@@ -194,9 +150,11 @@ impl AppCore {
 
     /// The Local network dialog's paragraphs, in order. The cost and the
     /// cure show only for a server that outlived its app: a refusal
-    /// under this instance's own server is not cured by a restart.
+    /// under this instance's own server is not cured by a restart. The
+    /// dialog offers the restart itself (`lan_offers_restart`). `wall`
+    /// decides whether background work still holds an agent.
     #[must_use]
-    pub fn lan_lines(&self) -> Vec<String> {
+    pub fn lan_lines(&self, wall: SystemTime) -> Vec<String> {
         let Some(f) = &self.lan else {
             return Vec::new();
         };
@@ -227,26 +185,27 @@ impl AppCore {
              on there."
                 .to_owned(),
         );
-        // The socket is set whenever the watch is on, and only the watch
-        // finds a server that outlived its app.
-        if let (Some(_), Some(socket)) = (f.outlived, &self.host_socket) {
+        if self.lan_offers_restart() {
             lines.push(format!(
                 "Restarting the tmux server is the likely cure, though not a certain one. {}",
-                self.restart_cost_sentence()
-            ));
-            lines.push(format!(
-                "To restart it: quit Switchboard, run `tmux -L {socket} kill-server` in a terminal \
-                 outside Switchboard, then open Switchboard again. Autostart services, a Dispatch \
-                 runner among them, start again."
+                self.restart_cost_sentence(wall)
             ));
         }
         lines
     }
 
+    /// Whether the Local network dialog offers "Restart tmux server…":
+    /// only for a server that outlived its app, found by the watch.
+    #[must_use]
+    pub fn lan_offers_restart(&self) -> bool {
+        self.lan_watch() && self.lan_outlived().is_some()
+    }
+
     /// "It ends N running sessions: …", with what is mid-turn and what
     /// waits on the owner.
-    fn restart_cost_sentence(&self) -> String {
-        let c = self.restart_cost();
+    fn restart_cost_sentence(&self, wall: SystemTime) -> String {
+        let cost = self.restart_cost(wall);
+        let c = cost.live;
         if c.total() == 0 {
             return "It ends no running sessions.".to_owned();
         }
@@ -258,8 +217,8 @@ impl AppCore {
             count(c.shells, "shell"),
             count(c.services, "service"),
             count(c.commands, "command"),
-            c.working,
-            c.waiting,
+            cost.mid_turn.len(),
+            cost.waiting.len(),
         )
     }
 
@@ -270,7 +229,7 @@ impl AppCore {
         if !self.lan_watch() {
             return None;
         }
-        let total = self.restart_cost().total();
+        let total = self.live_counts().total();
         (total > 0).then(|| {
             format!(
                 "Sessions keep running through the update, but may lose local network access \
