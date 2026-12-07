@@ -74,6 +74,39 @@ final class TicketTests: XCTestCase {
         XCTAssertFalse(hostB.calls.contains("tickets"), "a host without the capability is not asked")
     }
 
+    func testAHostThatRefusesItsTicketsStillConnectsAndSaysSo() async throws {
+        let network = FakeNetwork()
+        let host = FakeHost(serverID: a, name: "Desk", spki: "ka")
+        // The capability with no listing: the fake refuses the read.
+        host.set { $0.capabilities = ["read", "control", "tickets"] }
+        network.hosts = [addrA: host]
+        let manager = ConnectionManager(
+            registry: MemoryRegistry(), credentials: MemoryCredentials(), deviceName: "test",
+            factory: network.factory)
+        try await manager.load()
+        try await manager.pair(
+            invite: PairingInvite(serverID: a, spkiSha256: "ka", code: "ABCD2345", addresses: ["10.0.0.1:43187"]))
+        await manager.connectAll()
+        var store = await manager.store
+        XCTAssertEqual(store.hosts.map(\.state), [.connected], "one refused read is not a failed connection")
+        XCTAssertEqual(store.tickets, [])
+        XCTAssertEqual(store.ticketNotes, ["Desk did not send its tickets (not_found: not available on this port)."])
+
+        // Once the host answers, the note goes and what it left out is said.
+        host.set {
+            $0.revision = 5
+            $0.tickets = TicketsBody(connected: true, tickets: listing().tickets, dropped: 2)
+        }
+        host.emit(.changed, ResourceRef(kind: "tickets", id: ""), revision: 5)
+        let settled = await settle(manager) { $0.tickets.count == 3 }
+        XCTAssertTrue(settled)
+        store = await manager.store
+        XCTAssertEqual(store.ticketNotes, ["Desk left out 2 older closed tickets to fit the list."])
+        let body = try JSONDecoder().decode(
+            TicketsBody.self, from: Data(#"{"connected":true,"projects":[],"tickets":[]}"#.utf8))
+        XCTAssertNil(body.dropped, "a host that left nothing out does not send the field")
+    }
+
     func testAChangedTicketsFrameRefetchesTheListing() async throws {
         let (manager, hostA, _) = try await twoHosts()
         let before = hostA.calls.filter { $0 == "tickets" }.count

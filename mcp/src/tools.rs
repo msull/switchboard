@@ -106,7 +106,7 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         ),
         (
             "tickets",
-            "Dispatch's tickets on the host, with their standing.",
+            "Dispatch's tickets on the host, with their standing and the decisions still open; `ticket` has one ticket's settled decisions.",
             json!({}),
             vec![],
         ),

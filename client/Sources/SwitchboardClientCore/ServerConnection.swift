@@ -91,6 +91,9 @@ public struct HostSnapshot: Sendable, Equatable {
     public var sessions: [SessionView] = []
     /// Dispatch's tickets, on a host that serves them.
     public var tickets: TicketsBody?
+    /// Why the host's last answer for its tickets was a refusal; the
+    /// rest of the host is still shown.
+    public var ticketsFailure: String?
     public var fetchedAt: Date
 
     public init(epoch: String, revision: UInt64, fetchedAt: Date = Date()) {
@@ -420,11 +423,25 @@ public actor ServerConnection {
             }
         }
         if servesTickets {
-            let reply = try await api.tickets()
-            apply(.tickets, at: reply.revision) { next.tickets = reply.body }
+            try await fetchTickets(api: api, into: &next)
         }
         next.revision = held.values.max() ?? 0
         snapshot = next
+    }
+
+    /// The ticket list into `next`. A host that refuses this one read
+    /// (a list too large for a reply, say) still has projects and
+    /// sessions to show, so the refusal is kept as a note and the
+    /// tickets held, if any, stay; only a refused token, which is the
+    /// pairing gone, and a failed connection are thrown on.
+    private func fetchTickets(api: HostAPI, into next: inout HostSnapshot) async throws {
+        do {
+            let reply = try await api.tickets()
+            apply(.tickets, at: reply.revision) { next.tickets = reply.body }
+            next.ticketsFailure = nil
+        } catch RemoteError.refused(let status, let code, let message) where status != 401 {
+            next.ticketsFailure = "\(code): \(message)"
+        }
     }
 
     /// The host lists Dispatch's tickets; an older one is asked nothing.
@@ -1061,8 +1078,7 @@ public actor ServerConnection {
             return
         case .tickets:
             guard servesTickets else { return }
-            let reply = try await api.tickets()
-            apply(key, at: reply.revision) { next.tickets = reply.body }
+            try await fetchTickets(api: api, into: &next)
         case .screen, .conversation, .runs, .runOutput, .draft, .file:
             // Content: read through its own reader, never as a view.
             return
