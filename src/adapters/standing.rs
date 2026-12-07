@@ -218,6 +218,15 @@ impl StandingFiles for StandingDirs {
 mod tests {
     use super::*;
 
+    #[test]
+    fn instructions_hash_to_their_known_sha256() {
+        // Pinned: a change here would mark every standing agent stale.
+        assert_eq!(
+            hash_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     fn dirs() -> (tempfile::TempDir, StandingDirs) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = StandingDirs::new(tmp.path());

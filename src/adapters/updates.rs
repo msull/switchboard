@@ -7,7 +7,8 @@
 //! signed the running one, so the grants macOS keys on that signature
 //! survive the update.
 
-use std::io::Write;
+use std::fmt::Write as _;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -192,10 +193,26 @@ fn fetch_file(url: &str, to: &Path) -> Result<(), String> {
 }
 
 fn sha256_hex(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            // An interrupted read is not a failure; try again.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        }))
 }
 
 /// The bundle the running executable belongs to: `Switchboard.app`
@@ -419,6 +436,18 @@ impl UpdateSource for GitHubReleases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_hashes_to_its_known_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, vec![b'a'; 1_000_000]).unwrap();
+        // Pinned: a change here would refuse every downloaded update.
+        assert_eq!(
+            sha256_hex(&path).unwrap(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
 
     #[test]
     fn the_check_follows_only_https_redirects_to_the_two_hosts() {

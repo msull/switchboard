@@ -3238,6 +3238,12 @@ mod tests {
     use crate::git::Network;
 
     #[test]
+    fn a_fingerprint_is_the_first_six_bytes_of_the_sha256() {
+        // Pinned: a change here would mark every supervisor's seed stale.
+        assert_eq!(Pipeline::fingerprint("abc"), "ba7816bf8f01");
+    }
+
+    #[test]
     fn a_lane_starts_from_its_remote_branch_or_from_a_written_commit_pin() {
         let p = two_lanes("");
         let mut lane = p.lanes[0].clone();

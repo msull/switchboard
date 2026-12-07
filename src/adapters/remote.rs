@@ -1611,7 +1611,11 @@ mod tests {
         assert_eq!(token.len(), 43);
         assert!(!token.contains(['=', '+', '/']));
         assert_ne!(pairing_code(), code);
-        assert_eq!(token_sha256("abc").len(), 64);
+        // Pinned: a change here would stop every stored token hash matching.
+        assert_eq!(
+            token_sha256("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

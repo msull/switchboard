@@ -12204,6 +12204,7 @@ mod env_sets {
         );
         assert_eq!(saves(&e), 1);
         assert_eq!(core.session(id).unwrap().token_hash.as_deref(), Some("abc"));
+        // Pinned: a change here would stop every stored token hash matching.
         assert_eq!(
             crate::core::token_hash("t"),
             "e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8"

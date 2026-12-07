@@ -162,6 +162,15 @@ mod tests {
     use rcgen::PublicKeyData as _;
 
     #[test]
+    fn bytes_hash_to_their_known_sha256() {
+        // Pinned: a change here would stop every stored certificate pin matching.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn the_hash_is_of_the_certificates_public_key() {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
