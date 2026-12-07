@@ -71,10 +71,12 @@ pub struct PaneWrite {
 /// A worker's answer to one job.
 #[derive(Debug)]
 pub enum Done {
-    /// A host list, with the generation it was asked for under.
+    /// A host list, with the generation it was asked for under, and
+    /// the server's pid when that was asked for and the host answered.
     Listed {
         generation: u64,
         result: Result<Vec<HostStatus>, String>,
+        server: Option<Option<u32>>,
     },
     /// The panes of one batch, in the order asked; a pane that could not
     /// be read has an `Err`.
@@ -88,7 +90,7 @@ pub enum Done {
 }
 
 enum ReadJob {
-    List { generation: u64 },
+    List { generation: u64, ask_server: bool },
     Captures(Vec<Capture>),
 }
 
@@ -141,12 +143,19 @@ impl HostWork {
     }
 
     /// Queue a host list, unless one is still out: a slow tmux must not
-    /// pile up polls. Whether it was queued.
-    pub fn list(&mut self, generation: u64) -> bool {
+    /// pile up polls. With `ask_server` the server's pid is read too, on
+    /// the same lane. Whether it was queued.
+    pub fn list(&mut self, generation: u64, ask_server: bool) -> bool {
         if self.list_out {
             return false;
         }
-        self.list_out = self.reads.send(ReadJob::List { generation }).is_ok();
+        self.list_out = self
+            .reads
+            .send(ReadJob::List {
+                generation,
+                ask_server,
+            })
+            .is_ok();
         self.list_out
     }
 
@@ -235,9 +244,17 @@ fn guarded<T>(call: impl FnOnce() -> std::io::Result<T>) -> Result<T, String> {
 fn read_lane(host: &dyn ProcessHost, jobs: &Receiver<ReadJob>, answers: &Answers) {
     for job in jobs {
         answers.send(match job {
-            ReadJob::List { generation } => Done::Listed {
+            ReadJob::List {
+                generation,
+                ask_server,
+            } => Done::Listed {
                 generation,
                 result: guarded(|| host.list()),
+                // A failed query is no answer: it must not read as "no
+                // server".
+                server: ask_server
+                    .then(|| guarded(|| host.server_pid()).ok())
+                    .flatten(),
             },
             ReadJob::Captures(batch) => Done::Captured(
                 batch
@@ -354,12 +371,12 @@ mod tests {
         let fake = FakeHost::default();
         fake.state().delay = Duration::from_millis(20);
         let mut work = work(&fake);
-        assert!(work.list(1));
-        assert!(!work.list(2), "one is out");
+        assert!(work.list(1, false));
+        assert!(!work.list(2, false), "one is out");
         assert!(work.capture(Vec::new()));
         assert!(!work.capture(Vec::new()), "a batch is out");
         assert_eq!(all_done(&mut work).len(), 2);
-        assert!(work.list(3), "the lane is free again");
+        assert!(work.list(3, false), "the lane is free again");
         all_done(&mut work);
     }
 
@@ -388,9 +405,15 @@ mod tests {
             lines: Some(3),
             purpose: Purpose::Trust,
         }]);
-        work.list(7);
+        work.list(7, false);
         let answers = all_done(&mut work);
-        let [Done::Captured(panes), Done::Listed { generation, result }] = &answers[..] else {
+        let [
+            Done::Captured(panes),
+            Done::Listed {
+                generation, result, ..
+            },
+        ] = &answers[..]
+        else {
             panic!("out of order: {answers:?}");
         };
         assert_eq!(panes[0].1.as_deref(), Ok("screen"));
@@ -413,7 +436,7 @@ mod tests {
             panic!("no answer");
         };
         assert!(panes[0].1.is_err());
-        assert!(work.list(1));
+        assert!(work.list(1, false));
         assert!(matches!(work.wait_done(), Some(Done::Listed { .. })));
     }
 
@@ -426,5 +449,35 @@ mod tests {
         let back = work.write(line("a", "x")).unwrap_err();
         assert_eq!(back, line("a", "x"));
         assert!(work.wait_done().is_none(), "nothing is out");
+    }
+
+    #[test]
+    fn a_list_carries_the_server_pid_only_when_asked_and_answered() {
+        let fake = FakeHost::default();
+        fake.state().server_pid = Some(77);
+        let mut work = work(&fake);
+        work.list(1, false);
+        let Some(Done::Listed { server, .. }) = work.wait_done() else {
+            panic!("no list");
+        };
+        assert_eq!(server, None, "not asked");
+        assert_eq!(fake.state().server_pid_asked, 0);
+        work.list(2, true);
+        let Some(Done::Listed { server, .. }) = work.wait_done() else {
+            panic!("no list");
+        };
+        assert_eq!(server, Some(Some(77)));
+        fake.state().server_pid = None;
+        work.list(3, true);
+        let Some(Done::Listed { server, .. }) = work.wait_done() else {
+            panic!("no list");
+        };
+        assert_eq!(server, Some(None), "no server is an answer");
+        fake.state().fail_server_pid = Some("tmux broke".into());
+        work.list(4, true);
+        let Some(Done::Listed { server, .. }) = work.wait_done() else {
+            panic!("no list");
+        };
+        assert_eq!(server, None, "a failed query is no answer");
     }
 }

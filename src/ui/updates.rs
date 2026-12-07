@@ -46,8 +46,16 @@ pub fn settings_rows(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
         }
         UpdateState::Ready { release, .. } => {
             line(ui, &format!("{} is ready", release.version));
+            let warning = cx.core.lan_update_warning();
+            if let Some(warning) = &warning {
+                ui.add(egui::Label::new(theme::meta_text(ui, warning)).wrap());
+            }
+            let hover = with_warning(
+                "Quits, swaps the bundle in ~/Applications and relaunches".to_owned(),
+                warning.as_deref(),
+            );
             if theme::ghost(ui, "Restart to update")
-                .on_hover_text("Quits, swaps the bundle in ~/Applications and relaunches")
+                .on_hover_text(hover)
                 .clicked()
             {
                 cx.dispatch(AppAction::InstallUpdate);
@@ -90,13 +98,25 @@ pub fn rail_item(core: &AppCore) -> Option<(&'static str, String, AppAction)> {
         )),
         UpdateState::Ready { release, .. } => Some((
             "Restart to update",
-            format!(
-                "Switchboard {} is ready; quit, swap and relaunch",
-                release.version
+            with_warning(
+                format!(
+                    "Switchboard {} is ready; quit, swap and relaunch",
+                    release.version
+                ),
+                core.lan_update_warning().as_deref(),
             ),
             AppAction::InstallUpdate,
         )),
         _ => None,
+    }
+}
+
+/// A hover text with the local network warning after it, when there is
+/// one: the update ends this app, and the server outlives it.
+fn with_warning(hover: String, warning: Option<&str>) -> String {
+    match warning {
+        Some(w) => format!("{hover}. {w}"),
+        None => hover,
     }
 }
 

@@ -75,4 +75,11 @@ pub trait ProcessHost: Send + Sync {
     fn kill(&self, id: &HostId) -> std::io::Result<()>;
     /// The argv an external terminal runs to attach to this session.
     fn attach_command(&self, id: &HostId) -> Vec<String>;
+    /// The pid of the server that hosts the sessions, or `None` when no
+    /// server is running. Asking never starts one. The default answers
+    /// `None`, so a host with no server process (or a fake that does not
+    /// care) need not implement it.
+    fn server_pid(&self) -> std::io::Result<Option<u32>> {
+        Ok(None)
+    }
 }

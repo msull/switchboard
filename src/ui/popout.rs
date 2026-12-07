@@ -117,8 +117,8 @@ fn dispatch_window(cx: &mut DrawCtx<'_>, ctx: &Context) {
                 Some(id) => super::ticket::ticket(cx, ui, &id),
                 None => super::dispatch::show(cx, ui),
             });
-        cx.state.surface = super::Surface::Main;
         super::switcher::toasts(cx, ctx, None);
+        cx.state.surface = super::Surface::Main;
     });
     zoom::restore(ctx, main_zoom);
 }

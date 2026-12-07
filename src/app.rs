@@ -519,6 +519,7 @@ impl SwitchboardApp {
             Err(e) => Err(e),
         };
         self.dispatch(AppAction::StoreLoaded(loaded));
+        self.ask_for_an_outlived_server();
         self.load_identity();
         self.dispatch(AppAction::DispatchConfigured {
             command: self.dispatch_port.command.clone(),
@@ -534,6 +535,31 @@ impl SwitchboardApp {
             Err(e) => log::warn!("host list failed: {e}"),
         }
         self.rearm_discoveries();
+    }
+
+    /// Turn on the local network watch for the tmux server on `socket`:
+    /// `start` then asks whether a server is already up. `main.rs` turns
+    /// it on for macOS, where Local Network privacy exists; tests turn it
+    /// on themselves.
+    pub fn watch_local_network(&mut self, socket: &str) {
+        self.core.watch_local_network(socket);
+    }
+
+    /// Before anything can spawn: a server that is already up was started
+    /// by an earlier instance, so programs under it may have lost local
+    /// network access. A failed query says nothing.
+    fn ask_for_an_outlived_server(&mut self) {
+        if !self.core.lan_watch() {
+            return;
+        }
+        match self.services.host.server_pid() {
+            Ok(Some(pid)) => {
+                log::info!("tmux server {pid} was running before this start");
+                self.dispatch(AppAction::HostServerOutlived(pid));
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("tmux server pid: {e}"),
+        }
     }
 
     /// A running Codex pane whose record has no resume handle yet (the
@@ -1123,7 +1149,8 @@ impl SwitchboardApp {
 
     /// Ask the read lane for a list; `drain_host_work` applies it.
     fn poll_host(&mut self) {
-        self.host_work.list(self.host_gen);
+        let ask_server = self.core.lan_outlived().is_some();
+        self.host_work.list(self.host_gen, ask_server);
     }
 
     fn host_listed(&mut self, list: Vec<HostStatus>) {
@@ -1153,13 +1180,24 @@ impl SwitchboardApp {
 
     fn apply_host_done(&mut self, done: Done) {
         match done {
-            Done::Listed { generation, result } => match result {
-                Ok(_) if generation != self.host_gen => {
-                    log::debug!("dropping a host list older than the last host change");
+            Done::Listed {
+                generation,
+                result,
+                server,
+            } => {
+                match result {
+                    Ok(_) if generation != self.host_gen => {
+                        log::debug!("dropping a host list older than the last host change");
+                    }
+                    Ok(list) => self.host_listed(list),
+                    Err(e) => log::warn!("host list failed: {e}"),
                 }
-                Ok(list) => self.host_listed(list),
-                Err(e) => log::warn!("host list failed: {e}"),
-            },
+                if let Some(answer) = server
+                    && generation == self.host_gen
+                {
+                    self.dispatch(AppAction::HostServerChecked(answer));
+                }
+            }
             Done::Captured(panes) => {
                 for (capture, text) in panes {
                     if let Ok(text) = text {
@@ -6213,6 +6251,123 @@ mod tests {
             last_activity: None,
             title: None,
         }
+    }
+
+    /// A store holding one project with an autostart service, which the
+    /// first host list launches.
+    fn store_with_an_autostart_service() -> fakes::MemoryStore {
+        let host = fakes::FakeHost::default();
+        let (mut app, _, pid) = app_with_a_pane(&host);
+        app.dispatch(AppAction::Control {
+            op: "op-svc".into(),
+            action: ControlAction::NewSession {
+                project: pid,
+                name: "svc".into(),
+                kind: SessionKind::Service,
+                cwd: "/work/p".into(),
+                launch: Launch::Command {
+                    command: "sleep 100".into(),
+                    shell: "/bin/sh".into(),
+                },
+                prompt: None,
+                notes: String::new(),
+                env: BTreeMap::new(),
+                env_sets: Vec::new(),
+                replaces: None,
+                dispatch_role: None,
+            },
+        });
+        let svc = app.core.workspace(pid).unwrap().sessions[1].id;
+        app.dispatch(AppAction::SetAutostart(svc, true));
+        fakes::MemoryStore {
+            initial: crate::ports::store::Loaded {
+                workspaces: app.core.workspaces().to_vec(),
+                ..crate::ports::store::Loaded::default()
+            },
+            lock_result: None,
+        }
+    }
+
+    /// An app on `host` over `store`, started, recording what it did.
+    fn started(host: &fakes::FakeHost, store: fakes::MemoryStore, watch: bool) -> SwitchboardApp {
+        let mut services = fakes::services();
+        services.host = std::sync::Arc::new(host.clone());
+        services.store = Box::new(store);
+        let mut app = SwitchboardApp::with_services(services);
+        app.record_actions = true;
+        if watch {
+            app.watch_local_network("switchboard-test-444");
+        }
+        app.start();
+        app
+    }
+
+    /// A server already up at start is reported before anything is
+    /// spawned, since a spawn would start one if there were none.
+    #[test]
+    fn start_reports_an_outlived_server_before_any_spawn() {
+        let host = fakes::FakeHost::default();
+        host.state().server_pid = Some(4242);
+        let app = started(&host, store_with_an_autostart_service(), true);
+        let outlived = app
+            .dispatched
+            .iter()
+            .position(|a| *a == AppAction::HostServerOutlived(4242))
+            .expect("reported");
+        // The first list is the reconcile, which launches the service.
+        let reconcile = app
+            .dispatched
+            .iter()
+            .position(|a| matches!(a, AppAction::HostListed(_)))
+            .expect("listed");
+        assert!(outlived < reconcile, "{:?}", app.dispatched);
+        assert_eq!(host.state().spawned.len(), 1, "the service was launched");
+        assert_eq!(app.core.lan_outlived(), Some(4242));
+    }
+
+    #[test]
+    fn start_reports_nothing_without_the_watch_a_server_or_an_answer() {
+        let host = fakes::FakeHost::default();
+        host.state().server_pid = Some(4242);
+        let app = started(&host, store_with_an_autostart_service(), false);
+        assert_eq!(host.state().server_pid_asked, 0, "the watch is off");
+        assert_eq!(app.core.lan_finding(), None);
+
+        let host = fakes::FakeHost::default();
+        let app = started(&host, store_with_an_autostart_service(), true);
+        assert_eq!(host.state().server_pid_asked, 1);
+        assert_eq!(app.core.lan_finding(), None, "no server");
+
+        let host = fakes::FakeHost::default();
+        host.state().fail_server_pid = Some("tmux broke".into());
+        let app = started(&host, store_with_an_autostart_service(), true);
+        assert_eq!(app.core.lan_finding(), None, "a failed query says nothing");
+    }
+
+    /// While a server is flagged, each poll reads its pid too, and a new
+    /// server ends the finding.
+    #[test]
+    fn a_poll_reads_the_server_only_while_one_is_flagged() {
+        let host = fakes::FakeHost::default();
+        let mut app = started(&host, fakes::MemoryStore::default(), true);
+        app.poll_host();
+        app.settle_host();
+        assert_eq!(host.state().server_pid_asked, 1, "only start asked");
+
+        host.state().server_pid = Some(10);
+        app.dispatch(AppAction::HostServerOutlived(10));
+        app.poll_host();
+        app.settle_host();
+        assert_eq!(host.state().server_pid_asked, 2);
+        assert_eq!(app.core.lan_outlived(), Some(10), "the same server");
+
+        host.state().server_pid = Some(11);
+        app.poll_host();
+        app.settle_host();
+        assert_eq!(app.core.lan_finding(), None, "a new server");
+        app.poll_host();
+        app.settle_host();
+        assert_eq!(host.state().server_pid_asked, 3, "no longer asked");
     }
 
     /// A poll on a host that takes its time costs the frame nothing, and

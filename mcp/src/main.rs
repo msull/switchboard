@@ -3,7 +3,7 @@
 
 use std::io::{BufReader, Write as _};
 
-use switchboard_mcp::{Server, config, pair};
+use switchboard_mcp::{Server, config, lan, pair};
 
 const USAGE: &str = "usage:
   switchboard-mcp                     the MCP server on stdin and stdout
@@ -18,7 +18,11 @@ the config directory is $SWITCHBOARD_MCP_DIR, or ~/.config/switchboard-mcp";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if let Err(e) = command(&args) {
+    let result = command(&args);
+    // `pair` fails and exits right after a refused connect: its report
+    // is still on the way.
+    lan::wait();
+    if let Err(e) = result {
         eprintln!("switchboard-mcp: {e}");
         std::process::exit(1);
     }

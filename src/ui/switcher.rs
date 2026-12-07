@@ -122,6 +122,7 @@ pub fn settings_menu(
             ui.add_space(6.0);
             theme::kicker(ui, "Version", p.n600);
             super::updates::settings_rows(cx, ui);
+            super::lan::settings_button(cx, ui);
     });
 }
 
@@ -247,11 +248,16 @@ fn prompt_box_settings(cx: &mut DrawCtx<'_>, ui: &mut Ui, settings: &crate::core
 }
 
 /// Notices and the host error as toasts at the top centre: surface
-/// fill, a shadow, errors led by a magenta dot.
+/// fill, a shadow, errors led by a magenta dot. The main window also
+/// shows the local network notice, which does not expire.
 pub fn toasts(cx: &mut DrawCtx<'_>, ctx: &Context, window: Option<RecordId>) {
     let notice = cx.core.notice_shown();
     let host_error = cx.core.host_error().map(str::to_owned);
-    if notice.is_none() && host_error.is_none() {
+    // The main window only, where the dialog the notice opens is drawn.
+    // `window` is `None` for the Dispatch window too.
+    let main = window.is_none() && cx.state.surface == super::Surface::Main;
+    let lan = main.then(|| cx.core.lan_toast()).flatten();
+    if notice.is_none() && host_error.is_none() && lan.is_none() {
         return;
     }
     egui::Area::new(egui::Id::unique(("toasts", window)))
@@ -297,6 +303,9 @@ pub fn toasts(cx: &mut DrawCtx<'_>, ctx: &Context, window: Option<RecordId>) {
                             }
                         });
                     });
+            }
+            if let Some(text) = &lan {
+                super::lan::toast(cx, ui, text);
             }
             if let Some(id) = undo {
                 cx.dispatch(AppAction::UndoRemove(id));

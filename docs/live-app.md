@@ -147,7 +147,15 @@ Accessibility grants and Keychain ACLs survive; the previous bundle
 stays at `.Switchboard.app.previous`), then take the pid as above,
 `kill -TERM` it, wait for the listener to go, `open
 ~/Applications/Switchboard.app`, and confirm a new listener. The tmux
-sessions are untouched; the owner's agents keep running. On a Mac that
+sessions are untouched; the owner's agents keep running. They may,
+though, lose local network access: the server outlived the app that
+started it, and the relaunched app is not its responsible process, so a
+non-Apple program under it can get "No route to host" on the LAN while
+`/usr/bin/nc` still connects. The app flags this on every relaunch with
+sessions running (a toast and Settings, "Local network…"); the likely
+cure is a server restart, which ends every session: quit the app, `tmux
+-L switchboard kill-server` from a terminal outside it, open the app
+again. Only on the owner's word, never on an agent's own. On a Mac that
 hosts a Dispatch runner, the runner keeps its old image until restarted
 (`dispatch runner restart`, refused while a stage is at a gate; retry,
 never force). A cross-check: `strings` on the binary for a message the

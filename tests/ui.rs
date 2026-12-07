@@ -8802,3 +8802,131 @@ fn a_to_do_is_chosen_done_and_cannot_be_while_the_agent_is_not_running() {
     harness.run_steps(2);
     assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
 }
+
+// --- local network
+
+const OUTLIVED: &str = "Programs under the running tmux server may have lost local network access";
+
+/// A server that outlived its app: a toast that opens a dialog naming
+/// what a restart ends, and a Dismiss that leaves the Settings button.
+#[test]
+fn an_outlived_server_shows_a_toast_a_dialog_with_the_cost_and_a_settings_button() {
+    let (mut harness, _) = harness();
+    harness
+        .state_mut()
+        .watch_local_network("switchboard-test-444");
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostServerOutlived(7));
+    harness.run_steps(2);
+    harness.get_by_label(OUTLIVED);
+    click(&mut harness, "What to do…");
+    harness.get_by_label_contains("already running when Switchboard started");
+    // The seed runs one shell, which waits on the owner.
+    harness.get_by_label_contains(
+        "It ends 1 running session: 0 agents, 1 shell, 0 services, 0 commands; 0 mid-turn, 1 waiting on you.",
+    );
+    harness.get_by_label_contains("tmux -L switchboard-test-444 kill-server");
+    harness.get_by_label_contains("Privacy & Security, Local Network");
+    click(&mut harness, "Close");
+    assert!(harness.query_by_label_contains("kill-server").is_none());
+
+    click(&mut harness, "Dismiss");
+    assert!(actions(&harness).contains(&AppAction::DismissLanNotice));
+    assert!(harness.query_by_label(OUTLIVED).is_none());
+    click(&mut harness, "Settings");
+    click(&mut harness, "Local network…");
+    harness.get_by_label_contains("kill-server");
+}
+
+/// The notice and its dialog belong to the main window: popping
+/// Dispatch out adds no second toast whose dialog would open elsewhere.
+#[test]
+fn a_popped_out_dispatch_window_shows_no_local_network_toast() {
+    let (mut harness, _) = harness();
+    harness
+        .state_mut()
+        .watch_local_network("switchboard-test-444");
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostServerOutlived(7));
+    harness.state_mut().dispatch(AppAction::PopOutDispatch);
+    harness.run_steps(2);
+    // The headless harness embeds the second window in the first, where
+    // a second toast shares the first's widget ids: only the paint list
+    // shows both.
+    let painted = harness
+        .output()
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == OUTLIVED))
+        .count();
+    assert_eq!(painted, 1);
+}
+
+/// A report without a surviving server says what was seen and nothing
+/// of a restart, proven or not.
+#[test]
+fn a_reported_refusal_without_an_outlived_server_gives_no_cure() {
+    for (control, toast, evidence) in [
+        (
+            false,
+            "A session could not reach 192.0.2.1:43187",
+            "could not reach it either",
+        ),
+        (
+            true,
+            "A session was refused the local network",
+            "while /usr/bin/nc reached it",
+        ),
+    ] {
+        let (mut harness, _) = harness();
+        harness
+            .state_mut()
+            .watch_local_network("switchboard-test-444");
+        harness.state_mut().dispatch(AppAction::LanRefused {
+            target: "192.0.2.1:43187".into(),
+            control,
+        });
+        harness.run_steps(2);
+        harness.get_by_label(toast);
+        click(&mut harness, "What to do…");
+        harness.get_by_label_contains(evidence);
+        assert!(harness.query_by_label_contains("Restarting").is_none());
+        assert!(harness.query_by_label_contains("kill-server").is_none());
+        assert!(harness.query_by_label_contains("It ends").is_none());
+    }
+}
+
+/// While an update is ready and sessions run, the update flow says the
+/// surviving server may lose local network access.
+#[test]
+fn a_ready_update_warns_that_running_sessions_may_lose_the_local_network() {
+    let (mut harness, _) = harness();
+    harness
+        .state_mut()
+        .watch_local_network("switchboard-test-444");
+    let release = switchboard::ports::updates::Release {
+        version: "9.9.9".into(),
+        notes: String::new(),
+        asset_url: "https://x/Switchboard.zip".into(),
+        asset_name: "Switchboard.zip".into(),
+        digest_url: None,
+        published_at: None,
+    };
+    harness
+        .state_mut()
+        .dispatch(AppAction::UpdateChecked(Ok(Some(release))));
+    harness.state_mut().dispatch(AppAction::DownloadUpdate);
+    frames_until(&mut harness, "the update to be staged", |h| {
+        matches!(
+            h.state().core().update(),
+            switchboard::core::updates::UpdateState::Ready { .. }
+        )
+    });
+    click(&mut harness, "Settings");
+    harness.get_by_label("9.9.9 is ready");
+    harness.get_by_label(
+        "Sessions keep running through the update, but may lose local network access until the tmux server is restarted, which ends 1 running session.",
+    );
+}

@@ -420,6 +420,20 @@ impl ProcessHost for TmuxHost {
         Ok(())
     }
 
+    /// `display-message -p` answers from the server and, unlike
+    /// `new-session` or `start-server`, never starts one.
+    fn server_pid(&self) -> io::Result<Option<u32>> {
+        match self.run(&["display-message", "-p", "#{pid}"]) {
+            Ok(out) => {
+                out.trim().parse().map(Some).map_err(|_| {
+                    io::Error::other(format!("unreadable server pid {:?}", out.trim()))
+                })
+            }
+            Err(e) if is_no_server(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn attach_command(&self, id: &HostId) -> Vec<String> {
         vec![
             self.bin.to_string_lossy().into_owned(),
@@ -1356,5 +1370,27 @@ mod tests {
             Liveness::Missing
         );
         host.kill_server().unwrap();
+    }
+
+    #[test]
+    fn server_pid_names_the_running_server_and_none_without_one() {
+        let Some(s) = server() else { return };
+        // `server()` left no server behind its smoke test.
+        assert_eq!(s.host.server_pid().unwrap(), None, "no server yet");
+        assert_eq!(s.host.server_pid().unwrap(), None, "asking started none");
+        let dir = tempfile::tempdir().unwrap();
+        s.host.spawn(&shell_spec("a", dir.path(), None)).unwrap();
+        let first = s
+            .host
+            .server_pid()
+            .unwrap()
+            .expect("a server after a spawn");
+        s.host.kill_server().unwrap();
+        poll("the server to exit", || {
+            s.host.server_pid().is_ok_and(|p| p.is_none())
+        });
+        s.host.spawn(&shell_spec("b", dir.path(), None)).unwrap();
+        let second = s.host.server_pid().unwrap().expect("a server again");
+        assert_ne!(first, second, "a new server, a new pid");
     }
 }

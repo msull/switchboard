@@ -151,6 +151,13 @@ pub struct FakeHostState {
     /// How long `list`, `snapshot` and each `write` take: a slow tmux.
     /// A line is two writes, so it takes twice this.
     pub delay: Duration,
+    /// What `server_pid` answers: the running server's pid, or `None`
+    /// for no server.
+    pub server_pid: Option<u32>,
+    /// `server_pid` fails with this message instead.
+    pub fail_server_pid: Option<String>,
+    /// How many times `server_pid` was asked.
+    pub server_pid_asked: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +219,14 @@ impl ProcessHost for FakeHost {
         self.write(id, b"\r")?;
         self.state().written.push((id.clone(), text.to_owned()));
         Ok(())
+    }
+    fn server_pid(&self) -> std::io::Result<Option<u32>> {
+        let mut state = self.state();
+        state.server_pid_asked += 1;
+        match &state.fail_server_pid {
+            Some(e) => Err(std::io::Error::other(e.clone())),
+            None => Ok(state.server_pid),
+        }
     }
     fn kill(&self, _id: &HostId) -> std::io::Result<()> {
         Ok(())

@@ -112,6 +112,15 @@ pub enum ControlAction {
     },
     /// Answer Claude's folder trust question in the pane with yes.
     TrustFolder(RecordId),
+    /// A program in the session's pane had a local network connect to
+    /// `target` refused; `control` says whether `/usr/bin/nc` reached
+    /// it. Taken only with the token its latest spawn was given.
+    LanRefused {
+        id: RecordId,
+        token: String,
+        target: String,
+        control: bool,
+    },
     /// One call on a standing agent's items, from its own pane: taken
     /// only with the token its latest spawn was given.
     ItemCall {
@@ -421,6 +430,18 @@ impl AppCore {
             }
             ControlAction::TrustFolder(id) => {
                 self.trust_folder(id, out);
+                Vec::new()
+            }
+            ControlAction::LanRefused {
+                id,
+                token,
+                target,
+                control,
+            } => {
+                match self.check_token(id, &token) {
+                    Ok(()) => self.lan_refused(&target, control),
+                    Err(why) => self.error(why),
+                }
                 Vec::new()
             }
             ControlAction::ItemCall { id, token, call } => {
@@ -1303,6 +1324,7 @@ fn control_kind(action: &ControlAction) -> String {
         ControlAction::SetWaiting { .. } => "session.waiting",
         ControlAction::Ask { .. } => "session.ask",
         ControlAction::TrustFolder(_) => "session.trust",
+        ControlAction::LanRefused { .. } => "session.lan-refused",
         ControlAction::ItemCall { .. } => "session.item",
         ControlAction::NewStanding { .. } => "standing.new",
         ControlAction::RestartStanding(_) => "standing.restart",
@@ -1520,6 +1542,17 @@ impl TryFrom<wire::Body> for ControlAction {
                 choices,
             },
             wire::Body::SessionTrust { session: s } => Self::TrustFolder(session(&s)?),
+            wire::Body::SessionLanRefused {
+                session: s,
+                token,
+                target,
+                control,
+            } => Self::LanRefused {
+                id: session(&s)?,
+                token,
+                target,
+                control,
+            },
             wire::Body::SessionItem {
                 session: s,
                 token,
