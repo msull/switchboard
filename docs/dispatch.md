@@ -2476,6 +2476,77 @@ PR is recorded on the attempt (provider, repository, number, url, the
 head it was at, what its checks said, when) and shown on the ticket
 page.
 
+On GitHub a reading is two reads: `gh pr checks` (every check of
+every workflow at the PR's last commit, gh keeping the newest entry
+per workflow, name and event) and the workflow runs on the head
+(`actions/runs?head_sha=`, every page, the newest run per workflow and
+event). Neither is complete alone: a job behind `needs` has no check
+until its dependency ends, a job being rerun is in neither check list
+for a second or so after the rerun while every other check reads
+green, and the run list can lag the checks by a few seconds
+(`spikes/20261207-2020-rerun-checks`). In this order: a check failed
+or cancelled is red; a check not yet green (queued, running, or in a
+bucket gh does not name) or a run not completed waits; a run that
+ended other than `success`, `neutral` or `skipped` is red even with no
+check of its own (a `startup_failure`), below the wait because a
+rerun's first reading can still show the old run; no checks at all is
+none; otherwise green. Every run created for the head must be green;
+the pipeline names no list of workflows. Bitbucket keeps its reading
+of the statuses as it was, and the first of the two holds below is not
+applied to it: posting a status again may rename it.
+
+No one reading proves a pass, so two holds sit on top of it. Every
+check this context's gate-only attempts read at the same head on the
+same provider and repository is kept on the attempt's record
+(`checks_read`, written by every reading while the head is the same
+commit, kept through a failed lookup and a reading that finds no PR);
+one that is absent from a reading is written back as `missing`, and
+turns green, none, or a failure made only of runs into pending (a red
+check stays red). An attempt sent back counts; one cancelled otherwise,
+or started before the ticket's last `dispatch restart`, does not, so a
+restart is the one thing that forgets a name. And green on a head that
+moved under `PR_YOUNG_HEAD_MS` ago (counted from the attempt's start,
+a `recheck` answer, or Dispatch's push) is recorded as `pending`, not
+`passed`, since a supervisor merges on `passed`; a green `ready` takes
+at least two minutes. A check seen once that never comes back (a
+deleted run) holds the stage, shown as `missing`, until `dispatch
+restart`.
+
+Red checks at the tree's head go to the fixer only for the names with
+a red check other than `cancelled` or `timed_out`: a cancelled or
+timed-out job (a runner never acquired) is cured by a rerun on the
+provider, not a change. When nothing else is red the reading is the
+`pr` question, naming them: `PR #7 checks failed: macos; macos was
+cancelled, and a rerun of the job on the provider is the usual cure:
+rerun it there, then answer recheck`. Whether a job was cancelled is
+read from its check: the run of an unacquired job concludes `failure`;
+a run's own `cancelled` or `timed_out` counts only where no check has
+its name. A question about a failure beside such a job (no fixer, a
+spent `max_fixes`, or the one at `merge`) names both and what each
+needs.
+
+At `merge`, the checks are read once more before the merge question,
+where a `pr-checks` stage precedes the watch and does not say
+`checks = "none"`, and only while that question is not already asked.
+First the PR's head is compared with the head that stage's latest
+completed attempt passed at: a PR moved since (a push by hand) is not
+read, and the merge question says so in place of "merge it there"
+(`ready passed at <old> and the PR is now at <new>; bring the tree up
+to it, then answer recheck.`), replacing one already asked. Its
+`recheck` goes back through `ready` only once the tree is at the PR's
+head; before that the same question is asked again, since a refresh
+at `ready` would push the old tree with a lease on the new head. At
+the same head the reading has the missing-check hold and no young-head
+window: green asks the merge question and withdraws the attempt's `pr`
+question, pending waits for the next poll, and red or none is the `pr`
+question (no fixer); a lookup that fails is retried quietly for an
+hour. What was read goes on the merge attempt's `checks_read`, its
+`checks` staying `open`. A merge by hand withdraws a pending `pr`
+question. `dispatch show` lists each attempt's `checks_read` under its
+PR line: `<workflow> / <name> (<event>): <conclusion>`, and `workflow
+<name> (<event>): <conclusion>` for a run; on a completed `ready` that
+is the list it passed on.
+
 A PR the provider reports as conflicting with its base (GitHub's
 `mergeable`; on Bitbucket, any path of the pull request's `diffstat`
 marked `merge conflict`, `local deleted` or `remote deleted`, read
@@ -2671,11 +2742,15 @@ fetch), when a stage between `ready` and the watch is not gate-only
 (it would run again, and spend), or when the last trip back left the
 branch at the head it is at now (the previous merge attempt was sent
 back and the tree's head is that attempt's PR head, so another trip
-would change nothing). A `refresh` question is never asked at `merge`,
+would change nothing). Nor does it, from a conflict or a `recheck`,
+while any lane it would bring up has a PR pushed past the head `ready`
+passed at and a tree not at that push: the refresh would overwrite it.
+A `refresh` question is never asked at `merge`,
 so the watch keeps polling and a PR merged by hand still closes the
 ticket.
 
-Red checks on the PR at the tree's head are handled the same way by
+Red checks on the PR at the tree's head, other than a job the provider
+cancelled or timed out (a question, above), are handled the same way by
 the policy's `fixer`: cloned from the lane's last finished agent, told
 the PR and the failed check names, how to read the failed run (`gh pr
 checks`, `gh run view --log-failed`), and asked to fix the cause on
@@ -3498,6 +3573,15 @@ and one against the real one:
 | The runner restarts while the checks run | The lost check starts again on the same head; no second agent (an agent stage's checks; a gate-only command is a question) |
 | `ready` with the PR's checks pending, then green | A gate-only attempt per context, no agent; no PR is a `pr` decision (`recheck`, `park`); pending waits and reads the provider once a minute; green at the tree's head completes the attempt bound to that head |
 | The PR is at another head, its checks are red, or it has no checks | A `pr` decision naming which; `recheck` reads again at once; the same attempt throughout; `checks = "none"` on the stage passes on the PR at the head alone |
+| A second workflow's job reads cancelled, with a fixer in the policy | The `pr` question names it and the rerun cure; no fixer starts (`a_cancelled_job_in_another_workflow_is_a_question_not_a_fix`); a code failure beside it starts the fixer on the failure alone (`a_code_failure_beside_a_cancelled_job_is_fixed_alone`) |
+| A job is queued at the first reading, or appears after a green one | `ready` waits; a green first reading inside the young-head window is recorded `pending` and the late job holds it (`a_job_queued_or_appearing_after_the_first_reading_holds_ready`) |
+| A job seen at the head drops out while it is rerun, every other check green and its run still the failed one | `ready` holds with the job `missing` on the record and no fixer, across a runner restart; green passes, and the attempt names every check it read (`a_job_being_rerun_holds_ready_while_it_is_missing`); a namesake in another workflow or event does not hide it (`a_green_namesake_does_not_hide_a_missing_check`); the names outlive a failed read, a reading with no PR and a trip back from `merge`, and `dispatch restart` forgets them (`checks_seen_at_a_head_hold_until_a_restart`) |
+| The checks at `merge`, before its question | Green asks it; a job that dropped out waits; none or red is the `pr` question with no fixer; a hand merge withdraws it (`the_checks_are_read_again_before_the_merge_question`) |
+| A push by hand after `ready` passed | The merge question names both heads, reads no checks and says nothing of merging there; `recheck` with the tree behind sends nothing back and pushes nothing; with the tree at the new head it goes back through `ready` (`a_push_after_the_pass_is_named_at_merge_and_waits_for_the_tree`) |
+| A cancelled job beside a code failure with no fix left, or a cancelled run with no check of its own | The `pr` question names the rerun cure for the cancelled job and `fix linux by hand` for the failure (`a_question_for_a_mixed_failure_keeps_the_rerun_cure`); the run alone is named with the same cure (`a_cancelled_run_with_no_check_names_the_rerun_cure`) |
+| A Bitbucket status posted again under a new name | The old name is not held for as missing; green under the new name passes `ready` (`a_renamed_bitbucket_status_does_not_hold_ready`) |
+| A push by hand while the checks at `merge` are red, then taken back with the checks running | The `pr` question about the old head is withdrawn for the merge question; with the checks pending nothing is asked and no session is marked waiting (`a_question_about_a_head_or_clause_that_is_gone_is_withdrawn`) |
+| `recheck` on one lane's merge question while another lane's PR was pushed past its tree | Refused: the ticket stays at `merge`, nothing is pushed, and the question names that lane's PR head and tree (`a_hand_push_in_another_lane_holds_the_trip_back`) |
 | The provider cannot be read | The error is recorded on the attempt and retried quietly for an hour, then a `pr` decision; a merged PR passes |
 | `ready` with every slot taken by another ticket's agent | The PR is still read and the ticket still closes; a gate-only attempt holds no slot and the other agent keeps its own |
 | A human gate (`inspect`) after `implement` | One gate-only attempt and one decision per lane, naming the branch and head, what it adds over its base, the tree and the notes; `proceed` completes it bound to the head; `park` stops |

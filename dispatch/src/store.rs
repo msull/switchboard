@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 36;
+pub const RECORD_VERSION: u32 = 37;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -669,6 +669,11 @@ pub fn migrate(mut value: Value) -> Value {
         // transformed. An older build must refuse the record: it cannot
         // parse the new states, and dropping `to` would type a message
         // into a later supervisor than the one it was sent to.
+        //
+        // 36 to 37: a pull request record gains `checks_read`, empty
+        // from its serde default. Nothing is transformed. A build that
+        // would drop it must refuse the record, or it would forget the
+        // checks seen at a head that hold a pass while one is rerun.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1851,6 +1856,28 @@ mod tests {
         assert_eq!(intent.reset[0].saved_as, None);
     }
 
+    /// A pull request read before `checks_read` reads with none, so the
+    /// next reading at its head starts the list.
+    #[test]
+    fn a_version_thirty_six_pull_request_reads_with_no_checks_read() {
+        let attempt = r#"{"stage": "ready", "n": 1, "context": "root", "kind": "gate-only", "state": "running", "project": null, "session": null, "run": null, "artifacts": {}, "settle": {}, "stop_at_ms": null, "head": null, "started_ms": 1000, "ended_ms": null, "pr": {"provider": "github", "repo": "o/r", "number": 3, "url": "https://example.com/pr/3", "head": "head0001", "checks": "pending", "checked_ms": 5}}"#;
+        let text = TICKET_V0
+            .replacen('{', "{\n  \"version\": 36,", 1)
+            .replacen(
+                r#""attempts": [],"#,
+                &format!(r#""attempts": [{attempt}],"#),
+                1,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, text).unwrap();
+        let t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        let pr = t.attempts[0].pr.as_ref().unwrap();
+        assert_eq!(pr.checks, "pending");
+        assert!(pr.checks_read.is_empty());
+    }
+
     #[test]
     fn a_version_fourteen_attempt_migrates_to_fifteen_with_no_secrets() {
         let attempt = r#"{"stage": "try-setup", "n": 1, "context": "root", "kind": "gate-only", "state": "complete", "project": null, "session": null, "run": null, "artifacts": {"personas": "/a/personas.md"}, "settle": {}, "stop_at_ms": null, "head": null, "started_ms": 1000, "ended_ms": 2000}"#;
@@ -2123,6 +2150,7 @@ mod tests {
             checked_ms: 5,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         });
         a.rounds.push(ReviewRound {
             n: 1,

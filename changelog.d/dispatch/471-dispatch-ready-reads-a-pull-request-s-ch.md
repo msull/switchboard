@@ -1,0 +1,1 @@
+Fixed: Dispatch no longer passes a pull request while a job is being rerun or a workflow run on its head is not green, reads the checks once more before the merge question, asks rather than starting a fixer for a cancelled or timed-out job, and lists the checks it read in `dispatch show`.

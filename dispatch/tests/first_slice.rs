@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use dispatch::git::{FakeRepo, Gate, Network};
-use dispatch::github::{Checks, FakePullRequests, PullRequest};
+use dispatch::github::{CheckRow, Checks, FakePullRequests, PullRequest, WorkflowRun};
 use dispatch::history::{Commit, Commits, Group};
 use dispatch::scheduler::{
     NUDGE_TEXT, PR_ERROR_GRACE_MS, PR_POLL_MS, PR_PUSH_LAG_MS, PR_YOUNG_HEAD_MS, REFRESH,
@@ -269,8 +269,17 @@ impl Env {
         self.runner.decide(id, &d.id, answer, note, now).unwrap();
     }
 
-    /// The pending `pr` decision answered with `recheck`.
+    /// The pending `pr` decision answered with `recheck`, and time
+    /// enough after it that green checks pass: a head is young for
+    /// `PR_YOUNG_HEAD_MS` after a recheck, and does not pass then.
     fn recheck(&mut self, id: &str) {
+        self.recheck_young(id);
+        self.wait(PR_YOUNG_HEAD_MS);
+    }
+
+    /// The pending `pr` decision answered with `recheck`, the head
+    /// still young after it.
+    fn recheck_young(&mut self, id: &str) {
         let pending = self.pending(id);
         assert_eq!(pending.len(), 1, "one pr decision: {pending:?}");
         assert_eq!(pending[0].name, "pr");
@@ -328,6 +337,32 @@ impl Env {
             .collect()
     }
 
+    /// `steps_until` a poll interval apart: a pass at `ready` waits out
+    /// the young-head window, `PR_YOUNG_HEAD_MS` from the attempt's
+    /// start, before green checks pass it.
+    #[track_caller]
+    fn steps_until_aged(
+        &mut self,
+        id: &str,
+        what: &str,
+        mut done: impl FnMut(&Ticket, &FakeSwitchboard) -> bool,
+    ) {
+        for _ in 0..12 {
+            {
+                let t = self.ticket(id);
+                let sb = self.sb();
+                if done(&t, &sb) {
+                    return;
+                }
+            }
+            self.wait(PR_POLL_MS);
+            self.step();
+        }
+        let t = self.ticket(id);
+        panic!("never reached {what}: {t:#?}");
+    }
+
+    #[track_caller]
     fn steps_until(
         &mut self,
         id: &str,
@@ -769,7 +804,7 @@ fn checks_run_after_the_agent_on_a_clean_tree_and_pass_bound_to_its_head() {
     assert_eq!(a.gate.as_ref().and_then(|g| g.exit), Some(0));
     env.pr_is(&id, "base0000", "open", Checks::Passed);
     env.inspect(&id, "proceed", None);
-    env.steps_until(&id, "the merge decision", |t, _| {
+    env.steps_until_aged(&id, "the merge decision", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     env.pr_is(&id, "base0000", "merged", Checks::Passed);
@@ -1470,7 +1505,7 @@ fn a_conflicting_pr_is_rebased_by_a_clone_of_the_implementer() {
     env.pr_is_with(&id, "rebased1", "open", Checks::Passed, Some("clean"));
     env.finish(&rebaser, &notes, "# rebased\nkept both changelog entries");
     env.wait(PR_POLL_MS);
-    env.steps_until(&id, "the merge decision again", |t, _| {
+    env.steps_until_aged(&id, "the merge decision again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     assert!(env.sb().killed.contains(&rebaser), "the rebaser is done");
@@ -1691,7 +1726,7 @@ fn red_checks_are_fixed_by_a_clone_of_the_implementer() {
     });
     assert!(env.sb().killed.contains(&fixer), "the fixer is done");
     env.wait(PR_POLL_MS);
-    env.steps_until(&id, "ready passing", |t, _| {
+    env.steps_until_aged(&id, "ready passing", |t, _| {
         t.attempts_of("ready")
             .any(|a| a.kind == AttemptKind::GateOnly && a.state == AttemptState::Complete)
     });
@@ -2057,7 +2092,7 @@ fn a_none_reading_soon_after_a_push_waits_then_asks() {
     let mut env = Env::new();
     let id = at_ready(&mut env);
     env.pr_is(&id, "base0000", "open", Checks::None);
-    env.recheck(&id);
+    env.recheck_young(&id);
     env.wait(29_000);
     env.step();
     assert!(env.pending(&id).is_empty(), "{:#?}", env.pending(&id));
@@ -11122,7 +11157,7 @@ fn a_conflicted_bring_up_at_ready_is_reviewed_though_it_pushed() {
     env.pr_is(&id, "resolv01", "open", Checks::Passed);
     resolver_says(&mut env, &id, "No findings.");
     resolution_complete(&mut env, &id);
-    env.steps_until(&id, "the ready attempt done", |t, _| {
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
         t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
     });
     let t = env.ticket(&id);
@@ -11178,7 +11213,7 @@ fn a_resolution_fix_at_ready_is_pushed_with_the_lease_on_the_brought_up_head() {
     );
     env.pr_is(&id, "fix00001", "open", Checks::Passed);
     env.wait(PR_POLL_MS);
-    env.steps_until(&id, "the ready attempt done", |t, _| {
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
         t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
     });
     let t = env.ticket(&id);
@@ -11199,7 +11234,7 @@ fn an_accepted_resolution_at_ready_pushes_nothing_more() {
     env.pr_is(&id, "resolv01", "open", Checks::Passed);
     decide_resolution(&mut env, &id, "accept");
     resolution_complete(&mut env, &id);
-    env.steps_until(&id, "the ready attempt done", |t, _| {
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
         t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
     });
     assert_eq!(env.repo.lock().unwrap().pushed.len(), 1);
@@ -11273,7 +11308,7 @@ fn a_restart_after_the_ready_push_starts_the_pass_once() {
     assert_eq!(env.ticket(&id).attempts_of(RESOLUTION).count(), 1);
     resolver_says(&mut env, &id, "No findings.");
     resolution_complete(&mut env, &id);
-    env.steps_until(&id, "the ready attempt done", |t, _| {
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
         t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
     });
     assert_eq!(env.ticket(&id).attempts_of(RESOLUTION).count(), 1);
@@ -11291,7 +11326,7 @@ fn a_conflicting_base_move_at_merge_is_reviewed_through_ready() {
     let (id, tree) = reviewed_at_inspect(&mut env);
     env.pr_is(&id, "base0000", "open", Checks::Passed);
     env.inspect(&id, "proceed", None);
-    env.steps_until(&id, "the merge decision", |t, _| {
+    env.steps_until_aged(&id, "the merge decision", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     base_moves(&env, &tree, &["src/a.rs"]);
@@ -11314,7 +11349,7 @@ fn a_conflicting_base_move_at_merge_is_reviewed_through_ready() {
     );
     env.pr_is(&id, "resolv01", "open", Checks::Passed);
     resolver_says(&mut env, &id, "No findings.");
-    env.steps_until(&id, "the merge decision again", |t, _| {
+    env.steps_until_aged(&id, "the merge decision again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     assert_eq!(env.repo.lock().unwrap().pushed.len(), 1, "pushed once");
@@ -11637,7 +11672,7 @@ fn a_refresh_at_ready_pushes_the_rebased_branch_once_with_the_lease() {
     let mut env = Env::new();
     let (id, tree) = main_moved_before_ready(&mut env, "rebased1", 1);
     env.inspect(&id, "proceed", None);
-    env.steps_until(&id, "the ready attempt done", |t, _| {
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
         t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
     });
     let t = env.ticket(&id);
@@ -11981,7 +12016,7 @@ fn a_second_refresh_leases_on_the_head_the_first_one_pushed() {
         &artifact_of(&t, "polish", "notes"),
         "# polished\nnothing to commit",
     );
-    env.steps_until(&id, "the ready attempt done", |t, _| {
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
         t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
     });
     let t = env.ticket(&id);
@@ -13733,10 +13768,20 @@ fn at_merge_decision(env: &mut Env) -> String {
     env.repo.lock().unwrap().check_exits.insert(key, 0);
     env.pr_is(&id, "base0000", "open", Checks::Passed);
     env.inspect(&id, "proceed", None);
+    past_young_head(env, &id);
     env.steps_until(&id, "the merge decision", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     id
+}
+
+/// Steps to the `ready` attempt, then past the window in which a head
+/// is too young for green checks to pass it.
+fn past_young_head(env: &mut Env, id: &str) {
+    env.steps_until(id, "the ready attempt", |t, _| {
+        t.attempts_of("ready").next().is_some()
+    });
+    env.wait(PR_YOUNG_HEAD_MS);
 }
 
 // --- a base that moves into a conflict while the ticket waits at merge
@@ -13832,7 +13877,7 @@ fn a_conflicting_base_move_at_merge_is_refreshed_through_ready() {
     );
     env.pr_is(&id, "rebased1", "open", Checks::Passed);
     env.wait(PR_POLL_MS);
-    env.steps_until(&id, "the merge decision again", |t, _| {
+    env.steps_until_aged(&id, "the merge decision again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     let t = env.ticket(&id);
@@ -14001,7 +14046,7 @@ fn a_trip_back_that_leaves_the_head_asks_once() {
     env.wait(PR_POLL_MS);
     env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
     env.pr_is_with(&id, "base0000", "open", Checks::Passed, None);
-    env.steps_until(&id, "merge again", |t, _| stands_at(t, "merge"));
+    env.steps_until_aged(&id, "merge again", |t, _| stands_at(t, "merge"));
     env.pr_is_with(&id, "base0000", "open", Checks::Passed, Some("conflicting"));
     env.steps_until(&id, "the merge decision naming the head", |t, _| {
         t.pending_decisions().iter().any(|d| {
@@ -14041,7 +14086,7 @@ fn a_second_base_move_after_a_rebaser_push_sends_back_again() {
     env.pr_is_with(&id, "rebased1", "open", Checks::Passed, Some("clean"));
     env.finish(&rebaser, &notes, "# rebased");
     env.wait(PR_POLL_MS);
-    env.steps_until(&id, "merge again", |t, _| {
+    env.steps_until_aged(&id, "merge again", |t, _| {
         stands_at(t, "merge") && t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     assert!(env.ticket(&id).lanes[0].refreshed.is_none());
@@ -14217,7 +14262,7 @@ fn a_gate_between_ready_and_merge_judges_the_new_head() {
         "{look:?}"
     );
     env.pr_is(&id, "rebased1", "open", Checks::Passed);
-    env.steps_until(&id, "the look again", |t, _| {
+    env.steps_until_aged(&id, "the look again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "look")
     });
     answer_named(&mut env, &id, "look", "proceed");
@@ -14277,7 +14322,7 @@ fn merge_recheck_sends_the_ticket_back_through_ready() {
     let id = at_merge_decision(&mut env);
     answer_named(&mut env, &id, "merge", "recheck");
     env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
-    env.steps_until(&id, "the merge decision again", |t, _| {
+    env.steps_until_aged(&id, "the merge decision again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     let t = env.ticket(&id);
@@ -14303,7 +14348,7 @@ fn a_restart_after_the_send_back_refreshes_once() {
     env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
     env.restart();
     env.pr_is(&id, "rebased1", "open", Checks::Passed);
-    env.steps_until(&id, "the merge decision again", |t, _| {
+    env.steps_until_aged(&id, "the merge decision again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     polls(&mut env, 2);
@@ -14328,7 +14373,7 @@ fn the_lease_after_a_trip_back_uses_the_full_head() {
     env.wait(PR_POLL_MS);
     env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
     env.pr_is(&id, "rebased", "open", Checks::Passed);
-    env.steps_until(&id, "the merge decision again", |t, _| {
+    env.steps_until_aged(&id, "the merge decision again", |t, _| {
         t.pending_decisions().iter().any(|d| d.name == "merge")
     });
     let pushed = env.repo.lock().unwrap().pushed.clone();
@@ -17882,7 +17927,7 @@ fn two_lane_prs(env: &Env, id: &str, docs_mergeable: Option<&str>) {
 /// standing at both lanes' merge decisions.
 fn two_lanes_at_merge(env: &mut Env) -> String {
     let id = two_lanes_to_merge(env, "", true);
-    env.steps_until(&id, "both merge decisions", |t, _| {
+    env.steps_until_aged(&id, "both merge decisions", |t, _| {
         t.pending_decisions()
             .iter()
             .filter(|d| d.name == "merge")
@@ -24148,7 +24193,7 @@ fn ordered_at_merge(env: &mut Env, deploy: Option<&str>) -> String {
         None => "merge_after = [\"repo\"]\n".to_owned(),
     };
     let id = two_lanes_to_merge(env, &keys, true);
-    env.steps_until(&id, "repo asked and docs held", |t, _| {
+    env.steps_until_aged(&id, "repo asked and docs held", |t, _| {
         merge_q(t, "repo").is_some() && held(t, "docs").is_some()
     });
     id
@@ -24500,7 +24545,7 @@ fn a_dependency_closed_without_merging_releases_the_wait() {
 fn a_merge_order_is_ignored_for_a_lane_not_chosen() {
     let mut env = Env::new();
     let id = lanes_to_merge(&mut env, "merge_after = [\"repo\"]\n", true, "docs");
-    env.steps_until(&id, "docs's merge question", |t, _| {
+    env.steps_until_aged(&id, "docs's merge question", |t, _| {
         merge_q(t, "docs").is_some()
     });
     let t = env.ticket(&id);
@@ -24574,7 +24619,7 @@ fn a_conflict_while_waiting_still_goes_back() {
         );
     }
     docs_mergeable(&env, None);
-    env.steps_until(&id, "back at merge, docs held again", |t, _| {
+    env.steps_until_aged(&id, "back at merge, docs held again", |t, _| {
         stands_at(t, "merge") && merge_q(t, "repo").is_some() && held(t, "docs").is_some()
     });
     let t = env.ticket(&id);
@@ -24597,7 +24642,7 @@ fn asked_past_the_cap(env: &mut Env, ready: bool) -> String {
         "merge_after = [\"repo\"]\nmerge_after_deploy = true\n",
         ready,
     );
-    env.steps_until(&id, "repo asked and docs held", |t, _| {
+    env.steps_until_aged(&id, "repo asked and docs held", |t, _| {
         merge_q(t, "repo").is_some() && held(t, "docs").is_some()
     });
     base_run_is(env, MERGED_AS, Checks::Pending);
@@ -24617,7 +24662,7 @@ fn a_late_pipeline_after_recheck_gives_the_plain_question() {
     base_run_is(&env, MERGED_AS, Checks::Passed);
     let d = merge_q(&env.ticket(&id), "docs").unwrap();
     answer(&mut env, &id, &d, "recheck");
-    env.steps_until(&id, "docs asked again", |t, _| {
+    env.steps_until_aged(&id, "docs asked again", |t, _| {
         stands_at(t, "merge") && merge_q(t, "docs").is_some_and(|q| q.id != d.id)
     });
     let t = env.ticket(&id);
@@ -24683,7 +24728,7 @@ fn a_plain_release_carries_across_a_send_back() {
     env.wait(PR_POLL_MS);
     env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
     docs_mergeable(&env, None);
-    env.steps_until(&id, "docs asked again", |t, _| {
+    env.steps_until_aged(&id, "docs asked again", |t, _| {
         stands_at(t, "merge") && merge_q(t, "docs").is_some_and(|q| q.id != first.id)
     });
     let q = merge_q(&env.ticket(&id), "docs").unwrap().question;
@@ -28279,4 +28324,702 @@ fn a_ticket_parked_by_a_force_push_says_where_the_pull_request_is() {
         "{brief}"
     );
     assert_eq!(env.prs.lock().unwrap().looked, looked);
+}
+
+// --- what a reading of the checks is made of: jobs cancelled, queued,
+// late or being rerun, and the read before the merge question
+
+/// A row of `gh pr checks` for a check in `workflow`, bucketed as gh
+/// buckets its state.
+fn check_row(workflow: &str, name: &str, event: &str, state: &str) -> CheckRow {
+    let bucket = match state {
+        "SUCCESS" => "pass",
+        "SKIPPED" | "NEUTRAL" => "skipping",
+        "FAILURE" | "TIMED_OUT" | "ERROR" => "fail",
+        "CANCELLED" => "cancel",
+        _ => "pending",
+    };
+    CheckRow {
+        name: name.into(),
+        bucket: bucket.into(),
+        state: state.into(),
+        workflow: workflow.into(),
+        event: event.into(),
+    }
+}
+
+fn linux(state: &str) -> CheckRow {
+    check_row("CI", "linux", "pull_request", state)
+}
+
+fn macos(state: &str) -> CheckRow {
+    check_row("macOS", "macos", "pull_request", state)
+}
+
+/// A workflow run on the head.
+fn workflow_run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> WorkflowRun {
+    WorkflowRun {
+        name: name.into(),
+        workflow_id: id,
+        event: "pull_request".into(),
+        run_number: 1,
+        status: status.into(),
+        conclusion: conclusion.map(str::to_owned),
+    }
+}
+
+fn ci_run() -> WorkflowRun {
+    workflow_run(1, "CI", "completed", Some("success"))
+}
+
+fn macos_run(status: &str, conclusion: Option<&str>) -> WorkflowRun {
+    workflow_run(2, "macOS", status, conclusion)
+}
+
+/// What the provider reports for PR #7's checks and its head's
+/// workflow runs from now on.
+fn checks_are(env: &Env, rows: Vec<CheckRow>, runs: Vec<WorkflowRun>) {
+    let mut prs = env.prs.lock().unwrap();
+    prs.checks.clear();
+    prs.heads = vec![("msull/switchboard".into(), 7, rows, runs)];
+}
+
+/// The context's newest gate-only attempt at `stage`.
+fn gate_at(t: &Ticket, stage: &str) -> Attempt {
+    t.attempts_of(stage)
+        .filter(|a| a.kind == AttemptKind::GateOnly)
+        .last()
+        .unwrap()
+        .clone()
+}
+
+/// `<workflow>/<name>/<event>: <conclusion>` for every check an
+/// attempt's record read, and `run <name>: <conclusion>` for its runs.
+fn read_of(a: &Attempt) -> Vec<String> {
+    a.pr.as_ref()
+        .map(|pr| {
+            pr.checks_read
+                .iter()
+                .map(|c| {
+                    if c.run {
+                        format!("run {}: {}", c.name, c.conclusion)
+                    } else {
+                        format!("{}/{}/{}: {}", c.workflow, c.name, c.event, c.conclusion)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn checks_of(a: &Attempt) -> String {
+    a.pr.as_ref()
+        .map(|pr| pr.checks.clone())
+        .unwrap_or_default()
+}
+
+/// `ready` waiting with nothing asked and no agent started.
+#[track_caller]
+fn ready_waits(env: &Env, id: &str) -> Attempt {
+    let t = env.ticket(id);
+    let ready = gate_at(&t, "ready");
+    assert!(ready.is_open(), "{ready:#?}");
+    assert_eq!(checks_of(&ready), "pending", "{ready:#?}");
+    assert!(
+        t.pending_decisions().is_empty(),
+        "{:#?}",
+        t.pending_decisions()
+    );
+    assert!(
+        t.attempts_of("ready")
+            .all(|a| a.kind == AttemptKind::GateOnly),
+        "no fixer"
+    );
+    ready
+}
+
+/// A job of a second workflow that the provider cancelled (a runner
+/// never acquired) is a question naming the rerun as its cure, not a
+/// fix, though the policy names a fixer.
+#[test]
+fn a_cancelled_job_in_another_workflow_is_a_question_not_a_fix() {
+    let mut env = Env::new();
+    with_fixer(&env, "");
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("CANCELLED")],
+        vec![ci_run(), macos_run("completed", Some("failure"))],
+    );
+    env.recheck(&id);
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    let q = pending_named(&env, &id, "pr").unwrap().question;
+    assert!(
+        q.contains("PR #7 checks failed: macos; macos was cancelled, and a rerun of the job on the provider is the usual cure: rerun it there, then answer recheck"),
+        "{q}"
+    );
+    let t = env.ticket(&id);
+    assert!(
+        t.attempts_of("ready")
+            .all(|a| a.kind == AttemptKind::GateOnly)
+    );
+    assert!(env.sb().cloned.is_empty(), "no fixer");
+    assert_eq!(checks_of(&gate_at(&t, "ready")), "failed: macos");
+}
+
+/// A code failure beside a cancelled job: the fixer is told of the
+/// failure only.
+#[test]
+fn a_code_failure_beside_a_cancelled_job_is_fixed_alone() {
+    let mut env = Env::new();
+    with_fixer(&env, "");
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("FAILURE"), macos("CANCELLED")],
+        vec![
+            workflow_run(1, "CI", "completed", Some("failure")),
+            macos_run("completed", Some("failure")),
+        ],
+    );
+    env.recheck(&id);
+    env.steps_until(&id, "the fixer", |t, _| {
+        t.attempts_of("ready")
+            .any(|a| a.kind == AttemptKind::Agent && a.session.is_some())
+    });
+    let prompt = env
+        .sb()
+        .calls
+        .iter()
+        .rev()
+        .find_map(|r| match &r.body {
+            Body::SessionClone { prompt, name, .. } if name == "fixer" => Some(prompt.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(prompt.contains("has failing checks: linux. In"), "{prompt}");
+    assert!(!prompt.contains("macos"), "{prompt}");
+}
+
+/// A job queued when `ready` first reads holds it, and so does one
+/// that appears only after a first reading that was all green.
+#[test]
+fn a_job_queued_or_appearing_after_the_first_reading_holds_ready() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("QUEUED")],
+        vec![ci_run(), macos_run("queued", None)],
+    );
+    env.recheck(&id);
+    polls(&mut env, 3);
+    ready_waits(&env, &id);
+
+    // The first reading is green inside the young-head window: it is
+    // recorded as pending, and the job that turns up later holds it.
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(&env, vec![linux("SUCCESS")], vec![ci_run()]);
+    env.recheck_young(&id);
+    env.step();
+    ready_waits(&env, &id);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("QUEUED")],
+        vec![ci_run(), macos_run("in_progress", None)],
+    );
+    env.wait(PR_YOUNG_HEAD_MS);
+    polls(&mut env, 2);
+    ready_waits(&env, &id);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("success"))],
+    );
+    env.steps_until_aged(&id, "ready passing", |t, _| {
+        gate_at(t, "ready").state == AttemptState::Complete
+    });
+}
+
+/// The rerun window: a job seen cancelled is rerun, and for a moment it
+/// is in no reading while every other check is green and its run still
+/// reads as the failed one. `ready` holds, across a runner restart too,
+/// with the job `missing` on the record and no fixer; green passes, and
+/// the attempt names every check it passed on.
+#[test]
+fn a_job_being_rerun_holds_ready_while_it_is_missing() {
+    let mut env = Env::new();
+    with_fixer(&env, "");
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("CANCELLED")],
+        vec![ci_run(), macos_run("completed", Some("failure"))],
+    );
+    env.recheck(&id);
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    checks_are(
+        &env,
+        vec![linux("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("failure"))],
+    );
+    env.recheck(&id);
+    env.step();
+    let ready = ready_waits(&env, &id);
+    assert!(
+        read_of(&ready).contains(&"macOS/macos/pull_request: missing".to_owned()),
+        "{:?}",
+        read_of(&ready)
+    );
+    env.restart();
+    polls(&mut env, 2);
+    let ready = ready_waits(&env, &id);
+    assert!(read_of(&ready).contains(&"macOS/macos/pull_request: missing".to_owned()));
+    assert!(env.sb().cloned.is_empty(), "no fixer");
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("success"))],
+    );
+    env.steps_until_aged(&id, "ready passing", |t, _| {
+        gate_at(t, "ready").state == AttemptState::Complete
+    });
+    let t = env.ticket(&id);
+    let ready = t
+        .attempts_of("ready")
+        .find(|a| a.state == AttemptState::Complete)
+        .unwrap();
+    assert_eq!(
+        read_of(ready),
+        vec![
+            "CI/linux/pull_request: success",
+            "macOS/macos/pull_request: success",
+            "run CI: success",
+            "run macOS: success",
+        ]
+    );
+}
+
+/// A check is a workflow, a name and an event: a namesake that stays
+/// green does not hide the one that drops out.
+#[test]
+fn a_green_namesake_does_not_hide_a_missing_check() {
+    for (seen, stays) in [
+        (
+            check_row("Lint", "test", "pull_request", "QUEUED"),
+            check_row("CI", "test", "pull_request", "SUCCESS"),
+        ),
+        (
+            check_row("CI", "test", "push", "QUEUED"),
+            check_row("CI", "test", "pull_request", "SUCCESS"),
+        ),
+    ] {
+        let mut env = Env::new();
+        let id = at_ready(&mut env);
+        env.pr_is(&id, "base0000", "open", Checks::Passed);
+        checks_are(&env, vec![stays.clone(), seen.clone()], vec![ci_run()]);
+        env.recheck(&id);
+        env.step();
+        ready_waits(&env, &id);
+        checks_are(&env, vec![stays], vec![ci_run()]);
+        polls(&mut env, 2);
+        let ready = ready_waits(&env, &id);
+        let missing = format!("{}/test/{}: missing", seen.workflow, seen.event);
+        assert!(read_of(&ready).contains(&missing), "{:?}", read_of(&ready));
+    }
+}
+
+/// The checks seen at a head outlive a failed read, a reading with no
+/// pull request, and the trip back a `recheck` on the merge question
+/// makes; `dispatch restart` forgets them.
+#[test]
+fn checks_seen_at_a_head_hold_until_a_restart() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("QUEUED")],
+        vec![ci_run(), macos_run("queued", None)],
+    );
+    env.recheck(&id);
+    env.step();
+    ready_waits(&env, &id);
+    let window = || {
+        (
+            vec![linux("SUCCESS")],
+            vec![ci_run(), macos_run("completed", Some("failure"))],
+        )
+    };
+    let missing = "macOS/macos/pull_request: missing".to_owned();
+
+    // A failed read.
+    env.prs.lock().unwrap().fail = Some("gh: connection reset".into());
+    polls(&mut env, 1);
+    let ready = gate_at(&env.ticket(&id), "ready");
+    assert!(checks_of(&ready).starts_with("error:"), "{ready:#?}");
+    assert!(!read_of(&ready).is_empty(), "the names are kept");
+    env.prs.lock().unwrap().fail = None;
+    let (rows, runs) = window();
+    checks_are(&env, rows, runs);
+    polls(&mut env, 1);
+    assert!(read_of(&ready_waits(&env, &id)).contains(&missing));
+
+    // A reading with no pull request, which also ends a failure's hour.
+    env.prs.lock().unwrap().fail = Some("gh: connection reset".into());
+    polls(&mut env, 1);
+    env.prs.lock().unwrap().fail = None;
+    let pr = env.prs.lock().unwrap().prs.clone();
+    env.prs.lock().unwrap().prs.clear();
+    polls(&mut env, 1);
+    let ready = gate_at(&env.ticket(&id), "ready");
+    assert!(
+        read_of(&ready).contains(&missing),
+        "the record is kept: {ready:#?}"
+    );
+    assert_eq!(ready.pr.unwrap().error_since_ms, None);
+    env.prs.lock().unwrap().prs = pr;
+    env.recheck(&id);
+    env.step();
+    assert!(read_of(&ready_waits(&env, &id)).contains(&missing));
+
+    // Green passes; a recheck on the merge question goes back through
+    // `ready` at the same head, where the job drops out again.
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("success"))],
+    );
+    env.steps_until_aged(&id, "the merge decision", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "merge")
+    });
+    let (rows, runs) = window();
+    checks_are(&env, rows, runs);
+    answer_named(&mut env, &id, "merge", "recheck");
+    env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
+    env.wait(PR_YOUNG_HEAD_MS);
+    polls(&mut env, 2);
+    let ready = ready_waits(&env, &id);
+    assert_eq!(ready.n, 2, "{ready:#?}");
+    assert!(read_of(&ready).contains(&missing), "{:?}", read_of(&ready));
+
+    // `dispatch restart` forgets every name, the sent-back attempt's
+    // included: green with no macOS run passes.
+    checks_are(&env, vec![linux("SUCCESS")], vec![ci_run()]);
+    restart_at(&mut env, &id, None);
+    env.steps_until_aged(&id, "ready passing", |t, _| {
+        gate_at(t, "ready").state == AttemptState::Complete
+    });
+}
+
+/// `ready` passed at the head; what the checks there say before the
+/// merge question is asked.
+fn passed_at_ready(env: &mut Env) -> String {
+    let id = at_ready(env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        env,
+        vec![linux("SUCCESS"), macos("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("success"))],
+    );
+    env.recheck(&id);
+    env.steps_until(&id, "ready passing", |t, _| {
+        gate_at(t, "ready").state == AttemptState::Complete
+    });
+    id
+}
+
+/// The checks are read once more before the merge question: green asks
+/// it; a job that dropped out waits; red or none is the `pr` question
+/// and no fixer; a hand merge then leaves no question behind.
+#[test]
+fn the_checks_are_read_again_before_the_merge_question() {
+    // Green: asked, with what was read on the merge attempt.
+    let mut env = Env::new();
+    let id = passed_at_ready(&mut env);
+    env.steps_until(&id, "the merge decision", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "merge")
+    });
+    let merge = gate_at(&env.ticket(&id), "merge");
+    assert_eq!(checks_of(&merge), "open");
+    assert_eq!(read_of(&merge).len(), 4, "{:?}", read_of(&merge));
+
+    // A job that dropped out waits, then green asks.
+    let mut env = Env::new();
+    let id = passed_at_ready(&mut env);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("failure"))],
+    );
+    polls(&mut env, 3);
+    let t = env.ticket(&id);
+    assert!(stands_at(&t, "merge"));
+    assert!(
+        t.pending_decisions().is_empty(),
+        "{:#?}",
+        t.pending_decisions()
+    );
+    let merge = gate_at(&t, "merge");
+    assert!(
+        read_of(&merge).contains(&"macOS/macos/pull_request: missing".to_owned()),
+        "{:?}",
+        read_of(&merge)
+    );
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("success"))],
+    );
+    polls(&mut env, 1);
+    assert!(pending_named(&env, &id, "merge").is_some());
+
+    // No checks, from a provider that names none it read (a check seen
+    // at `ready` and gone would wait as missing): the pr question.
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    env.recheck(&id);
+    env.steps_until(&id, "ready passing", |t, _| {
+        gate_at(t, "ready").state == AttemptState::Complete
+    });
+    env.pr_is(&id, "base0000", "open", Checks::None);
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    let q = pending_named(&env, &id, "pr").unwrap().question;
+    assert!(q.contains("PR #7 reports no checks at base0000"), "{q}");
+    assert!(pending_named(&env, &id, "merge").is_none());
+
+    // Red, with a fixer in the policy: the pr question and no fixer;
+    // then the owner merges by hand and the question goes with it.
+    let mut env = Env::new();
+    with_fixer(&env, "");
+    let id = passed_at_ready(&mut env);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS"), macos("CANCELLED")],
+        vec![ci_run(), macos_run("completed", Some("failure"))],
+    );
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    let q = pending_named(&env, &id, "pr").unwrap().question;
+    assert!(
+        q.starts_with("merge (repo): PR #7 checks failed: macos; macos was cancelled"),
+        "{q}"
+    );
+    assert!(pending_named(&env, &id, "merge").is_none());
+    assert!(env.sb().cloned.is_empty(), "no fixer");
+    env.pr_is(&id, "base0000", "merged", Checks::Passed);
+    env.wait(PR_POLL_MS);
+    env.steps_until(&id, "the ticket closing", |t, _| !t.active());
+    let t = env.ticket(&id);
+    assert!(t.pending_decisions().is_empty());
+    assert!(
+        t.decisions
+            .iter()
+            .any(|d| d.name == "pr" && d.state == DecisionState::Cancelled),
+        "{:#?}",
+        t.decisions
+    );
+}
+
+/// A push by hand after `ready` passed: the merge question names the
+/// moved head in place of "merge it there" and reads no checks. A
+/// `recheck` while the tree is behind the PR sends nothing back and
+/// pushes nothing; with the tree brought up it goes back through
+/// `ready`.
+#[test]
+fn a_push_after_the_pass_is_named_at_merge_and_waits_for_the_tree() {
+    let mut env = Env::new();
+    let id = passed_at_ready(&mut env);
+    env.steps_until(&id, "the merge decision", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "merge")
+    });
+    env.pr_is(&id, "handpush", "open", Checks::Passed);
+    checks_are(&env, vec![linux("FAILURE")], vec![ci_run()]);
+    polls(&mut env, 1);
+    let d = pending_named(&env, &id, "merge").unwrap();
+    assert!(
+        d.question.contains(
+            "is open at handpush, but ready passed at base0000 and the PR is now at handpush; bring the tree up to it, then answer recheck."
+        ),
+        "{}",
+        d.question
+    );
+    assert!(!d.question.contains("merge it there"), "{}", d.question);
+    assert!(pending_named(&env, &id, "pr").is_none(), "no checks read");
+
+    answer_named(&mut env, &id, "merge", "recheck");
+    env.step();
+    let again = pending_named(&env, &id, "merge").unwrap();
+    assert_ne!(again.id, d.id);
+    assert_eq!(again.question, d.question);
+    assert!(stands_at(&env.ticket(&id), "merge"));
+    assert!(env.repo.lock().unwrap().pushed.is_empty());
+    assert_eq!(count_of(&events_of(&env.data, &id), "sent-back"), 0);
+
+    let tree = env.ticket(&id).lanes[0].worktree.clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree, "handpush".into());
+    answer_named(&mut env, &id, "merge", "recheck");
+    env.steps_until(&id, "the trip back", |t, _| stands_at(t, "ready"));
+    assert_eq!(count_of(&events_of(&env.data, &id), "sent-back"), 1);
+}
+
+/// A code failure beside a cancelled job with no fix left to run: the
+/// question names both, and what each needs.
+#[test]
+fn a_question_for_a_mixed_failure_keeps_the_rerun_cure() {
+    let mut env = Env::new();
+    with_fixer(&env, "max_fixes = 0\n");
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("FAILURE"), macos("CANCELLED")],
+        vec![ci_run(), macos_run("completed", Some("failure"))],
+    );
+    env.recheck(&id);
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    let q = pending_named(&env, &id, "pr").unwrap().question;
+    assert!(
+        q.contains("checks failed: linux; macos was cancelled, and a rerun of the job on the provider is the usual cure: rerun it there; the policy's max_fixes of 0 is spent (0 done); fix linux by hand, then answer recheck"),
+        "{q}"
+    );
+}
+
+/// A cancelled run with no check of its own is cured by a rerun too.
+#[test]
+fn a_cancelled_run_with_no_check_names_the_rerun_cure() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    checks_are(
+        &env,
+        vec![linux("SUCCESS")],
+        vec![ci_run(), macos_run("completed", Some("cancelled"))],
+    );
+    env.recheck(&id);
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    let q = pending_named(&env, &id, "pr").unwrap().question;
+    assert!(q.contains("macOS was cancelled, and a rerun"), "{q}");
+}
+
+/// A Bitbucket status posted again under a new name is not held for
+/// under its old one.
+#[test]
+fn a_renamed_bitbucket_status_does_not_hold_ready() {
+    let mut env = Env::new();
+    let path = env.data.pipeline(PROJECT);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "git@github.com:msull/switchboard.git",
+        "git@bitbucket.org:msull/switchboard.git",
+    );
+    std::fs::write(&path, text).unwrap();
+    let id = at_ready(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    env.bitbucket.lock().unwrap().prs = env.prs.lock().unwrap().prs.clone();
+    let status = |name: &str, state: &str| check_row("", name, "", state);
+    env.bitbucket.lock().unwrap().heads = vec![(
+        "msull/switchboard".into(),
+        7,
+        vec![status("Pipeline #12", "FAILURE")],
+        Vec::new(),
+    )];
+    env.recheck(&id);
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    env.bitbucket.lock().unwrap().heads[0].2 = vec![status("Pipeline #13", "SUCCESS")];
+    answer_named(&mut env, &id, "pr", "recheck");
+    env.steps_until_aged(&id, "ready passing", |t, _| {
+        gate_at(t, "ready").state == AttemptState::Complete
+    });
+}
+
+/// A push by hand while the checks at `merge` are red withdraws the
+/// question about the old head; and a question withdrawn for checks
+/// still pending leaves no session marked as waiting.
+#[test]
+fn a_question_about_a_head_or_clause_that_is_gone_is_withdrawn() {
+    let mut env = Env::new();
+    let id = passed_at_ready(&mut env);
+    checks_are(
+        &env,
+        vec![linux("FAILURE"), macos("SUCCESS")],
+        vec![ci_run()],
+    );
+    env.steps_until(&id, "the pr question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "pr")
+    });
+    env.pr_is(&id, "handpush", "open", Checks::Passed);
+    polls(&mut env, 1);
+    assert!(pending_named(&env, &id, "pr").is_none());
+    assert!(pending_named(&env, &id, "merge").is_some());
+
+    // The push is taken back, and the checks at the pass are running.
+    env.pr_is_with(&id, "base0000", "open", Checks::Passed, Some("mergeable"));
+    checks_are(
+        &env,
+        vec![linux("QUEUED"), macos("SUCCESS")],
+        vec![ci_run()],
+    );
+    polls(&mut env, 2);
+    assert!(env.pending(&id).is_empty(), "{:#?}", env.pending(&id));
+    let sb = env.sb();
+    assert!(sb.waiting.values().all(|(on, _)| !on), "{:?}", sb.waiting);
+}
+
+/// A `recheck` on one lane's merge question moves every lane, so it is
+/// refused while another's PR was pushed past its tree.
+#[test]
+fn a_hand_push_in_another_lane_holds_the_trip_back() {
+    let mut env = Env::new();
+    let id = two_lanes_at_merge(&mut env);
+    env.prs
+        .lock()
+        .unwrap()
+        .prs
+        .iter_mut()
+        .find(|(repo, _, _)| repo == "msull/docs")
+        .unwrap()
+        .2
+        .head = "handpush".into();
+    polls(&mut env, 1);
+    let pushed = env.repo.lock().unwrap().pushed.len();
+    let repo = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.question.starts_with("merge (repo)"))
+        .unwrap();
+    answer(&mut env, &id, &repo, "recheck");
+    env.step();
+    assert!(stands_at(&env.ticket(&id), "merge"));
+    assert_eq!(env.repo.lock().unwrap().pushed.len(), pushed);
+    assert!(
+        env.pending(&id).iter().any(|d| d
+            .question
+            .contains("the PR of lane docs is at handpush and its tree at")),
+        "{:#?}",
+        env.pending(&id)
+    );
 }

@@ -1008,6 +1008,17 @@ fn attempt_view(a: &crate::ticket::Attempt) -> AttemptView {
             head: pr.head.clone(),
             checks: pr.checks.clone(),
             merge_commit: pr.merge_commit.clone(),
+            checks_read: pr
+                .checks_read
+                .iter()
+                .map(|c| dispatch_control::CheckReadView {
+                    name: c.name.clone(),
+                    workflow: c.workflow.clone(),
+                    event: c.event.clone(),
+                    run: c.run,
+                    conclusion: c.conclusion.clone(),
+                })
+                .collect(),
         }),
         waits: held.map(crate::ticket::MergeWait::describe),
         waits_since_ms: held.map(|w| w.since_ms),

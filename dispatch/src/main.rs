@@ -1329,6 +1329,9 @@ fn print_attempts(view: &dispatch_control::TicketView) -> Result<()> {
                 short(&pr.head),
                 pr.checks
             );
+            for c in &pr.checks_read {
+                say!("      {}", c.line());
+            }
         }
         for r in &a.rounds {
             say!(

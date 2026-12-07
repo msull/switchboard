@@ -225,7 +225,9 @@ its own`, `, rebased by the rebaser, conflicts in 2 commits, reviewed:
 1 point fixed` or `, rebased by hand (adopted), conflicts in 1 commit,
 under review` (the review of a conflict also reads `reviewed`,
 `accepted with 1 point open` or `review failed`); the attempts grouped by stage, each with its state and reason, head,
-the head its checks ran at and a history rewrite, with any PR and the
+the head its checks ran at and a history rewrite, with any PR (a line
+under it for each check and workflow run read at its head, with its
+conclusion) and the
 code review rounds (`r<n> <state> open <k>`) beneath it; the pending
 decisions with their options and the exact `dispatch decide` line; and
 the files to read next: the plan, the latest round's findings, the

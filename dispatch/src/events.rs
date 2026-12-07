@@ -2343,6 +2343,7 @@ mod tests {
             checked_ms: 0,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         });
         let events = between(Some(&started), &pr, 5, &names);
         assert_eq!(events[0].kind, Kind::Pr);
@@ -3972,6 +3973,7 @@ mod tests {
             checked_ms: 0,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         }
     }
 

@@ -16,7 +16,7 @@ use crate::UsageError;
 use crate::bitbucket::{Bitbucket, bitbucket_repo};
 use crate::clone::CloneState;
 use crate::git::{Adopted, Confine, Network, Push, Repo, is_clean_beside, yyyymmdd};
-use crate::github::{Checks, Gh, PullRequests, github_repo};
+use crate::github::{CheckReading, Checks, Gh, PullRequests, github_repo};
 use crate::health::Health;
 use crate::pipeline::{
     Context, DeployWait, Gate, Lane, NoteRoute, OnDirty, Pipeline, Rate, Stage, StageKind, Write,
@@ -33,9 +33,9 @@ use crate::store::{
 };
 use crate::template::Vars;
 use crate::ticket::{
-    Attempt, AttemptKind, AttemptState, CheckGroup, CloseProgress, Decision, DecisionKind,
-    DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS, HeadMove,
-    HeadReading, Held, LaneRecord, MergeWait, Operation, OrphanKill, ProjectState,
+    Attempt, AttemptKind, AttemptState, CheckGroup, CheckRead, CloseProgress, Decision,
+    DecisionKind, DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS,
+    HeadMove, HeadReading, Held, LaneRecord, MergeWait, Operation, OrphanKill, ProjectState,
     PullRequestRecord, PullRequestSource, RELAUNCH, RefreshConflict, Refreshed, Released,
     RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK, ServiceState, Settle,
     SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil, held_polls_after,
@@ -5173,7 +5173,18 @@ impl Runner {
         target: &PrTarget,
         now_ms: u64,
     ) -> Result<String> {
-        record_of(t, &a.stage, a.n).pr = None;
+        // A record that names checks seen at its head is kept, so a
+        // reading that misses the PR for a moment does not forget them.
+        let record = record_of(t, &a.stage, a.n);
+        match &mut record.pr {
+            Some(pr) if !pr.checks_read.is_empty() => {
+                pr.checks = "error: no pull request for the branch".into();
+                pr.checked_ms = now_ms;
+                // This lookup worked: an earlier failure's hour is over.
+                pr.error_since_ms = None;
+            }
+            _ => record.pr = None,
+        }
         self.save_ticket(t, now_ms)?;
         Ok(format!(
             "no pull request for branch {} in {}; open one, then answer recheck",
@@ -5259,13 +5270,15 @@ impl Runner {
                     number: pr.number,
                     url: pr.url.clone(),
                     checks: "conflicting".into(),
+                    checks_read: carried_reads(a, &pr.head),
                     ..target.record(&pr.head, now_ms)
                 });
                 self.save_ticket(t, now_ms)?;
                 let a = record_of(t, &a.stage, a.n).clone();
                 return self.remedy(t, ps, p, &a, cwd, lane, &pr, &Remedy::Rebase, now_ms);
             }
-            Ok(Some((pr, checks))) => {
+            Ok(Some((pr, reading))) => {
+                let (checks, read) = held_reading(t, a, &target, &pr.head, reading);
                 let young = head_young(t, a, pushed_ms, now_ms);
                 let (summary, verdict) =
                     judge_pr(&pr, checks.as_ref(), &head, none_expected, young, pushed);
@@ -5274,16 +5287,23 @@ impl Runner {
                     number: pr.number,
                     url: pr.url.clone(),
                     checks: summary.clone(),
+                    checks_read: read.clone(),
                     ..target.record(&pr.head, now_ms)
                 });
                 // Red checks at the tree's head are the fixer's, when
-                // the policy names one.
+                // the policy names one, but a job the provider cancelled
+                // or timed out is a rerun there, not a change to make.
                 if let (Err(_), Some(Checks::Failed(names))) = (&verdict, &checks)
                     && same_commit(&pr.head, &head)
                 {
                     self.save_ticket(t, now_ms)?;
                     let a = record_of(t, &a.stage, a.n).clone();
-                    let remedy = Remedy::Fix(names.clone());
+                    let fix = fixable(&read, names);
+                    if fix.is_empty() {
+                        let question = failed_question(pr.number, names, &read);
+                        return self.ask_pr(t, ps, &a, &question, now_ms);
+                    }
+                    let remedy = Remedy::Fix(fix, rerun_cure(names, &read));
                     return self.remedy(t, ps, p, &a, cwd, lane, &pr, &remedy, now_ms);
                 }
                 match verdict {
@@ -5318,7 +5338,7 @@ impl Runner {
         &self,
         target: &PrTarget,
         none_expected: bool,
-    ) -> Result<Option<(crate::github::PullRequest, Option<Checks>)>> {
+    ) -> Result<Option<(crate::github::PullRequest, Option<CheckReading>)>> {
         let Some(pr) = self.find_pr(target)? else {
             return Ok(None);
         };
@@ -5326,7 +5346,7 @@ impl Runner {
         if pr.state != "open" || none_expected {
             return Ok(Some((pr, None)));
         }
-        let checks = prs.checks(&target.repo, pr.number);
+        let checks = prs.checks(&target.repo, pr.number, &pr.head);
         self.health.borrow_mut().gh_call(&checks);
         Ok(Some((pr, Some(checks?))))
     }
@@ -5823,11 +5843,20 @@ impl Runner {
                     pr.merge_commit = self.merge_commit_by_number(&target, pr.number);
                 }
                 note_reported(t, &a.context, &pr, now_ms);
+                // A failing read of the checks before the merge question
+                // counts its hour across these rewrites; a failing
+                // lookup of the PR (`error: ...`) counts its own.
+                let error_since_ms =
+                    a.pr.as_ref()
+                        .filter(|old| old.checks == "open" && same_commit(&old.head, &pr.head))
+                        .and_then(|old| old.error_since_ms);
                 record_of(t, &a.stage, a.n).pr = Some(PullRequestRecord {
                     number: pr.number,
                     url: pr.url.clone(),
                     checks: pr.state.clone(),
                     merge_commit: pr.merge_commit.clone(),
+                    checks_read: carried_reads(a, &pr.head),
+                    error_since_ms,
                     ..target.record(&pr.head, now_ms)
                 });
                 self.save_ticket(t, now_ms)?;
@@ -5891,7 +5920,11 @@ impl Runner {
         // a flaky fetch does not ask it again under a new id. The
         // provider's `conflicting` is sure whatever the probe did.
         let unsure = !flagged && (!probed || (files.is_empty() && pr.mergeable.is_none()));
-        if unsure && pending_for(t, &a, decision) {
+        // A PR moved off the head its checks passed at is sure whatever
+        // the provider says about merging it, and a provider often has
+        // not decided right after a push.
+        let moved = matches!(merge_checks(t, p, &a), MergeChecks::Moved(_));
+        if unsure && !moved && pending_for(t, &a, decision) {
             return Ok(());
         }
         let why = if !files.is_empty() {
@@ -6004,9 +6037,19 @@ impl Runner {
             }
             Hold::Released(released) => Some(released),
         };
-        let question = merge_question(a, conflict, after.as_ref());
+        // The head the checks passed at is compared first, so a push
+        // after the pass replaces even a question already asked.
+        let checks = merge_checks(t, p, a);
+        // A question about the checks of a head the PR has left is moot.
+        let mut stale = matches!(checks, MergeChecks::Moved(_)) && cancel_pending(t, a, "pr");
+        let (conflict, read) = match (conflict, checks) {
+            (Some(conflict), _) => (Some(conflict.to_owned()), false),
+            (None, MergeChecks::Moved(clause)) => (Some(clause), false),
+            (None, MergeChecks::Read) => (None, true),
+            (None, MergeChecks::Skip) => (None, false),
+        };
+        let question = merge_question(a, conflict.as_deref(), after.as_ref());
         let key = Some((a.stage.clone(), a.n));
-        let mut stale = false;
         for d in t.decisions.iter_mut().filter(|d| {
             d.pending()
                 && d.stage == a.stage
@@ -6019,6 +6062,15 @@ impl Runner {
         }
         if stale {
             self.save_ticket(t, now_ms)?;
+        }
+        // Read once more before asking: the pass at `pr-checks` may have
+        // been read inside a rerun's window. Once asked, not again.
+        if read && !pending_for(t, a, decision) && !self.checks_before_merge(t, ps, a, now_ms)? {
+            // The cancelled question may have been the last one waiting.
+            if stale {
+                self.unmark(t, ps, now_ms)?;
+            }
+            return Ok(());
         }
         self.ensure_decision(
             t,
@@ -6034,6 +6086,78 @@ impl Runner {
             },
             now_ms,
         )
+    }
+
+    /// The checks read at the merge watch attempt `a`'s PR head, which is
+    /// the head its `pr-checks` stage passed at, before the merge
+    /// question: whether to ask it. Checks seen earlier at the head and
+    /// absent now hold it, with no young-head window. Red or no checks
+    /// is the `pr` question and no fixer; a lookup that fails is retried
+    /// quietly for `PR_ERROR_GRACE_MS`. The record keeps `open` and gains
+    /// what was read.
+    fn checks_before_merge(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        a: &Attempt,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let Some(pr) = a.pr.clone() else {
+            return Ok(true);
+        };
+        let reading = self
+            .prs_for(&pr.provider)
+            .checks(&pr.repo, pr.number, &pr.head);
+        self.health.borrow_mut().gh_call(&reading);
+        let reading = match reading {
+            Ok(reading) => reading,
+            Err(e) => {
+                log::warn!("ticket {} {}/{}: {e:#}", t.id, a.stage, a.context);
+                // Not `record_pr_error`: it blanks the URL, and every
+                // later reading would log the PR as new.
+                let record = record_of(t, &a.stage, a.n);
+                let mut since = now_ms;
+                if let Some(r) = &mut record.pr {
+                    since = r.error_since_ms.unwrap_or(now_ms);
+                    r.error_since_ms = Some(since);
+                }
+                self.save_ticket(t, now_ms)?;
+                if now_ms.saturating_sub(since) >= PR_ERROR_GRACE_MS {
+                    let question = format!(
+                        "the checks of PR #{} could not be read for an hour: {e:#}",
+                        pr.number
+                    );
+                    self.ask_pr(t, ps, a, &question, now_ms)?;
+                }
+                return Ok(false);
+            }
+        };
+        let seen = seen_at(t, &a.context, &pr.provider, &pr.repo, &pr.head);
+        let CheckReading { checks, read } = hold_missing(&seen, reading);
+        if let Some(r) = &mut record_of(t, &a.stage, a.n).pr {
+            r.checks_read.clone_from(&read);
+            r.error_since_ms = None;
+        }
+        let question = match &checks {
+            Checks::Passed => {
+                cancel_pending(t, a, "pr");
+                self.save_ticket(t, now_ms)?;
+                return Ok(true);
+            }
+            Checks::Pending => {
+                self.save_ticket(t, now_ms)?;
+                return Ok(false);
+            }
+            Checks::None => format!(
+                "PR #{} reports no checks at {}, the head its checks passed at; see why on the provider, then answer recheck",
+                pr.number,
+                short_head(&pr.head)
+            ),
+            Checks::Failed(names) => failed_question(pr.number, names, &read),
+        };
+        self.save_ticket(t, now_ms)?;
+        self.ask_pr(t, ps, a, &question, now_ms)?;
+        Ok(false)
     }
 
     /// Whether the merge question of attempt `a` waits on the lanes its
@@ -6237,7 +6361,9 @@ impl Runner {
     /// judges the new head. Refused, with the reason, while a tree the
     /// refresh would bring up, or a lane-less context's own tree, is not
     /// clean (the refresh would leave it and a rebaser would be started
-    /// into it), while a
+    /// into it), while a lane's PR was pushed past the head its checks
+    /// passed at and its tree is not there (the refresh would overwrite
+    /// the push), while a
     /// stage between is not gate-only (it would run again, and spend),
     /// or while a rebaser is at work at the watch.
     fn back_to_checks(
@@ -6279,19 +6405,9 @@ impl Runner {
                 trees.push((None, cwd));
             }
         }
-        let mut dirty = Vec::new();
-        for (lane, tree) in &trees {
-            if !self.tree_clean(t, p, tree, lane.as_deref())? {
-                dirty.push(match lane {
-                    Some(lane) => {
-                        format!("the tree of lane {lane} at {} is not clean", tree.display())
-                    }
-                    None => format!("the tree at {} is not clean", tree.display()),
-                });
-            }
-        }
-        if !dirty.is_empty() {
-            return Ok(Err(dirty.join("; ")));
+        let refused = self.tree_refusals(t, p, &stage, &trees)?;
+        if !refused.is_empty() {
+            return Ok(Err(refused.join("; ")));
         }
         if let Some(busy) = t
             .attempts
@@ -6351,6 +6467,46 @@ impl Runner {
         Ok(Ok(()))
     }
 
+    /// Why each of `trees` stops a trip back from the watch `stage`: its
+    /// lane's PR was pushed past it, or it is not clean.
+    fn tree_refusals(
+        &mut self,
+        t: &Ticket,
+        p: &Pipeline,
+        stage: &Stage,
+        trees: &[(Option<String>, PathBuf)],
+    ) -> Result<Vec<String>> {
+        let mut refused = Vec::new();
+        for (lane, tree) in trees {
+            // The refresh pushes with a lease on the head the records
+            // last saw, which after a hand push is that push's own.
+            if let Some(lane) = lane
+                && let Some(a) = t
+                    .attempts
+                    .iter()
+                    .rfind(|a| a.stage == stage.name && a.context == *lane && a.is_open())
+                && matches!(merge_checks(t, p, a), MergeChecks::Moved(_))
+                && let Some(pr) = &a.pr
+                && !same_commit(&self.git.head(tree)?, &pr.head)
+            {
+                refused.push(format!(
+                    "the PR of lane {lane} is at {} and its tree at {} is not",
+                    short_head(&pr.head),
+                    tree.display()
+                ));
+            }
+            if !self.tree_clean(t, p, tree, lane.as_deref())? {
+                refused.push(match lane {
+                    Some(lane) => {
+                        format!("the tree of lane {lane} at {} is not clean", tree.display())
+                    }
+                    None => format!("the tree at {} is not clean", tree.display()),
+                });
+            }
+        }
+        Ok(refused)
+    }
+
     /// A `recheck` answered on the merge decision: the owner says the
     /// branch is put right, so the ticket goes back through the
     /// `pr-checks` stage before the watch whatever the last trip back
@@ -6404,10 +6560,22 @@ impl Runner {
                 }
                 return Ok(());
             }
-            Ok(false) => match self.back_to_checks(t, ps, p, back, "recheck answered", now_ms)? {
-                Ok(()) => return Ok(()),
-                Err(reason) => reason,
-            },
+            Ok(false) => {
+                // After a hand push past the pass, a refresh of a tree
+                // still at the old head would push it with a lease on
+                // the new one and overwrite the push: the same question
+                // stands until the tree is brought up.
+                if let Some(a) = find_attempt(t, stage, *number).cloned()
+                    && matches!(merge_checks(t, p, &a), MergeChecks::Moved(_))
+                    && !self.tree_at_pr(t, ps, p, &watch, &a)?
+                {
+                    return self.ask_merge(t, ps, p, &a, decision, None, now_ms);
+                }
+                match self.back_to_checks(t, ps, p, back, "recheck answered", now_ms)? {
+                    Ok(()) => return Ok(()),
+                    Err(reason) => reason,
+                }
+            }
             Err(reason) => reason,
         };
         let Some(a) = find_attempt(t, stage, *number).cloned() else {
@@ -6418,6 +6586,28 @@ impl Runner {
             p.stages[back].name
         );
         self.ask_merge(t, ps, p, &a, decision, Some(&held), now_ms)
+    }
+
+    /// Whether the tree of attempt `a`'s context at the watch `stage` is
+    /// at the head its PR was last read at.
+    fn tree_at_pr(
+        &self,
+        t: &Ticket,
+        ps: &ProjectState,
+        p: &Pipeline,
+        stage: &Stage,
+        a: &Attempt,
+    ) -> Result<bool> {
+        let Some(pr) = &a.pr else {
+            return Ok(false);
+        };
+        let Some((_, cwd, _)) = Self::contexts(t, p, stage, &self.base_tree(ps, p))
+            .into_iter()
+            .find(|(ctx, _, _)| *ctx == a.context)
+        else {
+            return Ok(false);
+        };
+        Ok(same_commit(&self.git.head(&cwd)?, &pr.head))
     }
 
     /// Whether a pull request the merge watch `stage` still waits on
@@ -6472,6 +6662,8 @@ impl Runner {
         record.head = Some(pr.head.clone());
         record.state = AttemptState::Complete;
         record.ended_ms = Some(now_ms);
+        // A question about its checks is moot once it merged by hand.
+        cancel_pending(t, a, "pr");
         let key = (a.stage.clone(), a.n);
         for d in t
             .decisions
@@ -6519,6 +6711,7 @@ impl Runner {
             url: String::new(),
             checks: format!("error: {e:#}"),
             error_since_ms: Some(since),
+            checks_read: carried_reads(a, head),
             ..target.record(head, now_ms)
         });
         self.save_ticket(t, now_ms)?;
@@ -7377,7 +7570,7 @@ impl Runner {
                     cwd.display()
                 );
             }
-            Remedy::Fix(names) => {
+            Remedy::Fix(names, _) => {
                 let _ = write!(
                     prompt,
                     "has failing checks: {}. In {}: read why they failed (gh pr checks {} and gh run view --log-failed for the failed run), fix the cause on the branch keeping the change's intent{plan}, run the checks here, commit, then push. Fix the change, not the checks, unless the check itself is what this change adds.",
@@ -7403,6 +7596,7 @@ impl Runner {
             checked_ms: now_ms,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         };
         if let Some(seen) = &a.pr {
             record.provider.clone_from(&seen.provider);
@@ -11206,6 +11400,7 @@ impl PrTarget {
             checked_ms: now_ms,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         }
     }
 }
@@ -11380,22 +11575,23 @@ impl std::error::Error for SocketDown {}
 enum Remedy {
     /// The branch conflicts with its base: the `rebaser`.
     Rebase,
-    /// These checks are red: the `fixer`.
-    Fix(Vec<String>),
+    /// These checks are red: the `fixer`. With them, the `rerun_cure`
+    /// for the failed checks beside them that it does not take.
+    Fix(Vec<String>, Option<String>),
 }
 
 impl Remedy {
     fn operator(&self, p: &Pipeline) -> Option<String> {
         match self {
             Self::Rebase => p.policy.rebaser.clone(),
-            Self::Fix(_) => p.policy.fixer.clone(),
+            Self::Fix(..) => p.policy.fixer.clone(),
         }
     }
 
     fn cap(&self, p: &Pipeline) -> (&'static str, u32) {
         match self {
             Self::Rebase => ("max_rebases", p.policy.max_rebases),
-            Self::Fix(_) => ("max_fixes", p.policy.max_fixes),
+            Self::Fix(..) => ("max_fixes", p.policy.max_fixes),
         }
     }
 
@@ -11403,7 +11599,7 @@ impl Remedy {
     fn tag(&self) -> String {
         match self {
             Self::Rebase => "conflicting".to_owned(),
-            Self::Fix(names) => format!("failed: {}", names.join(", ")),
+            Self::Fix(names, _) => format!("failed: {}", names.join(", ")),
         }
     }
 
@@ -11411,21 +11607,30 @@ impl Remedy {
     fn owns(&self, record: &PullRequestRecord) -> bool {
         match self {
             Self::Rebase => record.checks == "conflicting",
-            Self::Fix(_) => record.checks.starts_with("failed:"),
+            Self::Fix(..) => record.checks.starts_with("failed:"),
         }
     }
 
     fn problem(&self) -> String {
         match self {
             Self::Rebase => "conflicts with its base".to_owned(),
-            Self::Fix(names) => format!("checks failed: {}", names.join(", ")),
+            Self::Fix(names, cure) => {
+                let mut problem = format!("checks failed: {}", names.join(", "));
+                if let Some(cure) = cure {
+                    let _ = write!(problem, "; {cure}");
+                }
+                problem
+            }
         }
     }
 
-    fn by_hand(&self) -> &'static str {
+    /// The hand cure. Beside a rerun cure "it" would read as the job
+    /// just named, so the failed checks are named instead.
+    fn by_hand(&self) -> String {
         match self {
-            Self::Rebase => "rebase it onto its base by hand",
-            Self::Fix(_) => "fix it by hand",
+            Self::Rebase => "rebase it onto its base by hand".to_owned(),
+            Self::Fix(names, Some(_)) => format!("fix {} by hand", names.join(", ")),
+            Self::Fix(_, None) => "fix it by hand".to_owned(),
         }
     }
 }
@@ -11718,6 +11923,249 @@ fn pr_head_seen(t: &Ticket, lane: &LaneRecord) -> Option<String> {
     }
 }
 
+/// The attempt's record of what it read, when its head is `head`; a
+/// new head starts with nothing.
+fn carried_reads(a: &Attempt, head: &str) -> Vec<CheckRead> {
+    a.pr.as_ref()
+        .filter(|pr| same_commit(&pr.head, head))
+        .map(|pr| pr.checks_read.clone())
+        .unwrap_or_default()
+}
+
+/// A reading at `ready` with the checks seen earlier at `head` held
+/// (`hold_missing`), as a verdict and the list to record; with no
+/// reading (a PR not open, or no checks expected), the list carried.
+fn held_reading(
+    t: &Ticket,
+    a: &Attempt,
+    target: &PrTarget,
+    head: &str,
+    reading: Option<CheckReading>,
+) -> (Option<Checks>, Vec<CheckRead>) {
+    match reading {
+        Some(reading) => {
+            let seen = seen_at(t, &a.context, &target.provider, &target.repo, head);
+            let CheckReading { checks, read } = hold_missing(&seen, reading);
+            (Some(checks), read)
+        }
+        None => (None, carried_reads(a, head)),
+    }
+}
+
+/// Every check (not a workflow run) this context's gate-only attempts
+/// read at `head` on the same provider and repository: the names that
+/// hold a pass while one is absent. An attempt cancelled other than by a
+/// trip back does not count, nor does one started before the last
+/// `dispatch restart`, so a restart is the one thing that forgets a
+/// name. The PR number is not matched: a failed lookup records none.
+/// Nothing is held on Bitbucket, where posting a status again may rename
+/// it (a pipeline's name carries its build number), so an old name never
+/// comes back.
+fn seen_at(t: &Ticket, ctx: &str, provider: &str, repo: &str, head: &str) -> Vec<CheckRead> {
+    if provider == "bitbucket" {
+        return Vec::new();
+    }
+    let since = t.restarts.last().map(|r| r.at_ms);
+    let mut seen: Vec<CheckRead> = Vec::new();
+    for x in t
+        .attempts
+        .iter()
+        .filter(|x| x.context == ctx && x.kind == AttemptKind::GateOnly)
+    {
+        if since.is_some_and(|at| x.started_ms < at) {
+            continue;
+        }
+        if let AttemptState::Cancelled { reason } = &x.state
+            && !reason.starts_with(SENT_BACK_FROM)
+        {
+            continue;
+        }
+        let Some(pr) = &x.pr else {
+            continue;
+        };
+        if pr.provider != provider || pr.repo != repo || !same_commit(&pr.head, head) {
+            continue;
+        }
+        for c in pr.checks_read.iter().filter(|c| !c.run) {
+            if !seen.iter().any(|s| s.same_check(c)) {
+                seen.push(c.clone());
+            }
+        }
+    }
+    seen
+}
+
+/// A reading with each check in `seen` that it lacks written back as
+/// `missing`. Any such check holds a pass: a job being rerun is in no
+/// reading for a moment, and everything else may read green then. A
+/// red check stays red; a failure made only of workflow runs waits too,
+/// since the rerun's run may still read as the old one.
+fn hold_missing(seen: &[CheckRead], reading: CheckReading) -> CheckReading {
+    let CheckReading {
+        mut checks,
+        mut read,
+    } = reading;
+    let missing: Vec<CheckRead> = seen
+        .iter()
+        .filter(|s| !read.iter().any(|r| r.same_check(s)))
+        .map(|s| CheckRead {
+            conclusion: "missing".into(),
+            ..s.clone()
+        })
+        .collect();
+    if missing.is_empty() {
+        return CheckReading { checks, read };
+    }
+    let runs_only = match &checks {
+        Checks::Failed(names) => names.iter().all(|n| run_only(&read, n)),
+        _ => false,
+    };
+    if matches!(checks, Checks::Passed | Checks::None) || runs_only {
+        checks = Checks::Pending;
+    }
+    read.extend(missing);
+    CheckReading { checks, read }
+}
+
+/// Whether a failed name is a workflow run's alone, with no check of
+/// that name in the reading.
+fn run_only(read: &[CheckRead], name: &str) -> bool {
+    read.iter().any(|r| r.run && r.name == name) && !read.iter().any(|r| !r.run && r.name == name)
+}
+
+/// Whether a check's conclusion is a failure of what it ran, not one
+/// the provider stopped it with (`cancelled`, `timed_out`), which a
+/// rerun there cures. Bitbucket's `stopped` is red all the same: its
+/// verdict calls it a failure, and its fixer takes every failure.
+fn red(conclusion: &str) -> bool {
+    matches!(
+        conclusion,
+        "failure" | "error" | "action_required" | "startup_failure" | "failed" | "stopped"
+    )
+}
+
+/// The failed names a fixer can act on: those with a red check other
+/// than a cancelled or timed-out one (one such namesake is enough), or
+/// with nothing read at all, as a provider that names nothing reports.
+fn fixable(read: &[CheckRead], names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| {
+            !read.iter().any(|r| r.name == **n)
+                || read
+                    .iter()
+                    .any(|r| !r.run && r.name == **n && red(&r.conclusion))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The failed names the provider stopped (a check, or a run with no
+/// check of its name, that was cancelled or timed out) with their cure,
+/// a rerun there; `None` when it stopped none.
+fn rerun_cure(names: &[String], read: &[CheckRead]) -> Option<String> {
+    let of = |stop: &str| -> Vec<&str> {
+        names
+            .iter()
+            .filter(|n| {
+                read.iter()
+                    .any(|r| r.name == **n && r.conclusion == stop && (!r.run || run_only(read, n)))
+            })
+            .map(String::as_str)
+            .collect()
+    };
+    let cancelled = of("cancelled");
+    let timed_out = of("timed_out");
+    let mut clauses = Vec::new();
+    if !cancelled.is_empty() {
+        let verb = if cancelled.len() == 1 { "was" } else { "were" };
+        clauses.push(format!("{} {verb} cancelled", cancelled.join(", ")));
+    }
+    if !timed_out.is_empty() {
+        clauses.push(format!("{} timed out", timed_out.join(", ")));
+    }
+    let (jobs, them) = match cancelled.len() + timed_out.len() {
+        0 => return None,
+        1 => ("job", "it"),
+        _ => ("jobs", "them"),
+    };
+    Some(format!(
+        "{}, and a rerun of the {jobs} on the provider is the usual cure: rerun {them} there",
+        clauses.join(" and ")
+    ))
+}
+
+/// The question for red checks no fixer takes, naming the `rerun_cure`
+/// and, apart from it, what a rerun will not clear.
+fn failed_question(number: u64, names: &[String], read: &[CheckRead]) -> String {
+    let mut q = format!("PR #{number} checks failed: {}", names.join(", "));
+    let fix = fixable(read, names);
+    match rerun_cure(names, read) {
+        Some(cure) => {
+            let _ = write!(q, "; {cure}");
+            if !fix.is_empty() {
+                let _ = write!(q, "; and fix {} by hand", fix.join(", "));
+            }
+        }
+        None if fix.is_empty() => {
+            q.push_str("; no check of it failed, so read the workflow run on the provider");
+        }
+        None => q.push_str("; fix it by hand"),
+    }
+    q.push_str(", then answer recheck");
+    q
+}
+
+/// What the merge watch does about the checks before it asks the merge
+/// question.
+#[derive(Debug, PartialEq, Eq)]
+enum MergeChecks {
+    /// Nothing to read: no `pr-checks` stage before it, one that expects
+    /// no checks, or no reading of the PR.
+    Skip,
+    /// The PR moved off the head the checks passed at: the clause that
+    /// says so, in place of "merge it there".
+    Moved(String),
+    /// Read them at the head they passed at.
+    Read,
+}
+
+/// Whether the merge watch's attempt `a` reads the checks of the
+/// `pr-checks` stage before it, or says the PR moved off the head that
+/// stage's latest completed attempt in the context passed at.
+fn merge_checks(t: &Ticket, p: &Pipeline, a: &Attempt) -> MergeChecks {
+    let Some(stage) = checks_before(p, t.stage).map(|k| &p.stages[k]) else {
+        return MergeChecks::Skip;
+    };
+    if matches!(&stage.gate, Some(Gate::External { checks, .. }) if checks.as_deref() == Some("none"))
+    {
+        return MergeChecks::Skip;
+    }
+    let Some(pr) = &a.pr else {
+        return MergeChecks::Skip;
+    };
+    let passed = t
+        .attempts
+        .iter()
+        .filter(|x| {
+            x.stage == stage.name
+                && x.context == a.context
+                && x.kind == AttemptKind::GateOnly
+                && x.state == AttemptState::Complete
+        })
+        .max_by_key(|x| x.n)
+        .and_then(|x| x.head.clone());
+    match passed {
+        Some(at) if !same_commit(&at, &pr.head) => MergeChecks::Moved(format!(
+            "{} passed at {} and the PR is now at {}; bring the tree up to it, then answer recheck.",
+            stage.name,
+            short_head(&at),
+            short_head(&pr.head)
+        )),
+        _ => MergeChecks::Read,
+    }
+}
+
 /// What a reading of the PR means: its summary for the record, and
 /// pass (`Ok(true)`), wait (`Ok(false)`) or a question. `young` is a
 /// head that moved too recently for its checks to exist yet; `pushed`
@@ -11736,6 +12184,9 @@ fn judge_pr(
         ("closed", _) => "closed".to_owned(),
         (_, None | Some(Checks::None)) => "none".to_owned(),
         (_, Some(Checks::Pending)) => "pending".to_owned(),
+        // A job still to be created on a young head is not in any
+        // reading yet, and a supervisor merges on `passed`.
+        (_, Some(Checks::Passed)) if young => "pending".to_owned(),
         (_, Some(Checks::Passed)) => "passed".to_owned(),
         (_, Some(Checks::Failed(names))) => format!("failed: {}", names.join(", ")),
     };
@@ -13795,6 +14246,7 @@ mod tests {
             checked_ms: 0,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         };
         let conflicting = record("conflicting");
         let failed = record("failed: ci");
@@ -13848,7 +14300,7 @@ mod tests {
                 "{checks}"
             );
             assert_eq!(
-                Remedy::Fix(Vec::new()).owns(&r),
+                Remedy::Fix(Vec::new(), None).owns(&r),
                 remedy_role(&r) == Some("fixer"),
                 "{checks}"
             );
@@ -15153,6 +15605,7 @@ prompt = "Write {notes}."
             checked_ms: 0,
             error_since_ms: None,
             merge_commit: None,
+            checks_read: Vec::new(),
         });
         let plain = Released {
             clause: "repo merged as feed1234 and repo's base pipeline passed".into(),
