@@ -5662,6 +5662,136 @@ Known gaps:
   is fixed (`TmuxHost::default_socket`), so a second server needs a
   socket field on every record and a schema bump, and would leave two
   Local Network states.
+## Ticket waits (2026-12-07)
+
+Built (#475): `switchboard-item wait <key> --on-ticket <ticket> [--for
+decision|stage|done|failed] --then <next>` arms a wait that Switchboard
+owns, so a standing agent no longer keeps a `dispatch wait` of its own
+that dies with its session. The wait is data on the item
+(`WaitsOn.ticket`, a `core::items::TicketWait`, `ITEMS_SCHEMA_VERSION` 3;
+an older file reads with no ticket wait), written only through
+`Effect::SaveItems`. Rehydration is the items load at start: the next
+status poll checks armed waits, and the next time the agent is between
+turns takes an owed line. The agent re-arms nothing after a restart.
+
+- **Arming** (`AppCore::arm_ticket_wait`, in the core because it reads
+  the status). Refused, with nothing changed, for a `--host` that is not
+  `local`, `localhost` or this app's server name, while the last status
+  poll failed, and for a ticket the runner does not list: a wait that
+  can never fire is the silent failure the issue is about. `--for`
+  defaults to `decision`. A new wait replaces the item's last one; on
+  the same ticket it carries `told`, the marks of earlier fires, plus
+  the last fire's mark whether its line was typed or not, so a gate
+  still pending never fires twice. A line never typed is quoted in the
+  reply of whatever wait replaces it, on a ticket or not. A close
+  already told refuses the wait, as a park already told refuses
+  `failed`; the other kinds keep the park's mark while the ticket stays
+  parked, and drop it once it is brought back so it can park again. A
+  gate already pending, or a ticket already ended, fires at the next
+  poll.
+- **Firing** (`ticket_waits::fires`) reads the `Status` the app already
+  polls every 2 s, only a fresh one, never the stale one kept while the
+  runner is away. `decision`: the first `pending` decision not told, in
+  any ticket state (a `stuck` question holds a parking or closing
+  ticket); `stage`: a stage index other than the armed one that names a
+  stage (past the last one waits for the close); `done`: a finish;
+  `failed`: a park or any other close. A finish is a close with
+  `dispatch_control::DONE_REASON`. `decision` and `stage` also fire on a
+  park or a close; a park or a close counts only once settled and then
+  wins over a stage change; a ticket the runner no longer lists ends any
+  wait. A `done` or `failed` wait that ends the other way, or on a
+  ticket gone, fires with `The wait was for <kind>, so do not do its
+  next step` in place of `Then:`. Each agent's fires go in one save
+  (`ItemsThen::TicketFired`), with a `note` in the item's history.
+- **The line.** `Switchboard ticket event, not the owner: D5 ticket
+  8a0dd2c1 asks decision d3 (approve-plan) at head 1a2b3c4d5e6f. This
+  wait has fired and is no longer armed: arm it again or close D5. Then:
+  <next>`; or `moved to stage <name>`, `finished: every stage is done`,
+  `parked: <reason>`, `closed: <reason>`, `is not in the runner's
+  tickets; the wait ended`. It says it is not the owner because a typed
+  line is recorded as the owner's turn. It says the wait is spent
+  because, told so only by the base text, a haiku agent in
+  `ticket_event_live` did the next step and left D1 as it was, reading
+  its notes as saying the wait was still in place. Every piece from the
+  runner is one line with control characters removed and cut (200
+  characters for a reason). The head is the decision's attempt's
+  (`DecisionView.head`, filled by the runner from the attempt; many
+  gates have none, and the line reads whole without it); the decision's
+  question is left out.
+- **Delivery** is the third step of `deliver_at_stop`, after an answered
+  ask and held answers, never joined to either. It types only when
+  `ready_for_prompt` says the line would arrive as its own prompt
+  (Claude Code, running, between turns, no trust question, no answer
+  waiting, the owner has not typed in the embedded terminal within
+  `TYPED_HOLD`), no answers are held, nothing was typed this turn
+  (`answer_typed`, which held answers and the launch brief now set too,
+  and which the answered ask waits on), and the launch brief is not
+  owed. The oldest owed line is saved as sent first
+  (`ItemsThen::TicketType`), then typed, marked relayed so a question
+  the agent has open for the owner stands, and marked as a prompt being
+  submitted. A failed save puts nothing in the pane and lets a later
+  turn try again. The host list visits agents with an owed line, so a
+  line fired with no pane is typed in the next session, after its brief,
+  once. Closing the item cancels its line. While the tmux server
+  restarts `ready_for_prompt` refuses, so an owed line stays unsent
+  through the restart and is typed in the agent's next session like any
+  line owed with no pane; the save and the typing run in one dispatch,
+  so a restart cannot start between them.
+- **Codex** gets nothing typed: its wait fires on the card and in `list
+  --waits`, marked not delivered, and the base text tells it to look.
+- **The card** shows an armed wait as `on ticket 8a0dd2c1 (decision)` in
+  Waiting with a `runner not answering` chip while the last poll
+  failed, a free-text `--on` as `(a note; does not fire)`, and a fired
+  wait in Answered with its line and `waits to be typed`, `sent, not
+  yet carried out` or `not delivered to Codex`. `list --waits` gives
+  the same state per item, or `no armed waits`, rendered from the masked
+  views every helper read uses (`ticket_waits::waits_text`); `list` and
+  `show` name an item's ticket wait too.
+- **A failing save.** A fire or a sent mark that cannot be written is
+  tried again by the next poll or host list, with one notice per agent
+  until a save lands.
+- **Runner silent.** Armed waits stay armed. After 30 s with no status
+  answered while a wait is armed, one app notice says the runner is not
+  answering and waits cannot fire; once per outage, reset by the next
+  answer. Nothing is typed to the agent.
+
+Known gaps:
+
+- **The paired-host acceptance line is not met.** A ticket on a paired
+  host is not watched; the record carries `host`, and a wait naming
+  another host is refused. An agent whose runner is on another Mac
+  reached over ssh keeps its own `dispatch wait` until a follow-up
+  decides how the app pairs.
+- Waits are per ticket; a project-wide wait is a follow-up.
+- The status is state, not history: stages passed while the app was
+  shut read as the stage the ticket is on now, and a gate opened and
+  answered meanwhile is not reported.
+- A crash between the save that marks a line sent and the keys reaching
+  the pane, or a dialog that eats them, loses the typed line;
+  `list --waits` still shows it.
+- A line typed as a turn starts can fold into that turn: Claude Code
+  queues a message typed while it works.
+- A draft left in the embedded terminal past `TYPED_HOLD` is submitted
+  with the event line as one prompt, as the owner's words, with nobody
+  there (as for the supervisor's deliveries). Keys typed into an outside
+  terminal attached to the pane are not seen at all, so no hold applies
+  to them.
+- A runner outage is a card chip and one app notice on this Mac; nothing
+  is typed to the agent.
+- Codex gets nothing typed.
+- A running agent learns the new form at its next Restart, which
+  rewrites the base text.
+- `ticket_event_live` ran twice with haiku (2026-12-07), in a throwaway
+  pane on a private socket with a stub helper. With the first wording
+  the agent read the line as an event and not the owner's word and did
+  its `Then:` step, but ran no helper call and left D1 alone, saying its
+  notes had the wait in place. With `This wait has fired and is no
+  longer armed` added it re-armed D1 with `--on-ticket` in the same turn
+  and did the step. That run also asked the owner's own `switchboard`
+  MCP server about the real ticket the line names and reported the line
+  as contradicted by it; the test now launches with
+  `--strict-mcp-config` and was not run again. One run per wording
+  measures no rate.
 
 ## Open questions
 

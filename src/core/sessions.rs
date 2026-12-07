@@ -491,7 +491,9 @@ impl AppCore {
     /// nothing. Called at a `Stop` and on every host poll, so an answer
     /// left by a restart still goes out.
     pub(super) fn deliver_answer(&mut self, id: RecordId, out: &mut Out) -> bool {
-        if !self.between_turns(id) {
+        // Something typed already opens the next turn; this one waits
+        // for that turn's end.
+        if !self.between_turns(id) || self.answer_typed.contains(&id) {
             return false;
         }
         let Some(text) = self

@@ -1459,9 +1459,11 @@ impl AppCore {
             }
         }
         self.dispatch.connected = status.is_some();
+        self.track_runner_silence(status.is_some(), now);
         if let Some(status) = status {
             self.dispatch.status = status;
             self.dispatch.seen = true;
+            self.check_ticket_waits(now, out);
         }
         self.restart_stale_runner(now, out);
     }

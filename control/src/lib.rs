@@ -475,7 +475,8 @@ pub enum Body {
         call: ItemCall,
     },
     /// A standing agent's items as lines of text, for the helper's
-    /// `list`; `filter` is `"open"` or `"due"`, absent for every item.
+    /// `list`; `filter` is `"open"`, `"due"` or `"waits"` (the items
+    /// waiting on a ticket), absent for every item.
     /// Taken only with the session's launch token.
     #[serde(rename = "session.items")]
     SessionItems {
@@ -771,8 +772,12 @@ pub enum ItemCall {
         key: String,
         words: String,
     },
-    /// The item waits on a time (`due`, RFC 3339) or an event, and then
-    /// `next` is done; `authorized` says the owner already agreed to it.
+    /// The item waits on a time (`due`, RFC 3339), an event, or a
+    /// Dispatch ticket, and then `next` is done; `authorized` says the
+    /// owner already agreed to it. Only the ticket fires: `ticket` names
+    /// it, `host` where it runs (absent for this machine), and `what`
+    /// the change that ends the wait (`decision`, the default, `stage`,
+    /// `done` or `failed`).
     Wait {
         key: String,
         #[serde(default)]
@@ -784,6 +789,12 @@ pub enum ItemCall {
         authorized: bool,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        ticket: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        what: Option<String>,
     },
     Done {
         key: String,
@@ -849,6 +860,25 @@ pub struct ItemWaitView {
     pub next: String,
     #[serde(default)]
     pub authorized: bool,
+    /// The Dispatch ticket the item waits on, when it does.
+    #[serde(default)]
+    pub ticket: Option<ItemTicketWaitView>,
+}
+
+/// A wait on a Dispatch ticket, armed or fired.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemTicketWaitView {
+    pub ticket: String,
+    /// Where the ticket runs; absent for this machine.
+    pub host: Option<String>,
+    /// `decision`, `stage`, `done` or `failed`.
+    pub what: String,
+    /// The line the wait fired with, once it fired.
+    pub fired: Option<String>,
+    pub fired_ms: Option<u64>,
+    /// When the line was typed into the agent's session.
+    pub sent_ms: Option<u64>,
 }
 
 /// An answer recorded and not yet carried out.
@@ -1603,6 +1633,9 @@ mod tests {
                     next: "deploy".into(),
                     authorized: true,
                     note: None,
+                    ticket: Some("8a0dd2c1".into()),
+                    host: None,
+                    what: Some("stage".into()),
                 },
             },
             Body::SessionItem {
@@ -2122,6 +2155,14 @@ mod tests {
                         event: None,
                         next: "n".into(),
                         authorized: false,
+                        ticket: Some(ItemTicketWaitView {
+                            ticket: "8a0dd2c1".into(),
+                            host: None,
+                            what: "decision".into(),
+                            fired: Some("line".into()),
+                            fired_ms: Some(6),
+                            sent_ms: None,
+                        }),
                     }),
                     due: true,
                     answer: Some(ItemAnswerView {

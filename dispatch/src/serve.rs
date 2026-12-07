@@ -1151,7 +1151,19 @@ fn decision_view(t: &Ticket, p: Option<&Pipeline>, d: &Decision) -> DecisionView
             .collect(),
         made_at_head: decision_made_at(t, d),
         note_routes: note_routes(p, d, waiting),
+        head: decision_head(t, d),
     }
+}
+
+/// The head of the attempt a decision is about, once that attempt
+/// recorded one: many gates have no attempt, or one with no head yet.
+fn decision_head(t: &Ticket, d: &Decision) -> Option<String> {
+    let (stage, n) = d.attempt.as_ref()?;
+    t.attempts
+        .iter()
+        .find(|a| &a.stage == stage && a.n == *n)?
+        .head
+        .clone()
 }
 
 /// Where a note would go with each option of a decision the ticket
@@ -2566,6 +2578,51 @@ slots = 1
             &decision("inspect", &["proceed", "rerun", "park"]),
         );
         assert!(view.needs_note.is_empty());
+    }
+
+    #[test]
+    fn a_decision_names_its_attempts_head_when_there_is_one() {
+        use crate::scheduler::new_attempt;
+        use crate::ticket::{AttemptKind, AttemptState};
+        let mut t = crate::ticket::blank();
+        let mut done = new_attempt(
+            "plan",
+            1,
+            "root",
+            AttemptKind::Agent,
+            AttemptState::Running,
+            std::collections::BTreeMap::new(),
+            0,
+        );
+        done.head = Some("1a2b3c4d5e6f7a8b".into());
+        let open = new_attempt(
+            "plan",
+            2,
+            "root",
+            AttemptKind::Agent,
+            AttemptState::Running,
+            std::collections::BTreeMap::new(),
+            0,
+        );
+        t.attempts = vec![done, open];
+        let decision = |attempt: Option<(&str, u32)>| Decision {
+            id: "d1".into(),
+            stage: "plan".into(),
+            name: "inspect".into(),
+            kind: crate::ticket::DecisionKind::Permission,
+            question: "?".into(),
+            options: vec!["proceed".into()],
+            recommendation: None,
+            attempt: attempt.map(|(s, n)| (s.to_owned(), n)),
+            state: DecisionState::Pending,
+            made_ms: 0,
+            refusals: Vec::new(),
+        };
+        let head = |attempt| decision_view(&t, None, &decision(attempt)).head;
+        assert_eq!(head(Some(("plan", 1))).as_deref(), Some("1a2b3c4d5e6f7a8b"));
+        assert_eq!(head(Some(("plan", 2))), None);
+        assert_eq!(head(Some(("plan", 9))), None);
+        assert_eq!(head(None), None);
     }
 
     #[test]

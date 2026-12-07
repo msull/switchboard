@@ -19,6 +19,7 @@ pub mod remote;
 pub mod revision;
 mod sessions;
 pub mod standing;
+pub mod ticket_waits;
 pub mod tickets;
 pub mod updates;
 pub mod window_fit;

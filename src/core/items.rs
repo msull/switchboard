@@ -1,8 +1,8 @@
 //! A standing agent's items: what waits on the owner (a question with
-//! options, a to-do) and what waits on a time or an event, each with a
-//! key the owner can answer by (`D97 merge`). The agent writes them with
-//! `switchboard-item` over `control.sock`; the owner reads them on a
-//! working-set card and answers a question by tapping an option.
+//! options, a to-do) and what waits on a time, an event or a ticket, each
+//! with a key the owner can answer by (`D97 merge`). The agent writes
+//! them with `switchboard-item` over `control.sock`; the owner reads them
+//! on a working-set card and answers a question by tapping an option.
 //!
 //! The record is one file per agent, `<data dir>/standing-items/<name>.json`,
 //! outside the agent's own directory so it is changed only through the
@@ -20,10 +20,11 @@ use switchboard_control as wire;
 
 use super::action::{AppAction, AppCore, Clock, Effect, HOST_RESTARTING, Out};
 use super::model::{Activity, AgentKind, RecordId, SessionKind};
+use super::ticket_waits::unsent_line;
 
 /// Schema of an items file. A reader takes older versions; the adapter
 /// refuses to write over a newer one.
-pub const ITEMS_SCHEMA_VERSION: u32 = 2;
+pub const ITEMS_SCHEMA_VERSION: u32 = 3;
 
 /// The data directory's folder that holds the items files.
 pub const ITEMS_DIR: &str = "standing-items";
@@ -53,7 +54,7 @@ pub enum ItemState {
     NeedsAnswer,
     /// Something the owner does.
     OwnerTodo,
-    /// Waits on a time or an event, then the agent does `next`.
+    /// Waits on a time, an event or a ticket, then the agent does `next`.
     Waiting,
     Done,
     Dropped,
@@ -95,12 +96,88 @@ pub struct ItemOption {
 pub struct WaitsOn {
     #[serde(default)]
     pub due: Option<SystemTime>,
+    /// A note of what the agent waits for; it never fires.
     #[serde(default)]
     pub event: Option<String>,
     pub next: String,
     /// The owner already agreed to `next`.
     #[serde(default)]
     pub authorized: bool,
+    /// A Dispatch ticket whose change Switchboard watches for and types
+    /// into the agent's session (`core::ticket_waits`).
+    #[serde(default)]
+    pub ticket: Option<TicketWait>,
+}
+
+/// The change of a ticket a wait ends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketWhat {
+    /// A decision waits on the owner; also a park or a close.
+    Decision,
+    /// The ticket moved to another stage; also a park or a close.
+    Stage,
+    /// The ticket closed with every stage done; any other close ends
+    /// the wait without its next step.
+    Done,
+    /// The ticket parked or closed short of that; a finish ends the
+    /// wait without its next step.
+    Failed,
+}
+
+impl TicketWhat {
+    /// The word `--for` takes and the board shows.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Stage => "stage",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The kind `word` names, if any.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Decision, Self::Stage, Self::Done, Self::Failed]
+            .into_iter()
+            .find(|w| w.word() == word.trim().to_ascii_lowercase())
+    }
+}
+
+/// A wait on a Dispatch ticket. Armed while its item is open and
+/// waiting and `fired` is none; its line is owed while `fired.sent` is
+/// none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketWait {
+    pub ticket: String,
+    /// The host the ticket runs on; `None` is this one, and the only
+    /// one served.
+    #[serde(default)]
+    pub host: Option<String>,
+    pub what: TicketWhat,
+    /// The ticket's stage index when the wait was armed.
+    #[serde(default)]
+    pub stage: usize,
+    /// The marks of earlier fires on this ticket, which never fire again.
+    #[serde(default)]
+    pub told: Vec<String>,
+    #[serde(default)]
+    pub fired: Option<Fired>,
+}
+
+/// A ticket wait that fired: the line for the agent, and when it was
+/// typed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fired {
+    pub at: SystemTime,
+    /// What fired it (`d3`, `parked`, `closed`); moves to `told` when
+    /// the wait is armed again on the same ticket.
+    pub mark: String,
+    pub line: String,
+    #[serde(default)]
+    pub sent: Option<SystemTime>,
 }
 
 /// How an answer reached the store.
@@ -206,7 +283,7 @@ impl Item {
                 .is_some_and(|due| due <= now)
     }
 
-    fn note(&mut self, at: SystemTime, kind: HistoryKind, text: impl Into<String>) {
+    pub(super) fn note(&mut self, at: SystemTime, kind: HistoryKind, text: impl Into<String>) {
         self.history.push(HistoryEntry {
             at,
             kind,
@@ -314,7 +391,7 @@ fn line(text: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(cut(first, max))
 }
 
-fn cut(text: &str, max: usize) -> String {
+pub(super) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
@@ -460,6 +537,21 @@ pub fn apply(
     call: wire::ItemCall,
     now: SystemTime,
 ) -> Result<(ItemStore, String), String> {
+    apply_armed(store, call, now, None)
+}
+
+/// [`apply`] with the ticket wait the core armed for a `wait` call
+/// that names a ticket; such a call is refused without one, since only
+/// the core can read the ticket's state.
+///
+/// # Errors
+/// As [`apply`].
+pub fn apply_armed(
+    store: &ItemStore,
+    call: wire::ItemCall,
+    now: SystemTime,
+    armed: Option<TicketWait>,
+) -> Result<(ItemStore, String), String> {
     let mut next = store.clone();
     let reply = match call {
         wire::ItemCall::Open {
@@ -507,13 +599,19 @@ pub fn apply(
             next: then,
             authorized,
             note,
+            ticket,
+            ..
         } => {
+            if ticket.is_some() && armed.is_none() {
+                return Err("a wait on a ticket is armed only through Switchboard".into());
+            }
             let waiting = Waiting {
                 due,
                 event,
                 then,
                 authorized,
                 note,
+                ticket: armed,
             };
             wait(&mut next, &key, waiting, now)?
         }
@@ -653,10 +751,12 @@ struct Waiting {
     then: String,
     authorized: bool,
     note: Option<String>,
+    ticket: Option<TicketWait>,
 }
 
-/// The item waits on a time or an event, then `then` is done; a
-/// recorded answer is carried out by it.
+/// The item waits on a time, an event or a ticket, then `then` is
+/// done; a recorded answer is carried out by it. A new wait replaces
+/// the item's last one, a ticket wait included.
 fn wait(
     store: &mut ItemStore,
     key: &str,
@@ -669,8 +769,8 @@ fn wait(
         .filter(|e| !e.trim().is_empty())
         .map(|e| line(&e, TITLE_MAX, "an event"))
         .transpose()?;
-    if due.is_none() && event.is_none() {
-        return Err("a wait needs --due or --on".into());
+    if due.is_none() && event.is_none() && call.ticket.is_none() {
+        return Err("a wait needs --due, --on or --on-ticket".into());
     }
     let then = line(&call.then, TITLE_MAX, "--then")?;
     let item = store.item_mut(key)?;
@@ -679,17 +779,23 @@ fn wait(
     }
     item.carry_out(now);
     item.state = ItemState::Waiting;
-    let on = match (&due, &event) {
-        (Some(due), Some(event)) => format!("{} or {event}", rfc3339(*due)),
-        (Some(due), None) => rfc3339(*due),
-        (None, Some(event)) => event.clone(),
-        (None, None) => String::new(),
-    };
+    let on: Vec<String> = [
+        due.map(rfc3339),
+        event.clone(),
+        call.ticket
+            .as_ref()
+            .map(|t| format!("ticket {} ({})", t.ticket, t.what.word())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let on = on.join(" or ");
     item.waits_on = Some(WaitsOn {
         due,
         event,
         next: then.clone(),
         authorized: call.authorized,
+        ticket: call.ticket,
     });
     let mut text = format!("waiting on {on}, then {then}");
     if let Some(note) = call.note.filter(|n| !n.trim().is_empty()) {
@@ -942,6 +1048,14 @@ pub fn item_view(item: &Item, now: SystemTime) -> wire::ItemView {
             event: w.event.clone(),
             next: w.next.clone(),
             authorized: w.authorized,
+            ticket: w.ticket.as_ref().map(|t| wire::ItemTicketWaitView {
+                ticket: t.ticket.clone(),
+                host: t.host.clone(),
+                what: t.what.word().to_owned(),
+                fired: t.fired.as_ref().map(|f| f.line.clone()),
+                fired_ms: t.fired.as_ref().map(|f| ms(f.at)),
+                sent_ms: t.fired.as_ref().and_then(|f| f.sent).map(ms),
+            }),
         }),
         due: item.is_due(now),
         answer: item.answer.as_ref().map(|a| wire::ItemAnswerView {
@@ -995,7 +1109,7 @@ fn breaks(text: &str) -> String {
 }
 
 /// Text meant to be one line, with any break left in it as a space.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     breaks(text).replace('\n', " ")
 }
 
@@ -1113,6 +1227,12 @@ fn list_line(i: &wire::ItemView) -> String {
         }
         if let Some(event) = &w.event {
             let _ = write!(line, " on {}", one_line(event));
+        }
+        if let Some(t) = &w.ticket {
+            let _ = write!(line, " on ticket {} ({})", one_line(&t.ticket), t.what);
+            if t.fired.is_some() {
+                line.push_str(" FIRED");
+            }
         }
         let _ = write!(line, " then {}", one_line(&w.next));
     }
@@ -1245,6 +1365,16 @@ fn fields(item: &wire::ItemView) -> Vec<Field> {
         }
         if let Some(event) = &w.event {
             push("event", one_line(event), false);
+        }
+        if let Some(t) = &w.ticket {
+            push(
+                "ticket",
+                format!("{} ({})", one_line(&t.ticket), t.what),
+                false,
+            );
+            if let Some(fired) = &t.fired {
+                push("fired", one_line(fired), false);
+            }
         }
         push("then", one_line(&w.next), false);
         push(
@@ -1421,6 +1551,17 @@ pub enum ItemsThen {
         id: RecordId,
         text: String,
     },
+    /// Ticket waits of the agent `id` fired and are on disk: type the
+    /// oldest owed line when the agent is between turns.
+    TicketFired {
+        id: RecordId,
+    },
+    /// A fired ticket wait's line is marked sent on disk: type `text`
+    /// into the agent's pane now.
+    TicketType {
+        id: RecordId,
+        text: String,
+    },
 }
 
 /// One option on the board, with why it cannot be tapped now.
@@ -1449,6 +1590,16 @@ pub struct BoardItem {
     pub then: Option<String>,
     /// A recorded answer's words, not yet carried out.
     pub answer: Option<String>,
+    /// The armed ticket wait, as `ticket 8a0dd2c1 (decision)`.
+    pub ticket: Option<String>,
+    /// The ticket wait is armed and Dispatch's runner did not answer
+    /// the last status poll.
+    pub runner_down: bool,
+    /// The line a ticket wait fired with.
+    pub fired: Option<String>,
+    /// Where that line stands: waits to be typed, sent, or not
+    /// delivered to Codex.
+    pub delivery: Option<&'static str>,
 }
 
 /// A standing agent's items as the board groups them.
@@ -1456,9 +1607,9 @@ pub struct BoardItem {
 pub struct ItemBoard {
     /// Questions with no answer, and the owner's to-dos.
     pub needs_you: Vec<BoardItem>,
-    /// Answered, not yet carried out.
+    /// Answered, not yet carried out, and ticket waits that fired.
     pub answered: Vec<BoardItem>,
-    /// Waiting on a time or an event, due ones first.
+    /// Waiting on a time, an event or a ticket, due ones first.
     pub waiting: Vec<BoardItem>,
     /// Closed since `day_start`.
     pub done_today: usize,
@@ -1519,7 +1670,7 @@ impl AppCore {
                 store,
                 result,
                 then,
-            } => self.items_saved(&agent, store, result, then, out),
+            } => self.items_saved(&agent, store, result, then, now, out),
             AppAction::ItemAnswer { agent, key, word } => {
                 self.item_send(&agent, &[(key, word)], now, out);
             }
@@ -1542,10 +1693,12 @@ impl AppCore {
         store: ItemStore,
         result: Result<(), String>,
         then: ItemsThen,
+        now: Clock,
         out: &mut Out,
     ) {
         match result {
             Ok(()) => {
+                self.ticket_saves_failing.remove(agent);
                 self.install_items(agent, store);
                 match then {
                     ItemsThen::Nothing => {}
@@ -1566,6 +1719,8 @@ impl AppCore {
                         }
                         self.deliver_held_items(id, out);
                     }
+                    ItemsThen::TicketFired { id } => self.deliver_at_stop(id, now.wall, out),
+                    ItemsThen::TicketType { id, text } => self.type_ticket_line(id, text, now, out),
                 }
             }
             Err(e) => {
@@ -1577,9 +1732,25 @@ impl AppCore {
                             outcome.error = Some(error);
                         }
                     }
+                    // The next poll or host list tries these again by
+                    // itself, so they are said once until a save lands.
+                    ItemsThen::TicketFired { .. } => self.ticket_save_failed(agent, error),
+                    ItemsThen::TicketType { id, .. } => {
+                        // Nothing was typed, so the next turn's end may try again.
+                        self.answer_typed.retain(|r| *r != id);
+                        self.ticket_save_failed(agent, error);
+                    }
                     ItemsThen::Nothing | ItemsThen::Send { .. } => self.error(error),
                 }
             }
+        }
+    }
+
+    /// A failed save of a ticket wait's own write, raised once per
+    /// stretch of failures.
+    fn ticket_save_failed(&mut self, agent: &str, error: String) {
+        if self.ticket_saves_failing.insert(agent.to_owned()) {
+            self.error(error);
         }
     }
 
@@ -1638,13 +1809,16 @@ impl AppCore {
     }
 
     /// What waits for a turn's end: an answered ask first, else a held
-    /// line of item answers. Only one is typed, since the first starts a
-    /// turn and the second would queue behind it; the line waits for
-    /// that turn's `Stop`.
-    pub(super) fn deliver_at_stop(&mut self, id: RecordId, out: &mut Out) {
-        if !self.deliver_answer(id, out) {
-            self.deliver_held_items(id, out);
+    /// line of item answers, else a fired ticket wait's line. Only one is
+    /// typed, since the first starts a turn and the second would queue
+    /// behind it; the next waits for that turn's `Stop`. Each marks
+    /// `answer_typed` when it types, which holds the ones after it.
+    pub(super) fn deliver_at_stop(&mut self, id: RecordId, now: SystemTime, out: &mut Out) {
+        if self.deliver_answer(id, out) {
+            return;
         }
+        self.deliver_held_items(id, out);
+        self.deliver_ticket_line(id, now, out);
     }
 
     /// Types the line of answers held for `id` once the pane is between
@@ -1667,6 +1841,7 @@ impl AppCore {
         }
         let (_, text) = self.held_items.remove(at);
         self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
+        self.answer_typed.push(id);
     }
 
     /// Whether the owner's tap on `key` can be typed into `agent`'s pane
@@ -1727,12 +1902,15 @@ impl AppCore {
     /// which the caller knows and the core does not.
     #[must_use]
     pub fn item_board(&self, agent: &str, now: SystemTime, day_start: SystemTime) -> ItemBoard {
+        let record = self.standing_named(agent);
         let mut board = ItemBoard {
-            held: self
-                .standing_named(agent)
-                .is_some_and(|id| self.held_items.iter().any(|(h, _)| *h == id)),
+            held: record.is_some_and(|id| self.held_items.iter().any(|(h, _)| *h == id)),
             ..ItemBoard::default()
         };
+        let codex = record
+            .and_then(|id| self.session(id))
+            .is_some_and(|r| r.kind == SessionKind::Agent(AgentKind::Codex));
+        let runner_down = !self.dispatch.connected;
         let Some(store) = self.standing_items(agent) else {
             return board;
         };
@@ -1772,8 +1950,13 @@ impl AppCore {
                 event: item.waits_on.as_ref().and_then(|w| w.event.clone()),
                 then: item.waits_on.as_ref().map(|w| w.next.clone()),
                 answer: item.answer.as_ref().map(|a| a.words.clone()),
+                ticket: None,
+                runner_down: false,
+                fired: None,
+                delivery: None,
             };
-            match (item.state, row.answer.is_some()) {
+            let row = ticket_row(row, item, codex, runner_down);
+            match (item.state, row.answer.is_some() || row.fired.is_some()) {
                 (_, true) => board.answered.push(row),
                 (ItemState::Waiting, false) => board.waiting.push(row),
                 _ => board.needs_you.push(row),
@@ -1847,11 +2030,29 @@ impl AppCore {
         let Some(op) = self.quiet_op.clone() else {
             return;
         };
-        match apply(store, call, now.wall) {
+        let armed = match self.arm_ticket_wait(id, store, &call) {
+            Ok(armed) => armed,
+            Err(e) => {
+                self.error(e);
+                return;
+            }
+        };
+        let (armed, said) = armed.unzip();
+        let replaced = match &call {
+            wire::ItemCall::Wait { key, .. } => unsent_line(store, key)
+                .map(|line| format!("; it replaces a fired line never typed: {line}")),
+            _ => None,
+        };
+        match apply_armed(store, call, now.wall, armed) {
             Ok((next, text)) => out.push(Effect::SaveItems {
                 agent,
                 store: next,
-                then: ItemsThen::Reply { op, text },
+                then: ItemsThen::Reply {
+                    op,
+                    text: text
+                        + said.as_deref().unwrap_or_default()
+                        + replaced.as_deref().unwrap_or_default(),
+                },
             }),
             Err(e) => self.error(e),
         }
@@ -1893,6 +2094,32 @@ impl AppCore {
             out.push(Effect::LoadItems { agent });
         }
     }
+}
+
+/// `row` with its item's ticket wait: armed, with the runner's
+/// standing, or fired, with where its line stands.
+fn ticket_row(mut row: BoardItem, item: &Item, codex: bool, runner_down: bool) -> BoardItem {
+    let Some(t) = item.waits_on.as_ref().and_then(|w| w.ticket.as_ref()) else {
+        return row;
+    };
+    if item.state != ItemState::Waiting {
+        return row;
+    }
+    match &t.fired {
+        None => {
+            row.ticket = Some(format!("ticket {} ({})", t.ticket, t.what.word()));
+            row.runner_down = runner_down;
+        }
+        Some(f) => {
+            row.fired = Some(f.line.clone());
+            row.delivery = Some(match (codex, f.sent) {
+                (true, _) => "not delivered to Codex",
+                (false, None) => "waits to be typed",
+                (false, Some(_)) => "sent, not yet carried out",
+            });
+        }
+    }
+    row
 }
 
 /// Every item store the core holds, by lower-case agent name.
