@@ -443,6 +443,14 @@ mod tests {
         assert!(base.contains("\"d5 file, d6 no, d7 file\""), "{base}");
         assert!(base.contains("no spaces or commas"), "{base}");
         assert!(base.contains("d98 done"), "{base}");
+        for verb in ["show", "amend", "export"] {
+            assert!(
+                base.contains(&format!("{} {verb} ", helper.display())),
+                "{verb}: {base}"
+            );
+        }
+        assert!(base.contains("--detail-file <path>"), "{base}");
+        assert!(base.contains("do not put line breaks in --body"), "{base}");
         let codex = base_instructions(AgentKind::Codex, Some(&helper));
         assert!(!codex.contains("choosing options"));
         // The line of several is taught to every agent: the owner can type it.

@@ -15215,6 +15215,7 @@ mod standing {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         };
         let (on_disk, _) =
             apply(&ItemStore::default(), todo, Clock::at(1_500).wall).expect("a valid call");
@@ -16325,8 +16326,9 @@ fn a_new_project_lands_in_the_active_space_or_the_first_real_one() {
 mod items {
     use super::*;
     use crate::core::items::{
-        AnsweredBy, DONE_WORD, HistoryKind, ItemState, ItemStore, ItemsThen, agent_key,
-        typed_answer, typed_batch,
+        AnsweredBy, DETAIL_MAX, DONE_WORD, HistoryKind, ItemState, ItemStore, ItemsThen,
+        ListFilter, agent_key, export_text, item_view, list_text, show_text, typed_answer,
+        typed_batch,
     };
     use crate::core::{Ask, AskKind, ControlAction};
     use crate::ports::host::SpawnSpec;
@@ -16382,6 +16384,7 @@ mod items {
             ],
             todo: false,
             links: vec![],
+            detail: String::new(),
         }
     }
 
@@ -16425,8 +16428,14 @@ mod items {
     }
 
     /// A call run through its save; the helper's line or the refusal.
-    fn call_ok(core: &mut AppCore, id: RecordId, op: &str, call: ItemCall, at: u64) -> String {
-        let effects = control(core, id, op, call, at);
+    fn call_ok(
+        core: &mut AppCore,
+        id: RecordId,
+        op: &str,
+        call: impl Into<ItemCall>,
+        at: u64,
+    ) -> String {
+        let effects = control(core, id, op, call.into(), at);
         if !effects
             .iter()
             .any(|e| matches!(e, Effect::SaveItems { .. }))
@@ -16558,6 +16567,7 @@ mod items {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         };
         assert_eq!(call_ok(&mut core, id, "d", sub.clone(), 13), "D2.1");
         assert_eq!(
@@ -16595,6 +16605,7 @@ mod items {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         }
     }
 
@@ -16894,6 +16905,7 @@ mod items {
             }],
             todo: false,
             links: vec![],
+            detail: String::new(),
         };
         let refused = call_ok(&mut core, id, "a", comma, 10);
         assert!(refused.contains("no spaces or commas"), "{refused}");
@@ -16953,6 +16965,7 @@ mod items {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         };
         call_ok(&mut core, id, "b", todo, 11);
         let now = Clock::at(100).wall;
@@ -17064,6 +17077,7 @@ mod items {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         };
         // A stopped pane: the row offers done, disabled with the reason.
         let (mut core, id) = core_with(agent(), false);
@@ -17205,6 +17219,7 @@ mod items {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         };
         call_ok(&mut core, id, "b", child, 11);
         let done = call_ok(
@@ -17236,6 +17251,7 @@ mod items {
             options: vec![],
             todo: false,
             links: vec![],
+            detail: String::new(),
         };
         assert!(call_ok(&mut core, id, "e", bare, 14).starts_with("refused"));
         let nothing = ItemCall::Wait {
@@ -17274,6 +17290,7 @@ mod items {
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         };
         assert!(call_ok(&mut core, id, "i", late, 18).contains("closed"));
     }
@@ -17302,16 +17319,17 @@ mod items {
         let board = core.item_board("ops", after, UNIX_EPOCH);
         assert!(board.waiting[0].due);
         assert_eq!(board.waiting[0].then.as_deref(), Some("deploy"));
-        let list = core.items_list(id, TOKEN, Some("due"), after).unwrap();
+        let due = |at| {
+            let (_, items) = core.agent_items(id, TOKEN, at).unwrap();
+            list_text(&items, ListFilter::Due, None)
+        };
+        let list = due(after);
         assert!(
             list.starts_with("D1 [waiting]") && list.ends_with("DUE"),
             "{list}"
         );
-        assert_eq!(
-            core.items_list(id, TOKEN, Some("due"), before).unwrap(),
-            "no items"
-        );
-        assert!(core.items_list(id, "wrong", None, after).is_err());
+        assert_eq!(due(before), "no items");
+        assert!(core.agent_items(id, "wrong", after).is_err());
     }
 
     #[test]
@@ -17536,6 +17554,540 @@ mod items {
                 .items
                 .iter()
                 .any(|i| i.target == PinTarget::StandingItems("ops".into()))
+        );
+    }
+
+    fn shown(core: &AppCore, key: &str) -> String {
+        show_text(&item_view(store(core).item(key).expect("item"), UNIX_EPOCH))
+    }
+
+    /// `needle`s appear in `text` in this order.
+    fn in_order(text: &str, needles: &[&str]) {
+        let mut from = 0;
+        for needle in needles {
+            let at = text[from..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} not after {from} in\n{text}"));
+            from += at + needle.len();
+        }
+    }
+
+    fn done_with(core: &mut AppCore, id: RecordId, key: &str, note: &str, at: u64) -> String {
+        call_ok(
+            core,
+            id,
+            &format!("done-{key}-{at}"),
+            ItemCall::Done {
+                key: key.into(),
+                note: Some(note.into()),
+            },
+            at,
+        )
+    }
+
+    #[test]
+    fn show_says_what_the_owner_typed_what_was_done_and_the_history_in_order() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o", question("Merge?"), 1000);
+        let typed = ItemCall::Answer {
+            key: "d1".into(),
+            words: "merge it, \"now\"".into(),
+        };
+        call_ok(&mut core, id, "a", typed, 2000);
+        let before = shown(&core, "D1");
+        assert!(
+            before.contains("\ncarried out: not yet"),
+            "an answer not yet carried out: {before}"
+        );
+        let note = ItemCall::Note {
+            key: "D1".into(),
+            text: "CI green".into(),
+        };
+        call_ok(&mut core, id, "n", note, 3000);
+        done_with(&mut core, id, "D1", "merged as 4f2c", 4000);
+        let shown = shown(&core, "D1");
+        assert!(shown.starts_with("D1 [done] Merge?\n"), "{shown}");
+        assert!(
+            shown.contains(
+                "\nowner's answer: typed \"merge it, \"now\"\" (as the agent recorded it) at 2023-11-14T22:13:22Z"
+            ),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\ncarried out: at 2023-11-14T22:13:24Z"),
+            "{shown}"
+        );
+        assert!(shown.contains("\nclosed: done: merged as 4f2c"), "{shown}");
+        in_order(
+            &shown,
+            &[
+                "owner's answer:",
+                "carried out:",
+                "closed:",
+                "options:",
+                "history:",
+                "opened: Merge?",
+                "answered: typed \"merge it, \"now\"\"",
+                "note: CI green",
+                // The close carries the answer out.
+                "carried out \"merge it, \"now\"\"",
+                "done: merged as 4f2c",
+            ],
+        );
+    }
+
+    #[test]
+    fn show_says_the_owner_tapped_an_option() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "o", question("Merge?"), 1000);
+        let effects = core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "d1".into(),
+                word: "merge".into(),
+            },
+            Clock::at(2000),
+        );
+        finish(&mut core, &effects, Ok(()));
+        done_with(&mut core, id, "D1", "merged", 3000);
+        let shown = shown(&core, "D1");
+        assert!(
+            shown.contains("\nowner's answer: tapped the option \"merge\" at 2023-11-14T22:13:22Z"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\ncarried out: at 2023-11-14T22:13:23Z"),
+            "{shown}"
+        );
+        assert!(shown.contains("\nclosed: done: merged"), "{shown}");
+        let open = {
+            call_ok(&mut core, id, "o2", question("Again?"), 4000);
+            self::shown(&core, "D2")
+        };
+        assert!(open.contains("\nowner's answer: none recorded"), "{open}");
+        assert!(!open.contains("carried out:"), "{open}");
+    }
+
+    /// An `amend` call's fields, so a test names only the ones it sets.
+    struct AmendCall {
+        key: String,
+        title: Option<String>,
+        body: Option<String>,
+        detail: Option<String>,
+        options: Vec<ItemOptionView>,
+        recommend: Option<String>,
+    }
+
+    impl From<AmendCall> for ItemCall {
+        fn from(a: AmendCall) -> Self {
+            ItemCall::Amend {
+                key: a.key,
+                title: a.title,
+                body: a.body,
+                detail: a.detail,
+                options: a.options,
+                recommend: a.recommend,
+            }
+        }
+    }
+
+    fn amend(key: &str) -> AmendCall {
+        AmendCall {
+            key: key.into(),
+            title: None,
+            body: None,
+            detail: None,
+            options: vec![],
+            recommend: None,
+        }
+    }
+
+    fn with_title(call: AmendCall, text: &str) -> AmendCall {
+        AmendCall {
+            title: Some(text.into()),
+            ..call
+        }
+    }
+
+    fn option(word: &str, consequence: &str) -> ItemOptionView {
+        ItemOptionView {
+            word: word.into(),
+            consequence: consequence.into(),
+            recommended: false,
+        }
+    }
+
+    #[test]
+    fn an_amend_keeps_what_was_there_before_in_the_history() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o", question("Merge?"), 1000);
+        let call = AmendCall {
+            options: vec![option("now", "it merges now"), option("later", "")],
+            recommend: Some("later".into()),
+            ..with_title(amend("d1"), "Merge the branch?")
+        };
+        assert_eq!(
+            call_ok(&mut core, id, "a", call, 2000),
+            "D1 amended: title, options"
+        );
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert_eq!(item.title, "Merge the branch?");
+        assert_eq!(item.state, ItemState::NeedsAnswer);
+        assert_eq!(
+            item.options
+                .iter()
+                .map(|o| (o.word.as_str(), o.recommended))
+                .collect::<Vec<_>>(),
+            vec![("now", false), ("later", true)]
+        );
+        let last = item.history.last().unwrap();
+        assert_eq!(last.kind, HistoryKind::Changed);
+        assert_eq!(
+            last.text,
+            "amended: title was \"Merge?\"; options were merge (recommended): it merges | wait"
+        );
+        // A recommendation alone moves the mark.
+        let call = AmendCall {
+            recommend: Some("NOW".into()),
+            ..amend("D1")
+        };
+        assert_eq!(
+            call_ok(&mut core, id, "b", call, 3000),
+            "D1 amended: options"
+        );
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert!(item.options[0].recommended && !item.options[1].recommended);
+        // A body set, then cleared.
+        let body = |text: &str| AmendCall {
+            body: Some(text.into()),
+            ..amend("D1")
+        };
+        call_ok(&mut core, id, "c", body("CI is green"), 4000);
+        call_ok(&mut core, id, "d", body(""), 5000);
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert_eq!(item.body, "");
+        let texts: Vec<&str> = item.history.iter().map(|h| h.text.as_str()).collect();
+        assert!(texts.contains(&"amended: body was empty"), "{texts:?}");
+        assert!(
+            texts.contains(&"amended: body was: CI is green"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn an_amend_is_refused_for_what_the_rules_forbid_and_changes_nothing() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o", question("Merge?"), 1000);
+        call_ok(&mut core, id, "t", todo("Renew"), 1000);
+        call_ok(&mut core, id, "c", todo("Old"), 1000);
+        done_with(&mut core, id, "D3", "renewed", 1000);
+        let before = store(&core);
+        for (op, call, why) in [
+            ("r1", with_title(amend("D3"), "x"), "closed"),
+            ("r2", amend("D1"), "nothing to amend"),
+            ("r3", with_title(amend("D1"), " Merge? "), "nothing changed"),
+            (
+                "r4",
+                AmendCall {
+                    options: vec![option("a", "")],
+                    ..amend("D2")
+                },
+                "a to-do takes no options",
+            ),
+            (
+                "r5",
+                AmendCall {
+                    recommend: Some("rebase".into()),
+                    ..amend("D1")
+                },
+                "names no option",
+            ),
+            ("r6", with_title(amend("D9"), "x"), "no item D9"),
+            ("r7", with_title(amend("D1"), "  "), "may not be blank"),
+        ] {
+            let refused = call_ok(&mut core, id, op, call, 2000);
+            assert!(
+                refused.starts_with("refused:") && refused.contains(why),
+                "{op}: {refused}"
+            );
+            assert_eq!(store(&core), before, "{op}");
+        }
+    }
+
+    #[test]
+    fn an_answered_item_takes_a_new_title_body_and_detail_but_not_new_options() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o", question("Merge?"), 1000);
+        let typed = ItemCall::Answer {
+            key: "D1".into(),
+            words: "merge".into(),
+        };
+        call_ok(&mut core, id, "a", typed, 2000);
+        let before = store(&core);
+        for (op, call) in [
+            (
+                "r1",
+                AmendCall {
+                    options: vec![option("now", "")],
+                    ..amend("D1")
+                },
+            ),
+            (
+                "r2",
+                AmendCall {
+                    recommend: Some("wait".into()),
+                    ..amend("D1")
+                },
+            ),
+        ] {
+            let refused = call_ok(&mut core, id, op, call, 3000);
+            assert!(refused.contains("not yet carried out"), "{op}: {refused}");
+            assert_eq!(store(&core), before, "{op}");
+        }
+        let call = AmendCall {
+            body: Some("why".into()),
+            detail: Some("## Notes\n\nlong".into()),
+            ..with_title(amend("D1"), "Merge now?")
+        };
+        assert_eq!(
+            call_ok(&mut core, id, "ok", call, 4000),
+            "D1 amended: title, body, detail\ndetail stored: 14 characters"
+        );
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert!(item.answer.is_some(), "the answer stays");
+        assert_eq!(item.detail, "## Notes\n\nlong");
+        assert!(
+            item.history
+                .last()
+                .unwrap()
+                .text
+                .ends_with("; detail added"),
+            "{:?}",
+            item.history.last()
+        );
+        // A wait carries the answer out; then the options may change.
+        let wait = ItemCall::Wait {
+            key: "D1".into(),
+            due: None,
+            event: Some("CI".into()),
+            next: "merge".into(),
+            authorized: true,
+            note: None,
+        };
+        call_ok(&mut core, id, "w", wait, 5000);
+        let call = AmendCall {
+            options: vec![option("now", "")],
+            detail: Some(String::new()),
+            ..amend("D1")
+        };
+        assert_eq!(
+            call_ok(&mut core, id, "ok2", call, 6000),
+            "D1 amended: options, detail"
+        );
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert_eq!(item.detail, "");
+        assert!(
+            item.history
+                .last()
+                .unwrap()
+                .text
+                .ends_with("; detail removed (was 14 characters)"),
+            "{:?}",
+            item.history.last()
+        );
+    }
+
+    fn with_detail(detail: &str) -> ItemCall {
+        match todo("Read this") {
+            ItemCall::Open {
+                parent,
+                title,
+                body,
+                options,
+                todo,
+                links,
+                ..
+            } => ItemCall::Open {
+                parent,
+                title,
+                body,
+                options,
+                todo,
+                links,
+                detail: detail.into(),
+            },
+            other => other,
+        }
+    }
+
+    #[test]
+    fn a_detail_is_kept_whole_at_the_cap_and_cut_at_a_space_past_it() {
+        let (mut core, id) = core_with(agent(), true);
+        let whole = "a".repeat(DETAIL_MAX);
+        assert_eq!(
+            call_ok(&mut core, id, "w", with_detail(&whole), 1000),
+            format!("D1\ndetail stored: {DETAIL_MAX} characters")
+        );
+        let item = store(&core).item("D1").cloned().unwrap();
+        assert_eq!((item.detail.len(), item.detail_left_out), (DETAIL_MAX, 0));
+        assert!(shown(&core, "D1").contains("\ndetail:\naaa"));
+
+        let over = format!("\n\n{} bbbbb", "a".repeat(DETAIL_MAX - 5));
+        assert_eq!(
+            call_ok(&mut core, id, "c", with_detail(&over), 1000),
+            format!(
+                "D2\ndetail cut: kept {} of {} characters (the limit is {DETAIL_MAX})",
+                DETAIL_MAX - 5,
+                DETAIL_MAX + 1
+            )
+        );
+        let item = store(&core).item("D2").cloned().unwrap();
+        assert_eq!(item.detail, "a".repeat(DETAIL_MAX - 5), "cut at the space");
+        assert_eq!(item.detail_left_out, 6);
+        assert!(
+            shown(&core, "D2").contains("\ndetail (cut: 6 characters left out):\n"),
+            "{}",
+            &shown(&core, "D2")[..200]
+        );
+        // No whitespace to cut at: a hard cut.
+        let solid = "x".repeat(DETAIL_MAX + 3);
+        call_ok(&mut core, id, "h", with_detail(&solid), 1000);
+        let item = store(&core).item("D3").cloned().unwrap();
+        assert_eq!((item.detail.len(), item.detail_left_out), (DETAIL_MAX, 3));
+
+        assert_eq!(call_ok(&mut core, id, "n", todo("plain"), 1000), "D4");
+        assert_eq!(
+            call_ok(&mut core, id, "b", with_detail("\n \n\t\n"), 1000),
+            "D5\ndetail stored: 0 characters"
+        );
+        call_ok(&mut core, id, "i", with_detail("\n\n  ## a\nb  \n\n"), 1000);
+        assert_eq!(store(&core).item("D6").unwrap().detail, "  ## a\nb");
+    }
+
+    #[test]
+    fn an_item_stored_with_no_history_shows_its_opening() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o", todo("Old"), 1000);
+        let mut old = store(&core);
+        old.items[0].history.clear();
+        core.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "ops".into(),
+                result: Ok(Some(old.clone())),
+            },
+            Clock::at(0),
+        );
+        let shown = shown(&core, "D1");
+        let history = &shown[shown.find("history:").unwrap()..];
+        assert_eq!(history, "history:\n  2023-11-14T22:13:21Z opened: Old");
+        assert_eq!(store(&core), old, "nothing is written");
+    }
+
+    #[test]
+    fn the_closed_list_runs_by_close_and_a_search_reaches_detail_and_carried_out_answers() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "1", question("First"), 1000);
+        call_ok(&mut core, id, "2", todo("Second"), 1000);
+        call_ok(&mut core, id, "3", with_detail("the zebra crossing"), 1000);
+        let typed = ItemCall::Answer {
+            key: "D1".into(),
+            words: "kiwi".into(),
+        };
+        call_ok(&mut core, id, "a", typed, 2000);
+        done_with(&mut core, id, "D2", "done second", 3000);
+        done_with(&mut core, id, "D1", "done first", 5000);
+        let (_, items) = core.agent_items(id, TOKEN, UNIX_EPOCH).unwrap();
+        let keys = |text: String| -> Vec<String> {
+            text.lines()
+                .map(|l| l.split(' ').next().unwrap_or("").to_owned())
+                .collect()
+        };
+        assert_eq!(
+            keys(list_text(&items, ListFilter::Closed { since: None }, None)),
+            vec!["D2", "D1"],
+            "oldest close first"
+        );
+        let since = UNIX_EPOCH + Duration::from_secs(1_700_000_004);
+        assert_eq!(
+            keys(list_text(
+                &items,
+                ListFilter::Closed { since: Some(since) },
+                None
+            )),
+            vec!["D1"]
+        );
+        assert_eq!(
+            keys(list_text(&items, ListFilter::All, Some("ZEBRA"))),
+            vec!["D3"],
+            "a hit in the detail only"
+        );
+        assert_eq!(
+            keys(list_text(
+                &items,
+                ListFilter::Closed { since: None },
+                Some("kiwi")
+            )),
+            vec!["D1"],
+            "a carried-out answer is found in the history"
+        );
+        assert_eq!(
+            list_text(&items, ListFilter::Closed { since: None }, Some("zebra")),
+            "no items"
+        );
+    }
+
+    #[test]
+    fn an_export_quotes_everything_written_so_no_heading_or_fence_escapes() {
+        let (mut core, id) = core_with(agent(), true);
+        let open = ItemCall::Open {
+            parent: None,
+            title: "a\r## x".into(),
+            body: "b\n# y".into(),
+            options: vec![option("merge", "it merges\n## x")],
+            todo: false,
+            links: vec![],
+            detail: "## x\n```rust\nlet a = 1;".into(),
+        };
+        call_ok(&mut core, id, "o", open, 1000);
+        call_ok(&mut core, id, "d", with_detail("a\r## x"), 1000);
+        done_with(&mut core, id, "D1", "merged\n## x", 2000);
+        let (agent, items) = core.agent_items(id, TOKEN, UNIX_EPOCH).unwrap();
+        let export = export_text(&agent, &items, None);
+        for line in export.lines() {
+            assert!(
+                !line.starts_with('#')
+                    || line.starts_with("# Items of ops")
+                    || line.starts_with("## D")
+                    || line.starts_with("### "),
+                "{line:?} in\n{export}"
+            );
+            assert!(!line.starts_with("```"), "{line:?} in\n{export}");
+        }
+        assert!(export.contains("\n## D1 — a ## x\n"), "{export}");
+        assert!(
+            export.contains("> ## x\n> ```rust\n> let a = 1;"),
+            "{export}"
+        );
+        assert!(export.contains("- merge: it merges\n> ## x"), "{export}");
+        assert!(
+            export.contains("- closed: done: merged\n> ## x"),
+            "{export}"
+        );
+        assert!(export.contains("\n> a\n> ## x\n"), "{export}");
+        let shown = shown(&core, "D1");
+        assert!(shown.contains("\n  merge: it merges\n    ## x"), "{shown}");
+        assert!(
+            shown.contains("\nclosed: done: merged\n    ## x"),
+            "{shown}"
+        );
+        assert!(shown.starts_with("D1 [done] a ## x\n"), "{shown}");
+        // `since` keeps items with any history at or after it.
+        let late = UNIX_EPOCH + Duration::from_secs(1_700_000_002);
+        let export = export_text(&agent, &items, Some(late));
+        assert!(
+            export.contains("## D1") && !export.contains("## D2"),
+            "{export}"
         );
     }
 }

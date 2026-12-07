@@ -1490,6 +1490,7 @@ fn a_standing_agent_keeps_its_items_through_the_port() {
         }],
         todo: false,
         links: vec![],
+        detail: String::new(),
     };
     let first = call(
         &mut port,
@@ -1621,6 +1622,240 @@ fn a_standing_agent_keeps_its_items_through_the_port() {
     assert_eq!(missing, Reply::failed("no such standing agent"));
 }
 
+fn items_read(session: &str, token: &str, read: switchboard_control::ItemRead) -> Body {
+    Body::SessionItemsRead {
+        session: session.into(),
+        token: token.into(),
+        read,
+    }
+}
+
+/// A standing agent with a granted secret keeps a detail, amends an item
+/// and reads it back with `show`, `list` and both exports over the
+/// socket; the secret's value, put in the detail and in a quoted answer,
+/// reaches none of them, nor `standing.items`. A wrong token is refused.
+#[test]
+#[allow(clippy::too_many_lines)] // one life, read through in order
+fn a_standing_agent_reads_its_items_back_masked() {
+    use switchboard_control::{ItemCall, ItemOptionView, ItemRead};
+    let mut env = env_port();
+    let port = &mut env.port;
+    port.app.dispatch(AppAction::SetEnvSetup { open: true });
+    for (op, body) in [
+        (
+            "up",
+            Body::EnvSetUpsert {
+                name: "dev".into(),
+                vars: vec![],
+                aws: None,
+            },
+        ),
+        (
+            "sec",
+            Body::EnvSecretStore {
+                set: "dev".into(),
+                name: "API_KEY".into(),
+                value: SECRET.into(),
+            },
+        ),
+    ] {
+        let reply = call(port, Request::new(op, body));
+        assert!(matches!(reply, Reply::Persisted { .. }), "{op}: {reply:?}");
+    }
+    let reply = call(
+        port,
+        Request::new(
+            "sn",
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+            },
+        ),
+    );
+    let session = made_id(&reply, RecordKind::Session);
+    let token = last_token(&env.host);
+    let granted = call(
+        port,
+        Request::new(
+            "gr",
+            Body::EnvGrant {
+                project: None,
+                session: Some(session.clone()),
+                runner: false,
+                set: "dev".into(),
+                remove: false,
+            },
+        ),
+    );
+    assert!(!matches!(granted, Reply::Failed { .. }), "{granted:?}");
+
+    let open = ItemCall::Open {
+        parent: None,
+        title: "Rotate the key?".into(),
+        body: String::new(),
+        options: vec![ItemOptionView {
+            word: "rotate".into(),
+            consequence: "a new key".into(),
+            recommended: true,
+        }],
+        todo: false,
+        links: vec![],
+        detail: format!("## Why\n\nThe old key is {SECRET} and it leaked.\n"),
+    };
+    let opened = call(port, Request::new("i1", item(&session, &token, open)));
+    assert_eq!(
+        reply_text(&opened),
+        "D1\ndetail stored: 55 characters",
+        "{opened:?}"
+    );
+    let amended = call(
+        port,
+        Request::new(
+            "i2",
+            item(
+                &session,
+                &token,
+                ItemCall::Amend {
+                    key: "d1".into(),
+                    title: Some("Rotate the API key?".into()),
+                    body: None,
+                    detail: None,
+                    options: vec![],
+                    recommend: None,
+                },
+            ),
+        ),
+    );
+    assert_eq!(reply_text(&amended), "D1 amended: title");
+    let answered = call(
+        port,
+        Request::new(
+            "i3",
+            item(
+                &session,
+                &token,
+                ItemCall::Answer {
+                    key: "D1".into(),
+                    words: format!("rotate {SECRET} today"),
+                },
+            ),
+        ),
+    );
+    assert!(!matches!(answered, Reply::Failed { .. }), "{answered:?}");
+
+    let mut texts = Vec::new();
+    for (op, read) in [
+        ("r1", ItemRead::Show { key: "d1".into() }),
+        (
+            "r2",
+            ItemRead::List {
+                closed: false,
+                since: None,
+                search: Some("leaked".into()),
+            },
+        ),
+        (
+            "r3",
+            ItemRead::Export {
+                since: Some("2020-01-01".into()),
+                json: false,
+            },
+        ),
+        (
+            "r4",
+            ItemRead::Export {
+                since: None,
+                json: true,
+            },
+        ),
+    ] {
+        let reply = call(port, Request::new(op, items_read(&session, &token, read)));
+        texts.push((op, reply_text(&reply).to_owned()));
+    }
+    let list = call(
+        port,
+        Request::new(
+            "l1",
+            Body::SessionItems {
+                session: session.clone(),
+                token: token.clone(),
+                filter: None,
+            },
+        ),
+    );
+    texts.push(("list", reply_text(&list).to_owned()));
+    let Reply::StandingItems { items } = call(
+        port,
+        Request::new("si", Body::StandingItems { name: "ops".into() }),
+    ) else {
+        panic!("standing.items");
+    };
+    texts.push(("standing.items", serde_json::to_string(&items).unwrap()));
+    for (op, text) in &texts {
+        assert!(!text.contains(SECRET), "{op}: {text}");
+        assert!(text.contains("<API_KEY>"), "{op}: {text}");
+    }
+    let show = &texts[0].1;
+    assert!(
+        show.starts_with("D1 [needs_answer] Rotate the API key?\n"),
+        "{show}"
+    );
+    assert!(
+        show.contains(
+            "owner's answer: typed \"rotate <API_KEY> today\" (as the agent recorded it)"
+        ),
+        "{show}"
+    );
+    assert!(
+        show.contains("amended: title was \"Rotate the key?\""),
+        "{show}"
+    );
+    assert!(
+        show.ends_with("detail:\n## Why\n\nThe old key is <API_KEY> and it leaked."),
+        "{show}"
+    );
+    assert!(
+        texts[1].1.starts_with("D1 [needs_answer]"),
+        "{:?}",
+        texts[1]
+    );
+    assert!(texts[2].1.starts_with("# Items of ops\n"), "{:?}", texts[2]);
+    let json: serde_json::Value = serde_json::from_str(&texts[3].1).expect("json");
+    assert_eq!(json["agent"], "ops");
+    assert_eq!(json["items"][0]["key"], "D1");
+
+    // A bad date, and a wrong token.
+    let bad = call(
+        port,
+        Request::new(
+            "r5",
+            items_read(
+                &session,
+                &token,
+                ItemRead::Export {
+                    since: Some("yesterday".into()),
+                    json: false,
+                },
+            ),
+        ),
+    );
+    assert!(matches!(bad, Reply::Failed { .. }), "{bad:?}");
+    let refused = call(
+        port,
+        Request::new(
+            "r6",
+            items_read(
+                &session,
+                "not-the-token",
+                ItemRead::Show { key: "D1".into() },
+            ),
+        ),
+    );
+    assert_eq!(refused, Reply::failed("token does not match"));
+}
+
 /// `standing.remove` leaves the agent's items file where it is, and an
 /// agent made again under the same name reads it back: its open item is
 /// listed and the next key follows the old ones. The name stays taken
@@ -1659,6 +1894,7 @@ fn a_removed_standing_agent_keeps_its_items_for_one_remade_under_its_name() {
         options: vec![],
         todo: true,
         links: vec![],
+        detail: String::new(),
     };
     let host = FakeHost::default();
     let mut port = start(&host);

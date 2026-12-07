@@ -6448,6 +6448,7 @@ fn a_standing_agents_items_are_read_masked_and_versioned() {
                 }],
                 todo: false,
                 links: vec![],
+                detail: String::new(),
             },
         ),
     );
@@ -6499,6 +6500,7 @@ fn a_standing_agents_items_are_read_masked_and_versioned() {
                 options: vec![],
                 todo: true,
                 links: vec![],
+                detail: String::new(),
             },
         ),
     );
