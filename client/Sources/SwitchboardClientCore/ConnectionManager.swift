@@ -291,6 +291,9 @@ public struct UnifiedStore: Sendable, Equatable {
     public var tickets: [UnifiedTicket] = []
     /// The hosts that serve tickets and whose runner answered last.
     public var dispatchHosts: [ServerID] = []
+    /// What to say over the ticket list: a host that refused to send
+    /// its tickets, or one that left old closed ones out.
+    public var ticketNotes: [String] = []
 
     public init() {}
 
@@ -324,7 +327,14 @@ public struct UnifiedStore: Sendable, Equatable {
                         ref: WorkingSetRef(serverID: server.id, setID: set.id), set: set,
                         serverName: label, stale: stale))
             }
+            if let failure = snapshot.ticketsFailure {
+                store.ticketNotes.append("\(label) did not send its tickets (\(failure)).")
+            }
             if let listing = snapshot.tickets {
+                if let dropped = listing.dropped, dropped > 0 {
+                    store.ticketNotes.append(
+                        "\(label) left out \(dropped) older closed ticket\(dropped == 1 ? "" : "s") to fit the list.")
+                }
                 if listing.connected { store.dispatchHosts.append(server.id) }
                 for ticket in listing.tickets {
                     let supervisor = listing.projects.first { $0.name == ticket.project }?.supervisorSession

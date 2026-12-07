@@ -14223,6 +14223,91 @@ mod revision {
     }
 
     #[test]
+    fn the_ticket_list_keeps_open_decisions_and_fits_by_dropping_old_closed_tickets() {
+        use crate::ports::dispatch::{DecisionView, Status, TicketView};
+        let (mut core, _) = loaded(vec![], vec![]);
+        let decision = |id: &str, state: &str| DecisionView {
+            id: id.into(),
+            state: state.into(),
+            question: "q".repeat(400),
+            ..DecisionView::default()
+        };
+        let ticket =
+            |id: &str, state: &str, updated_ms: u64, decisions: Vec<DecisionView>| TicketView {
+                id: id.into(),
+                project: "Orchard".into(),
+                state: state.into(),
+                created_ms: updated_ms,
+                updated_ms,
+                decisions,
+                ..TicketView::default()
+            };
+        let status = Status {
+            tickets: vec![
+                ticket(
+                    "open",
+                    "active",
+                    1,
+                    vec![
+                        decision("d1", "acted"),
+                        decision("d2", "answered"),
+                        decision("d3", "pending"),
+                        decision("d4", "cancelling"),
+                    ],
+                ),
+                ticket("old", "closed", 2, vec![decision("d5", "cancelled")]),
+                ticket("mid", "closed", 3, vec![decision("d6", "acted")]),
+                ticket("new", "closed", 4, vec![]),
+            ],
+            ..Status::default()
+        };
+        core.dispatch(AppAction::DispatchStatus(Some(status)), Clock::at(1));
+
+        // The list carries what is still to act on; the ticket read
+        // alone keeps the history.
+        let mut listing = core.ticket_listing();
+        let ids = |l: &crate::core::tickets::TicketListing| -> Vec<String> {
+            l.tickets.iter().map(|t| t.id.clone()).collect()
+        };
+        assert_eq!(ids(&listing), ["open", "old", "mid", "new"]);
+        let open: Vec<&str> = listing.tickets[0]
+            .decisions
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(open, ["d3", "d4"]);
+        assert!(listing.tickets[1].decisions.is_empty());
+        assert_eq!(
+            core.ticket_detail("open").unwrap().summary.decisions.len(),
+            4
+        );
+        assert_eq!(
+            core.ticket_detail("old").unwrap().summary.decisions.len(),
+            1
+        );
+
+        // Room for all: nothing is left out, and the field is not sent.
+        listing.fit(1 << 20);
+        assert_eq!(listing.dropped, 0);
+        assert!(!serde_json::to_string(&listing).unwrap().contains("dropped"));
+
+        // Too little room: the closed tickets go, the one untouched
+        // longest first, until it fits.
+        let whole = serde_json::to_vec(&listing).unwrap().len();
+        let one = serde_json::to_vec(&listing.tickets[1]).unwrap().len();
+        let mut tight = listing.clone();
+        tight.fit(whole - one);
+        assert_eq!(ids(&tight), ["open", "mid", "new"]);
+        assert_eq!(tight.dropped, 1);
+        assert!(serde_json::to_vec(&tight).unwrap().len() <= whole);
+
+        // No room at all: every closed ticket goes and the open one stays.
+        listing.fit(0);
+        assert_eq!(ids(&listing), ["open"]);
+        assert_eq!(listing.dropped, 3);
+    }
+
+    #[test]
     fn a_removed_session_is_removed_and_its_collection_changed() {
         let (mut core, pid, ids) =
             with_records(&[SessionKind::Shell, SessionKind::Shell], |_| None);

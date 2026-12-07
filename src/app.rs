@@ -2937,7 +2937,9 @@ impl SwitchboardApp {
         request: &RemoteRequest,
         reply: &mpsc::SyncSender<RemoteReply>,
     ) -> Served {
-        let value = serde_json::to_value(self.core.ticket_listing()).unwrap_or_default();
+        let mut listing = self.core.ticket_listing();
+        listing.fit(TICKET_LIST_BUDGET);
+        let value = serde_json::to_value(listing).unwrap_or_default();
         self.serve_ticket_text(request, None, TicketPart::List, value, reply)
     }
 
@@ -6174,6 +6176,9 @@ const REMOTE_PROTOCOL: u32 = 1;
 /// session's notes when the session is read alone.
 const BODY_CAP: usize = 1024 * 1024;
 const STRING_CAP: usize = 4 * 1024;
+/// The most of the ticket list's own bytes: under the body cap by the
+/// envelope and by what a mask's markers may add.
+const TICKET_LIST_BUDGET: usize = BODY_CAP * 3 / 4;
 /// The most a `send` carries, and the longest operation id a device
 /// may make.
 const SEND_BYTES_CAP: usize = 16 * 1024;

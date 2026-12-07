@@ -18,8 +18,8 @@ public struct CardWindowView: View {
     /// The system's way to open a link, which is Safari for a web page:
     /// this view's own environment, not the one it hands its content.
     @Environment(\.openURL) private var openInSystem
-    /// A web link tapped in the card, waiting on where to open it.
-    @State private var askedLink: URL?
+    /// A link tapped in the card, waiting on where to open it.
+    @State private var askedLink: AskedLink?
     /// The window's height, which the side panes scale with.
     @State private var windowHeight: CGFloat = 0
     /// This card's side panes, kept for its session: saved as a pane
@@ -70,34 +70,32 @@ public struct CardWindowView: View {
         }
         .padding()
         .navigationTitle(item?.session.name ?? "Session")
-        // A tap on a file the agent named opens it in a file window,
-        // at the line named; a web link asks where to open; any other
-        // link goes to the system.
+        // A tap on a file the agent named or on a web link asks where to
+        // open it; any other link goes to the system. A card with no
+        // panes has one place for a file, so it does not ask.
         .environment(\.openURL, OpenURLAction { url in
-            if let link = FileLinks.parse(url), let project = item?.session.project {
-                let ref = FileRef(
-                    serverID: request.ref.serverID, projectID: link.project ?? project, path: link.path)
-                openWindow(value: model.fileWindowRequest(for: ref, line: link.line))
-                return .handled
+            guard let link = AskedLink.asked(url, serverID: request.ref.serverID, project: item?.session.project)
+            else { return .systemAction }
+            if case .file = link, !panes {
+                openApart(link)
+            } else {
+                askedLink = link
             }
-            guard WebAddress.isWeb(url) else { return .systemAction }
-            askedLink = url
             return .handled
         })
         .confirmationDialog(
-            askedLink.map(WebAddress.label) ?? "Open the link",
+            askedLink?.title ?? "Open the link",
             isPresented: Binding(get: { askedLink != nil }, set: { if !$0 { askedLink = nil } }),
             titleVisibility: .visible, presenting: askedLink
-        ) { url in
+        ) { link in
             if panes {
-                Button("In the left pane") { openBeside(url, leading: true) }
-                Button("In the right pane") { openBeside(url, leading: false) }
+                Button("In the left pane") { openBeside(link, leading: true) }
+                Button("In the right pane") { openBeside(link, leading: false) }
             }
-            Button("In its own window") {
-                model.notePage(url)
-                openWindow(value: WebWindowRequest(url: url))
+            Button("In its own window") { openApart(link) }
+            if case .web(let url) = link {
+                Button("In Safari") { openInSystem(url) }
             }
-            Button("In Safari") { openInSystem(url) }
         }
         .onAppear {
             mode = model.mode(for: request.id)
@@ -148,15 +146,35 @@ public struct CardWindowView: View {
         .frame(width: size.width, height: size.height)
     }
 
-    /// Put a web page in one of the card's side panes and show the pane.
-    private func openBeside(_ url: URL, leading: Bool) {
-        model.notePage(url)
+    /// Put a tapped link in one of the card's side panes and show the pane.
+    private func openBeside(_ link: AskedLink, leading: Bool) {
+        note(link)
         if leading {
-            paneSettings.leadingPane = .web(url)
+            paneSettings.leadingPane = link.pane
             paneSettings.filesOpen = true
         } else {
-            paneSettings.slot = .web(url)
+            paneSettings.slot = link.pane
             paneSettings.slotOpen = true
+        }
+    }
+
+    /// Open a tapped link in a window of its own.
+    private func openApart(_ link: AskedLink) {
+        switch link {
+        case .web(let url):
+            model.notePage(url)
+            openWindow(value: WebWindowRequest(url: url))
+        case .file(let ref, let line):
+            openWindow(value: model.fileWindowRequest(for: ref, line: line))
+        }
+    }
+
+    /// Remember a link sent to a pane, and the line a file link named,
+    /// which the pane's file view scrolls to as a window's does.
+    private func note(_ link: AskedLink) {
+        switch link {
+        case .web(let url): model.notePage(url)
+        case .file(let ref, let line): model.showFile(ref, line: line)
         }
     }
 

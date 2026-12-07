@@ -60,6 +60,15 @@ pub fn note_refusal(d: &DecisionView, chosen: &[&str], note: Option<&str>) -> Op
         .find_map(|r| r.refusal.clone())
 }
 
+impl TicketDecision {
+    /// Nothing more happens to it: answered, acted on or cancelled. A
+    /// state this build does not know counts as still open.
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        matches!(self.state.as_str(), "answered" | "acted" | "cancelled")
+    }
+}
+
 impl From<&DecisionView> for TicketDecision {
     fn from(d: &DecisionView) -> Self {
         Self {
@@ -374,6 +383,53 @@ pub struct TicketListing {
     pub connected: bool,
     pub projects: Vec<TicketProject>,
     pub tickets: Vec<TicketSummary>,
+    /// Closed tickets left out by [`TicketListing::fit`], the longest
+    /// settled first; each is still read alone.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde calls
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+impl TicketListing {
+    /// Leave out closed tickets, the one untouched longest first, until
+    /// the list serializes within `budget` bytes, and count them in
+    /// `dropped`. A host keeps every ticket it ever closed, so without
+    /// this the list grows until no reply can carry it. Open tickets are
+    /// never left out.
+    pub fn fit(&mut self, budget: usize) {
+        // One more byte a ticket for the comma after it.
+        let mut total =
+            bytes(&self.projects) + self.tickets.iter().map(|t| bytes(t) + 1).sum::<usize>();
+        if total <= budget {
+            return;
+        }
+        let mut closed: Vec<(u64, String, usize)> = self
+            .tickets
+            .iter()
+            .filter(|t| t.state == "closed")
+            .map(|t| (t.updated_ms, t.id.clone(), bytes(t) + 1))
+            .collect();
+        closed.sort();
+        let mut out = std::collections::HashSet::new();
+        for (_, id, size) in closed {
+            if total <= budget {
+                break;
+            }
+            total -= size;
+            out.insert(id);
+        }
+        self.tickets.retain(|t| !out.contains(&t.id));
+        self.dropped += out.len();
+    }
+}
+
+/// The size a value serializes to, which is what a reply's cap counts.
+fn bytes<T: Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(0, |v| v.len())
 }
 
 /// One line of the runner's event log about a ticket.
@@ -426,7 +482,14 @@ impl AppCore {
         let mut tickets: Vec<TicketSummary> = status
             .tickets
             .iter()
-            .map(|t| self.ticket_summary(t))
+            .map(|t| {
+                // The list is what to act on: a decision already settled
+                // is history, which the ticket read alone carries. Kept
+                // here, each closed ticket's would stay in every reply.
+                let mut summary = self.ticket_summary(t);
+                summary.decisions.retain(|d| !d.settled());
+                summary
+            })
             .collect();
         tickets.sort_by(|a, b| {
             (&a.project, a.created_ms, &a.id).cmp(&(&b.project, b.created_ms, &b.id))
@@ -436,6 +499,7 @@ impl AppCore {
             connected: self.dispatch.connected,
             projects,
             tickets,
+            dropped: 0,
         }
     }
 
