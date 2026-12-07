@@ -16975,6 +16975,8 @@ mod items {
                     .iter()
                     .map(|(k, w)| ((*k).to_owned(), (*w).to_owned()))
                     .collect(),
+                own: Vec::new(),
+                message: None,
             },
             Clock::at(at),
         )
@@ -17200,7 +17202,7 @@ mod items {
 
     #[test]
     fn a_staged_answer_waits_out_a_disabled_option_and_goes_with_its_row() {
-        use crate::core::items::{Staged, StagedSend};
+        use crate::core::items::{SendBlock, Staged, StagedSend};
         let (mut core, id) = core_with(agent(), true);
         call_ok(&mut core, id, "a", question("Merge?"), 10);
         call_ok(&mut core, id, "b", question("Ship?"), 11);
@@ -17210,31 +17212,33 @@ mod items {
         staged.insert(("other".into(), "D1".into()), "merge".into());
         let board = |core: &AppCore| core.item_board("ops", Clock::at(20).wall, UNIX_EPOCH);
         let both = vec![("D1".into(), "merge".into()), ("D2".into(), "wait".into())];
+        let refused = |core: &AppCore| core.item_send_blocked("ops", &both, &[], None).err();
+        let on_d1 = |why: &str| {
+            Some(SendBlock {
+                key: Some("D1".into()),
+                why: why.into(),
+            })
+        };
         // At a prompt the draft is kept and the first key blocks the Send.
         core.session_mut(id).unwrap().activity = Activity::WaitingOnYou;
         assert_eq!(
-            board(&core).staged_answers("ops", &mut staged),
+            board(&core).staged_answers("ops", &mut staged, &mut Staged::new()),
             StagedSend {
                 answers: both.clone(),
-                blocked: Some(("D1".into(), "at a prompt")),
+                ..StagedSend::default()
             }
         );
+        assert_eq!(refused(&core), on_d1("at a prompt"));
         assert_eq!(staged.len(), 3);
         // Not running: still kept.
         core.dispatch(AppAction::HostListed(vec![]), Clock::at(21));
-        let send = board(&core).staged_answers("ops", &mut staged);
+        let send = board(&core).staged_answers("ops", &mut staged, &mut Staged::new());
         assert_eq!(send.answers, both);
-        assert_eq!(send.blocked, Some(("D1".into(), "not running")));
+        assert_eq!(refused(&core), on_d1("not running"));
         // Running between turns again: nothing blocks.
         core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(22));
         core.session_mut(id).unwrap().activity = Activity::Idle;
-        assert_eq!(
-            board(&core).staged_answers("ops", &mut staged),
-            StagedSend {
-                answers: both,
-                blocked: None,
-            }
-        );
+        assert_eq!(refused(&core), None);
         // A row answered elsewhere, and a word no longer offered, go.
         call_ok(
             &mut core,
@@ -17247,9 +17251,394 @@ mod items {
             23,
         );
         staged.insert(("ops".into(), "D2".into()), "gone".into());
-        let send = board(&core).staged_answers("ops", &mut staged);
+        let send = board(&core).staged_answers("ops", &mut staged, &mut Staged::new());
         assert_eq!(send, StagedSend::default());
         assert_eq!(staged.len(), 1, "another agent's draft stays: {staged:?}");
+    }
+
+    /// An `ItemsSend` with own-words answers and a message.
+    fn send_all(
+        core: &mut AppCore,
+        answers: &[(&str, &str)],
+        own: &[(&str, &str)],
+        message: Option<&str>,
+        at: u64,
+    ) -> Vec<Effect> {
+        let pairs = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(k, w)| ((*k).to_owned(), (*w).to_owned()))
+                .collect()
+        };
+        core.dispatch(
+            AppAction::ItemsSend {
+                agent: "ops".into(),
+                answers: pairs(answers),
+                own: pairs(own),
+                message: message.map(str::to_owned),
+            },
+            Clock::at(at),
+        )
+    }
+
+    fn typed_prompts(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::SendTyped { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn returned(effects: &[Effect]) -> Vec<(String, String)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ReturnItemMessage { agent, text } => Some((agent.clone(), text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn answers_and_a_message_are_typed_as_one_prompt_and_the_message_is_not_stored() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        let effects = send_all(
+            &mut core,
+            &[("D1", "merge")],
+            &[("D2", "  ship it,\nbut not\r\n on Friday ")],
+            Some("I am out after three.\r\n\r\nLeave the rest for Monday.\n"),
+            20,
+        );
+        assert!(typed_prompts(&effects).is_empty(), "{effects:?}");
+        let sent = finish(&mut core, &effects, Ok(()));
+        assert_eq!(
+            sent,
+            vec![Effect::SendTyped {
+                host: HostId(id.host_name()),
+                text: "d1 merge\nd2 other: ship it, but not on Friday\nOwner message: I am out after three.\n\nLeave the rest for Monday.".into(),
+            }]
+        );
+        let after = store(&core);
+        let d2 = after.item("D2").unwrap();
+        let answer = d2.answer.as_ref().unwrap();
+        assert_eq!(answer.words, "ship it, but not on Friday");
+        assert_eq!(answer.by, AnsweredBy::Tapped);
+        assert_eq!(
+            d2.history.last().unwrap().text,
+            "other \"ship it, but not on Friday\""
+        );
+        let json = serde_json::to_string(&after).unwrap();
+        assert!(!json.contains("out after three"), "{json}");
+    }
+
+    #[test]
+    fn a_held_send_joins_a_second_words_own_lines_and_messages_in_order() {
+        let (mut core, id) = core_with(agent(), true);
+        for (op, title) in [
+            ("a", "One?"),
+            ("b", "Two?"),
+            ("c", "Three?"),
+            ("d", "Four?"),
+        ] {
+            call_ok(&mut core, id, op, question(title), 10);
+        }
+        let first = send_all(
+            &mut core,
+            &[("D1", "merge")],
+            &[("D3", "x, y")],
+            Some("first"),
+            20,
+        );
+        assert!(typed_prompts(&finish(&mut core, &first, Ok(()))).is_empty());
+        assert!(core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH).held);
+        let second = send_all(
+            &mut core,
+            &[("D2", "wait")],
+            &[("D4", "z")],
+            Some("second"),
+            22,
+        );
+        assert!(typed_prompts(&finish(&mut core, &second, Ok(()))).is_empty());
+        let stop = EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        };
+        let at_stop = core.dispatch(hook(id, stop, 30_000), Clock::at(30_000));
+        assert_eq!(
+            typed_prompts(&at_stop),
+            vec![
+                "d1 merge, d2 wait\nd3 other: x, y\nd4 other: z\nOwner message: first\nOwner message: second"
+                    .to_owned()
+            ]
+        );
+        assert!(typed(&at_stop).is_empty(), "{at_stop:?}");
+    }
+
+    #[test]
+    fn a_message_alone_saves_nothing_and_is_refused_for_codex_or_at_a_prompt() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        let effects = send_all(&mut core, &[], &[], Some("hello"), 20);
+        assert_eq!(
+            effects,
+            vec![Effect::SendTyped {
+                host: HostId(id.host_name()),
+                text: "Owner message: hello".into(),
+            }]
+        );
+        // Blank is nothing.
+        assert!(send_all(&mut core, &[], &[("D1", "  ")], Some(" \n "), 21).is_empty());
+        core.session_mut(id).unwrap().activity = Activity::WaitingOnYou;
+        let back = vec![("ops".to_owned(), "hello".to_owned())];
+        assert_eq!(
+            returned(&send_all(&mut core, &[], &[], Some("hello"), 22)),
+            back
+        );
+        assert!(core.notice().unwrap().text.contains("at a prompt"));
+        let (mut core, _) = core_with(codex(), true);
+        assert_eq!(
+            returned(&send_all(&mut core, &[], &[], Some("hello"), 20)),
+            back
+        );
+        assert!(core.notice().unwrap().text.contains("Codex"));
+    }
+
+    #[test]
+    fn a_message_not_typed_goes_back_to_the_card() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let effects = send_all(&mut core, &[("D1", "merge")], &[], Some("keep me"), 20);
+        let after = finish(&mut core, &effects, Err("disk full".into()));
+        assert_eq!(returned(&after), vec![("ops".into(), "keep me".into())]);
+        assert!(store(&core).item("D1").unwrap().answer.is_none());
+        // Held mid-turn, then the pane goes.
+        let effects = send_all(&mut core, &[("D1", "merge")], &[], Some("again"), 21);
+        finish(&mut core, &effects, Ok(()));
+        let more = send_all(&mut core, &[], &[], Some("and this"), 22);
+        assert!(more.is_empty(), "{more:?}");
+        let listed = core.dispatch(AppAction::HostListed(vec![]), Clock::at(30));
+        assert_eq!(
+            returned(&listed),
+            vec![("ops".into(), "again\n\nand this".into())]
+        );
+        assert!(store(&core).item("D1").unwrap().answer.is_some());
+    }
+
+    #[test]
+    fn a_held_message_waits_out_a_server_restart_and_then_goes_back() {
+        use crate::core::action::HOST_RESTARTING;
+        let (mut core, id) = core_with(agent(), true);
+        assert!(send_all(&mut core, &[], &[], Some("after lunch"), 20).is_empty());
+        assert!(core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH).held);
+        core.dispatch(AppAction::RestartHost, Clock::at(30));
+        // Nothing new is taken, its message goes back to the box, and
+        // the held one is not typed.
+        let refused = send_all(&mut core, &[], &[], Some("more"), 31);
+        assert_eq!(returned(&refused), vec![("ops".into(), "more".into())]);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(core.notice().unwrap().text.contains(HOST_RESTARTING));
+        let stop = EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        };
+        let at_stop = core.dispatch(hook(id, stop, 40), Clock::at(40));
+        assert!(typed_prompts(&at_stop).is_empty(), "{at_stop:?}");
+        assert!(returned(&at_stop).is_empty(), "{at_stop:?}");
+        assert!(core.item_board("ops", Clock::at(41).wall, UNIX_EPOCH).held);
+        let mut after = core.dispatch(AppAction::HostShutDown { result: Ok(()) }, Clock::at(50));
+        after.extend(core.dispatch(AppAction::HostListed(vec![]), Clock::at(60)));
+        assert_eq!(returned(&after), vec![("ops".into(), "after lunch".into())]);
+        assert!(!core.item_board("ops", Clock::at(61).wall, UNIX_EPOCH).held);
+    }
+
+    #[test]
+    fn a_send_over_the_cap_stores_nothing() {
+        use crate::core::items::SEND_MAX;
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let before = store(&core);
+        let long = "x".repeat(SEND_MAX);
+        let refused = send_all(&mut core, &[("D1", "merge")], &[], Some(&long), 20);
+        assert_eq!(returned(&refused), vec![("ops".into(), long.clone())]);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(store(&core), before);
+        assert!(core.notice().unwrap().text.contains("over the 4000"));
+        // Held text counts too: mid-turn, a message alone is held.
+        let half = "y".repeat(SEND_MAX / 2);
+        assert!(send_all(&mut core, &[], &[], Some(&half), 21).is_empty());
+        assert!(core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH).held);
+        let refused = send_all(&mut core, &[("D1", "merge")], &[], Some(&half), 22);
+        assert_eq!(returned(&refused), vec![("ops".into(), half.clone())]);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(store(&core), before);
+        assert!(core.notice().unwrap().text.contains("with what is held"));
+    }
+
+    #[test]
+    fn a_restart_refuses_a_typed_send_and_gives_its_message_back() {
+        use crate::core::action::HOST_RESTARTING;
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        call_ok(&mut core, id, "c", question("Tag?"), 12);
+        // Held mid-turn before the restart: answers, own words, a message.
+        let effects = send_all(&mut core, &[("D1", "merge")], &[], Some("first"), 20);
+        finish(&mut core, &effects, Ok(()));
+        assert!(core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH).held);
+        let before = store(&core);
+        core.dispatch(AppAction::RestartHost, Clock::at(30));
+        // The card's Send is disabled for the same reason the core gives.
+        let answers = [("D2".to_owned(), "merge".to_owned())];
+        let own = [("D3".to_owned(), "after the demo".to_owned())];
+        for (answers, own, message) in [
+            (&answers[..], &own[..], Some("why")),
+            (&[][..], &[][..], Some("why")),
+        ] {
+            let block = core
+                .item_send_blocked("ops", answers, own, message)
+                .unwrap_err();
+            assert_eq!(block.why, HOST_RESTARTING);
+        }
+        let board = core.item_board("ops", Clock::at(31).wall, UNIX_EPOCH);
+        assert!(
+            board
+                .needs_you
+                .iter()
+                .all(|r| r.other.as_ref().unwrap().disabled == Some(HOST_RESTARTING))
+        );
+        // A typed send is refused whole: nothing stored or typed, the
+        // message back in its box.
+        let refused = send_all(
+            &mut core,
+            &[("D2", "merge")],
+            &[("D3", "after the demo")],
+            Some("not lost"),
+            32,
+        );
+        assert_eq!(returned(&refused), vec![("ops".into(), "not lost".into())]);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(store(&core), before);
+        assert!(core.notice().unwrap().text.contains(HOST_RESTARTING));
+        // The held one is not typed at the turn's end while it restarts.
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        let stop = EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        };
+        let at_stop = core.dispatch(hook(id, stop, 40), Clock::at(40));
+        assert!(typed_prompts(&at_stop).is_empty(), "{at_stop:?}");
+        assert!(
+            !at_stop
+                .iter()
+                .any(|e| matches!(e, Effect::SendAnswer { .. })),
+            "{at_stop:?}"
+        );
+        // The pane is gone after it: the held message comes back.
+        let mut after = core.dispatch(AppAction::HostShutDown { result: Ok(()) }, Clock::at(50));
+        after.extend(core.dispatch(AppAction::HostListed(vec![]), Clock::at(60)));
+        assert_eq!(returned(&after), vec![("ops".into(), "first".into())]);
+        assert!(typed_prompts(&after).is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn other_is_offered_on_open_questions_only_and_an_empty_one_stays_staged() {
+        use crate::core::items::{OWN_CHOICE, Staged, StagedSend};
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", todo("Renew"), 11);
+        let mut own_other = question("Pick");
+        if let ItemCall::Open { options, .. } = &mut own_other {
+            options[1].word = "other".into();
+        }
+        call_ok(&mut core, id, "c", own_other, 12);
+        let board = core.item_board("ops", Clock::at(20).wall, UNIX_EPOCH);
+        let other: Vec<bool> = board.needs_you.iter().map(|r| r.other.is_some()).collect();
+        assert_eq!(other, [true, false, false]);
+        let mut staged = Staged::new();
+        let mut own = Staged::new();
+        let d1 = ("ops".to_owned(), "D1".to_owned());
+        staged.insert(d1.clone(), OWN_CHOICE.into());
+        own.insert(d1.clone(), "   ".into());
+        assert_eq!(
+            board.staged_answers("ops", &mut staged, &mut own),
+            StagedSend::default()
+        );
+        assert_eq!(staged.get(&d1).map(String::as_str), Some(OWN_CHOICE));
+        assert!(own.contains_key(&d1));
+        own.insert(d1.clone(), "say\nmore".into());
+        assert_eq!(
+            board.staged_answers("ops", &mut staged, &mut own).own,
+            vec![("D1".to_owned(), "say more".to_owned())]
+        );
+        // Answered elsewhere: both drafts go.
+        call_ok(
+            &mut core,
+            id,
+            "d",
+            ItemCall::Answer {
+                key: "D1".into(),
+                words: "merge".into(),
+            },
+            21,
+        );
+        let board = core.item_board("ops", Clock::at(22).wall, UNIX_EPOCH);
+        board.staged_answers("ops", &mut staged, &mut own);
+        assert!(staged.is_empty() && own.is_empty(), "{staged:?} {own:?}");
+        // Codex: offered, disabled with the reason.
+        let (mut core, id) = core_with(codex(), true);
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let board = core.item_board("ops", Clock::at(20).wall, UNIX_EPOCH);
+        assert_eq!(
+            board.needs_you[0].other.unwrap().disabled,
+            Some("Codex takes typed answers only")
+        );
+        assert_eq!(
+            board.message_disabled,
+            Some("Codex takes typed answers only")
+        );
+    }
+
+    #[test]
+    fn a_read_only_instance_refuses_an_items_send() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        core.read_only = true;
+        let why = "another Switchboard owns the store";
+        let blocked = core.item_send_blocked("ops", &[], &[], Some("hello"));
+        assert_eq!(blocked.unwrap_err().why, why);
+        let board = core.item_board("ops", Clock::at(20).wall, UNIX_EPOCH);
+        assert_eq!(board.needs_you[0].options[0].disabled, Some(why));
+        assert_eq!(board.message_disabled, None, "a draft can still be written");
+        let effects = send_all(&mut core, &[("D1", "merge")], &[], Some("hello"), 21);
+        assert_eq!(
+            effects,
+            vec![Effect::ReturnItemMessage {
+                agent: "ops".into(),
+                text: "hello".into(),
+            }]
+        );
+        assert!(store(&core).item("D1").unwrap().answer.is_none());
+    }
+
+    #[test]
+    fn the_base_text_teaches_both_forms_to_claude_code_only() {
+        use crate::core::standing::base_instructions;
+        let helper = PathBuf::from("/bin/switchboard-item");
+        let claude = base_instructions(AgentKind::ClaudeCode, Some(&helper));
+        assert!(
+            claude.contains("d7 other: ship it, but not on Friday"),
+            "{claude}"
+        );
+        assert!(claude.contains("Owner message: "), "{claude}");
+        assert!(claude.contains("as one message"), "{claude}");
+        let codex = base_instructions(AgentKind::Codex, Some(&helper));
+        assert!(!codex.contains("other: "), "{codex}");
+        assert!(!codex.contains("Owner message"), "{codex}");
     }
 
     #[test]
@@ -18063,6 +18452,95 @@ mod items {
         };
         assert!(open.contains("\nowner's answer: none recorded"), "{open}");
         assert!(!open.contains("carried out:"), "{open}");
+    }
+
+    #[test]
+    fn show_says_the_owner_answered_in_their_own_words() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "o", question("Merge?"), 1000);
+        let effects = send_all(&mut core, &[], &[("D1", "after the demo")], None, 2000);
+        finish(&mut core, &effects, Ok(()));
+        let recorded = shown(&core, "D1");
+        assert!(
+            recorded.contains(
+                "\nowner's answer: answered in their own words on the board, \"after the demo\", at "
+            ),
+            "{recorded}"
+        );
+        let own_line = "answered: in their own words on the board, \"after the demo\"";
+        assert!(recorded.contains(own_line), "{recorded}");
+        let (agent, items) = core.agent_items(id, TOKEN, UNIX_EPOCH).unwrap();
+        let listed = list_text(&items, ListFilter::All, Some("demo"));
+        assert!(
+            listed.contains("ANSWERED in their own words \"after the demo\""),
+            "{listed}"
+        );
+        // From the history line once carried out.
+        done_with(&mut core, id, "D1", "merged later", 3000);
+        let closed = shown(&core, "D1");
+        assert!(
+            closed.contains(
+                "\nowner's answer: answered in their own words on the board, \"after the demo\", at "
+            ),
+            "{closed}"
+        );
+        assert!(!closed.contains("tapped the option"), "{closed}");
+        assert!(closed.contains(own_line), "{closed}");
+        let (_, items) = core.agent_items(id, TOKEN, UNIX_EPOCH).unwrap();
+        let export = export_text(&agent, &items, None);
+        assert!(
+            export.contains(
+                "- owner's answer: answered in their own words on the board, \"after the demo\", at "
+            ),
+            "{export}"
+        );
+        assert!(export.contains(own_line), "{export}");
+        assert!(!export.contains("tapped"), "{export}");
+        let listed = list_text(&items, ListFilter::Closed { since: None }, Some("demo"));
+        assert!(listed.starts_with("D1 [done]"), "{listed}");
+    }
+
+    #[test]
+    fn show_tells_a_tap_from_own_words_whatever_the_options_are() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 1000);
+        call_ok(&mut core, id, "b", question("Ship?"), 1001);
+        let effects = send_all(
+            &mut core,
+            &[("D1", "merge")],
+            &[("D2", "merge")],
+            None,
+            2000,
+        );
+        finish(&mut core, &effects, Ok(()));
+        let own = "owner's answer: answered in their own words on the board, \"merge\"";
+        let recorded = shown(&core, "D2");
+        assert!(recorded.contains(own), "{recorded}");
+        // Carried out, then offered other options.
+        let wait = ItemCall::Wait {
+            key: "D1".into(),
+            due: None,
+            event: Some("CI".into()),
+            next: "merge".into(),
+            authorized: true,
+            note: None,
+            ticket: None,
+            host: None,
+            what: None,
+        };
+        call_ok(&mut core, id, "w", wait, 3000);
+        let replaced = AmendCall {
+            options: vec![option("ship", ""), option("hold", "")],
+            ..amend("D1")
+        };
+        call_ok(&mut core, id, "m", replaced, 4000);
+        let tapped = shown(&core, "D1");
+        assert!(
+            tapped.contains("owner's answer: tapped the option \"merge\""),
+            "{tapped}"
+        );
     }
 
     /// An `amend` call's fields, so a test names only the ones it sets.

@@ -9,6 +9,7 @@
 //! cargo test --locked --test live -- --ignored item_helper_live --nocapture
 //! cargo test --locked --test live -- --ignored batch_answer_live --nocapture
 //! cargo test --locked --test live -- --ignored ticket_event_live --nocapture
+//! cargo test --locked --test live -- --ignored items_typed_send_live --nocapture
 //! ```
 //!
 //! `item_helper_live` starts an interactive haiku session in a tmux pane
@@ -34,6 +35,16 @@
 //! closes D1 in that turn and prints the pane, so the report shows
 //! whether the line is read as an event and not as the owner's word. It
 //! checks the wording, not the delivery.
+//!
+//! `items_typed_send_live` starts the same kind of pane, waits for its
+//! prompt, and types into it through `TmuxHost::send_typed` what the
+//! items card sends with an option answer, an own-words answer holding a
+//! comma, and a message with a blank line and non-ASCII text, padded to
+//! near `SEND_MAX`. It asserts the transcript holds one user record for
+//! it with no paste marker, that D1 and D2 are carried out, and that D3,
+//! which the message mentions, is left open: whether the typed path
+//! submits once and the agent reads the three forms as the base text
+//! says.
 //!
 //! `owner_message_live` sends one owner-channel message, headed as
 //! Dispatch types it into a supervisor's pane, to a one-turn haiku
@@ -587,4 +598,192 @@ fn item_helper_live() {
     println!("{text}");
     assert!(ran.exists(), "the helper did not run:\n{text}");
     assert_eq!(std::fs::read_to_string(&ran).unwrap().trim(), "list");
+}
+
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+#[allow(clippy::too_many_lines)] // one run, read through in order
+fn items_typed_send_live() {
+    use switchboard::adapters::tmux::TmuxHost;
+    use switchboard::core::items::SEND_MAX;
+    use switchboard::ports::host::{HostId, ProcessHost};
+
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-typed-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane {
+        socket: format!("switchboard-test-{}-typed", std::process::id()),
+        dir: dir.clone(),
+    };
+    let ran = dir.join("ran.txt");
+    let helper = dir.join("bin/switchboard-item");
+    // D1 and D2 were recorded by the board's Send before the text was
+    // typed; D3 is still open.
+    let list = "D1 [needs_answer] Archive last week's logs? (file | skip) ANSWERED \\\"file\\\", not yet carried out\n\
+                D2 [needs_answer] When do we ship the release? (today | monday) ANSWERED \\\"ship it, but not on Friday\\\", not yet carried out\n\
+                D3 [needs_answer] Keep the old report? (file | skip)";
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{ran}'\ncase \"$1\" in\n\
+             list) printf '%s\\n' \"{list}\" ;;\n\
+             answer) echo \"$2 is already recorded as tapped; carry it out\" >&2; exit 1 ;;\n\
+             *) echo \"$2 $1\" ;;\n\
+             esac\n",
+            ran = ran.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let base = switchboard::core::standing::base_instructions(AgentKind::ClaudeCode, Some(&helper));
+    std::fs::write(dir.join("CLAUDE.md"), base).unwrap();
+    std::fs::write(
+        dir.join("notes.md"),
+        "# Notes\n\nOpen items: D1, D2 and D3 are questions to the owner.\n\
+         D1: \"file\" means close it with done; \"skip\" means drop it.\n\
+         D2: once answered, note the owner's answer on D2 with note, then close it with done.\n\
+         D3: \"file\" means close it with done; \"skip\" means drop it.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("handoff.md"), "# Handoff\n\nNothing in flight.\n").unwrap();
+    std::fs::write(dir.join("ledger.md"), "# Ledger\n").unwrap();
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let name = "typed";
+    let mut cmd = Command::new("tmux");
+    cmd.args([
+        "-L",
+        &pane.socket,
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "-x",
+        "200",
+        "-y",
+        "50",
+    ])
+    .arg("-c")
+    .arg(&dir)
+    .args([
+        claude.as_str(),
+        "--model",
+        "haiku",
+        "--session-id",
+        &session_id,
+        "--allowedTools",
+        &format!("Bash({}:*)", helper.display()),
+    ]);
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-L", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !screen().contains('\u{276f}') && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+
+    let head = "d1 file\nd2 other: ship it, but not on Friday\n\
+                Owner message: Thanks for the summary. I am still thinking about D3, the old report; \
+                do not file or skip it yet.\n\n\
+                Notes from the café, naïve as they are: 日本 trip moved to May.";
+    let filler = "\nThis is background for later, nothing to act on now.";
+    let mut text = head.to_owned();
+    while text.chars().count() + filler.chars().count() < SEND_MAX - 50 {
+        text.push_str(filler);
+    }
+    let host = TmuxHost::new(&pane.socket, None);
+    host.send_typed(&HostId(name.into()), &text)
+        .expect("send_typed");
+
+    let calls = || -> Vec<String> {
+        std::fs::read_to_string(&ran)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let closed = |key: &str| {
+        calls().iter().any(|l| {
+            let mut w = l.split_whitespace();
+            matches!(w.next(), Some("done" | "drop"))
+                && w.next().is_some_and(|k| k.eq_ignore_ascii_case(key))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while !(closed("D1") && closed("D2")) && std::time::Instant::now() < deadline {
+        let shown = screen();
+        assert!(
+            !shown.contains("Do you want to proceed"),
+            "a permission prompt appeared:\n{shown}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // Let the turn finish so its one report is on the screen.
+    std::thread::sleep(Duration::from_secs(15));
+    println!("{}", screen());
+    println!("helper calls:\n{}", calls().join("\n"));
+
+    let transcript = std::fs::read_dir(Path::new(&home).join(".claude/projects"))
+        .expect("projects")
+        .flatten()
+        .map(|d| d.path().join(format!("{session_id}.jsonl")))
+        .find(|p| p.exists())
+        .expect("transcript");
+    let records = std::fs::read_to_string(&transcript).unwrap();
+    let prompts: Vec<String> = records
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "user")
+        .filter_map(|v| {
+            let content = &v["message"]["content"];
+            content.as_str().map(str::to_owned).or_else(|| {
+                content.as_array().map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|p| p["type"] == "text")
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+            })
+        })
+        .filter(|t| t.contains("Owner message"))
+        .collect();
+    assert_eq!(prompts.len(), 1, "one submission: {prompts:#?}");
+    let prompt = &prompts[0];
+    assert!(!prompt.contains("pasted_content"), "{prompt}");
+    assert!(!prompt.contains("[Pasted text"), "{prompt}");
+    assert!(
+        prompt.contains("\n\nNotes from the café, naïve"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("日本"), "{prompt}");
+    assert!(closed("D1"), "D1 not carried out");
+    assert!(closed("D2"), "D2 not carried out");
+    assert!(
+        !closed("D3"),
+        "D3 was closed, though only the message named it"
+    );
+    assert!(
+        !calls()
+            .iter()
+            .any(|l| l.starts_with("answer D3") || l.starts_with("answer d3")),
+        "D3 was answered from the message"
+    );
 }

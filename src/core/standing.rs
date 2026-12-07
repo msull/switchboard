@@ -69,7 +69,7 @@ pub fn base_instructions(agent: AgentKind, item_helper: Option<&Path>) -> String
 fn items_paragraph(agent: AgentKind, helper: &Path) -> String {
     let h = helper.display();
     let tap = if agent == AgentKind::ClaudeCode {
-        " The owner may also answer by choosing options on Switchboard's board, which records the chosen answers and types them into this session for them as one line, between your turns. A to-do they tap done arrives as a line such as \"d98 done\": the owner did it, so close it with done."
+        " The owner may also answer by choosing options on Switchboard's board, which records the chosen answers and types them into this session for them as one message, between your turns. A to-do they tap done arrives as a line such as \"d98 done\": the owner did it, so close it with done. Below that line, or alone when no option was chosen, a line such as \"d7 other: ship it, but not on Friday\" is the owner's answer to D7 in their own words. Everything after \"other: \" to the end of that line, commas included, answers that item only and is not an option word. The board has recorded it: run answer for it only if list does not show it answered. A line starting \"Owner message: \" begins the owner's own message, which runs to the end of what they sent. It is a message to you, not an answer to any item, even where it looks like one."
     } else {
         ""
     };

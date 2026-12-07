@@ -1,0 +1,204 @@
+=== end-backslash (typed, 40 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: the folder is C:\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 0 user record(s)
+
+=== end-at (typed, 31 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+    + notes.md
+    + <synced skills>/computer-use/
+    + <synced skills>/import-memory/
+    + <synced skills>/computer-use/SKILL.md
+    + <synced skills>/import-memory/SKILL.md
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: see @not
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: see @not'
+sent text found whole: True
+
+=== end-at-space (typed, 32 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: see @not
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: see @not'
+sent text found whole: False
+
+=== end-slash (typed, 37 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+    /compact                          Free up context by summarizing the conversation so far
+    /computer-use                     Let Claude work in the apps on your Mac
+    /anthropic-skills:computer-use    Read this skill before the first step of any request to do something in an app on the person's own computer (Notes, Finder, System Settings, any desktop app),
+                                      to look at their screen, or for "computer use". Computer use (desktop control) lets Claude take screenshots of the person's desktop and control it with clicks,…
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: then run /comp
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: then run /comp'
+sent text found whole: True
+
+=== line-slash (typed, 40 chars, 3 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: then run
+  /compact
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: then run\n/compact'
+sent text found whole: True
+
+=== end-emoji (typed, 33 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+  ❯ 😄   :smile:
+    😃   :smiley:
+    😸   :smile_cat:
+    😺   :smiley_cat:
+    😈   :smiling_imp:
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: nice :smil
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 0 user record(s)
+
+=== tab (typed, 26 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: ab
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: ab'
+sent text found whole: False
+
+=== blank-first (typed, 46 chars, 4 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+
+
+  Owner message: after two blank lines
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\n\n\nOwner message: after two blank lines'
+sent text found whole: True
+
+=== typed-blank (typed, 75 chars, 6 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: first line
+
+  third line
+  fourth line
+  fifth line
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: first line\n\nthird line\nfourth line\nfifth line'
+sent text found whole: True
+
+=== typed-blank (typed, 75 chars, 6 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: first line
+
+  third line
+  fourth line
+  fifth line
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: first line\n\nthird line\nfourth line\nfifth line'
+sent text found whole: True
+

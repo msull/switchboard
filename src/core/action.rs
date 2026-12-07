@@ -708,11 +708,14 @@ pub enum AppAction {
         word: String,
     },
     /// The owner sends the answers chosen on `agent`'s board, `(key,
-    /// word)` in the card's order: recorded together and typed as one
-    /// line.
+    /// word)` in the card's order, the answers in their own words, `(key,
+    /// text)`, and a message: the answers recorded together, then all of
+    /// it typed as one prompt. The message is not stored.
     ItemsSend {
         agent: String,
         answers: Vec<(String, String)>,
+        own: Vec<(String, String)>,
+        message: Option<String>,
     },
     Tick,
     /// One command from the control port, run quietly under its
@@ -999,6 +1002,21 @@ pub enum Effect {
     /// `SendInput` it settles no draft. Only `SendMessage` does.
     SendAnswer {
         host: HostId,
+        text: String,
+    },
+    /// Text with line breaks typed into the pane as keys, not pasted,
+    /// then Enter: one prompt the agent reads as the owner's own
+    /// (`ProcessHost::send_typed`). The items card's send with an
+    /// own-words answer or a message.
+    SendTyped {
+        host: HostId,
+        text: String,
+    },
+    /// The owner's message from `agent`'s items card was not typed (the
+    /// save failed, or the pane went before it was between turns): put it
+    /// back in the card's box. `agent` is the lower-case name.
+    ReturnItemMessage {
+        agent: String,
         text: String,
     },
     /// Raw bytes to the pane, no Enter (Escape, control characters).
@@ -1464,15 +1482,16 @@ pub struct AppCore {
     /// How many times each agent's items were installed: the version
     /// the remote port serves them at. Transient.
     pub(super) items_revs: std::collections::BTreeMap<String, u64>,
-    /// A line of the owner's item answers per agent record, recorded and
-    /// waiting for the pane to be between turns. Transient: a restart
-    /// drops it, and the answers stay on the record.
-    pub(super) held_items: Vec<(RecordId, String)>,
+    /// The owner's item answers and messages per agent record, the
+    /// answers recorded, waiting for the pane to be between turns.
+    /// Transient: a restart drops it, with any message in it, and the
+    /// answers stay on the record.
+    pub(super) held_items: Vec<(RecordId, crate::core::items::HeldSend)>,
     /// Records something was just typed into for the agent's next turn:
-    /// an answered ask, a held line of answers, the launch brief or a
-    /// ticket wait's line. Nothing else is typed while one is here, so
-    /// each prompt arrives alone. Cleared by the next event that moves
-    /// the activity. Transient.
+    /// an answered ask, a held items send, the launch brief or a ticket
+    /// wait's line. Nothing else is typed while one is here, so each
+    /// prompt arrives alone. Cleared by the next event that moves the
+    /// activity. Transient.
     pub(super) answer_typed: Vec<RecordId>,
     /// What is known about local network access under the tmux server.
     /// Transient: every start asks again.

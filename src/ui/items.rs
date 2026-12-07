@@ -4,19 +4,29 @@
 //! groups, the due flags, a to-do's `done` option and the reason an
 //! option cannot be tapped come from `AppCore::item_board`, and so do a
 //! ticket wait's state and the line it fired with. A tap stages an
-//! option, a draft kept in `UiState`; Send hands every staged answer to
-//! the core at once.
+//! option, a draft kept in `UiState`, as does an "other" answer's text
+//! and the message box; Send hands every staged answer and the message
+//! to the core at once, and asks the core first whether it would refuse
+//! them.
 
 use std::time::SystemTime;
 
 use egui::{Button, RichText, Sense, Ui, vec2};
 
 use super::{DrawCtx, theme};
-use crate::core::items::{BoardItem, ItemState};
+use crate::core::items::{self, BoardItem, ItemState, OWN_CHOICE};
 use crate::core::{AppAction, PinTarget, SetId};
 
-/// Room kept under the scrolling list for the card's footer row.
-const FOOTER_HEIGHT: f32 = 34.0;
+/// Room kept under the scrolling list for the card's footer: the
+/// message box's two rows and the buttons.
+const FOOTER_HEIGHT: f32 = 92.0;
+
+/// The message box's height before it scrolls: two rows.
+const MESSAGE_ROWS: usize = 2;
+
+/// Said wherever the card offers a form the agent reads from its base
+/// text, which a running agent has only from its last launch.
+const RESTART_NOTE: &str = "An agent started before this build learns this at its next Restart.";
 
 /// The least height the list keeps when the card is squeezed.
 const MIN_BODY_HEIGHT: f32 = 20.0;
@@ -47,7 +57,8 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
     let target = PinTarget::StandingItems(agent.to_owned());
     let present = cx.core.standing_items(agent).is_some();
     let board = cx.core.item_board(agent, SystemTime::now(), day_start());
-    let staged = board.staged_answers(agent, &mut cx.state.item_staged);
+    let staged = board.staged_answers(agent, &mut cx.state.item_staged, &mut cx.state.item_own);
+    let message_key = items::agent_key(agent);
     theme::surface(ui)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -87,7 +98,7 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                         ui.label(
                             theme::meta_text(
                                 ui,
-                                "Answers recorded; sent when the agent is between turns.",
+                                "Held until the agent is between turns; a restart drops what is not yet typed. Recorded answers stay.",
                             )
                             .color(p.accent_text),
                         );
@@ -98,30 +109,7 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     super::action_spacing(ui);
-                    let label = match staged.answers.len() {
-                        1 => "Send 1 answer".to_owned(),
-                        n => format!("Send {n} answers"),
-                    };
-                    let line = crate::core::items::typed_batch(&staged.answers);
-                    let enabled = !staged.answers.is_empty() && staged.blocked.is_none();
-                    let send = ui
-                        .add_enabled_ui(enabled, |ui| theme::primary(ui, &label))
-                        .inner;
-                    let send = match &staged.blocked {
-                        _ if staged.answers.is_empty() => {
-                            send.on_disabled_hover_text("Choose an option on an item first")
-                        }
-                        Some((key, why)) => {
-                            send.on_disabled_hover_text(format!("{key} cannot be sent: {why}"))
-                        }
-                        None => send.on_hover_text(format!("Records them and types \"{line}\"")),
-                    };
-                    if send.clicked() {
-                        cx.dispatch(AppAction::ItemsSend {
-                            agent: agent.to_owned(),
-                            answers: staged.answers,
-                        });
-                    }
+                    send_button(cx, ui, agent, staged, &message_key);
                     if theme::ghost_muted(ui, "Take off")
                         .on_hover_text("Take it off the working set")
                         .clicked()
@@ -132,8 +120,109 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                         });
                     }
                 });
+                message_box(cx, ui, &message_key, board.message_disabled);
             });
         });
+}
+
+/// The Send button: its label counts what goes, and it is disabled for
+/// exactly what the core would refuse, saying why on hover.
+fn send_button(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    agent: &str,
+    staged: items::StagedSend,
+    message_key: &str,
+) {
+    let draft = cx
+        .state
+        .item_messages
+        .get(message_key)
+        .map_or("", String::as_str);
+    let message = items::message_text(draft);
+    let count = staged.answers.len() + staged.own.len();
+    let answers = match count {
+        1 => "1 answer".to_owned(),
+        n => format!("{n} answers"),
+    };
+    let label = match (count, message.is_some()) {
+        (0, true) => "Send message".to_owned(),
+        (_, true) => format!("Send {answers} + message"),
+        _ => format!("Send {answers}"),
+    };
+    let something = count > 0 || message.is_some();
+    let blocked = cx
+        .core
+        .item_send_blocked(agent, &staged.answers, &staged.own, message.as_deref())
+        .err();
+    let enabled = something && blocked.is_none();
+    let send = ui
+        .add_enabled_ui(enabled, |ui| theme::primary(ui, &label))
+        .inner;
+    let send = match &blocked {
+        _ if !something => {
+            send.on_disabled_hover_text("Choose an option on an item, or write a message, first")
+        }
+        Some(block) => send.on_disabled_hover_text(match &block.key {
+            Some(key) => format!("{key} cannot be sent: {}", block.why),
+            None => format!("Cannot be sent: {}", block.why),
+        }),
+        None if staged.own.is_empty() && message.is_none() => {
+            let line = items::typed_batch(&staged.answers);
+            send.on_hover_text(format!("Records them and types \"{line}\""))
+        }
+        None => send.on_hover_text(
+            "Records the answers, then types them and your message into the session as one prompt",
+        ),
+    };
+    if send.clicked() {
+        cx.state.item_messages.remove(message_key);
+        cx.dispatch(AppAction::ItemsSend {
+            agent: agent.to_owned(),
+            answers: staged.answers,
+            own: staged.own,
+            message,
+        });
+    }
+}
+
+/// The card's message box: several lines, Enter making a new one, sent
+/// only by the Send button. `disabled` is why it takes no text.
+fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&str>) {
+    let p = theme::palette(ui);
+    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    #[allow(clippy::cast_precision_loss)]
+    let max_height = row_height * MESSAGE_ROWS as f32 + 8.0;
+    let draft = cx.state.item_messages.entry(key.to_owned()).or_default();
+    let mut field = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("items-message", key))
+        .max_height(max_height)
+        .show(ui, |ui| {
+            field = Some(
+                ui.add_enabled(
+                    disabled.is_none(),
+                    egui::TextEdit::multiline(draft)
+                        .id(ui.scope_id().with(("items-message", key)))
+                        .hint_text("Message to the agent, sent with the answers")
+                        .desired_rows(MESSAGE_ROWS)
+                        .background_color(p.surface)
+                        .desired_width(f32::INFINITY),
+                ),
+            );
+        });
+    // The label is invisible but keeps the field findable by name.
+    let label = ui.add(egui::Label::new(RichText::new("Message").size(0.1)));
+    if let Some(field) = field {
+        let field = field.labelled_by(label.id);
+        if let Some(why) = disabled {
+            field.on_disabled_hover_text(why);
+        } else {
+            field.on_hover_text(format!(
+                "Typed below the answers, labelled as yours. {RESTART_NOTE}"
+            ));
+        }
+    }
 }
 
 /// One group's heading with its count, then its rows; nothing when empty.
@@ -146,6 +235,34 @@ fn group(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, name: &str, rows: &[Boa
     theme::kicker(ui, &format!("{name} {}", rows.len()), p.n600);
     for row in rows {
         item_row(cx, ui, agent, row);
+    }
+}
+
+/// The "other" choice after a question's options: chosen, it opens a
+/// one-line input for the owner's own words.
+fn other_button(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    staged_key: &(String, String),
+    disabled: Option<&str>,
+) {
+    let p = theme::palette(ui);
+    let chosen = cx.state.item_staged.get(staged_key).map(String::as_str) == Some(OWN_CHOICE);
+    let button = ui.add_enabled(
+        disabled.is_none(),
+        Button::selectable(chosen, "other")
+            .stroke(p.hairline())
+            .corner_radius(2),
+    );
+    let button = match disabled {
+        Some(why) => button.on_disabled_hover_text(format!(
+            "{why}; type \"{}\" in its pane instead",
+            items::typed_own(&staged_key.1, "…")
+        )),
+        None => button.on_hover_text(format!("Answer in your own words. {RESTART_NOTE}")),
+    };
+    if button.clicked() {
+        choose(cx, staged_key, OWN_CHOICE, chosen);
     }
 }
 
@@ -205,16 +322,18 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
                     };
                     // A tap chooses; a tap on the chosen option takes it back.
                     if button.clicked() {
-                        if chosen {
-                            cx.state.item_staged.remove(&staged_key);
-                        } else {
-                            cx.state
-                                .item_staged
-                                .insert(staged_key.clone(), option.word.clone());
-                        }
+                        choose(cx, &staged_key, &option.word, chosen);
                     }
                 }
+                if let Some(other) = row.other {
+                    other_button(cx, ui, &staged_key, other.disabled);
+                }
             });
+            if row.other.is_some()
+                && cx.state.item_staged.get(&staged_key).map(String::as_str) == Some(OWN_CHOICE)
+            {
+                own_input(cx, ui, agent, &row.key);
+            }
         }
         ItemState::Waiting => {
             let mut on = Vec::new();
@@ -247,4 +366,39 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
         }
         ItemState::Done | ItemState::Dropped => {}
     }
+}
+
+/// A tap on a row's choice: chooses it, or takes back the chosen one.
+fn choose(cx: &mut DrawCtx<'_>, staged_key: &(String, String), word: &str, chosen: bool) {
+    if chosen {
+        cx.state.item_staged.remove(staged_key);
+    } else {
+        cx.state
+            .item_staged
+            .insert(staged_key.clone(), word.to_owned());
+    }
+}
+
+/// The one-line answer under a row whose "other" is chosen. Its id is
+/// salted by agent and key, so focus stays with it when rows move.
+fn own_input(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, key: &str) {
+    let label = ui
+        .add(egui::Label::new(
+            RichText::new(format!("{} in your words", items::normal_key(key))).size(0.1),
+        ))
+        .id;
+    let id = ui.scope_id().with(("items-own", agent, key));
+    let draft = cx
+        .state
+        .item_own
+        .entry((agent.to_owned(), key.to_owned()))
+        .or_default();
+    ui.add(
+        egui::TextEdit::singleline(draft)
+            .id(id)
+            .char_limit(items::OWN_MAX)
+            .hint_text("Your answer")
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label);
 }

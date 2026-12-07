@@ -72,6 +72,15 @@ pub trait ProcessHost: Send + Sync {
     fn send_line(&self, id: &HostId, text: &str) -> std::io::Result<()> {
         self.write_line(id, text)
     }
+    /// `text` typed as keys, its line breaks as LF, then Enter after the
+    /// pause: one prompt that a TUI such as Claude Code takes as typed by
+    /// a person, where a paste of more than three lines is marked as
+    /// pasted (`spikes/20261207-2116-typed-newline`). Whole like
+    /// `send_line`, for a caller off the frame. The default sends it as
+    /// `send_line` does, for a host that cannot type a line break.
+    fn send_typed(&self, id: &HostId, text: &str) -> std::io::Result<()> {
+        self.send_line(id, text)
+    }
     fn kill(&self, id: &HostId) -> std::io::Result<()>;
     /// Ends every session and returns once the server has exited.
     fn shut_down(&self) -> std::io::Result<()>;

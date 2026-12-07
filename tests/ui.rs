@@ -8883,6 +8883,8 @@ fn chosen_options_are_sent_together_in_card_order() {
         vec![AppAction::ItemsSend {
             agent: "ops".into(),
             answers: vec![("D1".into(), "merge".into()), ("D2".into(), "done".into())],
+            own: vec![],
+            message: None,
         }]
     );
 }
@@ -8907,6 +8909,8 @@ fn a_chosen_option_is_taken_back_or_changed_by_another_tap() {
         vec![AppAction::ItemsSend {
             agent: "ops".into(),
             answers: vec![("D1".into(), "hold".into())],
+            own: vec![],
+            message: None,
         }]
     );
 }
@@ -8974,6 +8978,8 @@ fn a_chosen_option_waits_out_a_stop_and_is_sent_when_the_agent_runs_again() {
         vec![AppAction::ItemsSend {
             agent: "ops".into(),
             answers: vec![("D1".into(), "merge".into())],
+            own: vec![],
+            message: None,
         }]
     );
 }
@@ -8988,6 +8994,8 @@ fn a_to_do_is_chosen_done_and_cannot_be_while_the_agent_is_not_running() {
         vec![AppAction::ItemsSend {
             agent: "ops".into(),
             answers: vec![("D2".into(), "done".into())],
+            own: vec![],
+            message: None,
         }]
     );
 
@@ -8997,6 +9005,101 @@ fn a_to_do_is_chosen_done_and_cannot_be_while_the_agent_is_not_running() {
     node.click();
     harness.run_steps(2);
     assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
+}
+
+#[test]
+fn other_opens_an_input_that_stays_chosen_while_empty_and_sends_its_text() {
+    let (mut harness, _) = items_harness(true);
+    assert!(harness.query_by_label("D1 in your words").is_none());
+    click(&mut harness, "other");
+    harness.get_by_label("D1 in your words");
+    // Empty, it stays chosen and counts for nothing.
+    harness.run_steps(3);
+    assert_eq!(
+        harness.get_by_label("other").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(
+        harness
+            .get_by_label("Send 0 answers")
+            .accesskit_node()
+            .is_disabled()
+    );
+    harness.get_by_label("D1 in your words").focus();
+    harness.run_steps(1);
+    harness
+        .get_by_label("D1 in your words")
+        .type_text("ship it, but not on Friday");
+    harness.run_steps(2);
+    // The draft survives more frames and a host list.
+    let ops = harness.state().core().workspaces()[0].sessions[0].id;
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostListed(vec![HostStatus {
+            id: HostId(ops.host_name()),
+            liveness: Liveness::Running {
+                pid: 42,
+                command: "claude".into(),
+            },
+            cwd: None,
+            last_activity: None,
+            title: None,
+        }]));
+    harness.run_steps(3);
+    click(&mut harness, "Send 1 answer");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
+            agent: "ops".into(),
+            answers: vec![],
+            own: vec![("D1".into(), "ship it, but not on Friday".into())],
+            message: None,
+        }]
+    );
+}
+
+#[test]
+fn a_message_alone_is_sent_and_empties_the_box() {
+    let (mut harness, _) = items_harness(true);
+    harness.get_by_label("Message").focus();
+    harness.run_steps(1);
+    harness.get_by_label("Message").type_text("out after three");
+    harness.run_steps(3);
+    click(&mut harness, "done");
+    click(&mut harness, "Send 1 answer + message");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
+            agent: "ops".into(),
+            answers: vec![("D2".into(), "done".into())],
+            own: vec![],
+            message: Some("out after three".into()),
+        }]
+    );
+    assert!(
+        harness
+            .state()
+            .ui_state
+            .item_messages
+            .get("ops")
+            .is_none_or(String::is_empty)
+    );
+
+    let (mut harness, _) = items_harness(true);
+    harness.get_by_label("Message").focus();
+    harness.run_steps(1);
+    harness.get_by_label("Message").type_text("just a note");
+    harness.run_steps(2);
+    click(&mut harness, "Send message");
+    assert_eq!(
+        sent_items(&harness),
+        vec![AppAction::ItemsSend {
+            agent: "ops".into(),
+            answers: vec![],
+            own: vec![],
+            message: Some("just a note".into()),
+        }]
+    );
 }
 
 // --- local network

@@ -3209,7 +3209,10 @@ terminal's paste. Single-line text is still typed. Enter follows as a
 separate write after the paste returns, so it lands after the closing
 marker and submits once. Dispatch's `session.send` and the handoff
 prompts go through the same call. Claude Code records such a message
-inside `<pasted_content>` tags, as it does any paste.
+inside `<pasted_content>` tags, as it does any paste. The items card's
+send with a message or an own-words answer is typed instead, line breaks
+and all (`ProcessHost::send_typed`, "Standing items" below), so the agent
+reads it as the owner's.
 
 ## File links in the conversation (2026-10-08)
 
@@ -5375,28 +5378,90 @@ edit it except through the helper.
   record; a second tap takes it back, a tap on another option changes
   it), and `Send N answers` sends every chosen one at once
   (`AppAction::ItemsSend`, #455): each is recorded `Tapped` in one save,
-  then the pane gets one line, the typed forms joined,
-  `d5 file, d6 no, d7 file` (`d98 done` for a to-do, which the agent
-  carries out by closing it). One line has no line break, so it goes as
-  typed keys, never as a paste. One answer that cannot be taken refuses
-  the whole Send, names its key, and leaves the choices standing. A Send
-  while a turn runs is held (`AppCore::held_items`) and typed at the
-  turn's `Stop` or the next host list that finds the agent between
-  turns; a second Send meanwhile joins the same line, and the card says
-  the answers are recorded and wait. An option is refused, the button
-  disabled with the reason, while the agent is not running, is at a
-  prompt or the trust question, is Codex, or the item already has an
-  answer. A chosen option that is disabled for a while stays chosen
+  then the pane gets the typed forms joined on one line, `d5 file, d6
+  no, d7 file` (`d98 done` for a to-do, which the agent carries out by
+  closing it). One line has no line break, so it goes as typed keys,
+  never as a paste. One answer that cannot be taken refuses the whole
+  Send, names its key, and leaves the choices standing. A Send while a
+  turn runs is held (`AppCore::held_items`) and typed at the turn's
+  `Stop` or the next host list that finds the agent between turns; a
+  second Send meanwhile joins it, and the card says it is held. An
+  option is refused, the button disabled with the reason, while the
+  agent is not running, is at a prompt or the trust question, is Codex,
+  or the item already has an answer, and on a read-only instance. A
+  chosen option that is disabled for a while stays chosen
   (`ItemBoard::staged_answers`); while one is, Send is disabled and its
   hover names the first such key and its reason. A choice is dropped
-  only when its row no longer waits on the owner unanswered or its
-  word is gone. An option word holds no space and no comma, so the line
+  only when its row no longer waits on the owner unanswered or its word
+  is gone. An option word holds no space and no comma, so the line
   parses one way. The base text teaches the line of several to every
   agent, since the owner can type it too: each named item answered on
   its own, in order, carried out in one turn with one report, an item
-  that moved since left alone (spike
-  `20261204-1704-batch-answer-line`). The card survives its agent's removal and
-  is left out of the wire's `pins`; a set sync from a device keeps it.
+  that moved since left alone (spike `20261204-1704-batch-answer-line`).
+  The card survives its agent's removal and is left out of the wire's
+  `pins`; a set sync from a device keeps it.
+- **"other" and a message (#481).** An unanswered question with options
+  shows `other` after them (`BoardItem::other`), unless the agent
+  already named an option `other`, which then stays an ordinary option;
+  a to-do has none. Choosing it stages `OWN_CHOICE` ("own words", which
+  has a space, so it is never an option word) and opens a one-line
+  input, 1000 characters at most; an empty one stays chosen and is not
+  counted. Below the list a two-row message box takes several lines,
+  Enter making a new one; only Send sends. The button reads `Send N
+  answers`, `Send N answers + message` or `Send message`, and is
+  disabled for exactly what the core refuses
+  (`AppCore::item_send_blocked`): any key the tap gate refuses, a
+  message alone while the agent itself is gated (`item_agent_gate`), an
+  option word with a comma, and a send whose text, with what is still
+  held for the pane, passes `SEND_MAX` (4000 characters). An own-words
+  answer is recorded as `Tapped` with the folded text as its words and
+  history `other "<text>"`: no new `AnsweredBy` variant and no schema
+  bump, since an older build fails to parse an unknown variant. The
+  helper's `show` tells such an answer (its `other` history line, never
+  a comparison with the options as they are now, which `amend` may have
+  replaced) as given in the owner's own words, not as a tapped option;
+  its history reader shows that line as `answered: in their own words
+  on the board, "<text>"`, and `export` carries both, while `list`
+  (and `list --search`) marks the answer `ANSWERED in their own words`.
+  The message is never stored: it waits in the held send (`HeldSend`)
+  until it is typed, and a send the core refuses, a failed save or a
+  held send dropped because the pane went hands it back to the box
+  (`Effect::ReturnItemMessage`), ahead of anything typed there since,
+  since the card empties the box on Send. While the tmux server
+  restarts the core refuses every send, typed or one line, with
+  `HOST_RESTARTING` (the card disables Send with that reason), and a
+  held send waits; the host list after the restart finds the pane gone,
+  so the message comes back.
+  What is typed, each part only when present:
+
+  ```
+  d5 file, d6 no
+  d7 other: ship it, but not on Friday
+  Owner message: I am out after three.
+
+  Leave the rest for Monday.
+  ```
+
+  A second send while one is held joins it: words into the one line,
+  own lines and labelled messages appended in order. With no own words
+  and no message the bytes and the path are those of the one line
+  (`Effect::SendAnswer`); otherwise `Effect::SendTyped` reaches
+  `ProcessHost::send_typed`, which tmux runs as `send-keys -H` of the
+  text with LF line breaks, TAB as a space, other control characters
+  removed and one trailing space (a final `\` or an open emoji popup
+  would otherwise take the Enter), then Enter after 150 ms (spike
+  `20261207-2116-typed-newline`). Claude Code takes that as one typed
+  prompt, where a paste of more than three lines is marked as pasted.
+  The base text tells a Claude Code agent that an `other:` line answers
+  that item only, already recorded, and that `Owner message: ` starts a
+  message to it that answers nothing. Codex gets neither form: its
+  `other` and message box are disabled with the reason its options give.
+  `tests/live.rs`'s `items_typed_send_live` passed (2026-12-07, Claude
+  Code 2.1.339, haiku): one `send_typed` of an option answer, an
+  own-words answer with a comma and a message with a blank line and
+  non-ASCII text, 3,950 characters, arrived as one user record with no
+  paste marker; the agent carried out D1 and D2 and left D3, which only
+  the message named, open.
 - **A removed agent.** `standing.remove` trashes the record and leaves
   the items file; an agent made again under the name (once the remove's
   undo window has closed) reads it back, keys continuing from the old
@@ -5422,7 +5487,7 @@ Known gaps:
 - Codex shows its options only as text in its own reply.
 - A crash between a Send's save and the keys reaching the pane keeps the
   answers recorded but never typed; the agent sees them on its next
-  `list`. A held line is not on the record either, so a restart drops it
+  `list`. A held send is not on the record either, so a restart drops it
   the same way.
 - A running agent learns the line of several answers only at its next
   Restart, which rewrites the base text; one started before reads the
@@ -5430,6 +5495,18 @@ Known gaps:
 - No headset or web surface chooses or sends answers.
 - An option word with a comma, opened before commas were refused,
   cannot be sent from the card; the owner types it instead.
+- The card's message is not stored. A restart drops a held one, and a
+  pane write that fails loses it with only the failure notice.
+- A typed send under Claude Code's vim mode, or with `chat:newline`
+  rebound, is not measured; neither is typed text past 4.2 KB, hence
+  `SEND_MAX`.
+- If an agent exits without saying so and leaves a shell in its pane,
+  each typed line of a send would run there as a command.
+- A running agent learns "other" and the message label at its next
+  Restart; the card's hovers say so, and nothing marks an agent whose
+  base text is older than the build.
+- Why spike 15 saw a typed blank line submit, which Claude Code
+  2.1.337 and 2.1.339 did not, is not known.
 - A `.bak` read in place of an unreadable file is logged, not shown.
 
 ## Local network after a relaunch (2026-12-07)

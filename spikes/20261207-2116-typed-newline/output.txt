@@ -1,0 +1,189 @@
+=== typed-2 (typed, 46 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: ship after lunch
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: ship after lunch'
+sent text found whole: True
+
+=== typed-blank (typed, 75 chars, 6 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: first line
+
+  third line
+  fourth line
+  fifth line
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: first line\n\nthird line\nfourth line\nfifth line'
+sent text found whole: True
+
+=== typed-long (typed, 1271 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file
+  Owner message: This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the
+  owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This
+  sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is
+  long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner
+  message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence
+  pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long.
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads  [...1270 chars...] e so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long.'
+sent text found whole: False
+
+=== typed-4k (typed, 4206 chars, 21 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so
+  it is long.
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so
+  it is long.
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so
+  it is long.
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so
+  it is long.
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so
+  it is long.
+  This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so
+  it is long.  END
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file\nOwner message: This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. \nThis sentence pads [...4206 chars...] it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long.  END'
+sent text found whole: True
+
+=== backslash-2 (backslash, 46 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: ship after lunch
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: ship after lunch'
+sent text found whole: True
+
+=== paste-2 (paste, 46 chars, 2 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: ship after lunch
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: ship after lunch'
+sent text found whole: True
+
+=== paste-3 (paste, 37 chars, 3 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+                                                                                                                                                                                 ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ d1 file, d2 no
+  Owner message: one
+  two
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)
+--- 1 user record(s)
+origin='human' pasted_content=False
+'d1 file, d2 no\nOwner message: one\ntwo'
+sent text found whole: True
+
+=== paste-5 (paste, 48 chars, 5 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+
+                                                                                                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ [Pasted text #1 +4 lines]
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  paste again to expand
+--- 1 user record(s)
+origin='human' pasted_content=True
+'\n\n<pasted_content id="7145">\nd1 file, d2 no\nOwner message: one\ntwo\nthree\nfour\n</pasted_content id="7145">\n'
+sent text found whole: True
+
+=== paste-4k (paste, 4206 chars, 21 lines, 2004=1)
+--- screen at the Enter (last 14 rows)
+
+
+
+
+
+
+
+
+
+                                                                                                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ [Pasted text #1 +20 lines]
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  paste again to expand
+--- 1 user record(s)
+origin='human' pasted_content=True
+'\n\n<pasted_content id="c3eb">\nd1 file\nOwner message: This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it is long. This sentence pads the owner message so it [...4264 chars...] s the owner message so it is long. This sentence pads the owner message so it is long.  END\n</pasted_content id="c3eb">\n'
+sent text found whole: True
+
