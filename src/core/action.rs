@@ -1468,10 +1468,11 @@ pub struct AppCore {
     /// waiting for the pane to be between turns. Transient: a restart
     /// drops it, and the answers stay on the record.
     pub(super) held_items: Vec<(RecordId, String)>,
-    /// Records whose answered ask was just typed, before the hook event
-    /// that opens its turn is read: `Activity` still says `Idle`, so a
-    /// held line of item answers must not follow it. Cleared by the next
-    /// event that moves the activity. Transient.
+    /// Records something was just typed into for the agent's next turn:
+    /// an answered ask, a held line of answers, the launch brief or a
+    /// ticket wait's line. Nothing else is typed while one is here, so
+    /// each prompt arrives alone. Cleared by the next event that moves
+    /// the activity. Transient.
     pub(super) answer_typed: Vec<RecordId>,
     /// What is known about local network access under the tmux server.
     /// Transient: every start asks again.
@@ -1481,6 +1482,13 @@ pub struct AppCore {
     /// server outlived its app and warns before an update. Set once
     /// before start.
     pub(super) host_socket: Option<String>,
+    /// While status polls do not answer: when they stopped, and whether
+    /// the notice that the runner is not answering was raised in this
+    /// outage. Transient.
+    pub(super) runner_silence: Option<(Duration, bool)>,
+    /// The agents whose ticket wait writes are failing and were said so;
+    /// any save that lands for one removes it. Transient.
+    pub(super) ticket_saves_failing: std::collections::BTreeSet<String>,
 }
 
 impl AppCore {

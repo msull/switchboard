@@ -1409,6 +1409,10 @@ pub struct ChecksView {
     pub env: bool,
 }
 
+/// The reason a ticket closes with when its last stage is done, as
+/// opposed to a close by hand or for an error.
+pub const DONE_REASON: &str = "every stage is done";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DecisionView {
@@ -1445,6 +1449,9 @@ pub struct DecisionView {
     /// a pending decision, the one answer of an answered one. Empty from
     /// a runner that predates it, or whose pipeline copy is unreadable.
     pub note_routes: Vec<NoteRouteView>,
+    /// The head of the attempt the decision is about, when it has one
+    /// and that attempt recorded a head. `None` from an older runner.
+    pub head: Option<String>,
 }
 
 /// Where a note given with `answer` goes. Neither `goes_to` nor

@@ -190,6 +190,47 @@ mod tests {
     }
 
     #[test]
+    fn a_version_1_wait_reads_with_no_ticket_and_a_ticket_wait_round_trips() {
+        use crate::core::items::{Fired, TicketWait, TicketWhat};
+        let dir = tempfile::tempdir().unwrap();
+        let files = ItemFiles::new(dir.path());
+        let root = dir.path().join("standing-items");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("ops.json"),
+            r#"{"schema_version":1,"next":2,"items":[{"key":"D1","state":"waiting","title":"t","waits_on":{"event":"CI","next":"deploy"},"opened_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}]}"#,
+        )
+        .unwrap();
+        let mut read = files.load("ops").unwrap().unwrap();
+        let wait = read.items[0].waits_on.as_mut().unwrap();
+        assert_eq!(wait.event.as_deref(), Some("CI"));
+        assert_eq!(wait.ticket, None);
+        wait.ticket = Some(TicketWait {
+            ticket: "8a0dd2c1".into(),
+            host: None,
+            what: TicketWhat::Stage,
+            stage: 2,
+            told: vec!["d1".into()],
+            fired: Some(Fired {
+                at: UNIX_EPOCH + Duration::from_secs(9),
+                mark: "parked".into(),
+                line: "a line".into(),
+                sent: None,
+            }),
+        });
+        files.save("ops", &read).unwrap();
+        let back = files.load("ops").unwrap().unwrap();
+        assert_eq!(back.schema_version, ITEMS_SCHEMA_VERSION);
+        assert_eq!(
+            back,
+            ItemStore {
+                schema_version: ITEMS_SCHEMA_VERSION,
+                ..read
+            }
+        );
+    }
+
+    #[test]
     fn an_unreadable_file_falls_back_to_its_backup() {
         let dir = tempfile::tempdir().unwrap();
         let files = ItemFiles::new(dir.path());

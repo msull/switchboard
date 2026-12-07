@@ -16775,6 +16775,9 @@ mod items {
                 next: "merge it".into(),
                 authorized: true,
                 note: None,
+                ticket: None,
+                host: None,
+                what: None,
             },
             40,
         );
@@ -17175,8 +17178,9 @@ mod items {
         };
         core.session_mut(id).unwrap().asking = Some(ask(10));
         assert!(core.deliver_answer(id, &mut crate::core::action::Out::default()));
+        // A second answer waits for the end of the turn the first opens.
         core.session_mut(id).unwrap().asking = Some(ask(11));
-        assert!(core.deliver_answer(id, &mut crate::core::action::Out::default()));
+        assert!(!core.deliver_answer(id, &mut crate::core::action::Out::default()));
         assert_eq!(core.answer_typed, vec![id]);
         let project = core.workspaces[0].project.id;
         core.dispatch(AppAction::RemoveProject(project), Clock::at(30));
@@ -17562,8 +17566,11 @@ mod items {
             next: "x".into(),
             authorized: false,
             note: None,
+            ticket: None,
+            host: None,
+            what: None,
         };
-        assert!(call_ok(&mut core, id, "f", nothing, 15).contains("--due or --on"));
+        assert!(call_ok(&mut core, id, "f", nothing, 15).contains("--due, --on or --on-ticket"));
         call_ok(
             &mut core,
             id,
@@ -17611,6 +17618,9 @@ mod items {
                 next: "deploy".into(),
                 authorized: false,
                 note: None,
+                ticket: None,
+                host: None,
+                what: None,
             },
             11,
         );
@@ -18175,6 +18185,9 @@ mod items {
             next: "merge".into(),
             authorized: true,
             note: None,
+            ticket: None,
+            host: None,
+            what: None,
         };
         call_ok(&mut core, id, "w", wait, 5000);
         let call = AmendCall {
@@ -18390,6 +18403,904 @@ mod items {
             export.contains("## D1") && !export.contains("## D2"),
             "{export}"
         );
+    }
+    mod ticket_waits {
+        use super::*;
+        use crate::core::items::{TicketWait, TicketWhat};
+        use crate::core::ticket_waits::{EVENT_PREFIX, RUNNER_SILENT};
+        use crate::ports::dispatch::{DONE_REASON, DecisionView, Status, TicketView};
+
+        const NEXT: &str = "look at it";
+
+        fn ticket(id: &str, word: &str, at: usize) -> TicketView {
+            TicketView {
+                id: id.into(),
+                state: word.into(),
+                stages: vec!["plan".into(), "review".into(), "build".into()],
+                stage: at,
+                ..TicketView::default()
+            }
+        }
+
+        fn ended(id: &str, state: &str, reason: &str) -> TicketView {
+            TicketView {
+                reason: Some(reason.into()),
+                ..ticket(id, state, 1)
+            }
+        }
+
+        fn pending(id: &str, name: &str, head: Option<&str>) -> DecisionView {
+            DecisionView {
+                id: id.into(),
+                ticket: "t1".into(),
+                name: name.into(),
+                state: "pending".into(),
+                head: head.map(Into::into),
+                ..DecisionView::default()
+            }
+        }
+
+        fn asking(state: &str, decisions: Vec<DecisionView>) -> TicketView {
+            TicketView {
+                decisions,
+                ..ticket("t1", state, 0)
+            }
+        }
+
+        /// Every save among `effects` lands, as the shell runs them, and
+        /// the saves that follow do too; the other effects.
+        fn settle(core: &mut AppCore, mut effects: Vec<Effect>, at: u64) -> Vec<Effect> {
+            let mut kept = Vec::new();
+            while !effects.is_empty() {
+                let mut next = Vec::new();
+                for effect in effects {
+                    match effect {
+                        Effect::SaveItems { agent, store, then } => next.extend(core.dispatch(
+                            AppAction::ItemsSaved {
+                                agent,
+                                store,
+                                result: Ok(()),
+                                then,
+                            },
+                            Clock::at(at),
+                        )),
+                        other => kept.push(other),
+                    }
+                }
+                effects = next;
+            }
+            kept
+        }
+
+        /// A status poll answered with `tickets`, or not answered.
+        fn poll(core: &mut AppCore, tickets: Option<Vec<TicketView>>, at: u64) -> Vec<Effect> {
+            let status = tickets.map(|tickets| Status {
+                tickets,
+                ..Status::default()
+            });
+            let effects = core.dispatch(AppAction::DispatchStatus(status), Clock::at(at));
+            settle(core, effects, at)
+        }
+
+        fn wait_on(key: &str, ticket: &str, what: Option<&str>, host: Option<&str>) -> ItemCall {
+            ItemCall::Wait {
+                key: key.into(),
+                due: None,
+                event: None,
+                next: NEXT.into(),
+                authorized: false,
+                note: None,
+                ticket: Some(ticket.into()),
+                host: host.map(Into::into),
+                what: what.map(Into::into),
+            }
+        }
+
+        fn arm(core: &mut AppCore, id: RecordId, key: &str, what: Option<&str>, at: u64) -> String {
+            call_ok(
+                core,
+                id,
+                &format!("arm-{at}"),
+                wait_on(key, "t1", what, None),
+                at,
+            )
+        }
+
+        /// A standing agent with the question D1, mid-turn, and a runner
+        /// that answers with `t1` active at its first stage.
+        fn armed(kind: SessionKind, what: Option<&str>) -> (AppCore, RecordId) {
+            let (mut core, id) = core_with(kind, true);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 4);
+            let reply = arm(&mut core, id, "D1", what, 5);
+            assert!(reply.starts_with("D1 waiting on ticket t1"), "{reply}");
+            (core, id)
+        }
+
+        fn wait_of(core: &AppCore, key: &str) -> TicketWait {
+            store(core)
+                .item(key)
+                .and_then(|i| i.waits_on.clone())
+                .and_then(|w| w.ticket)
+                .expect("a ticket wait")
+        }
+
+        fn fired_line(core: &AppCore, key: &str) -> Option<String> {
+            wait_of(core, key).fired.map(|f| f.line)
+        }
+
+        /// `list --waits` as the helper gets it, from the views every
+        /// helper read renders.
+        fn waits_list(core: &AppCore, id: RecordId) -> String {
+            let (_, items) = core
+                .agent_items(id, TOKEN, Clock::at(5).wall)
+                .expect("the agent's items");
+            let (codex, runner_down) = core.waits_context(id);
+            crate::core::ticket_waits::waits_text(&items, codex, runner_down)
+        }
+
+        const SPENT: &str = "This wait has fired and is no longer armed: arm it again or close";
+
+        fn line(key: &str, event: &str) -> String {
+            format!("{EVENT_PREFIX}: {key} {event}. {SPENT} {key}. Then: {NEXT}")
+        }
+
+        /// The line of a `what` wait that ended the other way.
+        fn unmet(key: &str, event: &str, what: &str) -> String {
+            format!(
+                "{EVENT_PREFIX}: {key} {event}. {SPENT} {key}. The wait was for {what}, so do not do its next step"
+            )
+        }
+
+        fn stop(core: &mut AppCore, id: RecordId, at: u64) -> Vec<Effect> {
+            let kind = EventKind::Stopped {
+                last_message: None,
+                pending: None,
+            };
+            let effects = core.dispatch(hook(id, kind, at), Clock::at(at));
+            settle(core, effects, at)
+        }
+
+        fn submitted(core: &mut AppCore, id: RecordId, at: u64) {
+            core.dispatch(hook(id, EventKind::PromptSubmitted, at), Clock::at(at));
+        }
+
+        fn listed(core: &mut AppCore, id: RecordId, at: u64) -> Vec<Effect> {
+            let effects = core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(at));
+            settle(core, effects, at)
+        }
+
+        #[test]
+        fn arming_is_refused_for_another_host_a_silent_runner_or_an_unknown_ticket() {
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            let refused = |core: &mut AppCore, call: ItemCall, at: u64| {
+                let reply = call_ok(core, id, &format!("r{at}"), call, at);
+                assert!(reply.starts_with("refused"), "{reply}");
+                reply
+            };
+            let reply = refused(&mut core, wait_on("D1", "t1", None, None), 10);
+            assert!(reply.contains("runner is not answering"), "{reply}");
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 20);
+            let reply = refused(&mut core, wait_on("D1", "t1", None, Some("studio")), 21);
+            assert!(
+                reply.contains("waiting on another host's ticket is not supported yet"),
+                "{reply}"
+            );
+            let reply = refused(&mut core, wait_on("D1", "t9", None, None), 22);
+            assert!(reply.contains("no ticket t9"), "{reply}");
+            let reply = refused(&mut core, wait_on("D1", "t1", Some("soon"), None), 23);
+            assert!(reply.contains("--for takes"), "{reply}");
+            let no_ticket = ItemCall::Wait {
+                key: "D1".into(),
+                due: Some("2030-01-01T00:00:00Z".into()),
+                event: None,
+                next: NEXT.into(),
+                authorized: false,
+                note: None,
+                ticket: None,
+                host: None,
+                what: Some("stage".into()),
+            };
+            let reply = refused(&mut core, no_ticket, 24);
+            assert!(reply.contains("go with --on-ticket"), "{reply}");
+            poll(&mut core, None, 30);
+            let reply = refused(&mut core, wait_on("D1", "t1", None, None), 31);
+            assert!(reply.contains("runner is not answering"), "{reply}");
+            assert_eq!(
+                store(&core).item("D1").unwrap().state,
+                ItemState::NeedsAnswer
+            );
+
+            poll(&mut core, Some(vec![ticket("t1", "active", 1)]), 40);
+            let reply = call_ok(
+                &mut core,
+                id,
+                "ok",
+                wait_on("D1", "t1", None, Some("local")),
+                41,
+            );
+            assert!(
+                reply.starts_with("D1 waiting on ticket t1 (decision)"),
+                "{reply}"
+            );
+            assert!(reply.contains("types one line"), "{reply}");
+            let wait = wait_of(&core, "D1");
+            assert_eq!(wait.what, TicketWhat::Decision);
+            assert_eq!((wait.host, wait.stage), (None, 1));
+            assert!(wait.told.is_empty() && wait.fired.is_none());
+            // Armed, not fired: nothing fires until a poll says so.
+            let row = &core
+                .item_board("ops", Clock::at(42).wall, UNIX_EPOCH)
+                .waiting[0];
+            assert_eq!(row.ticket.as_deref(), Some("ticket t1 (decision)"));
+            assert!(!row.runner_down);
+            poll(&mut core, None, 50);
+            let row = &core
+                .item_board("ops", Clock::at(51).wall, UNIX_EPOCH)
+                .waiting[0];
+            assert!(row.runner_down);
+            let list = waits_list(&core, id);
+            assert!(list.contains("armed on ticket t1 (decision)"), "{list}");
+            assert!(list.contains("runner is not answering"), "{list}");
+        }
+
+        #[test]
+        fn each_kind_fires_on_its_change_and_on_an_end() {
+            let head = Some("1a2b3c4d5e6f7a8b9c0d");
+            let cases: Vec<(Option<&str>, TicketView, Option<&str>)> = vec![
+                (
+                    None,
+                    asking("active", vec![pending("d1", "approve-plan", head)]),
+                    Some("ticket t1 asks decision d1 (approve-plan) at head 1a2b3c4d5e6f"),
+                ),
+                (
+                    Some("decision"),
+                    asking("active", vec![pending("d1", "approve-plan", None)]),
+                    Some("ticket t1 asks decision d1 (approve-plan)"),
+                ),
+                (None, ticket("t1", "active", 1), None),
+                (
+                    None,
+                    ended("t1", "parked", "too many reruns"),
+                    Some("ticket t1 parked: too many reruns"),
+                ),
+                (None, ended("t1", "parking", "too many reruns"), None),
+                (
+                    None,
+                    ended("t1", "closed", DONE_REASON),
+                    Some("ticket t1 finished: every stage is done"),
+                ),
+                (
+                    Some("stage"),
+                    ticket("t1", "active", 1),
+                    Some("ticket t1 moved to stage review"),
+                ),
+                (
+                    Some("stage"),
+                    asking("active", vec![pending("d1", "approve-plan", None)]),
+                    None,
+                ),
+                (
+                    Some("stage"),
+                    ended("t1", "closed", "closed by hand"),
+                    Some("ticket t1 closed: closed by hand"),
+                ),
+                (Some("done"), ended("t1", "parked", "stuck"), None),
+                (Some("done"), ticket("t1", "active", 2), None),
+                (Some("done"), ended("t1", "closing", DONE_REASON), None),
+                (
+                    Some("failed"),
+                    asking("active", vec![pending("d1", "rerun", None)]),
+                    None,
+                ),
+                (
+                    Some("failed"),
+                    ended("t1", "parked", "stuck"),
+                    Some("ticket t1 parked: stuck"),
+                ),
+            ];
+            for (what, view, event) in cases {
+                let (mut core, _) = armed(agent(), what);
+                let label = format!("{what:?} on {} {:?}", view.state, view.decisions);
+                poll(&mut core, Some(vec![view]), 10);
+                assert_eq!(
+                    fired_line(&core, "D1"),
+                    event.map(|e| line("D1", e)),
+                    "{label}"
+                );
+            }
+            // `done` and `failed` met, and each ended the other way.
+            for (what, reason, met) in [
+                ("done", DONE_REASON, true),
+                ("done", "closed by hand", false),
+                ("failed", "closed by hand", true),
+                ("failed", DONE_REASON, false),
+            ] {
+                let (mut core, _) = armed(agent(), Some(what));
+                poll(&mut core, Some(vec![ended("t1", "closed", reason)]), 10);
+                let word = if reason == DONE_REASON {
+                    "finished"
+                } else {
+                    "closed"
+                };
+                let event = format!("ticket t1 {word}: {reason}");
+                let want = if met {
+                    line("D1", &event)
+                } else {
+                    unmet("D1", &event, what)
+                };
+                assert_eq!(fired_line(&core, "D1"), Some(want), "{what} {reason}");
+            }
+            // A ticket the runner no longer lists ends any wait.
+            let gone = "ticket t1 is not in the runner's tickets; the wait ended";
+            for (what, want) in [
+                ("stage", line("D1", gone)),
+                ("done", unmet("D1", gone, "done")),
+            ] {
+                let (mut core, _) = armed(agent(), Some(what));
+                poll(&mut core, Some(vec![]), 10);
+                assert_eq!(fired_line(&core, "D1"), Some(want), "{what}");
+            }
+        }
+
+        #[test]
+        fn a_gate_already_pending_when_armed_fires_at_the_next_poll() {
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            let gate = asking("active", vec![pending("d1", "approve-plan", None)]);
+            poll(&mut core, Some(vec![gate.clone()]), 4);
+            arm(&mut core, id, "D1", None, 5);
+            assert_eq!(fired_line(&core, "D1"), None);
+            poll(&mut core, Some(vec![gate]), 6);
+            assert_eq!(wait_of(&core, "D1").fired.unwrap().mark, "d1");
+            let notes = store(&core).item("D1").unwrap().history.clone();
+            assert!(
+                notes.last().is_some_and(
+                    |h| h.kind == HistoryKind::Note && h.text.contains("asks decision d1")
+                ),
+                "{notes:?}"
+            );
+        }
+
+        #[test]
+        fn a_stuck_question_on_a_closing_or_parking_ticket_fires_a_decision_wait() {
+            for state in ["closing", "parking"] {
+                let (mut core, _) = armed(agent(), None);
+                poll(
+                    &mut core,
+                    Some(vec![asking(state, vec![pending("d2", "stuck", None)])]),
+                    10,
+                );
+                assert_eq!(
+                    fired_line(&core, "D1"),
+                    Some(line("D1", "ticket t1 asks decision d2 (stuck)")),
+                    "{state}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_stage_past_the_last_waits_for_the_close() {
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            poll(&mut core, Some(vec![ticket("t1", "active", 2)]), 4);
+            arm(&mut core, id, "D1", Some("stage"), 5);
+            poll(&mut core, Some(vec![ticket("t1", "active", 3)]), 6);
+            assert_eq!(fired_line(&core, "D1"), None);
+            let end = |state: &str| TicketView {
+                stage: 3,
+                ..ended("t1", state, DONE_REASON)
+            };
+            poll(&mut core, Some(vec![end("closing")]), 7);
+            assert_eq!(fired_line(&core, "D1"), None);
+            poll(&mut core, Some(vec![end("closed")]), 8);
+            assert_eq!(
+                fired_line(&core, "D1"),
+                Some(line("D1", "ticket t1 finished: every stage is done"))
+            );
+        }
+
+        #[test]
+        fn a_failed_poll_changes_no_wait() {
+            let (mut core, _) = armed(agent(), Some("done"));
+            let before = store(&core);
+            let effects = core.dispatch(AppAction::DispatchStatus(None), Clock::at(10));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::SaveItems { .. })),
+                "{effects:?}"
+            );
+            assert_eq!(store(&core), before);
+        }
+
+        #[test]
+        fn a_silent_runner_is_told_once_per_outage_and_only_with_a_wait_armed() {
+            let said = |core: &AppCore| {
+                core.notices()
+                    .iter()
+                    .filter(|n| n.text == RUNNER_SILENT)
+                    .count()
+            };
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            poll(&mut core, None, 1_000);
+            poll(&mut core, None, 40_000);
+            assert_eq!(said(&core), 0);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 50_000);
+            arm(&mut core, id, "D1", None, 50_100);
+            poll(&mut core, None, 60_000);
+            poll(&mut core, None, 89_000);
+            assert_eq!(said(&core), 0);
+            poll(&mut core, None, 90_000);
+            assert_eq!(said(&core), 1);
+            poll(&mut core, None, 150_000);
+            assert_eq!(said(&core), 1);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 160_000);
+            poll(&mut core, None, 170_000);
+            poll(&mut core, None, 200_000);
+            assert_eq!(said(&core), 2);
+        }
+
+        #[test]
+        fn a_line_typed_or_not_is_told_and_only_the_next_gate_fires_again() {
+            let gate = |ids: &[&str]| {
+                asking(
+                    "active",
+                    ids.iter()
+                        .map(|d| pending(d, "approve-plan", None))
+                        .collect(),
+                )
+            };
+            // Typed: fired and typed between turns, then armed again.
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            let effects = poll(&mut core, Some(vec![gate(&["d1"])]), 10_000);
+            assert_eq!(typed(&effects).len(), 1, "{effects:?}");
+            submitted(&mut core, id, 11_000);
+            let reply = arm(&mut core, id, "D1", None, 12_000);
+            assert!(!reply.contains("never typed"), "{reply}");
+            assert_eq!(wait_of(&core, "D1").told, ["d1"]);
+            poll(&mut core, Some(vec![gate(&["d1"])]), 13_000);
+            assert_eq!(fired_line(&core, "D1"), None);
+            poll(&mut core, Some(vec![gate(&["d1", "d2"])]), 14_000);
+            assert_eq!(wait_of(&core, "D1").fired.unwrap().mark, "d2");
+
+            // Not typed (mid-turn, and Codex): the reply quotes the line.
+            for kind in [agent(), codex()] {
+                let (mut core, id) = armed(kind, None);
+                poll(&mut core, Some(vec![gate(&["d1"])]), 10_000);
+                let old = fired_line(&core, "D1").unwrap();
+                let reply = arm(&mut core, id, "D1", None, 11_000);
+                assert!(reply.contains(&format!("never typed: {old}")), "{reply}");
+                poll(&mut core, Some(vec![gate(&["d1"])]), 12_000);
+                assert_eq!(fired_line(&core, "D1"), None, "{kind:?}");
+                assert!(typed(&stop(&mut core, id, 20_000)).is_empty());
+            }
+
+            // An end that is all the kind could report is refused once
+            // told; once the ticket is back it may end again.
+            let (mut core, id) = armed(agent(), Some("failed"));
+            poll(
+                &mut core,
+                Some(vec![ended("t1", "parked", "stuck")]),
+                10_000,
+            );
+            let reply = arm(&mut core, id, "D1", Some("failed"), 11_000);
+            assert!(
+                reply.contains("already parked, and this item was told"),
+                "{reply}"
+            );
+            assert!(wait_of(&core, "D1").fired.is_some());
+            poll(&mut core, Some(vec![ticket("t1", "active", 1)]), 12_000);
+            arm(&mut core, id, "D1", Some("failed"), 13_000);
+            assert!(wait_of(&core, "D1").told.is_empty());
+            poll(
+                &mut core,
+                Some(vec![ended("t1", "parked", "again")]),
+                14_000,
+            );
+            assert_eq!(
+                fired_line(&core, "D1"),
+                Some(line("D1", "ticket t1 parked: again"))
+            );
+        }
+
+        #[test]
+        fn a_park_already_told_still_arms_the_kinds_that_can_fire_later() {
+            let parked = || Some(vec![ended("t1", "parked", "stuck")]);
+            for (what, later, event) in [
+                (
+                    "done",
+                    ended("t1", "closed", DONE_REASON),
+                    "ticket t1 finished: every stage is done",
+                ),
+                (
+                    "decision",
+                    asking("active", vec![pending("d1", "x", None)]),
+                    "ticket t1 asks decision d1 (x)",
+                ),
+                (
+                    "stage",
+                    ticket("t1", "active", 2),
+                    "ticket t1 moved to stage build",
+                ),
+            ] {
+                let (mut core, id) = armed(agent(), None);
+                poll(&mut core, parked(), 10);
+                arm(&mut core, id, "D1", Some(what), 11);
+                poll(&mut core, parked(), 12);
+                assert_eq!(fired_line(&core, "D1"), None, "{what}");
+                poll(&mut core, Some(vec![later]), 13);
+                assert_eq!(fired_line(&core, "D1"), Some(line("D1", event)), "{what}");
+            }
+            // Brought back while the wait is armed, it can park again.
+            let (mut core, id) = armed(agent(), None);
+            poll(&mut core, parked(), 10);
+            arm(&mut core, id, "D1", None, 11);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 12);
+            assert!(wait_of(&core, "D1").told.is_empty());
+            poll(&mut core, parked(), 13);
+            assert_eq!(
+                fired_line(&core, "D1"),
+                Some(line("D1", "ticket t1 parked: stuck"))
+            );
+        }
+
+        #[test]
+        fn a_wait_with_no_ticket_quotes_the_line_it_replaces() {
+            let (mut core, id) = armed(agent(), None);
+            let gate = asking("active", vec![pending("d1", "x", None)]);
+            poll(&mut core, Some(vec![gate]), 10);
+            let old = fired_line(&core, "D1").unwrap();
+            let call = ItemCall::Wait {
+                key: "D1".into(),
+                due: None,
+                event: Some("the build".into()),
+                next: NEXT.into(),
+                authorized: false,
+                note: None,
+                ticket: None,
+                host: None,
+                what: None,
+            };
+            let reply = call_ok(&mut core, id, "w", call, 11);
+            assert_eq!(
+                reply,
+                format!("D1 waiting; it replaces a fired line never typed: {old}")
+            );
+        }
+
+        #[test]
+        fn a_save_that_keeps_failing_is_said_once_until_one_lands() {
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            let gate = || {
+                AppAction::DispatchStatus(Some(Status {
+                    tickets: vec![asking("active", vec![pending("d1", "x", None)])],
+                    ..Status::default()
+                }))
+            };
+            let fail = |core: &mut AppCore, effects: Vec<Effect>, at: u64| {
+                for effect in effects {
+                    if let Effect::SaveItems { agent, store, then } = effect {
+                        let failed = AppAction::ItemsSaved {
+                            agent,
+                            store,
+                            result: Err("disk full".into()),
+                            then,
+                        };
+                        core.dispatch(failed, Clock::at(at));
+                    }
+                }
+            };
+            let before = core.notices().len();
+            for at in [10_000, 12_000, 14_000] {
+                let effects = core.dispatch(gate(), Clock::at(at));
+                fail(&mut core, effects, at);
+            }
+            assert_eq!(core.notices().len(), before + 1);
+            // One that lands ends the stretch, so the next is said.
+            let effects = core.dispatch(gate(), Clock::at(16_000));
+            let Some(Effect::SaveItems { agent, store, then }) = effects.into_iter().next() else {
+                panic!("no save");
+            };
+            let landed = AppAction::ItemsSaved {
+                agent,
+                store,
+                result: Ok(()),
+                then,
+            };
+            let effects = core.dispatch(landed, Clock::at(16_000));
+            fail(&mut core, effects, 16_000);
+            assert_eq!(core.notices().len(), before + 2);
+        }
+
+        #[test]
+        fn a_line_fired_mid_turn_is_typed_at_the_stop_once() {
+            let (mut core, id) = armed(agent(), None);
+            let gate = asking("active", vec![pending("d1", "approve-plan", None)]);
+            let effects = poll(&mut core, Some(vec![gate]), 10_000);
+            assert!(typed(&effects).is_empty(), "{effects:?}");
+            let board = core.item_board("ops", Clock::at(11_000).wall, UNIX_EPOCH);
+            assert_eq!(board.answered[0].delivery, Some("waits to be typed"));
+            assert!(board.waiting.is_empty());
+            let want = line("D1", "ticket t1 asks decision d1 (approve-plan)");
+            assert_eq!(
+                typed(&stop(&mut core, id, 20_000)),
+                std::slice::from_ref(&want)
+            );
+            assert!(wait_of(&core, "D1").fired.unwrap().sent.is_some());
+            let board = core.item_board("ops", Clock::at(21_000).wall, UNIX_EPOCH);
+            assert_eq!(board.answered[0].fired.as_deref(), Some(want.as_str()));
+            assert_eq!(
+                board.answered[0].delivery,
+                Some("sent, not yet carried out")
+            );
+            // Neither a host list before the prompt is read nor the next
+            // turn's end types it again.
+            assert!(typed(&listed(&mut core, id, 22_000)).is_empty());
+            submitted(&mut core, id, 25_000);
+            assert!(typed(&stop(&mut core, id, 30_000)).is_empty());
+            assert!(typed(&listed(&mut core, id, 31_000)).is_empty());
+        }
+
+        #[test]
+        fn an_answer_held_answers_and_a_line_go_in_three_turns() {
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q1", question("Merge?"), 3);
+            call_ok(&mut core, id, "q2", question("Ship?"), 4);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 5);
+            arm(&mut core, id, "D2", None, 6);
+            let effects = send(&mut core, &[("D1", "merge")], 7);
+            settle(&mut core, effects, 7);
+            core.session_mut(id).unwrap().asking = Some(Ask {
+                answer: Some("yes".into()),
+                kind: AskKind::Confirm,
+                ..Ask::note("go?", Clock::at(8).wall)
+            });
+            let gate = asking("active", vec![pending("d1", "approve-plan", None)]);
+            poll(&mut core, Some(vec![gate]), 9_000);
+            let first = typed(&stop(&mut core, id, 10_000));
+            assert_eq!(first.len(), 1, "{first:?}");
+            assert!(!first[0].contains("d1 merge") && !first[0].contains(EVENT_PREFIX));
+            submitted(&mut core, id, 11_000);
+            assert_eq!(typed(&stop(&mut core, id, 12_000)), ["d1 merge"]);
+            assert!(typed(&listed(&mut core, id, 12_500)).is_empty());
+            submitted(&mut core, id, 13_000);
+            let third = typed(&stop(&mut core, id, 14_000));
+            assert_eq!(
+                third,
+                [line("D2", "ticket t1 asks decision d1 (approve-plan)")]
+            );
+        }
+
+        #[test]
+        fn two_events_go_in_two_turns_oldest_first() {
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q1", question("Merge?"), 3);
+            call_ok(&mut core, id, "q2", question("Ship?"), 4);
+            poll(
+                &mut core,
+                Some(vec![ticket("t1", "active", 0), ticket("t2", "active", 0)]),
+                5,
+            );
+            arm(&mut core, id, "D2", None, 6);
+            call_ok(&mut core, id, "a1", wait_on("D1", "t2", None, None), 7);
+            poll(
+                &mut core,
+                Some(vec![ended("t1", "parked", "a"), ticket("t2", "active", 0)]),
+                8_000,
+            );
+            poll(
+                &mut core,
+                Some(vec![ended("t1", "parked", "a"), ended("t2", "parked", "b")]),
+                9_000,
+            );
+            let first = typed(&stop(&mut core, id, 10_000));
+            assert_eq!(first, [line("D2", "ticket t1 parked: a")]);
+            submitted(&mut core, id, 11_000);
+            let second = typed(&stop(&mut core, id, 12_000));
+            assert_eq!(second, [line("D1", "ticket t2 parked: b")]);
+        }
+
+        #[test]
+        fn a_line_waits_out_the_owners_typing_and_the_launch_brief() {
+            let gate = || Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.dispatch(AppAction::InputTyped { id }, Clock::at(10_000));
+            assert!(typed(&poll(&mut core, gate(), 11_000)).is_empty());
+            assert!(typed(&listed(&mut core, id, 40_000)).is_empty());
+            assert_eq!(typed(&listed(&mut core, id, 71_000)).len(), 1);
+
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.session_mut(id)
+                .unwrap()
+                .standing
+                .as_mut()
+                .unwrap()
+                .brief_pending = true;
+            assert!(typed(&poll(&mut core, gate(), 11_000)).is_empty());
+            core.session_mut(id)
+                .unwrap()
+                .standing
+                .as_mut()
+                .unwrap()
+                .brief_pending = false;
+            assert_eq!(typed(&listed(&mut core, id, 12_000)).len(), 1);
+        }
+
+        #[test]
+        fn a_line_typed_between_turns_leaves_an_open_question_standing() {
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
+            let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
+            // A second fire before the prompt is read types nothing more.
+            call_ok(&mut core, id, "q2", question("Ship?"), 10_500);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 10_600);
+            call_ok(
+                &mut core,
+                id,
+                "a2",
+                wait_on("D2", "t1", Some("done"), None),
+                10_700,
+            );
+            let effects = poll(
+                &mut core,
+                Some(vec![ended("t1", "closed", "by hand")]),
+                10_800,
+            );
+            assert!(typed(&effects).is_empty(), "{effects:?}");
+            submitted(&mut core, id, 11_000);
+            assert!(core.session(id).unwrap().asking.is_some());
+        }
+
+        #[test]
+        fn a_line_owed_with_no_pane_is_typed_once_in_the_next_session() {
+            let (mut core, id) = core_with(agent(), false);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 4);
+            arm(&mut core, id, "D1", None, 5);
+            let notices = core.notices().len();
+            let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            assert!(typed(&poll(&mut core, gate, 10_000)).is_empty());
+            assert_eq!(core.notices().len(), notices);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            assert_eq!(typed(&listed(&mut core, id, 20_000)).len(), 1);
+            assert!(typed(&listed(&mut core, id, 21_000)).is_empty());
+            // A store read back with the line sent types nothing.
+            let saved = store(&core);
+            let (mut core, id) = core_with(agent(), true);
+            core.dispatch(
+                AppAction::ItemsLoaded {
+                    agent: "ops".into(),
+                    result: Ok(Some(saved)),
+                },
+                Clock::at(3),
+            );
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            assert!(typed(&listed(&mut core, id, 30_000)).is_empty());
+        }
+
+        #[test]
+        fn a_line_owed_through_a_server_restart_stays_owed_for_the_next_session() {
+            let (mut core, id) = armed(agent(), None);
+            let gate = asking("active", vec![pending("d1", "approve-plan", None)]);
+            assert!(typed(&poll(&mut core, Some(vec![gate]), 10_000)).is_empty());
+            let e = core.dispatch(AppAction::RestartHost, Clock::at(11_000));
+            assert!(e.iter().any(|e| matches!(e, Effect::ShutDownHost)));
+            // The turn's end and a list while the server goes type nothing
+            // and leave the line unsent.
+            assert!(typed(&stop(&mut core, id, 12_000)).is_empty());
+            assert!(typed(&listed(&mut core, id, 13_000)).is_empty());
+            assert!(wait_of(&core, "D1").fired.unwrap().sent.is_none());
+            let e = core.dispatch(
+                AppAction::HostShutDown { result: Ok(()) },
+                Clock::at(14_000),
+            );
+            assert!(typed(&settle(&mut core, e, 14_000)).is_empty());
+            let e = core.dispatch(AppAction::HostListed(vec![]), Clock::at(15_000));
+            assert!(typed(&settle(&mut core, e, 15_000)).is_empty());
+            assert!(wait_of(&core, "D1").fired.unwrap().sent.is_none());
+            // The agent's next session takes it once, like any line owed
+            // with no pane.
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            let want = line("D1", "ticket t1 asks decision d1 (approve-plan)");
+            assert_eq!(
+                typed(&listed(&mut core, id, 20_000)),
+                std::slice::from_ref(&want)
+            );
+            assert!(wait_of(&core, "D1").fired.unwrap().sent.is_some());
+            assert!(typed(&listed(&mut core, id, 21_000)).is_empty());
+        }
+
+        #[test]
+        fn closing_the_item_cancels_its_line_and_a_locked_store_fires_nothing() {
+            let gate = || Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            for close in ["done", "drop"] {
+                let (mut core, id) = armed(agent(), None);
+                poll(&mut core, gate(), 10_000);
+                let call = if close == "done" {
+                    ItemCall::Done {
+                        key: "D1".into(),
+                        note: None,
+                    }
+                } else {
+                    ItemCall::Drop {
+                        key: "D1".into(),
+                        note: None,
+                    }
+                };
+                call_ok(&mut core, id, "c", call, 11_000);
+                assert!(typed(&stop(&mut core, id, 20_000)).is_empty(), "{close}");
+            }
+            let (mut core, _) = armed(agent(), None);
+            core.seed_status(None, None, true);
+            let effects = core.dispatch(
+                AppAction::DispatchStatus(gate().map(|tickets| Status {
+                    tickets,
+                    ..Status::default()
+                })),
+                Clock::at(10_000),
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::SaveItems { .. })),
+                "{effects:?}"
+            );
+        }
+
+        #[test]
+        fn a_reason_with_newlines_makes_one_line() {
+            let (mut core, _) = armed(agent(), Some("failed"));
+            let reason = "the gate failed:\nexit 1\r\n\tsee \u{1b}[31mlog";
+            poll(&mut core, Some(vec![ended("t1", "parked", reason)]), 10);
+            let fired = fired_line(&core, "D1").unwrap();
+            assert!(!fired.chars().any(char::is_control), "{fired:?}");
+            assert_eq!(
+                fired,
+                line(
+                    "D1",
+                    "ticket t1 parked: the gate failed: exit 1 see [31mlog"
+                )
+            );
+        }
+
+        #[test]
+        fn a_codex_wait_fires_on_the_card_and_in_the_list_and_is_never_typed() {
+            let (mut core, id) = core_with(codex(), true);
+            call_ok(&mut core, id, "q", question("Merge?"), 3);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 4);
+            let reply = arm(&mut core, id, "D1", None, 5);
+            assert!(
+                reply.contains("nothing is typed into a Codex session"),
+                "{reply}"
+            );
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            assert!(typed(&poll(&mut core, gate, 10_000)).is_empty());
+            assert!(typed(&listed(&mut core, id, 11_000)).is_empty());
+            assert_eq!(wait_of(&core, "D1").fired.unwrap().sent, None);
+            let board = core.item_board("ops", Clock::at(12_000).wall, UNIX_EPOCH);
+            assert_eq!(board.answered[0].delivery, Some("not delivered to Codex"));
+            let list = waits_list(&core, id);
+            assert!(
+                list.starts_with("D1 Merge?: FIRED (not typed into a Codex session): "),
+                "{list}"
+            );
+        }
+
+        #[test]
+        fn the_waits_list_says_when_there_are_none() {
+            let (core, id) = core_with(agent(), true);
+            assert_eq!(waits_list(&core, id), "no armed waits");
+        }
     }
 }
 

@@ -8643,6 +8643,21 @@ fn the_instructions_editor_saves_the_owners_text() {
 
 // --- a standing agent's items card
 
+/// A wait on a due time, authorized, as `wait <key> --due .. --then ..`.
+fn due_wait(key: &str, due: &str, next: &str) -> switchboard_control::ItemCall {
+    switchboard_control::ItemCall::Wait {
+        key: key.into(),
+        due: Some(due.into()),
+        event: None,
+        next: next.into(),
+        authorized: true,
+        note: None,
+        ticket: None,
+        host: None,
+        what: None,
+    }
+}
+
 /// A working set holding `ops`'s items card, `ops` a Claude Code
 /// standing agent whose pane runs when `running`. Its items: two that
 /// need the owner (a question, a to-do), one answered, one waiting past
@@ -8716,14 +8731,7 @@ fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboar
             words: "merge".into(),
         },
         question("Rotate the key?"),
-        ItemCall::Wait {
-            key: "D4".into(),
-            due: Some("2001-01-01T00:00:00Z".into()),
-            event: None,
-            next: "rotate it".into(),
-            authorized: true,
-            note: None,
-        },
+        due_wait("D4", "2001-01-01T00:00:00Z", "rotate it"),
         question("Old question"),
         ItemCall::Drop {
             key: "D5".into(),
@@ -8763,6 +8771,80 @@ fn the_items_card_groups_counts_and_marks_what_is_due() {
     harness.get_by_label("due");
     harness.get_by_label("then: rotate it");
     assert!(harness.query_by_label("Old question").is_none());
+}
+
+#[test]
+fn the_items_card_shows_a_ticket_wait_armed_and_fired_and_a_note_that_never_fires() {
+    use switchboard::core::items::{Fired, ItemState, ItemStore, TicketWait, TicketWhat, apply};
+    use switchboard_control::ItemCall;
+    let (mut harness, _) = items_harness(true);
+    let now = SystemTime::now();
+    let open = |title: &str| ItemCall::Open {
+        parent: None,
+        title: title.into(),
+        body: String::new(),
+        options: vec![],
+        todo: true,
+        links: vec![],
+        detail: String::new(),
+    };
+    let noted = ItemCall::Wait {
+        key: "D2".into(),
+        due: None,
+        event: Some("CI is green".into()),
+        next: "merge".into(),
+        authorized: false,
+        note: None,
+        ticket: None,
+        host: None,
+        what: None,
+    };
+    let mut store = ItemStore::default();
+    for call in [open("Plan review"), open("Merge"), open("Deploy"), noted] {
+        store = apply(&store, call, now).expect("a valid call").0;
+    }
+    let mut wait = |key: &str, fired: Option<Fired>| {
+        let item = store.items.iter_mut().find(|i| i.key == key).unwrap();
+        item.state = ItemState::Waiting;
+        item.waits_on = Some(switchboard::core::items::WaitsOn {
+            due: None,
+            event: None,
+            next: "read the plan".into(),
+            authorized: false,
+            ticket: Some(TicketWait {
+                ticket: "8a0dd2c1".into(),
+                host: None,
+                what: TicketWhat::Decision,
+                stage: 0,
+                told: vec![],
+                fired,
+            }),
+        });
+    };
+    wait("D1", None);
+    let line = "Switchboard ticket event, not the owner: D3 ticket 8a0dd2c1 parked: stuck. Then: read the plan";
+    wait(
+        "D3",
+        Some(Fired {
+            at: now,
+            mark: "parked".into(),
+            line: line.into(),
+            sent: None,
+        }),
+    );
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(store)),
+    });
+    harness.run_steps(2);
+    harness.get_by_label("WAITING 2");
+    harness.get_by_label("ANSWERED 1");
+    harness.get_by_label("on ticket 8a0dd2c1 (decision)");
+    // No status has answered in the harness.
+    harness.get_by_label("runner not answering");
+    harness.get_by_label("on CI is green (a note; does not fire)");
+    harness.get_by_label(line);
+    harness.get_by_label("waits to be typed");
 }
 
 fn sent_items(harness: &Harness<'static, SwitchboardApp>) -> Vec<AppAction> {

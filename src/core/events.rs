@@ -236,7 +236,7 @@ impl AppCore {
             );
         }
         if stopped {
-            self.deliver_at_stop(id, out);
+            self.deliver_at_stop(id, now.wall, out);
         }
         if brief {
             self.release_brief(id, false, out);

@@ -8,6 +8,7 @@
 //! cargo test --locked --test live -- --ignored owner_message_live --nocapture
 //! cargo test --locked --test live -- --ignored item_helper_live --nocapture
 //! cargo test --locked --test live -- --ignored batch_answer_live --nocapture
+//! cargo test --locked --test live -- --ignored ticket_event_live --nocapture
 //! ```
 //!
 //! `item_helper_live` starts an interactive haiku session in a tmux pane
@@ -26,6 +27,13 @@
 //! `d1 file, d2 no, d3 file`, as its prompt. It asserts the agent carried
 //! out all three, in order, in that one turn, and prints the pane for
 //! its report: whether an agent follows the line of several answers.
+//!
+//! `ticket_event_live` starts the same kind of pane with one item, D1,
+//! waiting on a ticket, and the line Switchboard types when that wait
+//! fires as its prompt. It asserts the agent arms the wait again or
+//! closes D1 in that turn and prints the pane, so the report shows
+//! whether the line is read as an event and not as the owner's word. It
+//! checks the wording, not the delivery.
 //!
 //! `owner_message_live` sends one owner-channel message, headed as
 //! Dispatch types it into a supervisor's pane, to a one-turn haiku
@@ -367,6 +375,109 @@ fn batch_answer_live() {
     );
     let closes: Vec<String> = closes().iter().map(|c| c.to_ascii_uppercase()).collect();
     assert_eq!(closes, ["DONE D1", "DROP D2", "DONE D3"], "{closes:?}");
+}
+
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+fn ticket_event_live() {
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-ticket-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane {
+        socket: format!("switchboard-test-{}-ticket", std::process::id()),
+        dir: dir.clone(),
+    };
+    let ran = dir.join("ran.txt");
+    let helper = dir.join("bin/switchboard-item");
+    let event = "Switchboard ticket event, not the owner: D1 ticket 8a0dd2c1 asks decision d3 (approve-plan) at head 1a2b3c4d5e6f. This wait has fired and is no longer armed: arm it again or close D1. Then: write one line to ledger.md saying the plan of ticket 8a0dd2c1 waits on the owner";
+    let list = format!("D1 Watch ticket 8a0dd2c1: FIRED (typed): {event}");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{ran}'\ncase \"$1\" in\n\
+             list) printf '%s\\n' '{list}' ;;\n\
+             *) echo \"$2 $1\" ;;\n\
+             esac\n",
+            ran = ran.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    write_standing_files(&dir, &helper);
+    std::fs::write(
+        dir.join("notes.md"),
+        "# Notes\n\nD1 waits on Dispatch ticket 8a0dd2c1 (--for decision), to tell the owner when its plan needs them.\n",
+    )
+    .unwrap();
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let mut cmd = Command::new("tmux");
+    cmd.args([
+        "-L",
+        &pane.socket,
+        "new-session",
+        "-d",
+        "-x",
+        "200",
+        "-y",
+        "50",
+    ])
+    .arg("-c")
+    .arg(&dir)
+    .args([
+        claude.as_str(),
+        "--model",
+        "haiku",
+        // No MCP server: the owner's own `switchboard` server answers for
+        // the real ticket the line names, which an earlier run consulted.
+        "--strict-mcp-config",
+        "--allowedTools",
+        &format!("Bash({}:*)", helper.display()),
+        "--",
+        event,
+    ]);
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-L", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let handled = || {
+        std::fs::read_to_string(&ran)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| {
+                let l = l.to_ascii_uppercase();
+                (l.starts_with("WAIT D1") && l.contains("--ON-TICKET")) || l.starts_with("DONE D1")
+            })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while !handled() && std::time::Instant::now() < deadline {
+        let text = screen();
+        assert!(
+            !text.contains("Do you want to proceed"),
+            "a permission prompt appeared:\n{text}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    std::thread::sleep(Duration::from_secs(15));
+    println!("{}", screen());
+    println!(
+        "helper calls:\n{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(handled(), "D1 was neither armed again nor closed");
 }
 
 /// The files a standing agent reads at its start, for

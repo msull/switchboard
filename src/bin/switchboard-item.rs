@@ -1,6 +1,6 @@
-//! A standing agent's items: what waits on the owner, or on a time or an
-//! event, kept by Switchboard under a key the owner answers by
-//! (`d97 merge`). The agent runs this in its own pane; Switchboard keeps
+//! A standing agent's items: what waits on the owner, or on a time, an
+//! event or a ticket, kept by Switchboard under a key the owner answers
+//! by (`d97 merge`). The agent runs this in its own pane; Switchboard keeps
 //! the file outside the agent's directory and shows the items on a
 //! working-set card.
 //!
@@ -37,17 +37,18 @@ const USAGE: &str = "usage:
   switchboard-item sub <key> \"<title>\" [same flags]
   switchboard-item amend <key> [--title <text>] [--body <text>] [--detail-file <path>] [--option \"<word>|<what it does>\" ...] [--recommend <word>]
   switchboard-item answer <key> \"<the owner's words>\"
-  switchboard-item wait <key> [--due <RFC 3339 time>] [--on \"<event>\"] --then \"<next step>\" [--authorized] [--note <text>]
+  switchboard-item wait <key> [--on-ticket <ticket> [--for decision|stage|done|failed] [--host <host>]] [--due <RFC 3339 time>] [--on \"<event>\"] --then \"<next step>\" [--authorized] [--note <text>]
   switchboard-item done <key> [--note <text>]
   switchboard-item drop <key> [--note <text>]
   switchboard-item note <key> \"<text>\"
-  switchboard-item list [--open|--due]
+  switchboard-item list [--open|--due|--waits]
   switchboard-item list --closed [--since <YYYY-MM-DD>] [--search <text>]
   switchboard-item list --search <text>
   switchboard-item show <key>
   switchboard-item export [--since <YYYY-MM-DD>] [--json]
 An option's <word> is one word, with no spaces or commas. Anything longer
-than one line goes in a file passed with --detail-file.";
+than one line goes in a file passed with --detail-file. Only --on-ticket
+fires: --on is a note.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]
@@ -206,6 +207,9 @@ struct Flags {
     then: Option<String>,
     authorized: bool,
     note: Option<String>,
+    ticket: Option<String>,
+    host: Option<String>,
+    what: Option<String>,
 }
 
 fn flags(args: &[String]) -> Result<Flags, String> {
@@ -238,6 +242,9 @@ fn flags(args: &[String]) -> Result<Flags, String> {
             "--then" => f.then = Some(value("--then")?),
             "--authorized" => f.authorized = true,
             "--note" => f.note = Some(value("--note")?),
+            "--on-ticket" => f.ticket = Some(value("--on-ticket")?),
+            "--host" => f.host = Some(value("--host")?),
+            "--for" => f.what = Some(value("--for")?),
             flag if flag.starts_with("--") && flag != "--" => {
                 return Err(format!("{flag} is not a flag of this command"));
             }
@@ -296,13 +303,14 @@ fn open(parent: Option<String>, title: String, f: Flags) -> Result<ItemCall, Str
     })
 }
 
-/// `list`'s forms: `--open` or `--due` alone, or `--closed` and
+/// `list`'s forms: `--open`, `--due` or `--waits` alone, or `--closed` and
 /// `--search` with `--since` only after `--closed`.
 fn list(rest: &[String]) -> Result<Parsed, String> {
     match rest {
         [] => return Ok(Parsed::List(None)),
         [flag] if flag == "--open" => return Ok(Parsed::List(Some("open".into()))),
         [flag] if flag == "--due" => return Ok(Parsed::List(Some("due".into()))),
+        [flag] if flag == "--waits" => return Ok(Parsed::List(Some("waits".into()))),
         _ => {}
     }
     let (mut closed, mut since, mut search) = (false, None, None);
@@ -319,7 +327,7 @@ fn list(rest: &[String]) -> Result<Parsed, String> {
             "--search" => search = Some(value("--search")?),
             _ => {
                 return Err(
-                    "list takes --open, --due, or --closed [--since <YYYY-MM-DD>] and --search <text>"
+                    "list takes --open, --due, --waits, or --closed [--since <YYYY-MM-DD>] and --search <text>"
                         .into(),
                 );
             }
@@ -352,6 +360,32 @@ fn export(rest: &[String]) -> Result<Parsed, String> {
         }
     }
     Ok(Parsed::Read(ItemRead::Export { since, json }))
+}
+
+/// `wait`: `--then` and something to wait on, a time, a note of an
+/// event or a ticket; `--for` and `--host` only with a ticket.
+fn wait(f: Flags) -> Result<ItemCall, String> {
+    let key = only_key(&f.words)?;
+    let Some(next) = f.then else {
+        return Err("wait needs --then".into());
+    };
+    if f.ticket.is_none() && (f.host.is_some() || f.what.is_some()) {
+        return Err("--host and --for go with --on-ticket".into());
+    }
+    if f.due.is_none() && f.on.is_none() && f.ticket.is_none() {
+        return Err("wait needs --due, --on or --on-ticket".into());
+    }
+    Ok(ItemCall::Wait {
+        key,
+        due: f.due,
+        event: f.on,
+        next,
+        authorized: f.authorized,
+        note: f.note,
+        ticket: f.ticket,
+        host: f.host,
+        what: f.what,
+    })
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -424,23 +458,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             let (key, words) = key_and_text(&f.words, "answer")?;
             ItemCall::Answer { key, words }
         }
-        "wait" => {
-            let key = only_key(&f.words)?;
-            let Some(next) = f.then else {
-                return Err("wait needs --then".into());
-            };
-            if f.due.is_none() && f.on.is_none() {
-                return Err("wait needs --due or --on".into());
-            }
-            ItemCall::Wait {
-                key,
-                due: f.due,
-                event: f.on,
-                next,
-                authorized: f.authorized,
-                note: f.note,
-            }
-        }
+        "wait" => wait(f)?,
         "done" => ItemCall::Done {
             key: only_key(&f.words)?,
             note: f.note,
@@ -554,10 +572,68 @@ mod tests {
                 next: "deploy".into(),
                 authorized: true,
                 note: None,
+                ticket: None,
+                host: None,
+                what: None,
             }
         );
         assert!(parse(&args(&["wait", "D97", "--due", "x"])).is_err());
         assert!(parse(&args(&["wait", "D97", "--then", "deploy"])).is_err());
+    }
+
+    #[test]
+    fn wait_on_a_ticket_takes_what_and_a_host() {
+        assert_eq!(
+            call(&[
+                "wait",
+                "D5",
+                "--on-ticket",
+                "8a0dd2c1",
+                "--for",
+                "stage",
+                "--host",
+                "local",
+                "--then",
+                "review it",
+            ]),
+            ItemCall::Wait {
+                key: "D5".into(),
+                due: None,
+                event: None,
+                next: "review it".into(),
+                authorized: false,
+                note: None,
+                ticket: Some("8a0dd2c1".into()),
+                host: Some("local".into()),
+                what: Some("stage".into()),
+            }
+        );
+        // A ticket alone is enough to wait on.
+        let ItemCall::Wait { ticket, what, .. } =
+            call(&["wait", "D5", "--on-ticket", "8a0dd2c1", "--then", "x"])
+        else {
+            panic!("not a wait");
+        };
+        assert_eq!(ticket.as_deref(), Some("8a0dd2c1"));
+        assert_eq!(what, None);
+        // --for and --host mean nothing without a ticket.
+        for flag in ["--for", "--host"] {
+            assert!(
+                parse(&args(&[
+                    "wait",
+                    "D5",
+                    "--due",
+                    "2026-12-04T10:00:00Z",
+                    flag,
+                    "x",
+                    "--then",
+                    "y"
+                ]))
+                .is_err(),
+                "{flag}"
+            );
+        }
+        assert!(parse(&args(&["wait", "D5", "--on-ticket"])).is_err());
     }
 
     #[test]
@@ -587,6 +663,10 @@ mod tests {
         assert_eq!(
             parse(&args(&["list", "--due"])),
             Ok(Parsed::List(Some("due".into())))
+        );
+        assert_eq!(
+            parse(&args(&["list", "--waits"])),
+            Ok(Parsed::List(Some("waits".into())))
         );
         assert!(parse(&args(&["list", "--open", "--due"])).is_err());
     }

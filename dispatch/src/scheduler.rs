@@ -1185,7 +1185,7 @@ impl Runner {
             return Ok(());
         }
         let Some(stage) = p.stages.get(t.stage).cloned() else {
-            return self.begin_close(t, ps, "every stage is done", now_ms);
+            return self.begin_close(t, ps, wire_dispatch::DONE_REASON, now_ms);
         };
         // A stage for lanes the ticket did not choose has nothing to run
         // in: it advances with no attempt, no hold and no question.

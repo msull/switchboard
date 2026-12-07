@@ -5767,8 +5767,8 @@ impl SwitchboardApp {
         Ok((agent, items))
     }
 
-    /// The helper's plain `list`; `filter` is `open`, `due`, or every
-    /// item.
+    /// The helper's plain `list`; `filter` is `open`, `due`, `waits`
+    /// (the ticket waits), or every item.
     fn items_list(
         &self,
         session: &str,
@@ -5777,6 +5777,18 @@ impl SwitchboardApp {
         now: SystemTime,
     ) -> wire::Reply {
         use crate::core::items::{ListFilter, list_text};
+        if filter == Some("waits") {
+            return self.agent_items_masked(session, token, now).map_or_else(
+                wire::Reply::failed,
+                |(_, items)| {
+                    let (codex, runner_down) = parse_uuid("session", session)
+                        .map_or((false, false), |id| self.core.waits_context(RecordId(id)));
+                    wire::Reply::Text {
+                        text: crate::core::ticket_waits::waits_text(&items, codex, runner_down),
+                    }
+                },
+            );
+        }
         let filter = match filter {
             Some("open") => ListFilter::Open,
             Some("due") => ListFilter::Due,
@@ -6367,6 +6379,15 @@ fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
             mask(event);
         }
         mask(&mut wait.next);
+        if let Some(ticket) = &mut wait.ticket {
+            mask(&mut ticket.ticket);
+            if let Some(host) = &mut ticket.host {
+                mask(host);
+            }
+            if let Some(line) = &mut ticket.fired {
+                mask(line);
+            }
+        }
     }
     if let Some(answer) = &mut item.answer {
         mask(&mut answer.words);

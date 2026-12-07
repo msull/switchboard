@@ -1,9 +1,11 @@
 //! A standing agent's items card on a working set: what needs the owner,
-//! what is answered and not yet carried out, what waits on a time or an
-//! event, and how many closed today. Drawing only: the groups, the due
-//! flags, a to-do's `done` option and the reason an option cannot be
-//! tapped come from `AppCore::item_board`. A tap stages an option, a draft
-//! kept in `UiState`; Send hands every staged answer to the core at once.
+//! what is answered and not yet carried out, what waits on a time, an
+//! event or a ticket, and how many closed today. Drawing only: the
+//! groups, the due flags, a to-do's `done` option and the reason an
+//! option cannot be tapped come from `AppCore::item_board`, and so do a
+//! ticket wait's state and the line it fired with. A tap stages an
+//! option, a draft kept in `UiState`; Send hands every staged answer to
+//! the core at once.
 
 use std::time::SystemTime;
 
@@ -164,6 +166,13 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
         );
         return;
     }
+    if let Some(line) = &row.fired {
+        ui.label(theme::meta_text(ui, line));
+        if let Some(delivery) = row.delivery {
+            ui.label(theme::meta_text(ui, delivery).color(p.accent_text));
+        }
+        return;
+    }
     match row.state {
         ItemState::NeedsAnswer | ItemState::OwnerTodo => {
             if row.state == ItemState::OwnerTodo {
@@ -212,14 +221,25 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
             if let Some(due) = row.due_at {
                 on.push(format!("until {}", local_time(due)));
             }
+            if let Some(ticket) = &row.ticket {
+                on.push(format!("on {ticket}"));
+            }
             if let Some(event) = &row.event {
-                on.push(format!("on {event}"));
+                on.push(format!("on {event} (a note; does not fire)"));
             }
             ui.horizontal_wrapped(|ui| {
                 if row.due {
                     ui.label(RichText::new("due").color(p.accent_2_text).strong());
                 }
                 ui.label(theme::meta_text(ui, on.join(" or ")));
+                if row.runner_down {
+                    ui.label(
+                        RichText::new("runner not answering")
+                            .color(p.accent_2_text)
+                            .strong(),
+                    )
+                    .on_hover_text("The wait cannot fire until Dispatch's runner answers");
+                }
             });
             if let Some(then) = &row.then {
                 ui.label(theme::meta_text(ui, format!("then: {then}")));

@@ -127,9 +127,10 @@ base text's rewrite at a Restart; and the
 Switchboard never reads; removing the agent leaves the directory), and
 `standing-items/<name>.json` (a standing agent's items, by its
 lower-case name, with a `.bak` of the last save: what waits on the owner
-or on a time or an event, each with its history and an optional long
+or on a time, an event or a Dispatch ticket (with the line a ticket
+wait fired with and when it was typed), each with its history and an optional long
 detail of up to 16,000 characters, written only through
-`switchboard-item`'s calls and a tap on the board; done and dropped
+`switchboard-item`'s calls, a tap on the board and a ticket wait firing; done and dropped
 items stay in it; removing the agent keeps it, and an agent
 made again under the name finds it). Sessions run
 on a private tmux server (`tmux -L switchboard`), never on your default
@@ -447,7 +448,7 @@ cargo test --test gate -- --ignored --nocapture     # the Milestone 1 gate items
 src/main.rs              launcher: wires real adapters, opens the window
 src/bin/switchboard-hook.rs  helper Claude Code hooks call (std only)
 src/bin/switchboard-env.rs   runs one child with a session's environment sets, resolved over the control port with its launch token; the sets' setup commands (std and the wire crate only)
-src/bin/switchboard-item.rs  a standing agent's items: open a question with option words or a to-do (`open`, `sub` for a child), with a long detail read from `--detail-file`, record the owner's typed answer, say what an item waits on and what follows, amend, close, annotate and list them (open, due, closed or searched), `show` one with its history and `export` them all, over the control port with its launch token; prints the key, a one-line refusal, a list, an item or an export, every read masked by the app, and says when an older app dropped a detail (std and the wire crate only)
+src/bin/switchboard-item.rs  a standing agent's items: open a question with option words or a to-do (`open`, `sub` for a child), with a long detail read from `--detail-file`, record the owner's typed answer, say what an item waits on (a time, a note of an event, or a Dispatch ticket with `--on-ticket` and `--for`) and what follows, amend, close, annotate and list them (open, due, closed or searched, and `--waits` for ticket waits), `show` one with its history and `export` them all, over the control port with its launch token; prints the key, a one-line refusal, a list, an item or an export, every read masked by the app, and says when an older app dropped a detail (std and the wire crate only)
 src/bin/switchboard-ask.rs   marks the session it runs in as asking the owner a one-line question, or a confirm, a choice or a line of text whose answer comes back as its next prompt, or clears it, over the control port with its launch token (std and the wire crate only)
 src/lib.rs               module tree and the layering rules
 src/core/
@@ -456,7 +457,7 @@ src/core/
   reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs; the tmux server restart, what it ends (`restart_cost`, which the local network dialog's counts read too) and its refusal
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
   standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`)
-  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time or an event), a Send of several answers recorded in one save before its one line is typed, held until the agent is between turns, and refused whole when one answer cannot be taken (`item_send`, `item_tap_gate`, `typed_batch`), the board's groups (`item_board`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
+  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time, an event or a ticket), a Send of several answers recorded in one save before its one line is typed, held until the agent is between turns, and refused whole when one answer cannot be taken (`item_send`, `item_tap_gate`, `typed_batch`), the board's groups (`item_board`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set, Z's radial menu, the session C holds open
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
@@ -469,6 +470,7 @@ src/core/
   lan.rs                 whether programs under the tmux server may have lost local network access: a server that outlived its app, a refused connect `switchboard-mcp` reported (proven when `/usr/bin/nc` got through), the dialog's words with what a server restart would end and whether it offers one, and the update's warning; transient, never on a record
   updates.rs             the app's version and its update: the scheduled check, daily, with jitter (off when the setting says so), a newer release offered, downloaded on a click and installed on another; semantic versions, pre-releases never offered
   changelog.rs           the CHANGELOG.md this binary was built with, compiled in, as sections of titled groups; a found release's notes the same way with the release footer dropped; the sections at or below the running version
+  ticket_waits.rs        ticket waits: arming one on a ticket the runner lists on this host (`told` carried over so a gate never fires twice), firing on a fresh status (`fires`: a pending decision, a stage, a park, a close, a ticket gone) with one save per agent, the one-line event the agent is typed between turns after any answer or held line and never with the launch brief owed, saved as sent before it is typed; the notice when the runner is silent for 30 s with a wait armed; `list --waits`
   tickets.rs             Dispatch's tickets as the remote port says them: each ticket's summary with its standing worded as the Mac's page words it, its decisions, and alone its body, attempts and lanes (the checks log listed once); one value for the port's fingerprint and its replies; and whether an attempt ran with grants (its checks, or a session that holds sets)
   revision.rs            the read-model fingerprints behind the remote port's revision: every exported view hashed with its time-derived fields held still, and the `changed`/`removed` diff between two passes (and a record's runs as the `runs` collection)
   diff.rs                a changed file's diff as held per ticket, lane and path, when a re-read is due, which unchanged runs fold
@@ -541,7 +543,7 @@ src/ui/
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header, embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
-  items.rs               a standing agent's items card on a working set: Needs you, Answered, Waiting (due ones marked) and Done today, options chosen (a to-do's `done` the same way) and sent together as one line by `Send N answers`, a choice kept while its option is disabled and Send disabled with the first such key and its reason, and a note while a sent line waits for the agent to be between turns
+  items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, options chosen (a to-do's `done` the same way) and sent together as one line by `Send N answers`, a choice kept while its option is disabled and Send disabled with the first such key and its reason, and a note while a sent line waits for the agent to be between turns
   working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs
