@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::child::command;
-use crate::ticket::SourceSnapshot;
+use crate::ticket::{CheckRead, SourceSnapshot};
 
 pub trait Issues: Send {
     fn fetch(&self, repo: &str, number: u64, now_ms: u64) -> Result<SourceSnapshot>;
@@ -51,14 +51,130 @@ pub enum Checks {
     Failed(Vec<String>),
 }
 
+/// One reading of a PR's checks: the verdict, and every check and
+/// workflow run it was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReading {
+    pub checks: Checks,
+    pub read: Vec<CheckRead>,
+}
+
+/// One row of `gh pr checks --json name,bucket,state,workflow,event`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CheckRow {
+    #[serde(default)]
+    pub name: String,
+    /// gh's bucket: `pass`, `fail`, `pending`, `skipping`, `cancel`.
+    #[serde(default)]
+    pub bucket: String,
+    /// The provider's state, upper case: `SUCCESS`, `CANCELLED`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub workflow: String,
+    #[serde(default)]
+    pub event: String,
+}
+
+/// One workflow run on a head, from `actions/runs?head_sha=`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WorkflowRun {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub workflow_id: u64,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub run_number: u64,
+    /// `queued`, `in_progress`, `completed`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+}
+
+/// A PR's checks and its head's workflow runs taken together. A check
+/// failed or cancelled is red; anything not yet green, a check or a
+/// run, waits; then a run that ended other than green is red even with
+/// no check of its own (a run that never started its jobs makes none).
+/// That last sits below the wait because a rerun's first reading can
+/// still show the old run, completed. No checks at all is `None`.
+#[must_use]
+pub fn judge_checks(rows: &[CheckRow], runs: &[WorkflowRun]) -> CheckReading {
+    // Only the newest run of a workflow and event counts, as gh keeps
+    // only the newest check: a reopened PR's older cancelled run is
+    // not the head's verdict.
+    let mut newest: Vec<&WorkflowRun> = Vec::new();
+    for run in runs {
+        match newest
+            .iter_mut()
+            .find(|r| r.workflow_id == run.workflow_id && r.event == run.event)
+        {
+            Some(kept) if kept.run_number < run.run_number => *kept = run,
+            Some(_) => {}
+            None => newest.push(run),
+        }
+    }
+    let mut read: Vec<CheckRead> = rows
+        .iter()
+        .map(|r| CheckRead {
+            name: r.name.clone(),
+            workflow: r.workflow.clone(),
+            event: r.event.clone(),
+            run: false,
+            conclusion: r.state.to_ascii_lowercase(),
+        })
+        .collect();
+    read.extend(newest.iter().map(|r| CheckRead {
+        name: r.name.clone(),
+        workflow: String::new(),
+        event: r.event.clone(),
+        run: true,
+        conclusion: r.conclusion.clone().unwrap_or_else(|| r.status.clone()),
+    }));
+    let failed: Vec<String> = rows
+        .iter()
+        .filter(|r| matches!(r.bucket.as_str(), "fail" | "cancel"))
+        .map(|r| r.name.clone())
+        .collect();
+    let red_runs: Vec<String> = newest
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+        })
+        .map(|r| r.name.clone())
+        .collect();
+    let waiting = rows
+        .iter()
+        .any(|r| !matches!(r.bucket.as_str(), "pass" | "skipping"))
+        || newest.iter().any(|r| r.status != "completed");
+    let checks = if !failed.is_empty() {
+        Checks::Failed(failed)
+    } else if waiting {
+        Checks::Pending
+    } else if !red_runs.is_empty() {
+        Checks::Failed(red_runs)
+    } else if rows.is_empty() {
+        Checks::None
+    } else {
+        Checks::Passed
+    };
+    CheckReading { checks, read }
+}
+
 /// Pull requests on a hosted repository, found by branch.
 pub trait PullRequests: Send {
     /// The PR whose head is `branch`, if one exists in any state.
     fn find(&self, repo: &str, branch: &str) -> Result<Option<PullRequest>>;
     /// The PR with this number; an error when there is none.
     fn by_number(&self, repo: &str, number: u64) -> Result<PullRequest>;
-    /// The checks on a PR, as a whole.
-    fn checks(&self, repo: &str, number: u64) -> Result<Checks>;
+    /// The checks on a PR at `head`, as a whole, and what they were
+    /// read from.
+    fn checks(&self, repo: &str, number: u64, head: &str) -> Result<CheckReading>;
     /// What ran on a commit (a merge commit on the base): every run
     /// taken together, or with `step` only the run or step of that name.
     /// `Checks::None` until anything has reported.
@@ -188,11 +304,70 @@ fn parse_check_runs(json: &[u8], step: Option<&str>) -> Result<Checks> {
 }
 
 #[derive(Deserialize)]
-struct CheckRow {
+struct RunsPage {
     #[serde(default)]
-    name: String,
+    total_count: usize,
     #[serde(default)]
-    bucket: String,
+    workflow_runs: Vec<WorkflowRun>,
+}
+
+/// GitHub lists at most this many workflow runs for a query.
+const RUNS_MAX_PAGES: u32 = 10;
+
+impl Gh {
+    /// `gh pr checks` as rows; none when the PR reports no checks.
+    fn check_rows(repo: &str, number: u64) -> Result<Vec<CheckRow>> {
+        let out = command("gh")
+            .args(["pr", "checks", &number.to_string(), "--repo", repo])
+            .args(["--json", "name,bucket,state,workflow,event"])
+            .output()
+            .context("run gh")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Failing checks make `gh` exit nonzero too, so only the message
+        // tells a repository without CI from a lookup failure.
+        if stderr.contains("no checks reported") {
+            return Ok(Vec::new());
+        }
+        match serde_json::from_slice(&out.stdout) {
+            Ok(rows) => Ok(rows),
+            Err(_) if !out.status.success() => {
+                bail!("gh pr checks {number} --repo {repo}: {}", stderr.trim())
+            }
+            Err(e) => Err(e).context("parse gh's json"),
+        }
+    }
+
+    /// Every workflow run on `head`, page by page.
+    fn head_runs(repo: &str, head: &str) -> Result<Vec<WorkflowRun>> {
+        let mut runs = Vec::new();
+        for page in 1..=RUNS_MAX_PAGES {
+            let path =
+                format!("repos/{repo}/actions/runs?head_sha={head}&per_page=100&page={page}");
+            let out = command("gh")
+                .args(["api", &path])
+                .output()
+                .context("run gh")?;
+            if !out.status.success() {
+                bail!(
+                    "gh api repos/{repo}/actions/runs?head_sha={head}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            if !joined_runs(&mut runs, &out.stdout)? {
+                break;
+            }
+        }
+        Ok(runs)
+    }
+}
+
+/// One page of workflow runs added to `runs`: whether another page
+/// may follow.
+fn joined_runs(runs: &mut Vec<WorkflowRun>, json: &[u8]) -> Result<bool> {
+    let page: RunsPage = serde_json::from_slice(json).context("parse gh's json")?;
+    let empty = page.workflow_runs.is_empty();
+    runs.extend(page.workflow_runs);
+    Ok(!empty && runs.len() < page.total_count)
 }
 
 impl PullRequests for Gh {
@@ -235,40 +410,10 @@ impl PullRequests for Gh {
         Ok(row.pull_request())
     }
 
-    fn checks(&self, repo: &str, number: u64) -> Result<Checks> {
-        let out = command("gh")
-            .args(["pr", "checks", &number.to_string(), "--repo", repo])
-            .args(["--json", "name,bucket"])
-            .output()
-            .context("run gh")?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        // Failing checks make `gh` exit nonzero too, so only the message
-        // tells a repository without CI from a lookup failure.
-        if stderr.contains("no checks reported") {
-            return Ok(Checks::None);
-        }
-        let rows: Vec<CheckRow> = match serde_json::from_slice(&out.stdout) {
-            Ok(rows) => rows,
-            Err(_) if !out.status.success() => {
-                bail!("gh pr checks {number} --repo {repo}: {}", stderr.trim())
-            }
-            Err(e) => return Err(e).context("parse gh's json"),
-        };
-        if rows.is_empty() {
-            return Ok(Checks::None);
-        }
-        let failed: Vec<String> = rows
-            .iter()
-            .filter(|r| matches!(r.bucket.as_str(), "fail" | "cancel"))
-            .map(|r| r.name.clone())
-            .collect();
-        if !failed.is_empty() {
-            return Ok(Checks::Failed(failed));
-        }
-        if rows.iter().any(|r| r.bucket == "pending") {
-            return Ok(Checks::Pending);
-        }
-        Ok(Checks::Passed)
+    fn checks(&self, repo: &str, number: u64, head: &str) -> Result<CheckReading> {
+        let rows = Self::check_rows(repo, number)?;
+        let runs = Self::head_runs(repo, head)?;
+        Ok(judge_checks(&rows, &runs))
     }
 
     fn commit_run(&self, repo: &str, commit: &str, step: Option<&str>) -> Result<Checks> {
@@ -296,7 +441,11 @@ pub struct FakePullRequests {
     /// `(repo, branch)` to the PR there.
     pub prs: Vec<(String, String, PullRequest)>,
     /// `(repo, number)` to its checks; absent means `Checks::None`.
+    /// Read with nothing in `read`, as a provider that names nothing.
     pub checks: Vec<(String, u64, Checks)>,
+    /// `(repo, number, rows, runs)`: what `gh` would report, judged as
+    /// `Gh` judges it. Takes the place of `checks` for that PR.
+    pub heads: Vec<(String, u64, Vec<CheckRow>, Vec<WorkflowRun>)>,
     /// Every lookup fails with this message.
     pub fail: Option<String>,
     /// How many times a PR was looked for.
@@ -342,16 +491,26 @@ impl PullRequests for Arc<Mutex<FakePullRequests>> {
             .with_context(|| format!("no pull request {repo}#{number}"))
     }
 
-    fn checks(&self, repo: &str, number: u64) -> Result<Checks> {
+    fn checks(&self, repo: &str, number: u64, _head: &str) -> Result<CheckReading> {
         let fake = self.lock().unwrap();
         if let Some(why) = &fake.fail {
             bail!("{why}");
         }
-        Ok(fake
-            .checks
+        if let Some((_, _, rows, runs)) = fake
+            .heads
             .iter()
-            .find(|(r, n, _)| r == repo && *n == number)
-            .map_or(Checks::None, |(_, _, c)| c.clone()))
+            .find(|(r, n, _, _)| r == repo && *n == number)
+        {
+            return Ok(judge_checks(rows, runs));
+        }
+        Ok(CheckReading {
+            checks: fake
+                .checks
+                .iter()
+                .find(|(r, n, _)| r == repo && *n == number)
+                .map_or(Checks::None, |(_, _, c)| c.clone()),
+            read: Vec::new(),
+        })
     }
 
     fn commit_run(&self, repo: &str, commit: &str, step: Option<&str>) -> Result<Checks> {
@@ -496,6 +655,107 @@ mod tests {
         );
         let none = br#"{"total_count":0,"check_runs":[]}"#;
         assert_eq!(parse_check_runs(none, None).unwrap(), Checks::None);
+    }
+
+    fn row(name: &str, bucket: &str, state: &str) -> CheckRow {
+        CheckRow {
+            name: name.into(),
+            bucket: bucket.into(),
+            state: state.into(),
+            workflow: "CI".into(),
+            event: "pull_request".into(),
+        }
+    }
+
+    fn run(id: u64, number: u64, status: &str, conclusion: Option<&str>) -> WorkflowRun {
+        WorkflowRun {
+            name: format!("wf{id}"),
+            workflow_id: id,
+            event: "pull_request".into(),
+            run_number: number,
+            status: status.into(),
+            conclusion: conclusion.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_check_is_red_and_one_not_yet_green_waits() {
+        let green = run(1, 1, "completed", Some("success"));
+        let cancelled = [
+            row("linux", "pass", "SUCCESS"),
+            row("macos", "cancel", "CANCELLED"),
+        ];
+        let reading = judge_checks(&cancelled, std::slice::from_ref(&green));
+        assert_eq!(reading.checks, Checks::Failed(vec!["macos".into()]));
+        assert_eq!(reading.read[1].conclusion, "cancelled");
+        assert!(reading.read[2].run);
+        for waiting in [
+            row("macos", "pending", "QUEUED"),
+            row("macos", "whatever", "NEW_STATE"),
+        ] {
+            let rows = [row("linux", "pass", "SUCCESS"), waiting];
+            assert_eq!(
+                judge_checks(&rows, std::slice::from_ref(&green)).checks,
+                Checks::Pending
+            );
+        }
+        let rows = [row("linux", "pass", "SUCCESS")];
+        let running = run(2, 1, "in_progress", None);
+        assert_eq!(
+            judge_checks(&rows, &[green.clone(), running.clone()]).checks,
+            Checks::Pending
+        );
+        assert_eq!(
+            judge_checks(&[], std::slice::from_ref(&run(2, 1, "queued", None))).checks,
+            Checks::Pending,
+            "a queued run with no check yet waits"
+        );
+        assert_eq!(judge_checks(&rows, &[green]).checks, Checks::Passed);
+        assert_eq!(judge_checks(&[], &[]).checks, Checks::None);
+    }
+
+    #[test]
+    fn a_run_that_failed_with_no_check_is_red() {
+        let runs = [run(3, 1, "completed", Some("startup_failure"))];
+        let reading = judge_checks(&[], &runs);
+        assert_eq!(reading.checks, Checks::Failed(vec!["wf3".into()]));
+        assert_eq!(reading.read[0].conclusion, "startup_failure");
+    }
+
+    #[test]
+    fn only_the_newest_run_of_a_workflow_and_event_counts() {
+        let rows = [row("linux", "pass", "SUCCESS")];
+        let runs = [
+            run(1, 4, "completed", Some("cancelled")),
+            run(1, 5, "completed", Some("success")),
+        ];
+        let reading = judge_checks(&rows, &runs);
+        assert_eq!(reading.checks, Checks::Passed);
+        assert_eq!(reading.read.len(), 2);
+        let mut push = run(1, 3, "completed", Some("failure"));
+        push.event = "push".into();
+        assert_eq!(
+            judge_checks(&rows, &[runs[1].clone(), push]).checks,
+            Checks::Failed(vec!["wf1".into()]),
+            "another event's run is its own"
+        );
+    }
+
+    #[test]
+    fn run_pages_are_joined_until_the_count_is_in() {
+        let mut runs = Vec::new();
+        let first = br#"{"total_count":3,"workflow_runs":[{"name":"a","workflow_id":1,"event":"push","run_number":1,"status":"completed","conclusion":"success"},{"name":"b","workflow_id":2,"event":"push","run_number":1,"status":"completed","conclusion":"success"}]}"#;
+        assert!(joined_runs(&mut runs, first).unwrap());
+        let second = br#"{"total_count":3,"workflow_runs":[{"name":"c","workflow_id":3,"event":"push","run_number":1,"status":"queued","conclusion":null}]}"#;
+        assert!(!joined_runs(&mut runs, second).unwrap());
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[2].name, "c");
+        let mut more = Vec::new();
+        let empty = br#"{"total_count":5,"workflow_runs":[]}"#;
+        assert!(
+            !joined_runs(&mut more, empty).unwrap(),
+            "an empty page ends it"
+        );
     }
 
     #[test]

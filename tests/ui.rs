@@ -7669,6 +7669,7 @@ fn ticket_page_shows_the_attempts_pull_request() {
             head: "fa62f3f78577".into(),
             checks: "pending".into(),
             merge_commit: None,
+            checks_read: Vec::new(),
         }),
         ..AttemptView::default()
     }];

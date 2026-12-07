@@ -14,7 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::child::command;
-use crate::github::{Checks, PullRequest, PullRequests};
+use crate::github::{CheckReading, Checks, PullRequest, PullRequests};
+use crate::ticket::CheckRead;
 
 const API_ROOT: &str = "https://api.bitbucket.org/2.0";
 
@@ -289,6 +290,25 @@ fn parse_statuses(json: &[u8]) -> Result<Checks> {
     Ok(Checks::Passed)
 }
 
+/// The commit statuses on a PR's head, as `parse_statuses` judges
+/// them, and each one read.
+fn parse_status_reading(json: &[u8]) -> Result<CheckReading> {
+    let checks = parse_statuses(json)?;
+    let page: Page<StatusRow> = serde_json::from_slice(json).context("parse bitbucket's json")?;
+    let read = page
+        .values
+        .into_iter()
+        .map(|s| CheckRead {
+            name: s.name,
+            workflow: String::new(),
+            event: String::new(),
+            run: false,
+            conclusion: s.state.to_ascii_lowercase(),
+        })
+        .collect();
+    Ok(CheckReading { checks, read })
+}
+
 #[derive(Deserialize)]
 struct PipelineRow {
     #[serde(default)]
@@ -469,10 +489,10 @@ impl PullRequests for Bitbucket {
         Ok(self.with_mergeable(repo, pr))
     }
 
-    fn checks(&self, repo: &str, number: u64) -> Result<Checks> {
+    fn checks(&self, repo: &str, number: u64, _head: &str) -> Result<CheckReading> {
         let url =
             format!("{API_ROOT}/repositories/{repo}/pullrequests/{number}/statuses?pagelen=100");
-        parse_statuses(&self.get(&url)?)
+        parse_status_reading(&self.get(&url)?)
     }
 
     fn commit_run(&self, repo: &str, commit: &str, step: Option<&str>) -> Result<Checks> {

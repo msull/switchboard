@@ -1024,6 +1024,45 @@ pub struct PullRequestRecord {
     /// it merged.
     #[serde(default)]
     pub merge_commit: Option<String>,
+    /// Every check and workflow run the last reading at this head saw,
+    /// with each check seen earlier at the head and absent now kept as
+    /// `missing`, so a rerun job that drops out for a moment holds the
+    /// pass. Empty for another head.
+    #[serde(default)]
+    pub checks_read: Vec<CheckRead>,
+}
+
+/// One check, commit status or workflow run as a reading of a pull
+/// request's checks saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRead {
+    pub name: String,
+    /// The workflow of a check; empty for a commit status and for a run.
+    #[serde(default)]
+    pub workflow: String,
+    /// What triggered it: `push`, `pull_request`; empty for a commit
+    /// status.
+    #[serde(default)]
+    pub event: String,
+    /// A workflow run, not one of its checks.
+    #[serde(default)]
+    pub run: bool,
+    /// The provider's word, lower case: `success`, `cancelled`,
+    /// `queued`; `missing` for a name read earlier at this head.
+    pub conclusion: String,
+}
+
+impl CheckRead {
+    /// Whether two entries name the same check: gh keeps one entry per
+    /// workflow, name and event, so a name alone would hide a rerun job
+    /// behind a green namesake.
+    #[must_use]
+    pub fn same_check(&self, other: &Self) -> bool {
+        self.run == other.run
+            && self.workflow == other.workflow
+            && self.name == other.name
+            && self.event == other.event
+    }
 }
 
 impl Attempt {

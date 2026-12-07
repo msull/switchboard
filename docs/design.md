@@ -1740,7 +1740,13 @@ stage, on an open PR at the head; no PR, another head (unless Dispatch
 pushed the tree's head under two minutes ago), red checks or
 missing checks past the young-head window is one `pr` decision with
 `recheck` and `park`, never a failed attempt, and a provider that
-cannot be read is retried quietly for an hour first. The PR is
+cannot be read is retried quietly for an hour first. On GitHub it reads
+the check list and the head's workflow runs together, holds a pass
+while any check it saw earlier at the head is missing (a job being
+rerun) or the head is under two minutes old, and asks rather than
+starting a fixer for a job the provider cancelled or timed out; the
+`merge` watch reads the checks once more before its question, and
+names a PR pushed past the head `ready` passed at instead. The PR is
 recorded on the attempt and shown on the ticket page as a link with
 the last reading. A `pr-merged` stage (`merge`) makes the
 confirmation decision the design describes (`recheck` and `park` can

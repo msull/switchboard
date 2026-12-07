@@ -1371,9 +1371,11 @@ waits. A `rebaser` is an operator that rebases a conflicting branch,
 continued from the lane's implementer, up to `max_rebases` times per
 pull request (default 2). A `fixer` fixes red checks at the tree's
 head, up to `max_fixes` (default 2). Without them, each is a question
-for you. After the last code review stage, a conflict's resolution is
-reviewed once by `resolution_reviewer`. Absent, that is the stage's
-first reviewer that is not `style`. See
+for you. A job the provider cancelled or timed out is a question
+whether or not there is a `fixer`: rerun it on the provider. After
+the last code review stage, a conflict's resolution is reviewed once
+by `resolution_reviewer`. Absent, that is the stage's first reviewer
+that is not `style`. See
 [PR checks and merges](dispatch.md#pr-checks-and-merges).
 
 ```toml fragment

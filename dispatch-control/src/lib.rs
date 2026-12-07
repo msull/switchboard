@@ -1353,6 +1353,49 @@ pub struct PullRequestView {
     pub checks: String,
     /// The commit it merged as, once merged and where the provider says.
     pub merge_commit: Option<String>,
+    /// Every check and workflow run the last reading at its head saw,
+    /// with checks seen earlier and absent then as `missing`. Absent
+    /// from an older runner, which reads as empty.
+    pub checks_read: Vec<CheckReadView>,
+}
+
+/// One check, commit status or workflow run a reading of a PR saw.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckReadView {
+    pub name: String,
+    /// The workflow of a check; empty for a commit status and a run.
+    pub workflow: String,
+    /// What triggered it: `push`, `pull_request`; may be empty.
+    pub event: String,
+    /// A workflow run, not one of its checks.
+    pub run: bool,
+    /// The provider's word, lower case, or `missing`.
+    pub conclusion: String,
+}
+
+impl CheckReadView {
+    /// `<workflow> / <name> (<event>): <conclusion>` for a check and
+    /// `workflow <name> (<event>): <conclusion>` for a run, leaving out
+    /// an empty workflow or event.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let event = if self.event.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.event)
+        };
+        if self.run {
+            format!("workflow {}{event}: {}", self.name, self.conclusion)
+        } else if self.workflow.is_empty() {
+            format!("{}{event}: {}", self.name, self.conclusion)
+        } else {
+            format!(
+                "{} / {}{event}: {}",
+                self.workflow, self.name, self.conclusion
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
