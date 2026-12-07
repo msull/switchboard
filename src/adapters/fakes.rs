@@ -366,6 +366,9 @@ pub struct FakeDispatch {
     /// An ask to a project whose status shows no supervisor session is
     /// refused as the runner refuses it.
     pub asks: Arc<Mutex<Vec<dispatch_control::AskView>>>,
+    /// The device each message was sent from, by id: a status read or a
+    /// withdraw with another device answers as an unknown id does.
+    pub ask_devices: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// Every call made, in order, shared so a test can read it back.
     pub calls: Arc<Mutex<Vec<DispatchBody>>>,
 }
@@ -392,7 +395,12 @@ impl FakeDispatch {
                 || DispatchReply::failed("no such project"),
                 DispatchReply::Brief,
             ),
-            DispatchBody::SupervisorAsk { project, text, by } => {
+            DispatchBody::SupervisorAsk {
+                project,
+                text,
+                by,
+                device,
+            } => {
                 let seated = status
                     .projects
                     .iter()
@@ -412,22 +420,49 @@ impl FakeDispatch {
                     text: text.clone(),
                     by: by.clone(),
                     state: "queued".into(),
+                    to: status
+                        .projects
+                        .iter()
+                        .find(|p| &p.name == project)
+                        .and_then(|p| p.supervisor.as_ref())
+                        .and_then(|s| s.session.clone()),
                     ..Default::default()
                 };
                 asks.push(view.clone());
+                self.ask_devices
+                    .lock()
+                    .unwrap()
+                    .insert(view.id.clone(), device.clone());
                 DispatchReply::Ask(view)
             }
-            DispatchBody::SupervisorAskStatus { project, id } => self
-                .asks
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|a| &a.project == project && &a.id == id)
-                .cloned()
-                .map_or_else(
-                    || DispatchReply::failed("no such message"),
-                    DispatchReply::Ask,
-                ),
+            DispatchBody::SupervisorAskStatus {
+                project,
+                id,
+                device,
+            } => self.ask_of(project, id, device.as_deref()).map_or_else(
+                || DispatchReply::failed("no such message: none of that id"),
+                DispatchReply::Ask,
+            ),
+            DispatchBody::SupervisorAskWithdraw {
+                project,
+                id,
+                device,
+            } => match self.ask_of(project, id, Some(device)) {
+                None => DispatchReply::failed("no such message: none of that id"),
+                Some(a) if a.state == "withdrawn" => DispatchReply::Ask(a),
+                Some(a) if a.state != "queued" => DispatchReply::failed(format!(
+                    "{}: message {id} is {}",
+                    dispatch_control::NOT_QUEUED,
+                    a.state
+                )),
+                Some(_) => {
+                    let mut asks = self.asks.lock().unwrap();
+                    let a = asks.iter_mut().find(|a| &a.id == id).unwrap();
+                    a.state = "withdrawn".into();
+                    a.text.clear();
+                    DispatchReply::Ask(a.clone())
+                }
+            },
             DispatchBody::Park { ticket: id, .. } => ticket(id).map_or_else(
                 || DispatchReply::failed("no such ticket"),
                 |mut t| {
@@ -441,6 +476,26 @@ impl FakeDispatch {
             ),
             _ => return None,
         })
+    }
+
+    /// Owner-channel message `id` of `project`, as the device `device`
+    /// may see it: with a device, only one that device sent.
+    fn ask_of(
+        &self,
+        project: &str,
+        id: &str,
+        device: Option<&str>,
+    ) -> Option<dispatch_control::AskView> {
+        let sent_by = self.ask_devices.lock().unwrap().get(id).cloned().flatten();
+        if device.is_some_and(|d| sent_by.as_deref() != Some(d)) {
+            return None;
+        }
+        self.asks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.project == project && a.id == id)
+            .cloned()
     }
 
     /// The usage set for `ticket`, else the answer of a runner from
@@ -564,6 +619,7 @@ impl DispatchPort for FakeDispatch {
             DispatchBody::Brief { .. }
             | DispatchBody::SupervisorAsk { .. }
             | DispatchBody::SupervisorAskStatus { .. }
+            | DispatchBody::SupervisorAskWithdraw { .. }
             | DispatchBody::Park { .. }
             | DispatchBody::Report { .. } => DispatchReply::failed("answered above"),
             // As the runner answers: the intent saved, the status at once.
@@ -838,6 +894,9 @@ pub struct FakeTranscriptState {
     /// What `read_standing` serves when set, so a test can tell which
     /// read a caller asked for; otherwise it serves `conversation`.
     pub folded: Option<Conversation>,
+    /// What a handle naming one of these files reads instead of
+    /// `conversation`: a conversation the session has since left.
+    pub at_path: HashMap<PathBuf, Conversation>,
     /// Bumped by every `set`, so a version names each conversation.
     pub version: u64,
 }
@@ -855,6 +914,14 @@ impl FakeTranscripts {
         let mut state = self.state.lock().expect("fake transcripts");
         state.conversation = conversation;
         state.version += 1;
+    }
+
+    /// What a handle naming `path` reads, instead of the conversation
+    /// every other handle reads. The version does not move: a session's
+    /// own conversation is unchanged.
+    pub fn set_at(&self, path: PathBuf, conversation: Conversation) {
+        let mut state = self.state.lock().expect("fake transcripts");
+        state.at_path.insert(path, conversation);
     }
 
     /// Replace what a standing agent's read serves; the version moves.
@@ -877,7 +944,17 @@ impl FakeTranscripts {
 }
 
 impl TranscriptReader for FakeTranscripts {
-    fn read(&self, _handle: &ResumeHandle) -> Result<Conversation, String> {
+    fn read(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
+        if let Some(c) = handle.transcript().and_then(|p| {
+            self.state
+                .lock()
+                .expect("fake transcripts")
+                .at_path
+                .get(p)
+                .cloned()
+        }) {
+            return Ok(c);
+        }
         {
             let closed = self.gate.closed.lock().expect("fake transcripts");
             let _open = self

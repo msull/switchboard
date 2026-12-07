@@ -39,15 +39,19 @@ pub type Tls = StreamOwned<ClientConnection, TcpStream>;
 pub enum Failure {
     /// The host showed a key other than the pinned one.
     Pin,
-    /// Anything else: no route, a refused connection, a cut reply.
+    /// Anything else before the request went out: no route, a refused
+    /// connection, a failed handshake.
     Io(String),
+    /// The request was written, or partly, and no whole reply came: a
+    /// timeout, a cut reply. Whether the host acted on it is unknown.
+    Unanswered(String),
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pin => f.write_str(PIN_MISMATCH),
-            Self::Io(e) => f.write_str(e),
+            Self::Io(e) | Self::Unanswered(e) => f.write_str(e),
         }
     }
 }
@@ -231,7 +235,23 @@ pub fn request(
     bearer: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<Reply, Failure> {
-    let (mut s, address) = connect(addresses, spki_sha256, TIMEOUT)?;
+    let (s, address) = connect(addresses, spki_sha256, TIMEOUT)?;
+    // Once connected, any failure leaves the request's fate unknown.
+    exchange(s, address, method, path, bearer, body).map_err(|e| match e {
+        Failure::Io(e) => Failure::Unanswered(e),
+        other => other,
+    })
+}
+
+/// The request written on a connected stream and its reply read.
+fn exchange(
+    mut s: Tls,
+    address: String,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<Reply, Failure> {
     let text = body.map(serde_json::Value::to_string).unwrap_or_default();
     let auth = bearer
         .map(|t| format!("Authorization: Bearer {t}\r\n"))

@@ -1694,6 +1694,7 @@ impl AppCore {
                 Body::Brief { .. }
                 | Body::SupervisorAsk { .. }
                 | Body::SupervisorAskStatus { .. }
+                | Body::SupervisorAskWithdraw { .. }
                 | Body::Report { .. },
                 Ok(Reply::Failed { .. }),
             ) => {}

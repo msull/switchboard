@@ -380,6 +380,8 @@ fn both_handshakes_are_answered_and_the_tools_are_listed() {
         "decide",
         "close_ticket",
         "ask_supervisor",
+        "ask_status",
+        "withdraw_ask",
         "dispatch",
         "resume",
         "add_project",
@@ -497,6 +499,19 @@ fn an_old_host_without_the_owner_channel_is_named_too_old() {
     assert!(error, "{text}");
     assert!(
         text.starts_with("host too old: box runs Switchboard 0.13.0"),
+        "{text}"
+    );
+    r.server.info.lock().unwrap().insert(
+        "box".into(),
+        json!({ "capabilities": ["read", "control", "owner_channel"], "version": "0.20.0" }),
+    );
+    let (text, error) = r.tool(
+        "withdraw_ask",
+        json!({ "project": "Orchard", "id": "ask-000000000001" }),
+    );
+    assert!(error, "{text}");
+    assert!(
+        text.starts_with("host too old: box runs Switchboard 0.20.0, which cannot withdraw"),
         "{text}"
     );
 }
@@ -699,4 +714,148 @@ fn ask_supervisor_waits_for_the_supervisors_answer() {
     let asks = r.asks.lock().unwrap();
     assert_eq!(asks.len(), 1);
     assert_eq!(asks[0].by, "mcp:laptop");
+}
+
+/// The supervisor's turn on `id`, ended with `answer`.
+fn answered_turn(id: &str, answer: &str) -> Conversation {
+    Conversation {
+        turns: vec![Turn {
+            n: 1,
+            user: format!(
+                "\n\n<pasted_content id=\"p1\">\nOwner message {id} (from mcp:laptop):\nStatus?\n</pasted_content id=\"p1\">\n"
+            ),
+            final_text: answer.into(),
+            end: Some(SystemTime::now()),
+            ..Turn::default()
+        }],
+        ..Conversation::default()
+    }
+}
+
+#[test]
+fn a_reply_is_read_by_id_after_a_wait_timed_out() {
+    let mut r = rig();
+    r.pair("box", Scope::Control);
+    let project = r.project();
+    let sup = r.session(&project, "supervisor", SessionKind::Claude, Launch::Shell);
+    let (text, error) = r.tool(
+        "ask_supervisor",
+        json!({ "project": "Orchard", "text": "Status?", "wait": true, "timeout": 1 }),
+    );
+    assert!(!error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(v["state"], "queued", "{text}");
+    assert!(v["ask"]["reason"].is_string(), "why it waits: {text}");
+    let id = v["id"].as_str().unwrap().to_owned();
+    {
+        let mut asks = r.asks.lock().unwrap();
+        asks[0].state = "delivered".into();
+        asks[0].session = Some(sup.clone());
+    }
+    r.transcripts.set(Some(answered_turn(&id, "all good")));
+    let (text, error) = r.tool("ask_status", json!({ "project": "Orchard", "id": id }));
+    assert!(!error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(v["state"], "answered", "{text}");
+    assert_eq!(v["reply"], "all good");
+}
+
+#[test]
+fn a_failed_poll_keeps_the_id_and_says_why() {
+    let mut r = rig();
+    r.pair("box", Scope::Control);
+    let call = r.send(
+        "tools/call",
+        json!({ "name": "ask_supervisor", "arguments": {
+            "project": "Orchard", "text": "Status?", "wait": true, "timeout": 3,
+        } }),
+    );
+    // Once the message is accepted, Dispatch goes away: every read of
+    // it fails from then on.
+    let reply = r.reply_with(call, |r| {
+        if !r.asks.lock().unwrap().is_empty() {
+            r.app.dispatch(AppAction::DispatchStatus(None));
+        }
+    });
+    let (text, error) = result_of(&reply);
+    assert!(!error, "{text}");
+    let v = json_of(&text);
+    assert!(
+        v["id"].as_str().is_some_and(|id| id.starts_with("ask-")),
+        "{text}"
+    );
+    assert_eq!(v["state"], "queued");
+    assert!(
+        v["poll_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("dispatch_off")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_closed_event_stream_keeps_the_id_and_reads_on() {
+    let mut r = rig();
+    r.pair("box", Scope::Control);
+    let device = r.app.core().devices()[0].id;
+    let call = r.send(
+        "tools/call",
+        json!({ "name": "ask_supervisor", "arguments": {
+            "project": "Orchard", "text": "Status?", "wait": true, "timeout": 3,
+        } }),
+    );
+    // Once the message is accepted, the host closes the device's event
+    // stream and answers none of its reads.
+    let mut revoked = false;
+    let reply = r.reply_with(call, |r| {
+        if !revoked && !r.asks.lock().unwrap().is_empty() {
+            revoked = true;
+            r.app.dispatch(AppAction::RevokeDevice(device));
+        }
+    });
+    let (text, error) = result_of(&reply);
+    assert!(!error, "{text}");
+    let v = json_of(&text);
+    assert!(
+        v["id"].as_str().is_some_and(|id| id.starts_with("ask-")),
+        "{text}"
+    );
+    assert!(v["poll_error"].is_string(), "{text}");
+}
+
+#[test]
+fn withdraw_ask_takes_back_a_queued_message_once() {
+    let mut r = rig();
+    r.pair("box", Scope::Control);
+    let (text, _) = r.tool(
+        "ask_supervisor",
+        json!({ "project": "Orchard", "text": "Never mind" }),
+    );
+    let id = json_of(&text)["id"].as_str().unwrap().to_owned();
+    let (text, error) = r.tool("withdraw_ask", json!({ "project": "Orchard", "id": id }));
+    assert!(!error, "{text}");
+    assert_eq!(json_of(&text)["state"], "withdrawn");
+    assert_eq!(r.asks.lock().unwrap()[0].state, "withdrawn");
+    let (text, error) = r.tool("ask_status", json!({ "project": "Orchard", "id": id }));
+    assert!(!error, "{text}");
+    assert_eq!(json_of(&text)["state"], "withdrawn");
+}
+
+#[test]
+fn a_session_is_named_by_a_unique_prefix_and_an_unknown_one_is_refused() {
+    let mut r = rig();
+    r.pair("box", Scope::Control);
+    let project = r.project();
+    let agent = r.session(&project, "planner", SessionKind::Claude, Launch::Shell);
+    let (text, error) = r.tool("session", json!({ "session": &agent[..8] }));
+    assert!(!error, "{text}");
+    assert!(text.contains(&agent), "{text}");
+    let unknown = if agent.starts_with('f') {
+        "eeeeeeee"
+    } else {
+        "ffffffff"
+    };
+    let (text, error) = r.tool("session", json!({ "session": unknown }));
+    assert!(error, "{text}");
+    assert!(text.contains("no session on box"), "{text}");
 }

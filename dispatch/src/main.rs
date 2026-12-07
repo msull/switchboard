@@ -1775,7 +1775,14 @@ fn brief(args: &[&str]) -> Result<()> {
     let f = Flags::parse(args, &[], &[]);
     let project = f.one();
     let runner = offline_runner()?;
-    let view = dispatch::brief::build(&runner, project, &decide_command(), now_ms())?;
+    let mut view = dispatch::brief::build(&runner, project, &decide_command(), now_ms())?;
+    // The runner has no port; the standing is one query of its own,
+    // and an app that cannot be reached reads `unknown`.
+    let mut port = SocketPort::from_env().ok();
+    dispatch::brief::add_standing(
+        &mut view,
+        port.as_mut().map(|p| p as &mut dyn dispatch::port::Port),
+    );
     say!("{}", dispatch::brief::render(&view));
     Ok(())
 }

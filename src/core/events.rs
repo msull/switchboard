@@ -105,6 +105,19 @@ impl AppCore {
         self.answer_typed.retain(|r| *r != id);
     }
 
+    /// Claude Code compacts a long conversation left idle on its own and
+    /// says so with a `SessionStart` of source `compact` and no `Stop`
+    /// after, since no turn runs. Taken as a start it would leave the
+    /// record `Working` on disk, and after a relaunch, with `started`
+    /// empty, the session would read busy until its next hook. On a
+    /// record already `Idle` it changes nothing.
+    fn idle_compaction(record: &SessionRecord, event: &SessionEvent) -> bool {
+        event.kind == EventKind::SessionStart
+            && event.source.as_deref() == Some("compact")
+            && record.activity == Activity::Idle
+    }
+
+    #[allow(clippy::too_many_lines)] // every mark one event moves, in the order it moves them
     fn apply_event(&mut self, id: RecordId, event: SessionEvent, now: Clock, out: &mut Out) {
         let Some(record) = self.session(id) else {
             return;
@@ -112,7 +125,8 @@ impl AppCore {
         if Self::passed_over(record, &event) {
             return;
         }
-        let change = interpret(&event.kind);
+        let idle_compaction = Self::idle_compaction(record, &event);
+        let change = (!idle_compaction).then(|| interpret(&event.kind)).flatten();
         // Read before this event replaces it: it says whether a turn was
         // open when the prompt came. A `SessionStart` sets `Working`
         // without opening one.
@@ -155,7 +169,7 @@ impl AppCore {
         if change.is_some() {
             self.turn_moved(id);
         }
-        if event.kind == EventKind::SessionStart && !turn_open {
+        if event.kind == EventKind::SessionStart && !turn_open && !idle_compaction {
             self.started.push(id);
         }
         // Only the owner answers a question: a notification, a
@@ -186,6 +200,7 @@ impl AppCore {
                     s.last_stop_at = Some(event.at);
                     s.pending_at_stop.clone_from(pending);
                 }
+                EventKind::SessionStart if idle_compaction => {}
                 EventKind::SessionStart
                 | EventKind::StopFailed { .. }
                 | EventKind::SessionEnded { .. } => s.pending_at_stop = None,

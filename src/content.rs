@@ -418,6 +418,12 @@ pub enum Source {
         query: String,
         limit: usize,
     },
+    /// A conversation a session had before it moved on (a `/clear`):
+    /// read whole and masked on every job, never cached, so a read of
+    /// it moves nothing kept for the session's current one.
+    PastTranscript {
+        handle: ResumeHandle,
+    },
 }
 
 /// `text` with its `%XX` escapes read back, as a device sends a search
@@ -506,7 +512,7 @@ pub enum ContentView {
         n: usize,
     },
     /// The supervisor's answer to an owner-channel message: the turn
-    /// whose prompt starts `Owner message ask-<id>`, with `id` the 48
+    /// whose prompt holds `Owner message ask-<id>`, with `id` the 48
     /// bits of hex after `ask-`, and its response once the turn ended.
     AskReply {
         id: u64,
@@ -1212,6 +1218,14 @@ fn observe(
             cache.file(&job.key, root, relative, &policy)
         }
         (Source::Json(value), ContentView::Whole) => cache.ticket_text(&job.key, value, &policy),
+        (Source::PastTranscript { handle }, ContentView::AskReply { id }) => {
+            // An unreadable file is a delivered message with no reply
+            // yet, as a turn not found is.
+            let body = transcripts
+                .read_masked(handle, &|s| policy.mask(s))
+                .map_or_else(|_| ask_unanswered(id), |c| ask_reply(&c, id));
+            Ok((0, body))
+        }
         (Source::Log(path), ContentView::Tail { lines }) => {
             scrollback::tail_masked(path, lines, &|s| policy.mask(s), policy.overlap())
                 .map_err(|e| ContentError::Failed(format!("log: {e}")))
@@ -1512,28 +1526,42 @@ pub fn ask_number(id: &str) -> Option<u64> {
 }
 
 /// Where the supervisor stands on owner-channel message `id`: the turn
-/// it was typed as, found by the prompt's first words, and the turn's
-/// answer once the turn has ended. Not found yet is `delivered`: the
-/// transcript lags the pane by a moment.
+/// it was typed as, found by its header, and the turn's answer once the
+/// turn has ended. Not found yet is `delivered`: the transcript lags the
+/// pane by a moment.
+///
+/// The header is matched anywhere in the prompt, since a multi-line
+/// message goes as a paste and Claude Code records it inside
+/// `<pasted_content>` tags (`spikes/15-paste-buffer`). The first turn
+/// that holds it is the one, so a later prompt quoting the header does
+/// not take its place.
 #[must_use]
 pub fn ask_reply(conversation: &Conversation, id: u64) -> serde_json::Value {
-    let ask = format!("ask-{id:012x}");
-    let head = format!("Owner message {ask} ");
-    let turn = conversation
-        .turns
-        .iter()
-        .rev()
-        .find(|t| t.user.trim_start().starts_with(&head));
-    let answered = turn.filter(|t| t.end.is_some() && !t.final_text.trim().is_empty());
-    let (text, truncated) = answered.map_or((String::new(), false), |t| {
-        cap_text(&t.final_text, TURN_BYTES_CAP)
-    });
+    let mut body = ask_unanswered(id);
+    let head = format!("Owner message ask-{id:012x} (from ");
+    let Some(turn) = conversation.turns.iter().find(|t| t.user.contains(&head)) else {
+        return body;
+    };
+    body["n"] = turn.n.into();
+    if turn.end.is_some() && !turn.final_text.trim().is_empty() {
+        let (text, truncated) = cap_text(&turn.final_text, TURN_BYTES_CAP);
+        body["state"] = "answered".into();
+        body["reply"] = text.into();
+        body["truncated"] = truncated.into();
+    }
+    body
+}
+
+/// Owner-channel message `id` delivered with no reply found: what
+/// [`ask_reply`] answers before the turn shows, and what it fills in.
+#[must_use]
+pub fn ask_unanswered(id: u64) -> serde_json::Value {
     serde_json::json!({
-        "id": ask,
-        "state": if answered.is_some() { "answered" } else { "delivered" },
-        "n": turn.map(|t| t.n),
-        "reply": answered.map(|_| text),
-        "truncated": truncated,
+        "id": format!("ask-{id:012x}"),
+        "state": "delivered",
+        "n": serde_json::Value::Null,
+        "reply": serde_json::Value::Null,
+        "truncated": false,
     })
 }
 
@@ -2347,6 +2375,30 @@ mod tests {
         );
         let turn = turn_body(&plain, &Links::new(), "r", 1);
         assert!(turn["turn"].get("silent").is_none(), "{turn}");
+    }
+
+    #[test]
+    fn an_ask_reply_is_found_plain_or_pasted_and_a_later_quote_does_not_replace_it() {
+        let header = format!(
+            "Owner message ask-{:012x} (from mcp:laptop):\nAn orchestrating session, not the \
+             owner, asks; answer in your next response.\nWhich?",
+            7
+        );
+        let pasted =
+            format!("\n\n<pasted_content id=\"p1\">\n{header}\n</pasted_content id=\"p1\">\n");
+        for prompt in [header.clone(), pasted] {
+            let mut c = turns(2);
+            c.turns[0].user.clone_from(&prompt);
+            c.turns[0].final_text = "The blue one.".into();
+            c.turns[0].end = Some(std::time::SystemTime::now());
+            c.turns[1].user = format!("You were asked: {header}");
+            let r = ask_reply(&c, 7);
+            assert_eq!(r["state"], "answered", "{prompt:?}");
+            assert_eq!(r["reply"], "The blue one.");
+            assert_eq!(r["n"], 1);
+        }
+        let r = ask_reply(&turns(2), 7);
+        assert_eq!(r, ask_unanswered(7));
     }
 
     #[test]

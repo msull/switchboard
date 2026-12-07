@@ -5579,6 +5579,7 @@ fn agent_port() -> AgentPort {
                 project: "Orchard".into(),
                 supervisor: "supervisor: session sup-session-id, 2m00s old".into(),
                 handoff: Some("deploy key tok-5e3cr3t is in the vault".into()),
+                supervisor_session: Some("sup-session-id".into()),
                 ..Default::default()
             },
         )]
@@ -5650,6 +5651,7 @@ fn info_names_the_owner_channel_and_me_says_whether_the_device_is_an_agent() {
     let (_, info) = get(&mut port, "/api/v1/info", None);
     let caps = info["body"]["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|c| c == "owner_channel"), "{info}");
+    assert!(caps.iter().any(|c| c == "ask_receipt"), "{info}");
     let token = pair_as(
         &mut port,
         Scope::Control,
@@ -5677,6 +5679,11 @@ fn a_brief_is_read_masked_with_the_projects_secrets() {
     assert_eq!(
         reply["body"]["brief"]["handoff"],
         "deploy key <API_TOKEN> is in the vault"
+    );
+    // The app adds the supervisor's standing; it knows no such session.
+    assert_eq!(
+        reply["body"]["brief"]["supervisor"],
+        "supervisor: session sup-session-id, 2m00s old; not running"
     );
     assert!(!reply.to_string().contains("tok-5e3cr3t"), "{reply}");
     let (status, reply) = get(
@@ -5807,6 +5814,242 @@ fn an_ask_reads_queued_then_delivered_then_answered_with_the_reply_masked() {
     assert_eq!(reply["body"]["state"], "answered");
     assert_eq!(reply["body"]["reply"], "t1 waits on <API_TOKEN>");
     assert!(!reply.to_string().contains("tok-5e3cr3t"), "{reply}");
+}
+
+/// A message's receipt says why it waits from the supervisor's
+/// standing in the app's own core: not running, busy, then idle.
+#[test]
+fn a_queued_asks_receipt_says_the_supervisors_standing_and_why_it_waits() {
+    let AgentPort { mut port, asks, .. } = agent_port();
+    let (_, _, session) = seed(&mut port, "");
+    let agent = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let t = Some(agent.as_str());
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/dispatch/projects/Orchard/supervisor/ask",
+        t,
+        r#"{"op":"a-1","text":"Status?"}"#,
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["ask"]["supervisor"], "not running", "{reply}");
+    assert_eq!(
+        reply["body"]["ask"]["reason"],
+        dispatch_control::queued_reason(false, None)
+    );
+    let id = reply["body"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/dispatch/projects/Orchard/supervisor/ask/{id}");
+    asks.lock().unwrap()[0].to = Some(session.clone());
+    running(&mut port, &session, "\u{276f} ");
+    let rid = RecordId(uuid::Uuid::parse_str(&session).unwrap());
+    hook(&mut port, rid, EventKind::PromptSubmitted);
+    let (_, reply) = get(&mut port, &path, t);
+    assert_eq!(
+        reply["body"]["ask"]["supervisor"], "running, busy",
+        "{reply}"
+    );
+    assert_eq!(reply["body"]["ask"]["reason"], "supervisor busy");
+    hook(&mut port, rid, stopped());
+    let (_, reply) = get(&mut port, &path, t);
+    assert_eq!(
+        reply["body"]["ask"]["supervisor"], "running, idle",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["body"]["ask"]["reason"],
+        "supervisor idle; typed on the runner's next pass"
+    );
+    // A typed one carries Dispatch's own reason, not a queued one.
+    {
+        let mut asks = asks.lock().unwrap();
+        asks[0].state = "typed".into();
+        asks[0].reason = None;
+    }
+    let (_, reply) = get(&mut port, &path, t);
+    assert_eq!(reply["body"]["state"], "typed", "{reply}");
+    assert_eq!(reply["body"]["ask"]["reason"], serde_json::Value::Null);
+}
+
+/// A message is read and withdrawn only by the device that sent it,
+/// withdrawn only while queued, and withdrawing is the ask's scope.
+#[test]
+fn only_the_sending_agent_reads_or_withdraws_its_message_and_only_while_queued() {
+    let AgentPort { mut port, asks, .. } = agent_port();
+    let ask = "/api/v1/dispatch/projects/Orchard/supervisor/ask";
+    let laptop = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let desk = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "desk",
+        &serde_json::json!({}),
+    );
+    let headset = pair_as(
+        &mut port,
+        Scope::Control,
+        false,
+        "Vision Pro",
+        &serde_json::json!({}),
+    );
+    let reader = pair_as(
+        &mut port,
+        Scope::Read,
+        true,
+        "reader",
+        &serde_json::json!({}),
+    );
+    let send = |port: &mut Port, op: &str| {
+        let (status, reply) = call(
+            port,
+            "POST",
+            ask,
+            Some(&laptop),
+            &format!(r#"{{"op":"{op}","text":"Status?"}}"#),
+        );
+        assert_eq!(status, 200, "{reply}");
+        reply["body"]["id"].as_str().unwrap().to_owned()
+    };
+    let first = send(&mut port, "a-1");
+    let second = send(&mut port, "a-2");
+    let status_of = |id: &str| format!("{ask}/{id}");
+    let withdraw = |id: &str| format!("{ask}/{id}/withdraw");
+
+    let (status, reply) = get(&mut port, &status_of(&first), Some(&desk));
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+    let unknown = get(&mut port, &status_of("ask-000000000000"), Some(&desk));
+    assert_eq!(code(&unknown.1), code(&reply), "the same as an unknown id");
+
+    let (status, reply) = call(&mut port, "POST", &withdraw(&first), Some(&reader), "{}");
+    assert_eq!((status, code(&reply)), (403, "scope"), "{reply}");
+    let (status, reply) = call(&mut port, "POST", &withdraw(&first), Some(&headset), "{}");
+    assert_eq!((status, code(&reply)), (403, "agent_only"), "{reply}");
+    let (status, reply) = call(&mut port, "POST", &withdraw(&first), Some(&desk), "{}");
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+
+    let (status, reply) = call(&mut port, "POST", &withdraw(&first), Some(&laptop), "{}");
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["state"], "withdrawn");
+    let (status, reply) = call(&mut port, "POST", &withdraw(&first), Some(&laptop), "{}");
+    assert_eq!(
+        (status, &reply["body"]["state"]),
+        (200, &serde_json::json!("withdrawn"))
+    );
+
+    asks.lock().unwrap()[1].state = "typed".into();
+    let (status, reply) = call(&mut port, "POST", &withdraw(&second), Some(&laptop), "{}");
+    assert_eq!((status, code(&reply)), (409, "not_queued"), "{reply}");
+}
+
+/// After a `/clear` the record reads a new conversation; a message
+/// typed into the old one is answered from it, whole past the string
+/// cap, without moving anything kept for the current one.
+#[test]
+fn an_ask_typed_before_a_clear_is_answered_from_that_conversation_whole() {
+    let AgentPort { mut port, asks, .. } = agent_port();
+    let (_, project, session) = seed(&mut port, "");
+    project_secret(&mut port, &project);
+    let rid = launched(&mut port, &session);
+    let agent = pair_as(
+        &mut port,
+        Scope::Control,
+        true,
+        "laptop",
+        &serde_json::json!({}),
+    );
+    let t = Some(agent.as_str());
+    let (_, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/dispatch/projects/Orchard/supervisor/ask",
+        t,
+        r#"{"op":"a-1","text":"Where does t1 stand?"}"#,
+    );
+    let id = reply["body"]["id"].as_str().unwrap().to_owned();
+    // The conversation it went to, then a `/clear` into a new one.
+    let (old, new) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let dir = PathBuf::from("/tmp/sb-past");
+    for (sid, at) in [(old, 1), (new, 2)] {
+        port.app.dispatch(AppAction::Events(vec![SessionEvent {
+            source: Some(if at == 1 { "startup" } else { "clear" }.into()),
+            at: SystemTime::now() + Duration::from_millis(at),
+            seq: 0,
+            record_id: Some(rid),
+            provider_session_id: Some(sid.to_string()),
+            cwd: None,
+            transcript_path: Some(dir.join(format!("{sid}.jsonl"))),
+            kind: EventKind::SessionStart,
+        }]));
+    }
+    let resume = port
+        .app
+        .core()
+        .session(rid)
+        .unwrap()
+        .resume
+        .clone()
+        .unwrap();
+    assert_eq!(resume.provider_id(), new.to_string(), "the record moved on");
+    let long = format!("{} and tok-5e3cr3t", "t1 is fine. ".repeat(500));
+    let mut past = conversation(1);
+    past.turns.push(Turn {
+        n: 2,
+        user: format!(
+            "\n\n<pasted_content id=\"p1\">\nOwner message {id} (from mcp:laptop):\nWhere \
+             does t1 stand?\n</pasted_content id=\"p1\">\n"
+        ),
+        final_text: long.clone(),
+        end: Some(SystemTime::now()),
+        ..Turn::default()
+    });
+    port.transcripts
+        .set_at(dir.join(format!("{old}.jsonl")), past);
+    port.transcripts.set(Some(conversation(3)));
+    {
+        let mut asks = asks.lock().unwrap();
+        asks[0].state = "delivered".into();
+        asks[0].session = Some(session.clone());
+        asks[0].resume = Some(old.to_string());
+    }
+    let last = format!("/api/v1/sessions/{session}/last-response");
+    let (_, before) = get(&mut port, &last, t);
+    let revision = before["revision"].as_u64().unwrap();
+    let s = subscribe(&mut port, &agent);
+    let path = format!("/api/v1/dispatch/projects/Orchard/supervisor/ask/{id}");
+    let (status, reply) = get(&mut port, &path, t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["state"], "answered", "{reply}");
+    let text = reply["body"]["reply"].as_str().unwrap();
+    assert!(
+        text.len() > 4096,
+        "whole past the string cap: {}",
+        text.len()
+    );
+    assert!(text.ends_with("and <API_TOKEN>"), "masked");
+    assert_eq!(
+        reply["body"]["truncated"], false,
+        "{}",
+        reply["body"]["truncated"]
+    );
+    let seen = resources(&events(&mut port, &s));
+    assert!(
+        !seen.iter().any(|(t, _, _)| t == "changed"),
+        "the read moved nothing: {seen:?}"
+    );
+    let (_, after) = get(&mut port, &last, t);
+    assert_eq!(after["revision"].as_u64(), Some(revision));
+    assert_eq!(after["body"]["text"], before["body"]["text"]);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 //! own, and what it may run is what the owner made or approved.
 
 use std::cell::RefCell;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -27,6 +27,16 @@ pub const RUN_DEFAULT_SECS: u64 = 45;
 const POLL: Duration = Duration::from_secs(2);
 /// How often a long wait reports progress, when the client asked.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+/// What a `session` argument takes.
+const SESSION_ARG: &str = "Session id, or a unique prefix of at least 8 characters";
+
+/// The shortest prefix a session id may be given as.
+pub const SESSION_PREFIX_MIN: usize = 8;
+
+/// The states after which an owner-channel message changes no more
+/// without a new turn of the supervisor, so a wait ends there.
+const ASK_FINAL: [&str; 3] = ["answered", "dropped", "withdrawn"];
 
 /// One tool call: the server, its cancel flag, and the client's
 /// progress token if it sent one.
@@ -67,25 +77,25 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         (
             "session",
             "One session's record and state.",
-            json!({ "session": s("Session id") }),
+            json!({ "session": s(SESSION_ARG) }),
             vec!["session"],
         ),
         (
             "conversation",
             "The last turns of an agent session's conversation, masked.",
-            json!({ "session": s("Session id"), "turns": n("How many turns, from the last (default 5)") }),
+            json!({ "session": s(SESSION_ARG), "turns": n("How many turns, from the last (default 5)") }),
             vec!["session"],
         ),
         (
             "last_response",
             "An agent session's last answer.",
-            json!({ "session": s("Session id") }),
+            json!({ "session": s(SESSION_ARG) }),
             vec!["session"],
         ),
         (
             "screen",
             "The last lines of a running session's pane, masked.",
-            json!({ "session": s("Session id"), "lines": n("Lines (default 40)") }),
+            json!({ "session": s(SESSION_ARG), "lines": n("Lines (default 40)") }),
             vec!["session"],
         ),
         (
@@ -120,20 +130,20 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         ),
         (
             "brief",
-            "A Dispatch project's brief: supervisor, tickets, what waits on the owner, recent events, worktrees, hand-off.",
+            "A Dispatch project's brief: supervisor (with whether it is running, idle or busy), tickets, what waits on the owner, owner-channel messages not delivered yet, recent events, worktrees, hand-off.",
             json!({ "project": s("Dispatch project name, as tickets carry it") }),
             vec!["project"],
         ),
         (
             "run_output",
             "The output of a command session's run, masked; the last run unless `n` is given.",
-            json!({ "session": s("Session id"), "n": n("Run number"), "lines": n("Lines (default 200)") }),
+            json!({ "session": s(SESSION_ARG), "n": n("Run number"), "lines": n("Lines (default 200)") }),
             vec!["session"],
         ),
         (
             "wait",
             "Block until a session, a ticket or a project changes on the host, or the timeout passes. Loop on it for longer waits.",
-            json!({ "session": s("Session id"), "ticket": s("Ticket id"), "project": s("Project id"), "timeout": n("Seconds (default 45, at most 1500)") }),
+            json!({ "session": s(SESSION_ARG), "ticket": s("Ticket id"), "project": s("Project id"), "timeout": n("Seconds (default 45, at most 1500)") }),
             vec![],
         ),
         (
@@ -162,9 +172,21 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         ),
         (
             "ask_supervisor",
-            "Message a Dispatch project's supervisor session through the owner channel. It is typed into the supervisor's pane when it is idle, headed as from this agent, not the owner. With `wait`, returns the supervisor's answer.",
+            "Message a Dispatch project's supervisor session through the owner channel. It is typed into the supervisor's pane when it is idle, headed as from this agent, not the owner. Returns a receipt: the message's `id`, its `state` and, while queued, the `reason` it waits and the supervisor's standing. States: queued (nothing typed; can be withdrawn), typed (keys sent, not yet seen in the conversation; a reason says if a dialog may have taken them), delivered (seen in the conversation), answered (with `reply`), dropped (the supervisor it was for was replaced or killed) or withdrawn. With `wait`, polls until answered, dropped or withdrawn, or the timeout, and returns the last receipt; read it again later with `ask_status` and the id, never by sending it again.",
             json!({ "project": s("Dispatch project name"), "text": s("The message"), "wait": b("Wait for the answer"), "timeout": n("Seconds to wait (default 45)") }),
             vec!["project", "text"],
+        ),
+        (
+            "ask_status",
+            "Where an owner-channel message this device sent stands, by the id `ask_supervisor` returned: the same receipt, with the supervisor's `reply` once answered. With `wait`, polls until answered, dropped or withdrawn, or the timeout.",
+            json!({ "project": s("Dispatch project name"), "id": s("The message's id, ask- and 12 hex digits"), "wait": b("Wait for the answer"), "timeout": n("Seconds to wait (default 45)") }),
+            vec!["project", "id"],
+        ),
+        (
+            "withdraw_ask",
+            "Take back an owner-channel message this device sent while it is still queued. Refused (not_queued) once it is being typed or was typed.",
+            json!({ "project": s("Dispatch project name"), "id": s("The message's id") }),
+            vec!["project", "id"],
         ),
         (
             "dispatch",
@@ -175,7 +197,7 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         (
             "resume",
             "Resume an agent session's conversation. Spends a paid turn: set `confirm` only when the owner said to resume this session.",
-            json!({ "session": s("Session id"), "confirm": b("The owner said to resume it") }),
+            json!({ "session": s(SESSION_ARG), "confirm": b("The owner said to resume it") }),
             vec!["session", "confirm"],
         ),
         (
@@ -268,24 +290,24 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
         }
         "session" => c.get(&format!(
             "/api/v1/sessions/{}",
-            segment(need(args, "session")?)?
+            c.session_id(need(args, "session")?)?
         )),
         "conversation" => {
             let turns = number(args, "turns").unwrap_or(5).clamp(1, 100);
             c.get(&format!(
                 "/api/v1/sessions/{}/conversation?from=last&limit={turns}",
-                segment(need(args, "session")?)?
+                c.session_id(need(args, "session")?)?
             ))
         }
         "last_response" => c.get(&format!(
             "/api/v1/sessions/{}/last-response",
-            segment(need(args, "session")?)?
+            c.session_id(need(args, "session")?)?
         )),
         "screen" => {
             let lines = number(args, "lines").unwrap_or(40);
             c.get(&format!(
                 "/api/v1/sessions/{}/screen?lines={lines}",
-                segment(need(args, "session")?)?
+                c.session_id(need(args, "session")?)?
             ))
         }
         "waiting" => c.get("/api/v1/waiting"),
@@ -355,6 +377,33 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
             )
         }
         "ask_supervisor" => ask_supervisor(&c, args),
+        "ask_status" => {
+            c.owner_channel()?;
+            let project = segment(need(args, "project")?)?;
+            let id = segment(need(args, "id")?)?;
+            let path = format!("/api/v1/dispatch/projects/{project}/supervisor/ask/{id}");
+            if args["wait"].as_bool() == Some(true) {
+                let until = Instant::now() + seconds(args, RUN_DEFAULT_SECS);
+                let feed = c.feed()?;
+                let mut since = feed.mark();
+                let first = c.get(&path)?;
+                poll_ask(&c, &feed, &mut since, &path, first, until)
+            } else {
+                c.get(&path)
+            }
+        }
+        "withdraw_ask" => {
+            c.capability(
+                "ask_receipt",
+                "which cannot withdraw an owner-channel message",
+            )?;
+            let project = segment(need(args, "project")?)?;
+            let id = segment(need(args, "id")?)?;
+            c.post(
+                &format!("/api/v1/dispatch/projects/{project}/supervisor/ask/{id}/withdraw"),
+                &json!({}),
+            )
+        }
         "dispatch" => {
             c.owner_channel()?;
             let ticket = segment(need(args, "ticket")?)?;
@@ -373,10 +422,10 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
             }
         }
         "resume" => {
-            let session = segment(need(args, "session")?)?;
             if args["confirm"].as_bool() != Some(true) {
                 return Err("resume spends a paid turn and was not sent: set `confirm: true` only when the owner has said to resume this session".into());
             }
+            let session = c.session_id(need(args, "session")?)?;
             c.post(
                 &format!("/api/v1/sessions/{session}/resume"),
                 &json!({ "op": op() }),
@@ -453,6 +502,17 @@ struct Conn<'a> {
 
 impl Conn<'_> {
     fn exchange(&self, method: &str, path: &str, body: Option<&Value>) -> Outcome {
+        self.try_exchange(method, path, body).map_err(|(_, e)| e)
+    }
+
+    /// One request; a failure says whether the request went out with
+    /// no reply (`true`), so whether the host acted on it is unknown.
+    fn try_exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, (bool, String)> {
         // A clone, so no borrow is held across the network call.
         let addresses = self.addresses.borrow().clone();
         let reply = http::request(
@@ -467,13 +527,16 @@ impl Conn<'_> {
             self.prefer(&r.address);
         }
         match reply {
-            Err(http::Failure::Pin) => Err(self.needs_pairing()),
-            Err(http::Failure::Io(e)) => Err(format!("host {}: {e}", self.host.name)),
-            Ok(r) if r.status == 401 => Err(self.needs_pairing()),
+            Err(http::Failure::Pin) => Err((false, self.needs_pairing())),
+            Err(http::Failure::Io(e)) => Err((false, format!("host {}: {e}", self.host.name))),
+            Err(http::Failure::Unanswered(e)) => {
+                Err((true, format!("host {}: {e}", self.host.name)))
+            }
+            Ok(r) if r.status == 401 => Err((false, self.needs_pairing())),
             Ok(r) if r.ok() => Ok(r.body().clone()),
             Ok(r) => {
                 let (code, message) = r.error();
-                Err(format!("{code} ({}): {message}", r.status))
+                Err((false, format!("{code} ({}): {message}", r.status)))
             }
         }
     }
@@ -513,6 +576,15 @@ impl Conn<'_> {
 
     /// Refuse a host from before the owner channel and its routes.
     fn owner_channel(&self) -> Result<(), String> {
+        self.capability(
+            "owner_channel",
+            "which has no owner channel, brief, runs or new projects on its port",
+        )
+    }
+
+    /// Refuse a host whose `/info` does not list `name`, saying `lacks`
+    /// of it.
+    fn capability(&self, name: &str, lacks: &str) -> Result<(), String> {
         let cached = self
             .call
             .server
@@ -535,16 +607,47 @@ impl Conn<'_> {
         };
         let has = info["capabilities"]
             .as_array()
-            .is_some_and(|c| c.iter().any(|c| c == "owner_channel"));
+            .is_some_and(|c| c.iter().any(|c| c == name));
         if has {
             Ok(())
         } else {
             Err(format!(
-                "host too old: {} runs Switchboard {}, which has no owner channel, brief, runs or new projects on its port; update it",
+                "host too old: {} runs Switchboard {}, {lacks}; update it",
                 self.host.name,
                 info["version"].as_str().unwrap_or("of an earlier version")
             ))
         }
+    }
+
+    /// A session's id from its id or a unique prefix of at least
+    /// `SESSION_PREFIX_MIN` characters, found among every project's
+    /// sessions. A full id costs no request; a shorter value is sent as
+    /// it is, for the host to refuse.
+    fn session_id(&self, value: &str) -> Result<String, String> {
+        let value = segment(value)?;
+        if uuid::Uuid::parse_str(value).is_ok() || value.len() < SESSION_PREFIX_MIN {
+            return Ok(value.to_owned());
+        }
+        let listed = self.get("/api/v1/projects?scope=all")?;
+        let mut found: Vec<(String, String)> = Vec::new();
+        for p in listed["projects"].as_array().into_iter().flatten() {
+            let Some(pid) = p["id"].as_str() else {
+                continue;
+            };
+            let sessions = self.get(&format!(
+                "/api/v1/projects/{}/sessions?scope=all",
+                segment(pid)?
+            ))?;
+            for s in sessions["sessions"].as_array().into_iter().flatten() {
+                if let Some(id) = s["id"].as_str()
+                    && id.starts_with(value)
+                {
+                    let name = s["name"].as_str().unwrap_or_default().to_owned();
+                    found.push((id.to_owned(), name));
+                }
+            }
+        }
+        one_session(&self.host.name, value, &found)
     }
 
     /// Refuse a decision or a close unless the host knows this device as
@@ -595,7 +698,9 @@ impl Conn<'_> {
             Ok(feed) => Ok(feed),
             Err(http::Failure::Pin) => Err(self.needs_pairing()),
             Err(http::Failure::Io(e)) if e == "unauthorized" => Err(self.needs_pairing()),
-            Err(http::Failure::Io(e)) => Err(format!("host {}: {e}", self.host.name)),
+            Err(http::Failure::Io(e) | http::Failure::Unanswered(e)) => {
+                Err(format!("host {}: {e}", self.host.name))
+            }
         }
     }
 
@@ -643,6 +748,25 @@ impl Conn<'_> {
     }
 }
 
+/// The one session `found` holds for prefix `value` on `host`, or why
+/// there is not one: none, or several, each named.
+fn one_session(host: &str, value: &str, found: &[(String, String)]) -> Result<String, String> {
+    match found {
+        [(id, _)] => Ok(id.clone()),
+        [] => Err(format!(
+            "no session on {host} has an id starting {value:?}; `sessions` lists them"
+        )),
+        several => Err(format!(
+            "several sessions have an id starting {value:?}: {}; give more of it",
+            several
+                .iter()
+                .map(|(id, name)| format!("{id} ({name})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 fn seconds(args: &Value, default: u64) -> Duration {
     Duration::from_secs(
         number(args, "timeout")
@@ -657,7 +781,7 @@ fn wait(c: &Conn, args: &Value) -> Outcome {
     let feed = c.feed()?;
     let mut since = feed.mark();
     if let Some(session) = arg(args, "session") {
-        let session = segment(session)?.to_owned();
+        let session = c.session_id(session)?;
         let frame = c.wake(&feed, &mut since, until, &|f| {
             events::is_change(f, &["session", "runs", "conversation"], &session)
         })?;
@@ -721,7 +845,7 @@ fn runs(c: &Conn, session: &str) -> Result<Vec<Value>, String> {
 }
 
 fn run_output(c: &Conn, args: &Value) -> Outcome {
-    let session = segment(need(args, "session")?)?;
+    let session = &c.session_id(need(args, "session")?)?;
     let n = match number(args, "n") {
         Some(n) => n,
         None => runs(c, session)?
@@ -791,7 +915,12 @@ fn run_entry(c: &Conn, args: &Value) -> Outcome {
 }
 
 /// `ask_supervisor`: queue the message, and with `wait` read where it
-/// stands until the supervisor has answered or the timeout passes.
+/// stands until it is answered, dropped or withdrawn, or the timeout
+/// passes. Once the host has answered the POST the id is never lost: a
+/// failed read is tried again until the deadline, and the result is the
+/// last receipt with `poll_error`. A POST that went out with no reply
+/// is never sent again, since the host dedupes its op only until it
+/// restarts: whether it was accepted is unknown.
 fn ask_supervisor(c: &Conn, args: &Value) -> Outcome {
     c.owner_channel()?;
     let project = segment(need(args, "project")?)?;
@@ -804,22 +933,89 @@ fn ask_supervisor(c: &Conn, args: &Value) -> Outcome {
     };
     let mut since = feed.as_ref().map_or(0, |f| f.mark());
     let path = format!("/api/v1/dispatch/projects/{project}/supervisor/ask");
-    let asked = c.post(&path, &json!({ "op": op(), "text": text }))?;
+    let asked = match c.try_exchange("POST", &path, Some(&json!({ "op": op(), "text": text }))) {
+        Ok(asked) => asked,
+        Err((true, e)) => {
+            return Err(format!(
+                "{e}: unknown whether it was accepted; check brief before sending again"
+            ));
+        }
+        Err((false, e)) => return Err(e),
+    };
     let Some(feed) = feed else {
         return Ok(asked);
     };
     let id = segment(asked["id"].as_str().unwrap_or_default())?.to_owned();
+    poll_ask(c, &feed, &mut since, &format!("{path}/{id}"), asked, until)
+}
+
+/// Read an owner-channel message at `path` until it is final or `until`,
+/// from the receipt `last`, waking on the host's changes, or on the
+/// clock alone once the event stream has closed. A failed read is tried
+/// again on the next step; the result is the last receipt read, with
+/// `poll_error` when the last read failed. Only a cancel is an error,
+/// so an accepted message's id always reaches the caller.
+fn poll_ask(
+    c: &Conn,
+    feed: &events::Feed,
+    since: &mut u64,
+    path: &str,
+    mut last: Value,
+    until: Instant,
+) -> Outcome {
+    let mut error: Option<String> = None;
     loop {
-        let status = c.get(&format!("{path}/{id}"))?;
-        if status["state"] == "answered" || Instant::now() >= until {
-            return Ok(status);
+        let state = last["state"].as_str().unwrap_or_default();
+        if (error.is_none() && ASK_FINAL.contains(&state)) || Instant::now() >= until {
+            if let Some(e) = error {
+                last["poll_error"] = json!(e);
+            }
+            return Ok(last);
         }
         let step = until.min(Instant::now() + POLL);
-        c.wake(&feed, &mut since, step, &|f| {
+        let woke = c.wake(feed, since, step, &|f| {
             matches!(
                 f["resource"]["kind"].as_str(),
                 Some("session" | "conversation" | "tickets")
             )
-        })?;
+        });
+        if woke.is_err() {
+            // A closed stream answers at once; keep the reads a step apart.
+            if !c.call.cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(step.saturating_duration_since(Instant::now()));
+            }
+            if c.call.cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
+            }
+        }
+        error = match c.get(path) {
+            Ok(status) => {
+                last = status;
+                None
+            }
+            Err(e) => Some(e),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_session;
+
+    #[test]
+    fn a_prefix_names_one_session_or_says_none_or_which() {
+        let a = ("0123abcd-0000".to_owned(), "planner".to_owned());
+        let b = ("0123abcd-1111".to_owned(), "reviewer".to_owned());
+        assert_eq!(
+            one_session("box", "0123abcd", std::slice::from_ref(&a)).unwrap(),
+            a.0
+        );
+        let none = one_session("box", "0123abcd", &[]).unwrap_err();
+        assert!(none.starts_with("no session on box"), "{none}");
+        let both = one_session("box", "0123abcd", &[a, b]).unwrap_err();
+        assert!(
+            both.contains("0123abcd-0000 (planner)") && both.contains("0123abcd-1111 (reviewer)"),
+            "{both}"
+        );
     }
 }

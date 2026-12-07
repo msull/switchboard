@@ -126,9 +126,28 @@ pub enum Body {
         project: String,
         text: String,
         by: String,
+        /// The sender's paired device id, set by the app: only that
+        /// device reads or withdraws the message by id. An older app
+        /// sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
     },
-    /// Where an owner-channel message stands.
-    SupervisorAskStatus { project: String, id: String },
+    /// Where an owner-channel message stands. With `device`, a message
+    /// another device sent reads as unknown; an older app sends none.
+    SupervisorAskStatus {
+        project: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
+    /// Take back an owner-channel message that is still queued: refused
+    /// with `NOT_QUEUED` once a delivery carries it. Only the device that
+    /// sent it may.
+    SupervisorAskWithdraw {
+        project: String,
+        id: String,
+        device: String,
+    },
     /// Park a ticket, as `dispatch park` does; the runner stops its work
     /// on its next pass. `by` stamps who parked it.
     Park {
@@ -162,6 +181,7 @@ impl Body {
             Self::Brief { .. } => "brief",
             Self::SupervisorAsk { .. } => "supervisor-ask",
             Self::SupervisorAskStatus { .. } => "supervisor-ask-status",
+            Self::SupervisorAskWithdraw { .. } => "supervisor-ask-withdraw",
             Self::Park { .. } => "park",
             Self::Report { .. } => "report",
         }
@@ -201,6 +221,52 @@ pub const NO_SUPERVISOR: &str = "no supervisor";
 /// project already holds as many untyped ones as it keeps.
 pub const QUEUE_FULL: &str = "queue full";
 
+/// The first words of a refusal to read or withdraw an owner-channel
+/// message: an unknown id, or one another device sent, which answer
+/// alike.
+pub const NO_SUCH_MESSAGE: &str = "no such message";
+
+/// The first words of a refusal to withdraw an owner-channel message
+/// that is no longer queued: a delivery carries it, or it was typed.
+pub const NOT_QUEUED: &str = "not queued";
+
+/// The supervisor's standing in a brief or a receipt when the app could
+/// not be asked; never read as not running.
+pub const STANDING_UNKNOWN: &str = "unknown";
+
+/// A supervisor session's standing in words, from whether its pane runs
+/// and why a prompt now would be refused (`None`: it would type). The
+/// app and `dispatch brief` both word it here, so they agree.
+#[must_use]
+pub fn supervisor_state(running: bool, refusal: Option<&str>) -> String {
+    match (running, refusal) {
+        (false, _) => "not running".to_owned(),
+        (true, None) => "running, idle".to_owned(),
+        (true, Some("busy")) => "running, busy".to_owned(),
+        (true, Some(word)) => format!("running, not ready: {word}"),
+    }
+}
+
+/// Why a queued owner-channel message waits, from the same inputs as
+/// `supervisor_state`.
+#[must_use]
+pub fn queued_reason(running: bool, refusal: Option<&str>) -> String {
+    match (running, refusal) {
+        (false, _) => {
+            "no supervisor running; queued until it is resumed, dropped if it is replaced"
+                .to_owned()
+        }
+        (true, None) => "supervisor idle; typed on the runner's next pass".to_owned(),
+        (true, Some(word)) => format!("supervisor {word}"),
+    }
+}
+
+/// A brief's supervisor line with the session's standing after it.
+#[must_use]
+pub fn with_standing(line: &str, standing: &str) -> String {
+    format!("{line}; {standing}")
+}
+
 /// What `dispatch brief <project>` prints, as data: what a supervisor,
 /// or an agent driving the project, reads first.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -224,8 +290,13 @@ pub struct BriefView {
     /// Where the supervisor keeps its hand-off, and its text if any.
     pub handoff_path: PathBuf,
     pub handoff: Option<String>,
-    /// Owner-channel messages not yet typed into the supervisor's pane.
+    /// Owner-channel messages not delivered yet: queued, or typed and
+    /// not yet seen in the supervisor's conversation.
     pub asks: Vec<AskView>,
+    /// The supervisor's record id, for a reader that adds its standing
+    /// to `supervisor` (the app, `dispatch brief`); `None` with no
+    /// session.
+    pub supervisor_session: Option<String>,
 }
 
 /// One open ticket in a brief.
@@ -279,12 +350,26 @@ pub struct AskView {
     pub project: String,
     pub text: String,
     pub by: String,
-    /// `queued` until it is typed into the pane, then `delivered`.
+    /// `queued` (nothing typed; can be withdrawn), `typed` (keys sent,
+    /// not yet seen in the conversation), `delivered` (seen there),
+    /// `dropped` (the supervisor it was for was replaced or killed) or
+    /// `withdrawn`. The app adds `answered` from the transcript.
     pub state: String,
     /// The supervisor session it was typed into.
     pub session: Option<String>,
     pub created_ms: u64,
     pub delivered_ms: Option<u64>,
+    /// The supervisor session it was accepted for; `None` on a message
+    /// from before this was kept, which goes to the current one.
+    pub to: Option<String>,
+    /// The conversation (resume handle) it was typed into.
+    pub resume: Option<String>,
+    /// Why it was dropped, why a typed one is unconfirmed, or, filled
+    /// in by the app, why a queued one waits.
+    pub reason: Option<String>,
+    /// The supervisor's standing, filled in by the app (`running, idle`,
+    /// `not running`, ...).
+    pub supervisor: Option<String>,
 }
 
 /// Tokens one model spent, summed over the messages counted.
@@ -1508,10 +1593,17 @@ mod tests {
                 project: "Orchard".into(),
                 text: "Status?".into(),
                 by: "mcp:laptop".into(),
+                device: Some("dev-1".into()),
             },
             Body::SupervisorAskStatus {
                 project: "Orchard".into(),
                 id: "ask-0123456789ab".into(),
+                device: None,
+            },
+            Body::SupervisorAskWithdraw {
+                project: "Orchard".into(),
+                id: "ask-0123456789ab".into(),
+                device: "dev-1".into(),
             },
             Body::Park {
                 ticket: "t1".into(),
@@ -1534,6 +1626,60 @@ mod tests {
             ..AskView::default()
         });
         assert_eq!(Reply::parse(reply.to_line().trim_end()), Ok(reply));
+    }
+
+    #[test]
+    fn the_supervisor_standing_is_worded_one_way_for_each_state() {
+        let rows = [
+            (
+                false,
+                None,
+                "not running",
+                "no supervisor running; queued until it is resumed, dropped if it is replaced",
+            ),
+            (
+                false,
+                Some("busy"),
+                "not running",
+                "no supervisor running; queued until it is resumed, dropped if it is replaced",
+            ),
+            (
+                true,
+                None,
+                "running, idle",
+                "supervisor idle; typed on the runner's next pass",
+            ),
+            (true, Some("busy"), "running, busy", "supervisor busy"),
+            (
+                true,
+                Some("at a prompt (trust)"),
+                "running, not ready: at a prompt (trust)",
+                "supervisor at a prompt (trust)",
+            ),
+        ];
+        for (running, refusal, state, reason) in rows {
+            assert_eq!(supervisor_state(running, refusal), state);
+            assert_eq!(queued_reason(running, refusal), reason);
+        }
+        assert_eq!(
+            with_standing("supervisor: session s", STANDING_UNKNOWN),
+            "supervisor: session s; unknown"
+        );
+    }
+
+    #[test]
+    fn an_ask_from_an_older_app_parses_with_no_device() {
+        let line = r#"{"op":"o","kind":"supervisor-ask","project":"P","text":"t","by":"mcp:x"}"#;
+        let request = Request::parse(line).unwrap();
+        assert!(matches!(
+            request.body,
+            Body::SupervisorAsk { device: None, .. }
+        ));
+        let line = r#"{"op":"o","kind":"supervisor-ask-status","project":"P","id":"ask-1"}"#;
+        assert!(matches!(
+            Request::parse(line).unwrap().body,
+            Body::SupervisorAskStatus { device: None, .. }
+        ));
     }
 
     #[test]
