@@ -23,8 +23,8 @@ use dispatch::scheduler::{
 use dispatch::store::DataDir;
 use dispatch::ticket::{
     Attempt, AttemptKind, AttemptState, DIRTY_WAIT_MS, Decision, DecisionState, HELD_IDLE_POLLS,
-    LaneRecord, PushedHead, ReviewerResult, Rewrite, RoundState, SETTLE_POLLS, STOP_IDLE_POLLS,
-    ServiceState, SourceSnapshot, Ticket, TicketState,
+    LaneRecord, PushedHead, RestartMode, ReviewerResult, Rewrite, RoundState, SETTLE_POLLS,
+    STOP_IDLE_POLLS, ServiceState, SourceSnapshot, Ticket, TicketState,
 };
 use support::{FakeSwitchboard, SharedPort, events_of};
 use switchboard_control::{Body, DispatchRole, Liveness, RunState, SessionKind};
@@ -15495,11 +15495,11 @@ fn a_branch_pushed_by_an_agent_is_not_rewritten_by_a_rerun() {
 }
 
 /// The attempt folds its fixes and `inspect` sends the lane back. The
-/// implementer adds a commit; the review stage's completed attempt
-/// stands (a send-back reaches only an agent stage), so `inspect` asks
-/// again and the folded history, pushed or not, is not rewritten.
+/// implementer adds a commit; the review stage between is superseded by
+/// the gate's `rerun`, so a second review runs at the new head, unasked,
+/// before `inspect` asks again.
 #[test]
-fn a_branch_pushed_by_an_agent_is_not_rewritten_after_a_send_back() {
+fn a_send_back_runs_the_review_again_at_the_new_head_before_the_gate_asks() {
     let mut env = Env::new();
     let (id, tree) = at_final_checks(&mut env, Some("fold"));
     let a = final_checks_pass(&mut env, &id);
@@ -15509,6 +15509,13 @@ fn a_branch_pushed_by_an_agent_is_not_rewritten_after_a_send_back() {
     env.steps_until(&id, "a second implementer", |t, _| {
         t.attempts_of("implement").count() == 2
     });
+    let t = env.ticket(&id);
+    assert!(
+        matches!(&review_attempt(&t).state, AttemptState::Cancelled { reason }
+            if reason == "superseded by rerun from inspect"),
+        "{:?}",
+        review_attempt(&t).state
+    );
     env.repo
         .lock()
         .unwrap()
@@ -15526,17 +15533,27 @@ fn a_branch_pushed_by_an_agent_is_not_rewritten_after_a_send_back() {
         .unwrap()
         .check_exits
         .insert(format!("{id}/implement/2"), 0);
-    env.steps_until(&id, "inspect again", |t, _| {
-        t.attempts_of("inspect").count() == 2
-            && t.pending_decisions().iter().any(|d| d.name == "inspect")
+    env.steps_until(&id, "a second review round", |t, _| {
+        t.attempts_of("review-code").count() == 2
+            && review_attempt(t).rounds.last().is_some_and(|r| {
+                r.reviewers
+                    .iter()
+                    .all(|x| x.session.is_some() || x.launched)
+            })
     });
     let t = env.ticket(&id);
-    assert_eq!(t.attempts_of("review-code").count(), 1);
-    assert_eq!(review_attempt(&t), a, "the completed attempt stands");
-    let repo = env.repo.lock().unwrap();
-    assert_eq!(repo.replayed.len(), 1, "only the first completion's");
-    assert_eq!(repo.head_sets.len(), 1, "only the first completion's");
-    assert_eq!(repo.heads[&tree], "impl0002");
+    assert!(
+        t.decisions
+            .iter()
+            .all(|d| !(d.name == "rerun" && d.pending())),
+        "run again without a question"
+    );
+    assert_eq!(
+        t.attempts_of("inspect").count(),
+        1,
+        "inspect waits for the review"
+    );
+    assert_eq!(review_attempt(&t).rounds[0].head, "impl0002");
 }
 
 #[test]
@@ -16463,13 +16480,33 @@ const FIXED_ARGV: &str = r#"argv = ["sh", "-c", "cargo nextest run"]"#;
 
 fn restart_at(env: &mut Env, id: &str, stage: Option<&str>) -> Ticket {
     let now = env.tick();
-    env.runner.restart(id, stage, None, now).unwrap()
+    env.runner
+        .restart(id, stage, None, Some(RestartMode::Discard), now)
+        .unwrap()
 }
 
 fn restart_refused(env: &mut Env, id: &str, stage: Option<&str>) -> String {
     let now = env.tick();
-    let e = env.runner.restart(id, stage, None, now).unwrap_err();
+    let e = env
+        .runner
+        .restart(id, stage, None, Some(RestartMode::Discard), now)
+        .unwrap_err();
     format!("{e:#}")
+}
+
+fn restart_keep(env: &mut Env, id: &str, stage: &str, note: Option<&str>) -> Ticket {
+    let now = env.tick();
+    env.runner
+        .restart(id, Some(stage), note, Some(RestartMode::Keep), now)
+        .unwrap()
+}
+
+/// A bare ranged restart, no mode named; `Err` is its refusal.
+fn restart_bare(env: &mut Env, id: &str, stage: &str) -> Result<Ticket, String> {
+    let now = env.tick();
+    env.runner
+        .restart(id, Some(stage), None, None, now)
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// The one pending `rerun` decision about `stage`'s attempt `n`.
@@ -18401,6 +18438,521 @@ fn a_ranged_restart_of_a_pull_request_ticket_goes_ahead_only_when_no_branch_move
     assert_eq!(t.stage, 0);
     assert!(t.restarts.last().unwrap().reset.is_empty());
     assert!(env.repo.lock().unwrap().resets.is_empty());
+}
+
+// --- restart modes
+
+/// A keep restart at `implement` resets nothing, writes no entry, and
+/// sends the implementer back with the note opening its prompt; the
+/// gate after it asks again once the new work passes its checks. A
+/// later discard restart still goes back to the heads the ticket first
+/// entered `implement` with.
+#[test]
+fn a_keep_restart_builds_on_the_branch_and_a_later_discard_still_reaches_the_entry() {
+    let mut env = Env::new();
+    let id = at_inspect_with_work(&mut env);
+    let entered = env.ticket(&id).entered.clone();
+    let t = restart_keep(&mut env, &id, "implement", Some("handle the empty field"));
+    assert!(t.active(), "{:?}", t.state);
+    let r = t.restarts.last().unwrap();
+    assert_eq!(r.mode, Some(RestartMode::Keep));
+    assert!(r.reset.is_empty());
+    assert_eq!(r.discarded, vec![("implement".to_owned(), 1)]);
+    assert_eq!(t.entered, entered, "no entry written");
+    assert!(env.repo.lock().unwrap().resets.is_empty());
+    let tree = t.tree.clone().unwrap();
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "work0001");
+    let events = events_of(&env.data, &id);
+    assert!(events.contains(&"restarted".to_owned()), "{events:?}");
+
+    env.steps_until(&id, "a second implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.n == 2 && a.is_open())
+    });
+    let t = env.ticket(&id);
+    assert!(
+        t.decisions
+            .iter()
+            .all(|d| !(d.name == "rerun" && d.pending())),
+        "no rerun question"
+    );
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(
+        prompt.starts_with(
+            "This stage was restarted to build on the work already done, with this note from the user: handle the empty field"
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("The branch already holds"), "{prompt}");
+    assert_eq!(
+        prompt.matches("handle the empty field").count(),
+        1,
+        "{prompt}"
+    );
+    assert!(!prompt.contains("sent it back"), "{prompt}");
+    assert!(!prompt.contains("fixup!"), "no commit limit here: {prompt}");
+    assert!(t.rework.is_empty(), "taken off with the attempt");
+
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "work0002".into());
+    let second = session_of(&t, "implement");
+    implementer_stops(&mut env, &id, &second);
+    env.steps_until(&id, "the second checks", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(format!("{id}/implement/2"), 0);
+    env.steps_until(&id, "the inspect question again", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "inspect")
+    });
+
+    let t = restart_at(&mut env, &id, Some("implement"));
+    assert!(t.active(), "{:?}", t.state);
+    let r = t.restarts.last().unwrap();
+    assert_eq!(r.mode, Some(RestartMode::Discard));
+    let reset: Vec<(&str, &str, &str)> = r
+        .reset
+        .iter()
+        .map(|h| (h.key.as_str(), h.from.as_str(), h.to.as_str()))
+        .collect();
+    assert_eq!(reset, vec![("root", "work0002", "base0000")]);
+}
+
+/// Without a note the keep restart still sends the agent back, saying
+/// it builds on what is there.
+#[test]
+fn a_keep_restart_without_a_note_tells_the_agent_to_build_on_the_branch() {
+    let mut env = Env::new();
+    let id = at_inspect_with_work(&mut env);
+    restart_keep(&mut env, &id, "implement", None);
+    env.steps_until(&id, "a second implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.n == 2 && a.is_open())
+    });
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(
+        prompt.starts_with("This stage was restarted to build on the work already on the branch (the previous attempt's notes are at "),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("note from the user"), "{prompt}");
+}
+
+/// A keep restart back to the `lanes` gate leaves its answer standing
+/// and runs every later stage again without a question: the deploy
+/// takes `my-dev` again, the tester runs on the new deploy, and `tried`
+/// asks again.
+#[test]
+fn a_keep_restart_through_the_tester_runs_each_later_stage_again_unasked() {
+    let (mut env, id) = back_half_env(BOTH);
+    at_tried(&mut env, &id);
+    let before = env.ticket(&id);
+    let lanes_attempt = before.attempts_of("lanes").last().cloned().unwrap();
+    let lanes_decisions: Vec<Decision> = before
+        .decisions
+        .iter()
+        .filter(|d| d.stage == "lanes")
+        .cloned()
+        .collect();
+    let chosen: Vec<bool> = before.lanes.iter().map(|l| l.chosen).collect();
+    let t = restart_keep(&mut env, &id, "lanes", None);
+    assert!(t.active(), "{:?}", t.state);
+    assert!(env.repo.lock().unwrap().resets.is_empty());
+    assert_eq!(t.attempts_of("lanes").last(), Some(&lanes_attempt));
+    let after: Vec<Decision> = t
+        .decisions
+        .iter()
+        .filter(|d| d.stage == "lanes")
+        .cloned()
+        .collect();
+    assert_eq!(after, lanes_decisions, "the lanes answer stands");
+    assert_eq!(t.lanes.iter().map(|l| l.chosen).collect::<Vec<_>>(), chosen);
+    let r = t.restarts.last().unwrap();
+    assert_eq!(
+        r.discarded,
+        vec![("deploy".to_owned(), 1), ("try".to_owned(), 1)]
+    );
+
+    let key = deploy_key(&id, 2);
+    for _ in 0..8 {
+        if started(&env, &key) > 0 {
+            break;
+        }
+        env.step();
+    }
+    assert_eq!(started(&env, &key), 1, "{:#?}", env.ticket(&id));
+    let t = env.ticket(&id);
+    assert_eq!(holds(&t), ["my-dev"]);
+    assert_eq!(t.holds[0].stage, "deploy");
+    assert!(
+        t.pending_decisions().is_empty(),
+        "{:#?}",
+        t.pending_decisions()
+    );
+    exits(&env, &key, 0);
+    at_stage(&mut env, &id, "try");
+    serving(&mut env, &id, 2);
+    env.steps_until(&id, "a second tester", |t, _| {
+        t.attempts_of("try")
+            .any(|a| a.n == 2 && a.session.is_some())
+    });
+    assert!(
+        env.ticket(&id)
+            .decisions
+            .iter()
+            .all(|d| !(d.name == "rerun" && d.pending())),
+        "no rerun question"
+    );
+    tester_done(&mut env, &id);
+    env.steps_until(&id, "the tried question again", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "tried")
+    });
+}
+
+/// A keep restart at `implement` from the gate after a code review: the
+/// review runs again on the new head without a question.
+#[test]
+fn a_keep_restart_runs_the_code_review_again_unasked() {
+    let mut env = Env::new();
+    let id = at_review(&mut env);
+    lint_exits(&mut env, &id, 1, 0, "all fine\n");
+    style_says(&mut env, &id, 1, "No findings.");
+    env.steps_until(&id, "the inspect question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "inspect")
+    });
+    let t = restart_keep(&mut env, &id, "implement", Some("one more case"));
+    assert_eq!(
+        t.restarts.last().unwrap().discarded,
+        vec![("implement".to_owned(), 1), ("review-code".to_owned(), 1)]
+    );
+    env.steps_until(&id, "a second implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.n == 2 && a.is_open())
+    });
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.contains("one more case"), "{prompt}");
+    assert!(
+        prompt.contains("review-code at "),
+        "the review's summary: {prompt}"
+    );
+    let tree = env.ticket(&id).tree.clone().unwrap();
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree, "impl0002".into());
+    let second = session_of(&env.ticket(&id), "implement");
+    implementer_stops(&mut env, &id, &second);
+    env.steps_until(&id, "the checks starting", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(format!("{id}/implement/2"), 0);
+    env.steps_until(&id, "a second review", |t, _| {
+        t.attempts_of("review-code").count() == 2
+    });
+    let t = env.ticket(&id);
+    assert_eq!(review_attempt(&t).rounds[0].head, "impl0002");
+    assert!(
+        t.decisions
+            .iter()
+            .all(|d| !(d.name == "rerun" && d.pending())),
+        "no rerun question"
+    );
+}
+
+/// A bare ranged restart that would discard an agent's work is refused
+/// with what each mode would do, and nothing is written.
+#[test]
+fn a_bare_ranged_restart_over_agent_work_is_refused_with_both_outcomes() {
+    let mut env = Env::new();
+    let id = at_inspect_with_work(&mut env);
+    let file = env.data.ticket_file(&id);
+    let bytes = std::fs::read(&file).unwrap();
+    let e = restart_bare(&mut env, &id, "implement").unwrap_err();
+    assert!(e.contains("--keep: keeps every branch"), "{e}");
+    assert!(e.contains("--discard: puts the branches back"), "{e}");
+    assert!(e.contains("supersedes implement/1"), "{e}");
+    assert!(e.contains("resets root work000 → base000"), "{e}");
+    assert!(e.contains("add --keep or --discard"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "nothing written");
+    assert!(env.repo.lock().unwrap().resets.is_empty());
+    // Refused in every mode, it is refused plainly.
+    let e = restart_bare(&mut env, &id, "ready").unwrap_err();
+    assert!(
+        e.contains("ready comes after the current stage inspect"),
+        "{e}"
+    );
+    assert!(!e.contains("--keep"), "{e}");
+    // At the current stage there is no mode to choose.
+    let t = env.runner.restart(&id, None, None, None, env.now).unwrap();
+    assert!(t.active(), "{:?}", t.state);
+    assert_eq!(t.restarts.last().unwrap().mode, None);
+}
+
+/// A completed review attempt or plan-review workflow is an agent's
+/// work too, though no branch would move.
+#[test]
+fn a_bare_ranged_restart_over_a_review_or_a_workflow_is_refused() {
+    let mut env = Env::new();
+    let id = at_review(&mut env);
+    lint_exits(&mut env, &id, 1, 0, "all fine\n");
+    style_says(&mut env, &id, 1, "No findings.");
+    env.steps_until(&id, "the inspect question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "inspect")
+    });
+    let e = restart_bare(&mut env, &id, "review-code").unwrap_err();
+    assert!(e.contains("discards review-code/1"), "{e}");
+    assert!(e.contains("moves no branch"), "{e}");
+
+    let mut env = Env::new();
+    let (id, _) = at_implement(&mut env);
+    let e = restart_bare(&mut env, &id, "review").unwrap_err();
+    assert!(e.contains("discards review/1"), "{e}");
+    assert!(e.contains("moves no branch"), "{e}");
+}
+
+/// A range holding only a gate-only attempt, moving no branch, goes
+/// ahead as a discard without a mode.
+#[test]
+fn a_bare_ranged_restart_over_only_a_command_gate_goes_ahead_as_a_discard() {
+    let (mut env, id) = back_half_env(BOTH);
+    deployed(&mut env, &id);
+    let t = restart_bare(&mut env, &id, "deploy").unwrap();
+    assert!(t.active(), "{:?}", t.state);
+    let r = t.restarts.last().unwrap();
+    assert_eq!(r.mode, Some(RestartMode::Discard));
+    assert!(r.reset.is_empty());
+    assert_eq!(r.discarded, vec![("deploy".to_owned(), 1)]);
+}
+
+/// A dry run writes nothing and moves nothing, for each mode and none;
+/// with a restart held it says it is advisory.
+#[test]
+fn a_dry_run_shows_each_mode_and_writes_nothing() {
+    let mut env = Env::new();
+    let id = at_inspect_with_work(&mut env);
+    let file = env.data.ticket_file(&id);
+    let bytes = std::fs::read(&file).unwrap();
+    let both = env
+        .runner
+        .restart_plan(&id, Some("implement"), None, None)
+        .unwrap();
+    assert_eq!(both.options.len(), 2);
+    assert_eq!(both.runs_again, ["implement", "inspect", "ready", "merge"]);
+    assert!(!both.held);
+    let keep = env
+        .runner
+        .restart_plan(&id, Some("implement"), None, Some(RestartMode::Keep))
+        .unwrap();
+    let (mode, outcome) = &keep.options[0];
+    assert_eq!(*mode, Some(RestartMode::Keep));
+    let outcome = outcome.as_ref().unwrap();
+    assert_eq!(outcome.cancelled, vec![("implement".to_owned(), 1)]);
+    assert!(outcome.resets.is_empty());
+    let discard = env
+        .runner
+        .restart_plan(&id, Some("implement"), None, Some(RestartMode::Discard))
+        .unwrap();
+    let resets = &discard.options[0].1.as_ref().unwrap().resets;
+    assert_eq!(resets.len(), 1);
+    assert_eq!(
+        (resets[0].from.as_str(), resets[0].to.as_str()),
+        ("work0001", "base0000")
+    );
+    let plain = env.runner.restart_plan(&id, None, None, None).unwrap();
+    assert_eq!(plain.options[0].0, None);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "nothing written");
+    assert!(env.repo.lock().unwrap().resets.is_empty());
+
+    env.repo.lock().unwrap().fail_reset = Some("git refused".into());
+    let t = restart_at(&mut env, &id, Some("implement"));
+    assert!(t.restart.is_some(), "held: {:?}", t.state);
+    let held = env
+        .runner
+        .restart_plan(&id, Some("implement"), None, None)
+        .unwrap();
+    assert!(held.held);
+    assert!(held.to_string().contains("advisory"), "{held}");
+}
+
+/// A discard restart keeps each discarded head under a ref before it
+/// moves the branch; a ref that cannot be written holds the restart
+/// with nothing moved, and carrying it on writes the ref once.
+#[test]
+fn a_discard_restart_keeps_the_old_head_under_a_ref_first() {
+    let mut env = Env::new();
+    let id = at_inspect_with_work(&mut env);
+    env.repo.lock().unwrap().fail_keep_ref = Some("no space".into());
+    let t = restart_at(&mut env, &id, Some("implement"));
+    let tree = t.tree.clone().unwrap();
+    assert!(
+        matches!(&t.state, TicketState::Parked { reason }
+            if reason.starts_with("restart at implement held: root's head work0001 cannot be kept as refs/dispatch/restart/")),
+        "{:?}",
+        t.state
+    );
+    assert!(env.repo.lock().unwrap().resets.is_empty(), "nothing moved");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "work0001");
+    let t = restart_at(&mut env, &id, Some("implement"));
+    assert!(t.active(), "{:?}", t.state);
+    let r = t.restarts.last().unwrap();
+    let saved = r.reset[0].saved_as.clone().unwrap();
+    assert!(
+        saved.starts_with(&format!("refs/dispatch/restart/{id}/")) && saved.ends_with("-root"),
+        "{saved}"
+    );
+    let repo = env.repo.lock().unwrap();
+    assert_eq!(
+        repo.kept_refs,
+        vec![(tree.clone(), saved, "work0001".to_owned())]
+    );
+    assert_eq!(repo.heads[&tree], "base0000");
+}
+
+/// Once a held discard has reset a branch, only a discard finishes it;
+/// carried on, it writes no second ref.
+#[test]
+fn a_held_restart_that_reset_a_branch_refuses_another_mode() {
+    let mut env = Env::new();
+    let id = at_inspect_with_work(&mut env);
+    let mut t = env.ticket(&id);
+    t.restart = Some(dispatch::ticket::RestartIntent {
+        stage: Some("implement".into()),
+        made_ms: 77,
+        reset: vec![dispatch::ticket::HeadReset {
+            key: "root".into(),
+            from: "work0001".into(),
+            to: "base0000".into(),
+            saved_as: Some(format!("refs/dispatch/restart/{id}/77-root")),
+        }],
+        note: None,
+        mode: Some(RestartMode::Discard),
+    });
+    t.state = TicketState::Parked {
+        reason: "restart at implement held: git refused".into(),
+    };
+    dispatch::store::write_ticket(&env.data.ticket_file(&id), &t).unwrap();
+    let tree = t.tree.clone().unwrap();
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "base0000".into());
+    let now = env.tick();
+    let e = env
+        .runner
+        .restart(&id, Some("implement"), None, Some(RestartMode::Keep), now)
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("has already reset root"), "{e:#}");
+    let t = restart_bare(&mut env, &id, "implement").unwrap();
+    assert!(t.active(), "{:?}", t.state);
+    assert_eq!(t.restarts.last().unwrap().mode, Some(RestartMode::Discard));
+    assert!(
+        env.repo.lock().unwrap().kept_refs.is_empty(),
+        "no second ref"
+    );
+}
+
+/// Keep moves nothing, so it is allowed on a pull-request ticket whose
+/// branch moved, where discard is refused.
+#[test]
+fn a_keep_restart_of_a_pull_request_ticket_is_allowed_where_discard_is_refused() {
+    let mut env = Env::new();
+    let worktrees = env.data.root.join("wt");
+    std::fs::write(env.data.pr_pipeline(PROJECT), pr_pipeline(&worktrees)).unwrap();
+    open_pr(
+        &env,
+        "msull/switchboard",
+        9,
+        "feature/escape",
+        "Escape leaves the field",
+    );
+    open_pr(
+        &env,
+        "msull/docs",
+        3,
+        "feature/escape-docs",
+        "Document escape",
+    );
+    seed_pr_bases(&env);
+    let now = env.tick();
+    let t =
+        dispatch::serve::take_pull_requests(&mut env.runner, PROJECT, &["repo/9", "docs/3"], now)
+            .unwrap();
+    let id = t.id.clone();
+    for _ in 0..2 {
+        env.inspect(&id, "proceed", None);
+    }
+    env.steps_until(&id, "the merge stage", |t, _| t.stage == 1);
+    let docs = env.ticket(&id).lanes[1].worktree.clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(docs.clone(), "pushed01".into());
+    let e = restart_refused(&mut env, &id, Some("inspect"));
+    assert!(e.contains("someone else's branches"), "{e}");
+    let t = restart_keep(&mut env, &id, "inspect", None);
+    assert!(t.active(), "{:?}", t.state);
+    assert_eq!(t.stage, 0);
+    assert_eq!(t.restarts.last().unwrap().mode, Some(RestartMode::Keep));
+    let repo = env.repo.lock().unwrap();
+    assert!(repo.resets.is_empty());
+    assert_eq!(repo.heads[&docs], "pushed01");
+}
+
+/// A project that works in place has no branch to reset, but a keep
+/// restart resets none.
+#[test]
+fn a_keep_restart_is_allowed_in_a_project_that_works_in_place() {
+    let mut env = Env::new();
+    let root = env.worktrees.join("checkout");
+    std::fs::create_dir_all(&root).unwrap();
+    let text = std::fs::read_to_string(env.data.pipeline(PROJECT))
+        .unwrap()
+        .replace(
+            "repo = \"git@github.com:msull/switchboard.git\"",
+            &format!("root = \"{}\"", root.display()),
+        );
+    std::fs::write(env.data.pipeline(PROJECT), &text).unwrap();
+    let id = env.take(7).id;
+    env.step();
+    let t = env.ticket(&id);
+    env.finish(
+        &session_of(&t, "investigate"),
+        &artifact_of(&t, "investigate", "notes"),
+        "# notes\nfindings",
+    );
+    env.steps_until(&id, "past investigate", |t, _| {
+        t.attempts_of("investigate")
+            .next()
+            .is_some_and(|a| a.state == AttemptState::Complete)
+            && !t.active()
+    });
+    let e = restart_refused(&mut env, &id, Some("investigate"));
+    assert!(e.contains("works in place"), "{e}");
+    let t = restart_keep(&mut env, &id, "investigate", None);
+    assert!(t.active(), "{:?}", t.state);
+    assert_eq!(t.restarts.last().unwrap().mode, Some(RestartMode::Keep));
+    env.steps_until(&id, "a second investigator", |t, _| {
+        t.attempts_of("investigate").count() == 2
+    });
 }
 
 /// A pull-request ticket takes a ranged restart only when nothing would
@@ -24220,12 +24772,17 @@ fn pr_back_half_env_with(edit: impl Fn(&str) -> String) -> (Env, String) {
 
 fn restart_noted(env: &mut Env, id: &str, stage: Option<&str>, note: &str) -> Ticket {
     let now = env.tick();
-    env.runner.restart(id, stage, Some(note), now).unwrap()
+    env.runner
+        .restart(id, stage, Some(note), Some(RestartMode::Discard), now)
+        .unwrap()
 }
 
 fn restart_noted_refused(env: &mut Env, id: &str, stage: Option<&str>, note: &str) -> String {
     let now = env.tick();
-    let e = env.runner.restart(id, stage, Some(note), now).unwrap_err();
+    let e = env
+        .runner
+        .restart(id, stage, Some(note), Some(RestartMode::Discard), now)
+        .unwrap_err();
     format!("{e:#}")
 }
 
@@ -25894,7 +26451,7 @@ fn a_live_edit_after_the_take_does_not_reach_the_cut() {
 fn restart_refused_with(env: &mut Env, id: &str, project: &str) -> String {
     templated_workspace(env, project);
     let now = env.tick();
-    let e = env.runner.restart(id, None, None, now).unwrap_err();
+    let e = env.runner.restart(id, None, None, None, now).unwrap_err();
     format!("{e:#}")
 }
 
@@ -25928,7 +26485,7 @@ fn a_restart_that_would_rename_a_cut_branch_is_refused() {
     let now = env.tick();
     let e = format!(
         "{:#}",
-        env.runner.restart(&id, None, None, now).unwrap_err()
+        env.runner.restart(&id, None, None, None, now).unwrap_err()
     );
     assert!(
         e.contains("names lane frontend's branch feat/ORC-12-x, but it was cut as feat/ORC-12"),
@@ -25940,7 +26497,7 @@ fn a_restart_that_would_rename_a_cut_branch_is_refused() {
         &format!("# the names stay\n{TEMPLATE}\nbranch_type = \"feat\""),
     );
     let now = env.tick();
-    env.runner.restart(&id, None, None, now).unwrap();
+    env.runner.restart(&id, None, None, None, now).unwrap();
 }
 
 #[test]
@@ -25952,7 +26509,7 @@ fn a_restart_before_the_cut_takes_the_new_template() {
         .id;
     templated_workspace(&env, &format!("{TEMPLATE}\nbranch_type = \"fix\""));
     let now = env.tick();
-    env.runner.restart(&id, None, None, now).unwrap();
+    env.runner.restart(&id, None, None, None, now).unwrap();
     env.steps_until(&id, "the cut", |t, _| t.lanes.len() == 2);
     assert_eq!(
         lane_branches(&env.ticket(&id)),

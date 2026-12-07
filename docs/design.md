@@ -2014,7 +2014,7 @@ line naming the holder, which writes `pid <n>: <command>` into the
 lock file. Gap: fetches, lane setup, rebases, port calls and PR reads
 on active tickets still run under a step's lock.
 
-`dispatch restart <ticket> [<stage>] [--note <text> | --file <path>]` (`src/restart.rs`) gives a
+`dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] [--note <text> | --file <path>]` (`src/restart.rs`) gives a
 ticket a fixed pipeline: it puts the ticket at its stage, or an earlier
 one, under a fresh copy of the live file (`pipeline.<n>.toml`, the
 first copy never rewritten), with stages mapped by name. The target
@@ -2049,10 +2049,26 @@ only when every branch already stands at its target head, so nothing
 is reset; a moved branch refuses it, and a reset is never run on one.
 An active ticket keeps its holds through the restart except one a
 deleted secret was made under, so it deploys again as a parked one
-does, and the note waits for the tester. Gaps: no port body or
-Switchboard button yet (the CLI only); a ranged restart asks `rerun`
-again at each later agent stage it reaches, since those attempts are
-discarded too; a ticket without entries can be restarted earlier only
+does, and the note waits for the tester. A ranged restart takes a mode
+(record version 35): `--discard` is the reset above, with each old
+head kept under `refs/dispatch/restart/<ticket>/<asked ms>-<key>`
+first; `--keep` resets nothing and writes no entry, supersedes the
+range's completed attempts but the `lanes` gate's, sends the target's
+agent back with a prompt that opens with the note and the work already
+on the branch, and runs each later stage again without a `rerun`
+question; it is allowed on a pull-request ticket and in place. A ranged
+restart naming neither is refused when its discard would cancel an
+agent, review or workflow attempt or move a branch, with what each mode
+would do; `--dry-run` prints that and writes nothing. A human gate's
+`rerun` supersedes the stages between its target and the gate the same
+way, so a code review between runs again on the new head. Gaps: no
+port body or Switchboard button yet (the CLI only); a discard restart
+asks `rerun` again at each later agent stage it reaches, since those
+attempts are discarded; a later stage whose latest attempt the park
+cancelled or that had failed is asked about again under keep too, as
+only completed attempts are superseded; the `tried` question after a
+gate's `rerun` still says the work passed code review; the restart refs
+are never removed; a ticket without entries can be restarted earlier only
 where no branch moved after the target; a note on a never-run stage is
 refused rather than held for its first attempt; a code review stage
 takes no restart note; and a park before the agent launches keeps the

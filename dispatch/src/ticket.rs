@@ -1399,6 +1399,21 @@ pub struct Restart {
     /// The note `--note` or `--file` gave for the stage's next agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Whether a ranged restart kept the branches or put them back;
+    /// `None` for a same-stage restart, or one applied before modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RestartMode>,
+}
+
+/// What a ranged restart does with the later work: `Keep` leaves every
+/// branch where it is and runs the target's agent again on top of it;
+/// `Discard` puts the branches back to the heads the ticket entered the
+/// target with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartMode {
+    Keep,
+    Discard,
 }
 
 /// A restart asked for and not yet applied.
@@ -1419,6 +1434,10 @@ pub struct RestartIntent {
     /// It is put on `Ticket::rework` when the restart applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The mode asked for. `None` on a same-stage restart, and on a
+    /// ranged intent saved before modes, which applies as `Discard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RestartMode>,
 }
 
 /// One branch moved back by a restart: `root` for the ticket's tree, a
@@ -1432,6 +1451,10 @@ pub struct HeadReset {
     pub from: String,
     /// The head it was reset to: the one recorded at the stage's entry.
     pub to: String,
+    /// The ref written at `from` before the reset, so the discarded
+    /// commits stay reachable after the reflog expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_as: Option<String>,
 }
 
 /// `root abc1234 → def5678`: how the CLI, the view and an error show it.

@@ -1115,6 +1115,29 @@ fn a_restart_is_refused_to_a_supervisor_without_may_and_the_refusal_kept() {
                 format!("restart {} inspect", t.id)
             ]
         );
+        // Nor does a mode, in any order, nor `--dry-run`.
+        for args in [
+            vec!["restart", &t.id, "inspect", "--keep", "--note", "x"],
+            vec!["restart", &t.id, "--discard", "inspect"],
+            vec!["restart", &t.id, "inspect", "--dry-run"],
+        ] {
+            refused(
+                &env.cli(Some(SUPERVISOR), &args),
+                &format!(
+                    "the supervisor may not run `dispatch restart {} inspect`",
+                    t.id
+                ),
+            );
+        }
+        assert_eq!(env.ticket(&t.id), before);
+        assert_eq!(refusals(&env, ORCHARD).len(), 5);
+        // Both modes at once is the usage error's, never kept.
+        let out = env.cli(
+            Some(SUPERVISOR),
+            &["restart", &t.id, "inspect", "--keep", "--discard"],
+        );
+        assert_eq!(out.status.code(), Some(64), "{out:?}");
+        assert_eq!(refusals(&env, ORCHARD).len(), 5);
         let shown = env.cli(None, &["supervisor", ORCHARD]);
         accepted(&shown);
         assert!(
@@ -1167,6 +1190,12 @@ fn a_restart_is_a_supervisors_once_its_table_says_may() {
     assert!(
         stderr(&out).contains("a note reaches only an agent stage's prompt; inspect runs none"),
         "{out:?}"
+    );
+    assert!(!stderr(&out).contains("may not"), "{out:?}");
+    // A mode and a dry run pass it too.
+    let out = env.cli(
+        Some(SUPERVISOR),
+        &["restart", &b.id, "--dry-run", "inspect", "--keep"],
     );
     assert!(!stderr(&out).contains("may not"), "{out:?}");
     assert_eq!(refusals(&env, ORCHARD), Vec::<String>::new());

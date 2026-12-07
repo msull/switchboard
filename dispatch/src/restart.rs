@@ -25,13 +25,199 @@ use crate::scheduler::{
 };
 use crate::ticket::{
     Attempt, AttemptKind, AttemptState, DecisionState, HeadReset, LaneAtEntry, Restart,
-    RestartIntent, StageEntry, Ticket, TicketState,
+    RestartIntent, RestartMode, StageEntry, Ticket, TicketState,
 };
 
 /// The start of the reason a restart cancels a completed attempt with;
 /// the target stage follows, then `: ` and the restart's note when it
 /// gave one.
 pub const DISCARDED_BY: &str = "discarded by restart at ";
+
+/// The start of the reason a keep restart, or a gate's `rerun`, cancels
+/// a later stage's completed attempt with. Such an attempt is run again
+/// when the ticket reaches its stage, without a `rerun` question: the
+/// work it judged is still on the branch, built on.
+pub const SUPERSEDED_BY: &str = "superseded by ";
+
+/// The rework note a keep restart without a note leaves for the target's
+/// agent, so that it is launched; the keep prompt recognizes it and
+/// does not quote it as a note from the user.
+pub(crate) const KEEP_WITHOUT_NOTE: &str =
+    "restarted to build on the work already on the branch, without a note";
+
+/// A `dispatch restart` command line, after the verb: the ticket first,
+/// then the stage, the mode, `--dry-run` and the note in any order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartArgs {
+    pub ticket: String,
+    pub stage: Option<String>,
+    /// `--note <text>` or `--file <path>`, as `(flag, value)`.
+    pub note: Option<(String, String)>,
+    pub mode: Option<RestartMode>,
+    pub dry_run: bool,
+}
+
+/// `args` read as a restart's arguments, the verb left off. `Err` is the
+/// usage error: a flag given twice, `--keep` with `--discard`, `--note`
+/// with `--file`, a flag without its value, or a second stage.
+pub fn parse_args(args: &[&str]) -> Result<RestartArgs, String> {
+    let Some((ticket, rest)) = args.split_first() else {
+        return Err("restart needs a ticket".to_owned());
+    };
+    if ticket.starts_with("--") {
+        return Err("restart needs a ticket before its flags".to_owned());
+    }
+    let mut out = RestartArgs {
+        ticket: (*ticket).to_owned(),
+        stage: None,
+        note: None,
+        mode: None,
+        dry_run: false,
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            flag @ ("--keep" | "--discard") => {
+                let mode = if flag == "--keep" {
+                    RestartMode::Keep
+                } else {
+                    RestartMode::Discard
+                };
+                match out.mode {
+                    Some(m) if m == mode => return Err(format!("{flag} is given twice")),
+                    Some(_) => {
+                        return Err(
+                            "--keep and --discard are each other's opposite; give one".to_owned()
+                        );
+                    }
+                    None => out.mode = Some(mode),
+                }
+            }
+            "--dry-run" => {
+                if out.dry_run {
+                    return Err("--dry-run is given twice".to_owned());
+                }
+                out.dry_run = true;
+            }
+            flag @ ("--note" | "--file") => {
+                if out.note.is_some() {
+                    return Err("one --note or --file, not two".to_owned());
+                }
+                let Some(value) = rest.get(i + 1) else {
+                    return Err(format!("{flag} needs a value"));
+                };
+                out.note = Some((flag.to_owned(), (*value).to_owned()));
+                i += 1;
+            }
+            flag if flag.starts_with("--") => return Err(format!("restart takes no {flag}")),
+            stage => {
+                if out.stage.is_some() {
+                    return Err(format!("restart takes one stage; {stage} is a second"));
+                }
+                out.stage = Some(stage.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// What a restart would do, read without writing anything: the stage
+/// it stands at and the one it goes to, and for each mode asked (both,
+/// on a ranged restart that named none) what it would cancel and reset,
+/// or why it is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartPlan {
+    pub ticket: String,
+    pub from: String,
+    pub to: String,
+    pub ranged: bool,
+    /// The stages whose work is run again, in order.
+    pub runs_again: Vec<String>,
+    /// `None` for a same-stage restart, which has no mode.
+    pub options: Vec<(Option<RestartMode>, Result<Outcome, String>)>,
+    /// A restart is held on the ticket already, so the apply checks
+    /// again and this is advisory.
+    pub held: bool,
+}
+
+/// One mode's result: the completed attempts it cancels, as `(stage,
+/// n)`, and the branches it moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub cancelled: Vec<(String, u32)>,
+    pub resets: Vec<PlannedReset>,
+}
+
+/// A branch a discard restart would move: its key (`root` or the lane),
+/// the head it is at, and the head it goes back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedReset {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl std::fmt::Display for RestartPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "restart {} at {} from {}",
+            self.ticket, self.to, self.from
+        )?;
+        if !self.runs_again.is_empty() {
+            writeln!(f, "  runs again: {}", self.runs_again.join(", "))?;
+        }
+        for (mode, outcome) in &self.options {
+            let (label, verb) = match mode {
+                Some(RestartMode::Keep) => (
+                    "--keep: keeps every branch where it is and builds on it",
+                    "supersedes",
+                ),
+                Some(RestartMode::Discard) => (
+                    "--discard: puts the branches back to the heads the ticket entered with",
+                    "discards",
+                ),
+                None => ("same stage", "discards"),
+            };
+            writeln!(f, "  {label}")?;
+            match outcome {
+                Err(why) => writeln!(f, "    refused: {why}")?,
+                Ok(o) => {
+                    if o.cancelled.is_empty() {
+                        writeln!(f, "    {verb} no completed attempt")?;
+                    } else {
+                        let named: Vec<String> = o
+                            .cancelled
+                            .iter()
+                            .map(|(s, n)| format!("{s}/{n}"))
+                            .collect();
+                        writeln!(f, "    {verb} {}", named.join(", "))?;
+                    }
+                    for r in &o.resets {
+                        writeln!(
+                            f,
+                            "    resets {} {} → {}",
+                            r.key,
+                            crate::events::short(&r.from),
+                            crate::events::short(&r.to)
+                        )?;
+                    }
+                    if *mode == Some(RestartMode::Discard) && o.resets.is_empty() {
+                        writeln!(f, "    moves no branch")?;
+                    }
+                }
+            }
+        }
+        if self.held {
+            writeln!(
+                f,
+                "  a restart is held on this ticket; this is advisory, and the apply checks again"
+            )?;
+        }
+        Ok(())
+    }
+}
 
 /// A restart that passed its checks: the live file and where the
 /// ticket stands in each copy.
@@ -60,8 +246,12 @@ struct Checked {
     /// the heads the branches go back to and the lane state put back.
     entry: Option<StageEntry>,
     /// The branches of a ranged restart and the head each goes back to;
-    /// empty for a plain one.
+    /// empty for a plain one and a keep one.
     targets: Vec<Target>,
+    /// Keeps the branches: nothing is reset, the later work is superseded
+    /// rather than discarded. Never true for a same-stage restart, which
+    /// has no range to keep.
+    keep: bool,
 }
 
 /// A branch a ranged restart moves: its key in `StageEntry::heads`, its
@@ -87,25 +277,24 @@ impl Runner {
     /// discarded attempt back with it, so the agent runs again with the
     /// note and without a `rerun` question. A restart held already keeps
     /// its note when this one gives none and goes to the same stage.
+    ///
+    /// `mode` matters only for a ranged restart. `Keep` leaves every
+    /// branch where it is; `Discard` puts them back. With neither, a
+    /// ranged restart that would cancel an agent's completed work or
+    /// move a branch is refused with what each mode would do; one that
+    /// would do neither goes ahead as a discard. A held restart carried
+    /// on keeps its mode, and is refused another once it reset a branch.
     pub fn restart(
         &mut self,
         ticket: &str,
         stage: Option<&str>,
         note: Option<&str>,
+        mode: Option<RestartMode>,
         now_ms: u64,
     ) -> Result<Ticket> {
         self.transaction(|r| {
             let mut t = r.load_ticket(ticket)?;
-            match &t.state {
-                TicketState::Closing { .. } | TicketState::Closed { .. } => bail!(
-                    "ticket {ticket} is {}; that is a retake: close it and take the issue again",
-                    t.state.label()
-                ),
-                TicketState::Parking { .. } if t.restart.is_none() => {
-                    bail!("ticket {ticket} is still parking; try again when it is parked")
-                }
-                _ => {}
-            }
+            refuse_unrestartable(&t)?;
             // A supervisor never restarts a ticket mid-deploy: the restart
             // would run it again over a half-applied deploy. The owner may.
             if r.actor.is_some()
@@ -115,7 +304,48 @@ impl Runner {
                 bail!("ticket {ticket} is running `{running}`; restart it when that stage ends");
             }
             let old = r.pipeline_of(&t)?;
-            let checked = r.check_restart(&t, &old, stage)?;
+            let to = target_name(&t, &old, stage);
+            let ranged = to != target_name(&t, &old, None);
+            let same_held = t
+                .restart
+                .as_ref()
+                .filter(|i| target_name(&t, &old, i.stage.as_deref()) == to)
+                .cloned();
+            let mode = if ranged {
+                match (mode, &same_held) {
+                    (Some(m), Some(intent)) => {
+                        let held = intent.mode.unwrap_or(RestartMode::Discard);
+                        if m != held && !intent.reset.is_empty() {
+                            bail!(
+                                "ticket {ticket}: a restart at {to} has already reset {}; finish it with `dispatch restart {ticket} {to}`, or close the ticket",
+                                joined(&intent.reset)
+                            );
+                        }
+                        Some(m)
+                    }
+                    (Some(m), None) => Some(m),
+                    (None, Some(intent)) => Some(intent.mode.unwrap_or(RestartMode::Discard)),
+                    (None, None) => {
+                        let plan = r.plan_of(&t, &old, stage, note, None)?;
+                        // Refused in every mode: no mode would help. The
+                        // plan is built here to see that; `check_restart`
+                        // below runs again on purpose for the mode chosen.
+                        if let Some(why) = refused_in_every_mode(&plan) {
+                            bail!("{why}");
+                        }
+                        if needs_choice(&t, &plan) {
+                            bail!(
+                                "{plan}a ranged restart that would discard an agent's work or move a branch needs a mode: add --keep or --discard"
+                            );
+                        }
+                        Some(RestartMode::Discard)
+                    }
+                }
+            } else {
+                None
+            };
+            let keep = mode == Some(RestartMode::Keep);
+            let checked = r.check_restart(&t, &old, stage, keep)?;
             if note.is_some() {
                 check_note(&t, &checked)?;
             }
@@ -129,11 +359,9 @@ impl Runner {
                     } else if intent.reset.is_empty() {
                         Vec::new()
                     } else {
-                        let done: Vec<String> =
-                            intent.reset.iter().map(ToString::to_string).collect();
                         bail!(
                             "ticket {ticket}: a restart at {earlier} has already reset {}; finish it with `dispatch restart {ticket} {earlier}`, or close the ticket",
-                            done.join(", ")
+                            joined(&intent.reset)
                         );
                     }
                 }
@@ -144,6 +372,7 @@ impl Runner {
                 made_ms: now_ms,
                 reset: carried,
                 note: note.map(str::to_owned).or(kept_note),
+                mode,
             });
             let mut ps = r.load_project(&t.project)?;
             let before = ps.clone();
@@ -162,10 +391,119 @@ impl Runner {
         })
     }
 
+    /// What `dispatch restart` with these arguments would do, read and
+    /// never written: each mode's cancellations and resets, or why it is
+    /// refused. A ranged restart that names no mode is shown in both.
+    /// Advisory for a ticket with a restart held or still parking: the
+    /// apply checks everything again.
+    pub fn restart_plan(
+        &self,
+        ticket: &str,
+        stage: Option<&str>,
+        note: Option<&str>,
+        mode: Option<RestartMode>,
+    ) -> Result<RestartPlan> {
+        let t = self.load_ticket(ticket)?;
+        refuse_unrestartable(&t)?;
+        let old = self.pipeline_of(&t)?;
+        self.plan_of(&t, &old, stage, note, mode)
+    }
+
+    fn plan_of(
+        &self,
+        t: &Ticket,
+        old: &Pipeline,
+        stage: Option<&str>,
+        note: Option<&str>,
+        mode: Option<RestartMode>,
+    ) -> Result<RestartPlan> {
+        let Some(from) = old.stages.get(t.stage).map(|s| s.name.clone()) else {
+            bail!("ticket {} is past its last stage", t.id);
+        };
+        let to = target_name(t, old, stage);
+        let ranged = to != from;
+        let modes: Vec<Option<RestartMode>> = match (ranged, mode) {
+            (false, _) => vec![None],
+            (true, Some(m)) => vec![Some(m)],
+            (true, None) => vec![Some(RestartMode::Keep), Some(RestartMode::Discard)],
+        };
+        let mut runs_again = Vec::new();
+        let mut options = Vec::new();
+        for m in modes {
+            let keep = m == Some(RestartMode::Keep);
+            let outcome = match self.check_restart(t, old, stage, keep) {
+                Err(e) => Err(format!("{e:#}")),
+                Ok(c) => {
+                    let noted = match note {
+                        Some(_) => check_note(t, &c).map_err(|e| format!("{e:#}")),
+                        None => Ok(()),
+                    };
+                    if runs_again.is_empty() {
+                        if !c.range.contains(&c.to) {
+                            runs_again.push(c.to.clone());
+                        }
+                        runs_again.extend(c.range.iter().cloned());
+                    }
+                    noted.map(|()| self.outcome(t, old, &c))
+                }
+            };
+            options.push((m, outcome));
+        }
+        Ok(RestartPlan {
+            ticket: t.id.clone(),
+            from,
+            to,
+            ranged,
+            runs_again,
+            options,
+            held: t.restart.is_some(),
+        })
+    }
+
+    /// What a checked restart cancels and resets, read from the record
+    /// and the branches' heads; a reset the held intent already did is
+    /// not listed again.
+    fn outcome(&self, t: &Ticket, old: &Pipeline, c: &Checked) -> Outcome {
+        let stages = if c.keep {
+            keep_range(old, c)
+        } else {
+            c.range.clone()
+        };
+        let cancelled = completed_in(t, &stages, None, c.entry.as_ref());
+        let done: Vec<&str> = t
+            .restart
+            .iter()
+            .flat_map(|i| i.reset.iter().map(|h| h.key.as_str()))
+            .collect();
+        let mut resets = Vec::new();
+        for target in c.targets.iter().filter(|x| !done.contains(&x.key.as_str())) {
+            if let Ok(Some(head)) = self.git.branch_head(&target.dir, &target.branch)
+                && head != target.to
+            {
+                resets.push(PlannedReset {
+                    key: target.key.clone(),
+                    from: head,
+                    to: target.to.clone(),
+                });
+            }
+        }
+        Outcome { cancelled, resets }
+    }
+
     /// Everything a restart is refused for, read before anything is
     /// written: the live file, the stage named, the lanes and project
     /// unchanged, and for a ranged restart the heads to reset to.
-    fn check_restart(&self, t: &Ticket, old: &Pipeline, stage: Option<&str>) -> Result<Checked> {
+    ///
+    /// A keep restart moves nothing, so it is not refused for a project
+    /// that works in place, for heads it cannot reset to, or for a pull
+    /// request whose branches moved.
+    fn check_restart(
+        &self,
+        t: &Ticket,
+        old: &Pipeline,
+        stage: Option<&str>,
+        keep: bool,
+    ) -> Result<Checked> {
         let path = if t.source.is_pull_request() {
             self.data.pr_pipeline(&t.project)
         } else {
@@ -221,14 +559,17 @@ impl Runner {
         let mut targets = Vec::new();
         let mut range = vec![from.clone()];
         let mut entry = None;
+        let keep = keep && ranged;
         if ranged {
-            if !old.cuts_worktrees() {
-                bail!("the project works in place, so there is no branch to reset to {to}");
-            }
             range = old.stages[target_old..]
                 .iter()
                 .map(|s| s.name.clone())
                 .collect();
+        }
+        if ranged && !keep {
+            if !old.cuts_worktrees() {
+                bail!("the project works in place, so there is no branch to reset to {to}");
+            }
             entry = latest_entry(t, &old.stages[target_old].name).cloned();
             let found = self.reset_targets(t, old, &to, &range, entry.as_ref());
             // Someone else's branches are never moved: a pull-request
@@ -256,6 +597,7 @@ impl Runner {
             range,
             entry,
             targets,
+            keep,
         })
     }
 
@@ -275,7 +617,8 @@ impl Runner {
             }
         };
         let to = target_name(t, &old, intent.stage.as_deref());
-        let mut checked = match self.check_restart(t, &old, intent.stage.as_deref()) {
+        let keep = intent.mode == Some(RestartMode::Keep);
+        let mut checked = match self.check_restart(t, &old, intent.stage.as_deref(), keep) {
             Ok(c) => c,
             Err(e) => return self.hold_restart(t, Some(&to), &format!("{e:#}"), now_ms),
         };
@@ -304,9 +647,17 @@ impl Runner {
             .as_ref()
             .map(|i| i.reset.clone())
             .unwrap_or_default();
-        let discarded = discard(t, &old, &checked, intent.note.as_deref());
+        let discarded = if checked.keep {
+            supersede(t, &old, &checked, intent.note.as_deref())
+        } else {
+            discard(t, &old, &checked, intent.note.as_deref())
+        };
         if let Some(note) = &intent.note {
             send_back_with(t, &checked.to, note);
+        } else if checked.keep && checked.new.stages[checked.target_new].kind() == StageKind::Agent
+        {
+            // The agent runs again on what is there, told so.
+            send_back_with(t, &checked.to, KEEP_WITHOUT_NOTE);
         }
         let setup_again = setup_changed(t, &old, &checked.new);
         if let Some(entry) = &checked.entry {
@@ -340,11 +691,19 @@ impl Runner {
             reset,
             setup_again,
             note: intent.note.clone(),
+            mode: checked.ranged.then_some(if checked.keep {
+                RestartMode::Keep
+            } else {
+                RestartMode::Discard
+            }),
         });
         t.restart = None;
         t.state = TicketState::Active;
         t.state_by = None;
-        if checked.ranged {
+        // A keep restart moves no branch, so the entry the ticket first
+        // took the stage with still names the heads a later discard
+        // goes back to.
+        if checked.ranged && !checked.keep {
             self.record_entry(t, now_ms);
         }
         log::warn!(
@@ -435,7 +794,17 @@ impl Runner {
             }
             moves.push((target, current));
         }
+        let made_ms = t.restart.as_ref().map_or(now_ms, |i| i.made_ms);
         for (target, current) in moves {
+            // The discarded head is kept under a ref of its own first, so
+            // it outlives the reflog; nothing moves when it cannot be.
+            let saved = format!("refs/dispatch/restart/{}/{made_ms}-{}", t.id, target.key);
+            if let Err(e) = self.git.keep_ref(&target.dir, &saved, &current) {
+                return Ok(Some(format!(
+                    "{}'s head {current} cannot be kept as {saved}: {e:#}",
+                    target.key
+                )));
+            }
             if let Err(e) = self.git.reset_branch(&target.dir, &target.to, &current) {
                 return Ok(Some(format!("{e:#}")));
             }
@@ -450,6 +819,7 @@ impl Runner {
                     key: target.key.clone(),
                     from: current,
                     to: target.to.clone(),
+                    saved_as: Some(saved),
                 });
             }
             self.save_ticket(t, now_ms)?;
@@ -987,20 +1357,10 @@ fn discard(t: &mut Ticket, old: &Pipeline, c: &Checked, note: Option<&str>) -> V
     let range = &c.range;
     let plain = format!("{DISCARDED_BY}{}", c.to);
     let noted = note.map(|note| format!("{plain}: {note}"));
-    let mut discarded = Vec::new();
-    for a in &mut t.attempts {
-        let rebased = c.entry.as_ref().is_some_and(|e| after_entry(a, e));
-        if a.state == AttemptState::Complete && (range.contains(&a.stage) || rebased) {
-            let reason = match &noted {
-                Some(noted) if a.stage == c.to => noted,
-                _ => &plain,
-            };
-            a.state = AttemptState::Cancelled {
-                reason: reason.clone(),
-            };
-            discarded.push((a.stage.clone(), a.n));
-        }
-    }
+    let discarded = cancel_completed(t, range, None, c.entry.as_ref(), |a| match &noted {
+        Some(noted) if a.stage == c.to => noted.clone(),
+        _ => plain.clone(),
+    });
     if !c.ranged {
         let mut contexts: Vec<String> = t
             .attempts
@@ -1032,15 +1392,7 @@ fn discard(t: &mut Ticket, old: &Pipeline, c: &Checked, note: Option<&str>) -> V
             };
         }
     }
-    for d in &mut t.decisions {
-        if d.state == DecisionState::Cancelled {
-            continue;
-        }
-        let about_discarded = d.attempt.as_ref().is_some_and(|k| discarded.contains(k));
-        if about_discarded || range.contains(&d.stage) {
-            d.state = DecisionState::Cancelled;
-        }
-    }
+    cancel_decisions_on(t, range);
     if lanes_again(old, c) {
         for lane in &mut t.lanes {
             lane.chosen = true;
@@ -1051,13 +1403,174 @@ fn discard(t: &mut Ticket, old: &Pipeline, c: &Checked, note: Option<&str>) -> V
     discarded
 }
 
+/// A keep restart's cancellations: the completed attempts of its range,
+/// less the `lanes` gate's stage, superseded, so each is run again
+/// without a question when the ticket reaches its stage; the decisions
+/// about them and on those stages cancelled; their notes dropped. The
+/// `lanes` answer stands, since the work kept was built on it. The
+/// target's attempts quote `note` as a discard does, so a `rerun` answer
+/// after a park can put it back. Returns the attempts superseded.
+fn supersede(
+    t: &mut Ticket,
+    old: &Pipeline,
+    c: &Checked,
+    note: Option<&str>,
+) -> Vec<(String, u32)> {
+    let stages = keep_range(old, c);
+    let plain = format!("{SUPERSEDED_BY}restart at {}", c.to);
+    let noted = note.map(|note| format!("{DISCARDED_BY}{}: {note}", c.to));
+    let superseded = cancel_completed(t, &stages, None, None, |a| match &noted {
+        Some(noted) if a.stage == c.to => noted.clone(),
+        _ => plain.clone(),
+    });
+    cancel_decisions_on(t, &stages);
+    t.rework
+        .retain(|key, _| !stages.iter().any(|s| key.starts_with(&rework_key(s, ""))));
+    superseded
+}
+
+/// A keep restart's range without the `lanes` gate's stage.
+fn keep_range(old: &Pipeline, c: &Checked) -> Vec<String> {
+    let lanes = lanes_stage(old);
+    c.range
+        .iter()
+        .filter(|s| lanes.as_ref() != Some(*s))
+        .cloned()
+        .collect()
+}
+
+/// The stage whose human gate asks the `lanes` question, if any.
+fn lanes_stage(old: &Pipeline) -> Option<String> {
+    old.stages
+        .iter()
+        .find(|s| matches!(&s.gate, Some(Gate::Human { decision, .. }) if decision == "lanes"))
+        .map(|s| s.name.clone())
+}
+
+/// The completed attempts of `stages`, in `contexts` when given, and any
+/// rebaser or resolution review started after `entry`, as `(stage, n)`.
+/// What a restart or a gate's `rerun` cancels; read alone, what a
+/// preview lists.
+#[must_use]
+pub fn completed_in(
+    t: &Ticket,
+    stages: &[String],
+    contexts: Option<&[String]>,
+    entry: Option<&StageEntry>,
+) -> Vec<(String, u32)> {
+    t.attempts
+        .iter()
+        .filter(|a| a.state == AttemptState::Complete && covered(a, stages, contexts, entry))
+        .map(|a| (a.stage.clone(), a.n))
+        .collect()
+}
+
+fn covered(
+    a: &Attempt,
+    stages: &[String],
+    contexts: Option<&[String]>,
+    entry: Option<&StageEntry>,
+) -> bool {
+    let in_range = stages.contains(&a.stage) && contexts.is_none_or(|c| c.contains(&a.context));
+    in_range || entry.is_some_and(|e| after_entry(a, e))
+}
+
+/// `completed_in` applied: each such attempt cancelled with the reason
+/// `reason_of` gives it, and every decision about one cancelled with
+/// it, so nothing reads it as done or waits on its question. Returns
+/// the attempts cancelled.
+pub fn cancel_completed(
+    t: &mut Ticket,
+    stages: &[String],
+    contexts: Option<&[String]>,
+    entry: Option<&StageEntry>,
+    reason_of: impl Fn(&Attempt) -> String,
+) -> Vec<(String, u32)> {
+    let mut cancelled = Vec::new();
+    for a in &mut t.attempts {
+        if a.state == AttemptState::Complete && covered(a, stages, contexts, entry) {
+            let reason = reason_of(a);
+            a.state = AttemptState::Cancelled { reason };
+            cancelled.push((a.stage.clone(), a.n));
+        }
+    }
+    for d in &mut t.decisions {
+        if d.state != DecisionState::Cancelled
+            && d.attempt.as_ref().is_some_and(|k| cancelled.contains(k))
+        {
+            d.state = DecisionState::Cancelled;
+        }
+    }
+    cancelled
+}
+
+/// Every decision on one of `stages` cancelled: a restart through them
+/// asks each again when the ticket gets there.
+fn cancel_decisions_on(t: &mut Ticket, stages: &[String]) {
+    for d in &mut t.decisions {
+        if d.state != DecisionState::Cancelled && stages.contains(&d.stage) {
+            d.state = DecisionState::Cancelled;
+        }
+    }
+}
+
+/// Why `plan` is refused when every one of its modes is, else `None`.
+fn refused_in_every_mode(plan: &RestartPlan) -> Option<&str> {
+    let mut whys = plan.options.iter().map(|(_, o)| o.as_ref().err());
+    let first = whys.next()??;
+    whys.all(|w| w.is_some()).then_some(first.as_str())
+}
+
+/// Whether a ranged restart named no mode where it must: its discard is
+/// refused, or would cancel the completed work of an agent (an agent,
+/// review or workflow attempt), or move a branch.
+fn needs_choice(t: &Ticket, plan: &RestartPlan) -> bool {
+    plan.options.iter().any(|(m, o)| {
+        *m == Some(RestartMode::Discard)
+            && match o {
+                Err(_) => true,
+                Ok(o) => {
+                    !o.resets.is_empty()
+                        || o.cancelled.iter().any(|(stage, n)| {
+                            t.attempts.iter().any(|a| {
+                                &a.stage == stage && a.n == *n && a.kind != AttemptKind::GateOnly
+                            })
+                        })
+                }
+            }
+    })
+}
+
+/// The resets of a held restart, for a refusal.
+fn joined(reset: &[HeadReset]) -> String {
+    let done: Vec<String> = reset.iter().map(ToString::to_string).collect();
+    done.join(", ")
+}
+
+/// The ticket states no restart is taken in: closing or closed (a
+/// retake), and still parking without a restart of its own.
+fn refuse_unrestartable(t: &Ticket) -> Result<()> {
+    let ticket = &t.id;
+    match &t.state {
+        TicketState::Closing { .. } | TicketState::Closed { .. } => bail!(
+            "ticket {ticket} is {}; that is a retake: close it and take the issue again",
+            t.state.label()
+        ),
+        TicketState::Parking { .. } if t.restart.is_none() => {
+            bail!("ticket {ticket} is still parking; try again when it is parked")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether the restart's range holds the `lanes` gate, so every lane is
 /// chosen again until it is answered afresh.
 fn lanes_again(old: &Pipeline, c: &Checked) -> bool {
-    old.stages.iter().any(|s| {
-        c.range.contains(&s.name)
-            && matches!(&s.gate, Some(Gate::Human { decision, .. }) if decision == "lanes")
-    })
+    !c.keep
+        && old.stages.iter().any(|s| {
+            c.range.contains(&s.name)
+                && matches!(&s.gate, Some(Gate::Human { decision, .. }) if decision == "lanes")
+        })
 }
 
 /// The lanes whose `setup` differs between the copies, marked to run it
@@ -1085,7 +1598,7 @@ fn setup_changed(t: &mut Ticket, old: &Pipeline, new: &Pipeline) -> Vec<String> 
 fn remap(t: &mut Ticket, old: &Pipeline, c: &Checked) {
     let names: Vec<&str> = old.stages.iter().map(|s| s.name.as_str()).collect();
     let moved = |i: usize, drop_range: bool| -> Option<usize> {
-        if drop_range && c.ranged && i >= c.target_old {
+        if drop_range && c.ranged && !c.keep && i >= c.target_old {
             return None;
         }
         let name = names.get(i)?;
@@ -1113,7 +1626,9 @@ fn remap(t: &mut Ticket, old: &Pipeline, c: &Checked) {
             }
         }
     }
-    t.refreshed_stage = if c.ranged {
+    // A keep restart reset nothing, so the bring-up still describes
+    // the head, as on a plain restart.
+    t.refreshed_stage = if c.ranged && !c.keep {
         None
     } else {
         t.refreshed_stage.and_then(|i| moved(i, false))
@@ -1161,6 +1676,41 @@ fn check_branches(t: &Ticket, old: &Pipeline, new: &Pipeline) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_flags_come_in_any_order_after_the_ticket() {
+        let a = parse_args(&["t1", "--keep", "implement", "--note", "x y", "--dry-run"]).unwrap();
+        assert_eq!(
+            a,
+            RestartArgs {
+                ticket: "t1".into(),
+                stage: Some("implement".into()),
+                note: Some(("--note".into(), "x y".into())),
+                mode: Some(RestartMode::Keep),
+                dry_run: true,
+            }
+        );
+        let a = parse_args(&["t1", "implement"]).unwrap();
+        assert_eq!(
+            (a.stage.as_deref(), a.mode, a.dry_run),
+            (Some("implement"), None, false)
+        );
+        let a = parse_args(&["t1", "--file", "n.md", "--discard"]).unwrap();
+        assert_eq!(a.stage, None);
+        assert_eq!(a.mode, Some(RestartMode::Discard));
+        for bad in [
+            &["t1", "--keep", "--discard"][..],
+            &["t1", "--keep", "--keep"],
+            &["t1", "a", "b"],
+            &["t1", "--note"],
+            &["t1", "--note", "x", "--file", "y"],
+            &["--keep", "t1"],
+            &["t1", "--force"],
+            &[],
+        ] {
+            assert!(parse_args(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_remote_is_read_as_its_provider_and_path_in_every_spelling() {

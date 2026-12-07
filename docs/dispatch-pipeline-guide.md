@@ -1810,7 +1810,11 @@ may = ["restart"]
   on Bitbucket and merged by the owner, so it stays false.
 - **`may`** lists capabilities beyond decisions. `runner` lets it stop,
   start and restart the runner. `restart` lets it run
-  `dispatch restart <ticket> [<stage>]` on its own project's tickets.
+  `dispatch restart <ticket> [<stage>]` on its own project's tickets,
+  in either mode: `--keep` for a note that says "build on top",
+  `--discard` to throw the later work away. A bare restart to an
+  earlier stage that would discard an agent's work or move a branch is
+  refused, so a supervisor must choose; `--dry-run` shows both.
   Omit the key rather than write it empty.
 
 ## 10. A research project

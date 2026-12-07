@@ -194,9 +194,12 @@ pub const USAGE: &str = "usage:
   dispatch close <ticket> [--reason <text>] [--drop-evidence]
                                            a ticket closed, its trees removed (its branches are kept; close lists them);
                                            --drop-evidence removes its evidence now rather than days after
-  dispatch restart <ticket> [<stage>] [--note <text> | --file <path>]
-                                           a ticket at its stage, or an earlier one, under the live pipeline; later work
-                                           discarded; a note goes to the stage's next agent, which runs without asking
+  dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] [--note <text> | --file <path>]
+                                           a ticket at its stage, or an earlier one, under the live pipeline; at an
+                                           earlier stage --keep builds on the branches as they are and runs every later
+                                           stage again, --discard puts the branches back and discards the later work (one
+                                           is needed when there is work to lose); --dry-run shows what each would do; a
+                                           note goes to the stage's next agent, which runs without asking
   dispatch worktrees [<path>] [--migrate]  where tickets' trees go (default ~/.dispatch/worktrees);
                                            with a path, set it; --migrate moves idle tickets' trees there
 

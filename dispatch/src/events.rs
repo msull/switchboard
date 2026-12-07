@@ -643,7 +643,17 @@ fn restart_event(t: &Ticket, at_ms: u64) -> Option<Event> {
         at_ms,
         Kind::Restarted,
         "",
-        format!("at {} from {} under {}", r.to, r.from, base_name(&r.after)),
+        format!(
+            "at {} from {} under {}{}",
+            r.to,
+            r.from,
+            base_name(&r.after),
+            match r.mode {
+                Some(crate::ticket::RestartMode::Keep) => ", keeping the branches",
+                Some(crate::ticket::RestartMode::Discard) => ", branches reset",
+                None => "",
+            }
+        ),
     ))
 }
 
@@ -3562,6 +3572,7 @@ mod tests {
             reset: vec![],
             setup_again: vec![],
             note: None,
+            mode: None,
         });
         let events = between(Some(&old), &new, 9, &names);
         assert_eq!(
@@ -4123,6 +4134,7 @@ mod tests {
             reset: vec![],
             setup_again: vec![],
             note: None,
+            mode: None,
         });
         t.updated_ms = 100;
         crate::store::write_ticket(&data.ticket_file(&t.id), &t).unwrap();

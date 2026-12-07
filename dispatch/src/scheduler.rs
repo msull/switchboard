@@ -24,7 +24,7 @@ use crate::pipeline::{
 };
 use crate::port::Port;
 use crate::report::rates_with;
-use crate::restart::DISCARDED_BY;
+use crate::restart::{DISCARDED_BY, SUPERSEDED_BY};
 use crate::review::{checks_key, find_reviewer_mut, reviewer_key};
 use crate::services::{SERVICE, push_stuck, stuck_answer, stuck_pending, withdraw_stuck};
 use crate::store::{
@@ -5626,8 +5626,11 @@ impl Runner {
     /// A context sent back from a human gate: the gate's attempt is
     /// cancelled, the nearest earlier agent stage's result for that
     /// context is cancelled too, the note is kept for that stage's
-    /// next prompt, and the ticket stands at that stage again. Other
-    /// contexts' results are untouched.
+    /// next prompt, and the ticket stands at that stage again. The
+    /// stages between that stage and the gate are superseded in those
+    /// contexts and the gate's, so each runs again on the new head
+    /// before the gate asks again. Other contexts' results are
+    /// untouched.
     #[allow(clippy::too_many_arguments)]
     fn send_back(
         &mut self,
@@ -5679,6 +5682,8 @@ impl Runner {
                 .into_iter()
                 .collect()
         };
+        let mut again = contexts.clone();
+        again.push(gate.context.clone());
         for ctx in contexts {
             let mut note = note.clone();
             let last = t
@@ -5702,12 +5707,22 @@ impl Runner {
             }
             t.rework.insert(rework_key(&target, &ctx), note);
         }
-        // The stage runs its agent again, so its services start afresh
-        // with a new `before`; `ensure_services` stops each marked one
-        // first. A hold that spans the gate keeps them in range, so
-        // nothing else would stop them.
+        let between: Vec<String> = p
+            .stages
+            .get(back_to + 1..t.stage)
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let superseding = format!("{SUPERSEDED_BY}rerun from {from}");
+        crate::restart::cancel_completed(t, &between, Some(&again), None, |_| superseding.clone());
+        // The stage runs its agent again, and so does each stage after
+        // it, so their services start afresh with a new `before`;
+        // `ensure_services` stops each marked one first. A hold that
+        // spans the gate keeps them in range, so nothing else would stop
+        // them.
         for svc in &mut t.services {
-            if svc.stage == target
+            if (svc.stage == target || between.contains(&svc.stage))
                 && matches!(
                     svc.state,
                     ServiceState::Before | ServiceState::Starting | ServiceState::Ready
@@ -7015,11 +7030,14 @@ impl Runner {
         // The note is taken off only with the attempt that carries it:
         // a launch that stops short (a setup still running) keeps it.
         let key = rework_key(&stage.name, ctx);
-        let rework = t.rework.get(&key).map(|note| {
+        let note = t.rework.get(&key).map(String::as_str);
+        if let Some(opening) = keep_paragraph(t, p, stage, ctx, note) {
+            prompt.insert_str(0, &opening);
+        } else if let Some(note) = note {
             prompt.push_str("\n\nThe user looked at the previous attempt and sent it back: ");
             prompt.push_str(note);
-            key
-        });
+        }
+        let rework = t.rework.contains_key(&key).then_some(key);
         let env_sets = env_sets(p.operators.get(&operator), Some(stage));
         let spec = AgentSpec {
             operator,
@@ -12736,11 +12754,99 @@ fn unanswered_waiting(t: &Ticket) -> Vec<usize> {
 
 /// Whether a failed attempt's rerun was authorised and its cleanup done:
 /// the answer is marked acted only once the replaced attempt's
-/// processes were confirmed gone, and that mark is on disk.
+/// processes were confirmed gone, and that mark is on disk. A completed
+/// attempt a keep restart or a gate's `rerun` superseded runs again
+/// unasked: its stage judged work that is still there, built on.
 pub(crate) fn may_rerun(t: &Ticket, failed: &Attempt) -> bool {
-    t.decisions
-        .iter()
-        .any(|d| d.acted_rerun() && d.attempt.as_ref() == Some(&(failed.stage.clone(), failed.n)))
+    superseded(failed)
+        || t.decisions.iter().any(|d| {
+            d.acted_rerun() && d.attempt.as_ref() == Some(&(failed.stage.clone(), failed.n))
+        })
+}
+
+/// What opens the first prompt of `stage` in `ctx` after a keep restart
+/// at it: the restart's note (with where the previous attempt's notes
+/// are), that the branch already holds the earlier work, where the
+/// superseded later stages left their notes or summary, and under a
+/// commit limit how to commit so the review's fold keeps one commit.
+/// `None` when the latest restart is not a keep at this stage, or an
+/// attempt of it in this context started since.
+fn keep_paragraph(
+    t: &Ticket,
+    p: &Pipeline,
+    stage: &Stage,
+    ctx: &str,
+    note: Option<&str>,
+) -> Option<String> {
+    let r = t.restarts.last()?;
+    if r.mode != Some(crate::ticket::RestartMode::Keep) || r.to != stage.name {
+        return None;
+    }
+    if t.attempts_of(&stage.name)
+        .any(|a| a.context == ctx && a.started_ms >= r.at_ms)
+    {
+        return None;
+    }
+    let mut text = String::new();
+    // A keep restart without a note still leaves a rework note so the
+    // agent is launched; only what follows it (where the previous
+    // notes are) is worth telling the agent, and not as the user's.
+    match note.map(|n| n.strip_prefix(crate::restart::KEEP_WITHOUT_NOTE).ok_or(n)) {
+        Some(Err(note)) => {
+            let _ = write!(
+                text,
+                "This stage was restarted to build on the work already done, with this note from the user: {note}"
+            );
+        }
+        Some(Ok(rest)) => {
+            let _ = write!(
+                text,
+                "This stage was restarted to build on the work already on the branch{rest}."
+            );
+        }
+        None => {
+            text.push_str("This stage was restarted to build on the work already on the branch.");
+        }
+    }
+    text.push_str(
+        "\n\nThe branch already holds the earlier attempt's work: the commits since the base. Build on them; do not start over.",
+    );
+    let lanes: Vec<&str> = t.lanes.iter().map(|l| l.name.as_str()).collect();
+    let mut later = Vec::new();
+    for (s, n) in r.discarded.iter().filter(|(s, _)| *s != stage.name) {
+        let Some(a) = find_attempt(t, s, *n) else {
+            continue;
+        };
+        if a.context != ctx && lanes.contains(&a.context.as_str()) {
+            continue;
+        }
+        let found = ["summary", "notes"]
+            .iter()
+            .find_map(|k| a.artifacts.get(*k).and_then(|path| readable_notes(t, path)));
+        if let Some(path) = found {
+            later.push(format!("{s} at {}", path.display()));
+        }
+    }
+    if !later.is_empty() {
+        let _ = write!(
+            text,
+            "\n\nWhat the later stages found on that work: {}.",
+            later.join("; ")
+        );
+    }
+    if p.commit_limit(stage).is_some() {
+        text.push_str(
+            "\n\nAmend the last commit, or add a `fixup!` commit for it, rather than a plainly named new commit.",
+        );
+    }
+    text.push_str("\n\n");
+    Some(text)
+}
+
+/// Whether `a` was completed and then superseded by a keep restart or
+/// a gate's `rerun`.
+pub(crate) fn superseded(a: &Attempt) -> bool {
+    matches!(&a.state, AttemptState::Cancelled { reason } if reason.starts_with(SUPERSEDED_BY))
 }
 
 /// Whether `d` is a `rerun` answer acted on whose attempt is still the
