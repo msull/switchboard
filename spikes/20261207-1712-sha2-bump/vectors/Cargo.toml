@@ -1,0 +1,11 @@
+[package]
+name = "vectors"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+old = { package = "sha2", version = "=0.10.9" }
+new = { package = "sha2", version = "=0.11.3" }
+
+[workspace]
