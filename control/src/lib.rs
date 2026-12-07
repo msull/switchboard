@@ -491,6 +491,17 @@ pub enum Body {
         target: String,
         control: bool,
     },
+    /// One of the helper's reads beyond `list`: one item in full, the
+    /// closed or searched list, or an export. Answered `text`, with the
+    /// secret values of the agent's project's and record's sets masked.
+    /// Taken only with the session's launch token. A kind of its own, so
+    /// an app that predates it refuses it rather than answering a list.
+    #[serde(rename = "session.items.read")]
+    SessionItemsRead {
+        session: String,
+        token: String,
+        read: ItemRead,
+    },
 }
 
 impl Body {
@@ -554,6 +565,7 @@ impl Body {
             | Self::EnvResolve { .. }
             | Self::EnvSets
             | Self::SessionItems { .. }
+            | Self::SessionItemsRead { .. }
             | Self::StandingItems { .. } => Class::Query,
         }
     }
@@ -724,6 +736,25 @@ pub enum ItemCall {
         todo: bool,
         #[serde(default)]
         links: Vec<String>,
+        /// Long text kept beside the body, cut to the store's cap.
+        #[serde(default)]
+        detail: String,
+    },
+    /// Changes an open item's title, body, detail or options. `None`
+    /// and an empty `options` leave a field as it is; an empty body or
+    /// detail clears it. `recommend` moves the mark to that option.
+    Amend {
+        key: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        options: Vec<ItemOptionView>,
+        #[serde(default)]
+        recommend: Option<String>,
     },
     /// The owner's answer as they typed it, recorded by the agent.
     Answer {
@@ -757,6 +788,33 @@ pub enum ItemCall {
     Note {
         key: String,
         text: String,
+    },
+}
+
+/// What `session.items.read` asks for. Dates are `YYYY-MM-DD`, read
+/// from local midnight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "read", rename_all = "snake_case")]
+pub enum ItemRead {
+    /// One item with its answer, history and detail.
+    Show { key: String },
+    /// Closed items (oldest close first), or every item, narrowed by
+    /// close date and by a case-insensitive search.
+    List {
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        since: Option<String>,
+        #[serde(default)]
+        search: Option<String>,
+    },
+    /// Every item as markdown, or as JSON when `json`; `since` keeps the
+    /// items with any history at or after that date.
+    Export {
+        #[serde(default)]
+        since: Option<String>,
+        #[serde(default)]
+        json: bool,
     },
 }
 
@@ -829,6 +887,12 @@ pub struct ItemView {
     pub opened_ms: u64,
     #[serde(default)]
     pub closed_ms: Option<u64>,
+    /// Long text kept beside the body.
+    #[serde(default)]
+    pub detail: String,
+    /// How many characters the cap left out of `detail`; 0 when whole.
+    #[serde(default)]
+    pub detail_left_out: u64,
 }
 
 /// Grid units, not pixels.
@@ -1470,6 +1534,45 @@ mod tests {
                     }],
                     todo: false,
                     links: vec!["https://example.com".into()],
+                    detail: "## Why\n\nlong".into(),
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Amend {
+                    key: "d1".into(),
+                    title: Some("Merge now?".into()),
+                    body: None,
+                    detail: Some(String::new()),
+                    options: vec![ItemOptionView {
+                        word: "go".into(),
+                        consequence: "it goes".into(),
+                        recommended: false,
+                    }],
+                    recommend: Some("go".into()),
+                },
+            },
+            Body::SessionItemsRead {
+                session: "s".into(),
+                token: "t".into(),
+                read: ItemRead::Show { key: "D1".into() },
+            },
+            Body::SessionItemsRead {
+                session: "s".into(),
+                token: "t".into(),
+                read: ItemRead::List {
+                    closed: true,
+                    since: Some("2026-12-01".into()),
+                    search: Some("merge".into()),
+                },
+            },
+            Body::SessionItemsRead {
+                session: "s".into(),
+                token: "t".into(),
+                read: ItemRead::Export {
+                    since: None,
+                    json: true,
                 },
             },
             Body::SessionItem {
@@ -1884,6 +1987,13 @@ mod tests {
         let read = Body::StandingItems { name: "ops".into() };
         assert_eq!(read.class(), Class::Query);
         assert_eq!(read.kind(), "standing.items");
+        let show = Body::SessionItemsRead {
+            session: "s".into(),
+            token: "t".into(),
+            read: ItemRead::Show { key: "D1".into() },
+        };
+        assert_eq!(show.class(), Class::Query);
+        assert_eq!(show.kind(), "session.items.read");
         // The verb is the call's tag, so the body's own `kind` is free.
         let line = Request::new("o", call).to_line();
         assert!(line.contains(r#""verb":"note""#), "{line}");
@@ -2007,6 +2117,8 @@ mod tests {
                     links: vec![],
                     opened_ms: 1,
                     closed_ms: None,
+                    detail: "d".into(),
+                    detail_left_out: 3,
                 }],
             },
         ];

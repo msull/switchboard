@@ -5,9 +5,10 @@
 //! working-set card.
 //!
 //! Usage is `USAGE`. It prints only what the agent needs: the key of an
-//! item it opened, a one-line refusal, or the list. Run it as a plain
-//! command: the allow rule a standing launch carries covers nothing
-//! chained to it.
+//! item it opened, a one-line refusal, a list, one item or an export.
+//! Every read is masked by the app with the agent's secret sets. Run it
+//! as a plain command: the allow rule a standing launch carries covers
+//! nothing chained to it.
 //!
 //! Environment: `SWITCHBOARD_RECORD_ID` and `SWITCHBOARD_RECORD_TOKEN`
 //! (put in every pane by Switchboard) and `SWITCHBOARD_DATA_DIR`
@@ -16,32 +17,45 @@
 //!
 //! std and `switchboard_control` only, like `switchboard-ask`.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use switchboard_control::{
-    Body, Client, ItemCall, ItemOptionView, Reply, Request, SOCKET_FILE, credentials, data_dir,
-    op_id,
+    Body, Client, ItemCall, ItemOptionView, ItemRead, Reply, Request, SOCKET_FILE, credentials,
+    data_dir, op_id,
 };
+
+/// The largest detail file read. The store keeps far less; this only
+/// stops a wrong path from sending a whole disk image.
+const DETAIL_FILE_MAX: u64 = 1024 * 1024;
 
 /// `sysexits.h`'s `EX_USAGE`.
 const USAGE_EXIT: u8 = 64;
 
 const USAGE: &str = "usage:
-  switchboard-item open \"<title>\" [--option \"<word>|<what it does>\" ...] [--recommend <word>] [--todo] [--body <text>] [--link <url> ...]
+  switchboard-item open \"<title>\" [--option \"<word>|<what it does>\" ...] [--recommend <word>] [--todo] [--body <text>] [--link <url> ...] [--detail-file <path>]
   switchboard-item sub <key> \"<title>\" [same flags]
+  switchboard-item amend <key> [--title <text>] [--body <text>] [--detail-file <path>] [--option \"<word>|<what it does>\" ...] [--recommend <word>]
   switchboard-item answer <key> \"<the owner's words>\"
   switchboard-item wait <key> [--due <RFC 3339 time>] [--on \"<event>\"] --then \"<next step>\" [--authorized] [--note <text>]
   switchboard-item done <key> [--note <text>]
   switchboard-item drop <key> [--note <text>]
   switchboard-item note <key> \"<text>\"
   switchboard-item list [--open|--due]
-An option's <word> is one word, with no spaces or commas.";
+  switchboard-item list --closed [--since <YYYY-MM-DD>] [--search <text>]
+  switchboard-item list --search <text>
+  switchboard-item show <key>
+  switchboard-item export [--since <YYYY-MM-DD>] [--json]
+An option's <word> is one word, with no spaces or commas. Anything longer
+than one line goes in a file passed with --detail-file.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]
 enum Parsed {
-    Call(ItemCall),
+    /// A call, and the file its detail is read from.
+    Call(ItemCall, Option<PathBuf>),
     List(Option<String>),
+    Read(ItemRead),
 }
 
 /// Why a run stopped: bad usage, or anything else, with the line to print.
@@ -70,27 +84,112 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<String, Stop> {
     let parsed = parse(args).map_err(Stop::Usage)?;
+    // Read before anything is sent, so a bad file opens nothing.
+    let parsed = match parsed {
+        Parsed::Call(call, Some(path)) => {
+            let text = read_detail(&path).map_err(Stop::Failed)?;
+            Parsed::Call(with_detail(call, text), None)
+        }
+        other => other,
+    };
     let (session, token) = credentials().map_err(Stop::Usage)?;
+    let mut opened_with_detail = false;
     let body = match parsed {
-        Parsed::Call(call) => Body::SessionItem {
-            session,
-            token,
-            call,
-        },
+        Parsed::Call(call, _) => {
+            opened_with_detail =
+                matches!(&call, ItemCall::Open { detail, .. } if !detail.is_empty());
+            Body::SessionItem {
+                session,
+                token,
+                call,
+            }
+        }
         Parsed::List(filter) => Body::SessionItems {
             session,
             token,
             filter,
         },
+        Parsed::Read(read) => Body::SessionItemsRead {
+            session,
+            token,
+            read,
+        },
     };
     match call(body)? {
         Reply::Failed { reason } => Err(Stop::Failed(reason)),
-        Reply::Text { text } => Ok(text),
+        Reply::Text { text } => Ok(checked(opened_with_detail, text)),
         other => Err(Stop::Failed(format!("unexpected reply: {other:?}"))),
     }
 }
 
-/// The flags `open`, `sub` and `wait` take, gathered from anywhere
+/// A detail file's text: UTF-8, at most [`DETAIL_FILE_MAX`] bytes.
+fn read_detail(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("--detail-file {shown}: {e}"))?
+        .len();
+    if size > DETAIL_FILE_MAX {
+        return Err(format!(
+            "--detail-file {shown} is {size} bytes; the most read is {DETAIL_FILE_MAX}"
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("--detail-file {shown}: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("--detail-file {shown} is not UTF-8 text"))
+}
+
+/// `call` carrying `text` as its detail.
+fn with_detail(call: ItemCall, text: String) -> ItemCall {
+    match call {
+        ItemCall::Open {
+            parent,
+            title,
+            body,
+            options,
+            todo,
+            links,
+            ..
+        } => ItemCall::Open {
+            parent,
+            title,
+            body,
+            options,
+            todo,
+            links,
+            detail: text,
+        },
+        ItemCall::Amend {
+            key,
+            title,
+            body,
+            options,
+            recommend,
+            ..
+        } => ItemCall::Amend {
+            key,
+            title,
+            body,
+            detail: Some(text),
+            options,
+            recommend,
+        },
+        other => other,
+    }
+}
+
+/// The reply as printed. An app older than this helper drops an
+/// `open`'s detail without a word and answers with the bare key, so the
+/// agent is told, without being invited to open the item again.
+fn checked(opened_with_detail: bool, text: String) -> String {
+    if !opened_with_detail || text.lines().skip(1).any(|l| l.starts_with("detail ")) {
+        return text;
+    }
+    let key = text.lines().next().unwrap_or("").trim().to_owned();
+    format!(
+        "{text}\ndetail NOT stored: the running Switchboard is older than this helper. {key} is open; do not open it again. After Switchboard restarts, add it with amend {key} --detail-file <path>."
+    )
+}
+
+/// The flags of every verb that changes an item, gathered from anywhere
 /// after the verb; the other words are the positional ones.
 #[derive(Default)]
 struct Flags {
@@ -99,6 +198,8 @@ struct Flags {
     recommend: Option<String>,
     todo: bool,
     body: Option<String>,
+    title: Option<String>,
+    detail_file: Option<PathBuf>,
     links: Vec<String>,
     due: Option<String>,
     on: Option<String>,
@@ -129,6 +230,8 @@ fn flags(args: &[String]) -> Result<Flags, String> {
             "--recommend" => f.recommend = Some(value("--recommend")?),
             "--todo" => f.todo = true,
             "--body" => f.body = Some(value("--body")?),
+            "--title" => f.title = Some(value("--title")?),
+            "--detail-file" => f.detail_file = Some(PathBuf::from(value("--detail-file")?)),
             "--link" => f.links.push(value("--link")?),
             "--due" => f.due = Some(value("--due")?),
             "--on" => f.on = Some(value("--on")?),
@@ -141,7 +244,9 @@ fn flags(args: &[String]) -> Result<Flags, String> {
             _ => f.words.push(arg.clone()),
         }
     }
-    if let Some(word) = &f.recommend {
+    // `amend --recommend` alone moves the mark among the options the
+    // item already has, which only the app knows.
+    if let (Some(word), false) = (&f.recommend, f.options.is_empty()) {
         let word = word.trim().to_ascii_lowercase();
         let Some(option) = f
             .options
@@ -176,15 +281,77 @@ fn only_key(words: &[String]) -> Result<String, String> {
     }
 }
 
-fn open(parent: Option<String>, title: String, f: Flags) -> ItemCall {
-    ItemCall::Open {
+fn open(parent: Option<String>, title: String, f: Flags) -> Result<ItemCall, String> {
+    if let (Some(word), true) = (&f.recommend, f.options.is_empty()) {
+        return Err(format!("--recommend {word} is not one of the options"));
+    }
+    Ok(ItemCall::Open {
         parent,
         title,
         body: f.body.unwrap_or_default(),
         options: f.options,
         todo: f.todo,
         links: f.links,
+        detail: String::new(),
+    })
+}
+
+/// `list`'s forms: `--open` or `--due` alone, or `--closed` and
+/// `--search` with `--since` only after `--closed`.
+fn list(rest: &[String]) -> Result<Parsed, String> {
+    match rest {
+        [] => return Ok(Parsed::List(None)),
+        [flag] if flag == "--open" => return Ok(Parsed::List(Some("open".into()))),
+        [flag] if flag == "--due" => return Ok(Parsed::List(Some("due".into()))),
+        _ => {}
     }
+    let (mut closed, mut since, mut search) = (false, None, None);
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value after it"))
+        };
+        match arg.as_str() {
+            "--closed" => closed = true,
+            "--since" => since = Some(value("--since")?),
+            "--search" => search = Some(value("--search")?),
+            _ => {
+                return Err(
+                    "list takes --open, --due, or --closed [--since <YYYY-MM-DD>] and --search <text>"
+                        .into(),
+                );
+            }
+        }
+    }
+    if since.is_some() && !closed {
+        return Err("--since goes with --closed".into());
+    }
+    Ok(Parsed::Read(ItemRead::List {
+        closed,
+        since,
+        search,
+    }))
+}
+
+fn export(rest: &[String]) -> Result<Parsed, String> {
+    let (mut since, mut json) = (None, false);
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--since" => {
+                since = Some(
+                    args.next()
+                        .cloned()
+                        .ok_or("--since needs a value after it")?,
+                );
+            }
+            _ => return Err("export takes --since <YYYY-MM-DD> and --json".into()),
+        }
+    }
+    Ok(Parsed::Read(ItemRead::Export { since, json }))
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -193,26 +360,65 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     };
     // `list --due` reads better than `--due-only`; `--due` is `wait`'s
     // flag with a value, so it is told apart here.
-    if verb == "list" {
-        return match rest {
-            [] => Ok(Parsed::List(None)),
-            [flag] if flag == "--open" => Ok(Parsed::List(Some("open".into()))),
-            [flag] if flag == "--due" => Ok(Parsed::List(Some("due".into()))),
-            _ => Err("list takes --open or --due".into()),
-        };
+    match verb.as_str() {
+        "list" => return list(rest),
+        "export" => return export(rest),
+        "show" => {
+            return match rest {
+                [key] if !key.starts_with("--") => {
+                    Ok(Parsed::Read(ItemRead::Show { key: key.clone() }))
+                }
+                _ => Err("show takes one key".into()),
+            };
+        }
+        _ => {}
     }
-    let f = flags(rest)?;
+    let mut f = flags(rest)?;
+    let detail_file = f.detail_file.take();
+    if detail_file.is_some() && !matches!(verb.as_str(), "open" | "sub" | "amend") {
+        return Err("--detail-file goes with open, sub or amend".into());
+    }
+    if f.recommend.is_some() && !matches!(verb.as_str(), "open" | "sub" | "amend") {
+        return Err("--recommend goes with open, sub or amend".into());
+    }
+    if f.title.is_some() && verb != "amend" {
+        return Err("--title goes with amend; open and sub take the title as a word".into());
+    }
     let call = match verb.as_str() {
         "open" => {
             let title = f.words.join(" ");
             if title.trim().is_empty() {
                 return Err("no title".into());
             }
-            open(None, title, f)
+            open(None, title, f)?
         }
         "sub" => {
             let (parent, title) = key_and_text(&f.words, "title")?;
-            open(Some(parent), title, f)
+            open(Some(parent), title, f)?
+        }
+        "amend" => {
+            if f.todo
+                || !f.links.is_empty()
+                || f.due.is_some()
+                || f.on.is_some()
+                || f.then.is_some()
+                || f.authorized
+                || f.note.is_some()
+            {
+                return Err(
+                    "amend takes --title, --body, --detail-file, --option and --recommend".into(),
+                );
+            }
+            let key = only_key(&f.words)
+                .map_err(|e| e.replace("--note", "--title, --body or --detail-file"))?;
+            ItemCall::Amend {
+                key,
+                title: f.title,
+                body: f.body,
+                detail: None,
+                options: f.options,
+                recommend: f.recommend,
+            }
         }
         "answer" => {
             let (key, words) = key_and_text(&f.words, "answer")?;
@@ -249,7 +455,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         }
         other => return Err(format!("{other} is not a command")),
     };
-    Ok(Parsed::Call(call))
+    Ok(Parsed::Call(call, detail_file))
 }
 
 /// One request, one reply. A missing or refusing socket means the app is
@@ -265,7 +471,10 @@ fn call(body: Body) -> Result<Reply, Stop> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ItemCall, ItemOptionView, Parsed, parse};
+    use super::{
+        ItemCall, ItemOptionView, ItemRead, Parsed, checked, parse, read_detail, with_detail,
+    };
+    use std::path::PathBuf;
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| (*w).to_owned()).collect()
@@ -273,7 +482,7 @@ mod tests {
 
     fn call(words: &[&str]) -> ItemCall {
         match parse(&args(words)) {
-            Ok(Parsed::Call(call)) => call,
+            Ok(Parsed::Call(call, _)) => call,
             other => panic!("{other:?}"),
         }
     }
@@ -312,6 +521,7 @@ mod tests {
                 ],
                 todo: false,
                 links: vec![],
+                detail: String::new(),
             }
         );
     }
@@ -388,5 +598,193 @@ mod tests {
         assert!(parse(&args(&["open", "x", "--colour", "red"])).is_err());
         assert!(parse(&args(&["open", "x", "--recommend", "nope"])).is_err());
         assert!(parse(&args(&["open"])).is_err());
+    }
+
+    #[test]
+    fn open_and_sub_and_amend_take_a_detail_file_and_nothing_else_does() {
+        let parsed = parse(&args(&[
+            "open",
+            "Merge?",
+            "--todo",
+            "--detail-file",
+            "/tmp/d.md",
+        ]));
+        let Ok(Parsed::Call(ItemCall::Open { .. }, Some(path))) = parsed else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(path, PathBuf::from("/tmp/d.md"));
+        assert!(matches!(
+            parse(&args(&["sub", "D1", "x", "--todo", "--detail-file", "f"])),
+            Ok(Parsed::Call(_, Some(_)))
+        ));
+        assert!(parse(&args(&["note", "D1", "x", "--detail-file", "f"])).is_err());
+        assert!(parse(&args(&["done", "D1", "--detail-file", "f"])).is_err());
+        assert!(parse(&args(&["open", "x", "--todo", "--title", "y"])).is_err());
+    }
+
+    #[test]
+    fn recommend_is_refused_on_a_verb_that_would_drop_it() {
+        for words in [
+            &["answer", "D1", "merge"][..],
+            &["wait", "D1", "--on", "ci", "--then", "deploy"],
+            &["done", "D1"],
+            &["drop", "D1"],
+            &["note", "D1", "x"],
+        ] {
+            assert!(parse(&args(words)).is_ok(), "{words:?}");
+            let marked = [words, &["--recommend", "wait"]].concat();
+            assert!(parse(&args(&marked)).is_err(), "{marked:?}");
+        }
+    }
+
+    #[test]
+    fn amend_takes_any_of_its_fields_and_a_lone_recommend() {
+        assert_eq!(
+            parse(&args(&[
+                "amend",
+                "d97",
+                "--title",
+                "Merge now?",
+                "--option",
+                "merge|it merges",
+                "--option",
+                "wait",
+                "--recommend",
+                "wait",
+            ])),
+            Ok(Parsed::Call(
+                ItemCall::Amend {
+                    key: "d97".into(),
+                    title: Some("Merge now?".into()),
+                    body: None,
+                    detail: None,
+                    options: vec![
+                        ItemOptionView {
+                            word: "merge".into(),
+                            consequence: "it merges".into(),
+                            recommended: false,
+                        },
+                        ItemOptionView {
+                            word: "wait".into(),
+                            consequence: String::new(),
+                            recommended: true,
+                        },
+                    ],
+                    recommend: Some("wait".into()),
+                },
+                None
+            ))
+        );
+        // The mark moves among options only the app knows.
+        assert!(matches!(
+            call(&["amend", "D97", "--recommend", "wait"]),
+            ItemCall::Amend { recommend: Some(_), ref options, .. } if options.is_empty()
+        ));
+        assert!(matches!(
+            parse(&args(&[
+                "amend",
+                "D97",
+                "--body",
+                "",
+                "--detail-file",
+                "e.md"
+            ])),
+            Ok(Parsed::Call(ItemCall::Amend { body: Some(_), .. }, Some(_)))
+        ));
+        assert!(
+            parse(&args(&[
+                "amend",
+                "D97",
+                "--option",
+                "a",
+                "--recommend",
+                "b"
+            ]))
+            .is_err()
+        );
+        assert!(parse(&args(&["amend", "D97", "--todo"])).is_err());
+        assert!(parse(&args(&["amend", "D97", "D98", "--title", "x"])).is_err());
+        assert!(parse(&args(&["amend", "--title", "x"])).is_err());
+        // `open` still needs its options for a recommendation.
+        assert!(parse(&args(&["open", "x", "--todo", "--recommend", "a"])).is_err());
+    }
+
+    #[test]
+    fn the_reads_parse_to_their_own_kind() {
+        assert_eq!(
+            parse(&args(&["show", "d97"])),
+            Ok(Parsed::Read(ItemRead::Show { key: "d97".into() }))
+        );
+        assert!(parse(&args(&["show"])).is_err());
+        assert!(parse(&args(&["show", "D1", "D2"])).is_err());
+        assert_eq!(
+            parse(&args(&[
+                "list",
+                "--closed",
+                "--since",
+                "2026-12-01",
+                "--search",
+                "merge"
+            ])),
+            Ok(Parsed::Read(ItemRead::List {
+                closed: true,
+                since: Some("2026-12-01".into()),
+                search: Some("merge".into()),
+            }))
+        );
+        assert_eq!(
+            parse(&args(&["list", "--search", "merge"])),
+            Ok(Parsed::Read(ItemRead::List {
+                closed: false,
+                since: None,
+                search: Some("merge".into()),
+            }))
+        );
+        assert!(parse(&args(&["list", "--since", "2026-12-01"])).is_err());
+        assert!(parse(&args(&["list", "--closed", "--open"])).is_err());
+        assert_eq!(
+            parse(&args(&["export", "--json", "--since", "2026-12-01"])),
+            Ok(Parsed::Read(ItemRead::Export {
+                since: Some("2026-12-01".into()),
+                json: true,
+            }))
+        );
+        assert!(parse(&args(&["export", "--csv"])).is_err());
+        assert!(parse(&args(&["export", "--since"])).is_err());
+    }
+
+    #[test]
+    fn a_detail_file_is_read_whole_and_a_bad_one_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("d.md");
+        std::fs::write(&file, "## Why\n\nbecause\n").unwrap();
+        let text = read_detail(&file).expect("read");
+        assert_eq!(text, "## Why\n\nbecause\n");
+        assert!(matches!(
+            with_detail(call(&["amend", "D1", "--title", "t"]), text.clone()),
+            ItemCall::Amend { detail: Some(d), .. } if d == text
+        ));
+        assert!(matches!(
+            with_detail(call(&["open", "t", "--todo"]), text.clone()),
+            ItemCall::Open { detail, .. } if detail == text
+        ));
+        assert!(read_detail(&dir.path().join("missing.md")).is_err());
+        let binary = dir.path().join("b.bin");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_detail(&binary).unwrap_err().contains("not UTF-8"));
+        let big = dir.path().join("big.md");
+        std::fs::write(&big, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        assert!(read_detail(&big).is_err());
+    }
+
+    #[test]
+    fn a_bare_key_to_an_open_that_sent_a_detail_says_it_was_not_stored() {
+        let told = checked(true, "D97".into());
+        assert!(told.starts_with("D97\ndetail NOT stored:"), "{told}");
+        assert!(told.contains("do not open it again"), "{told}");
+        assert!(told.contains("amend D97 --detail-file"), "{told}");
+        let stored = "D97\ndetail stored: 12 characters".to_owned();
+        assert_eq!(checked(true, stored.clone()), stored);
+        assert_eq!(checked(false, "D97".into()), "D97");
     }
 }

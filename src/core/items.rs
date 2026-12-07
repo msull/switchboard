@@ -23,7 +23,7 @@ use super::model::{Activity, AgentKind, RecordId, SessionKind};
 
 /// Schema of an items file. A reader takes older versions; the adapter
 /// refuses to write over a newer one.
-pub const ITEMS_SCHEMA_VERSION: u32 = 1;
+pub const ITEMS_SCHEMA_VERSION: u32 = 2;
 
 /// The data directory's folder that holds the items files.
 pub const ITEMS_DIR: &str = "standing-items";
@@ -38,6 +38,12 @@ const OPTIONS_MAX: usize = 6;
 const WORD_MAX: usize = 24;
 const LINKS_MAX: usize = 8;
 const LINK_MAX: usize = 500;
+
+/// The most characters an item's detail keeps. A whole file of items at
+/// this size still saves in about 9 ms, and one detail with the rest of
+/// `show` stays under the roughly 30,000 characters Claude Code shows a
+/// command's output inline (`spikes/20261207-2015-item-detail-size`).
+pub const DETAIL_MAX: usize = 16_000;
 
 /// Where an item stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +179,15 @@ pub struct Item {
     pub opened_at: SystemTime,
     #[serde(default)]
     pub closed_at: Option<SystemTime>,
+    /// Long text the agent keeps beside the body, at most
+    /// [`DETAIL_MAX`] characters.
+    #[serde(default)]
+    pub detail: String,
+    /// How many characters the cap removed from `detail`; 0 when it is
+    /// whole. A number rather than a marker in the text, so the text is
+    /// only what the agent wrote.
+    #[serde(default)]
+    pub detail_left_out: usize,
 }
 
 fn one() -> u32 {
@@ -205,7 +220,7 @@ impl Item {
             self.note(
                 at,
                 HistoryKind::CarriedOut,
-                format!("carried out {:?}", answer.words),
+                format!("carried out \"{}\"", answer.words),
             );
         }
     }
@@ -308,6 +323,69 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
+/// A detail as kept: what [`detail`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Detail {
+    text: String,
+    /// Characters the cut removed.
+    left_out: usize,
+    /// Characters after trimming, before the cut.
+    total: usize,
+}
+
+/// `given` with blank lines at the start and whitespace at the end
+/// trimmed, then cut to [`DETAIL_MAX`]. Secret masking replaces whole
+/// values only, so the cut falls on the last whitespace before the cap
+/// rather than inside a word; with none it is a hard cut.
+fn detail(given: &str) -> Detail {
+    let mut start = 0;
+    for line in given.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+        start += line.len();
+    }
+    let text = given[start..].trim_end();
+    let total = text.chars().count();
+    let Some((at, next)) = text.char_indices().nth(DETAIL_MAX) else {
+        return Detail {
+            text: text.to_owned(),
+            left_out: 0,
+            total,
+        };
+    };
+    let hard = &text[..at];
+    let kept = if next.is_whitespace() {
+        hard.trim_end()
+    } else {
+        match hard.rfind(char::is_whitespace) {
+            Some(space) if !hard[..space].trim_end().is_empty() => hard[..space].trim_end(),
+            _ => hard,
+        }
+    };
+    let kept_chars = kept.chars().count();
+    Detail {
+        text: kept.to_owned(),
+        left_out: total - kept_chars,
+        total,
+    }
+}
+
+impl Detail {
+    /// The reply's line saying what was kept.
+    fn reply_line(&self) -> String {
+        if self.left_out == 0 {
+            format!("detail stored: {} characters", self.total)
+        } else {
+            format!(
+                "detail cut: kept {} of {} characters (the limit is {DETAIL_MAX})",
+                self.total - self.left_out,
+                self.total
+            )
+        }
+    }
+}
+
 fn options(given: Vec<wire::ItemOptionView>) -> Result<Vec<ItemOption>, String> {
     if given.len() > OPTIONS_MAX {
         return Err(format!("an item takes at most {OPTIONS_MAX} options"));
@@ -391,6 +469,7 @@ pub fn apply(
             options,
             todo,
             links,
+            detail,
         } => {
             let opening = Opening {
                 parent,
@@ -399,8 +478,26 @@ pub fn apply(
                 options,
                 todo,
                 links,
+                detail,
             };
             open(&mut next, opening, now)?
+        }
+        wire::ItemCall::Amend {
+            key,
+            title,
+            body,
+            detail,
+            options,
+            recommend,
+        } => {
+            let amending = Amending {
+                title,
+                body,
+                detail,
+                options,
+                recommend,
+            };
+            amend(&mut next, &key, amending, now)?
         }
         wire::ItemCall::Answer { key, words } => answer(&mut next, &key, &words, now)?,
         wire::ItemCall::Wait {
@@ -445,6 +542,7 @@ struct Opening {
     options: Vec<wire::ItemOptionView>,
     todo: bool,
     links: Vec<String>,
+    detail: String,
 }
 
 /// A new item, or a child of an open one; its key comes from the
@@ -454,6 +552,7 @@ fn open(store: &mut ItemStore, call: Opening, now: SystemTime) -> Result<String,
     let body = cut(call.body.trim(), BODY_MAX);
     let options = options(call.options)?;
     let links = links(call.links)?;
+    let kept = detail(&call.detail);
     let state = match (options.is_empty(), call.todo) {
         (false, false) => ItemState::NeedsAnswer,
         (true, true) => ItemState::OwnerTodo,
@@ -500,8 +599,15 @@ fn open(store: &mut ItemStore, call: Opening, now: SystemTime) -> Result<String,
         links,
         opened_at: now,
         closed_at: None,
+        detail: kept.text.clone(),
+        detail_left_out: kept.left_out,
     });
-    Ok(key)
+    // The key stays the first line: it is what the agent quotes.
+    if call.detail.is_empty() {
+        Ok(key)
+    } else {
+        Ok(format!("{key}\n{}", kept.reply_line()))
+    }
 }
 
 /// The owner's typed answer, recorded by the agent; refused when one is
@@ -536,7 +642,7 @@ fn answer(
         by: AnsweredBy::Typed,
         at: now,
     });
-    item.note(now, HistoryKind::Answered, format!("typed {words:?}"));
+    item.note(now, HistoryKind::Answered, format!("typed \"{words}\""));
     Ok(format!("{} answered {words:?}; carry it out", item.key))
 }
 
@@ -594,6 +700,166 @@ fn wait(
     Ok(format!("{} waiting", item.key))
 }
 
+/// An `amend` call's fields.
+struct Amending {
+    title: Option<String>,
+    body: Option<String>,
+    detail: Option<String>,
+    options: Vec<wire::ItemOptionView>,
+    recommend: Option<String>,
+}
+
+/// An option list as an amend line keeps it: every word, its mark and
+/// what it does.
+fn options_text(options: &[ItemOption]) -> String {
+    options
+        .iter()
+        .map(|o| {
+            let mut text = o.word.clone();
+            if o.recommended {
+                text.push_str(" (recommended)");
+            }
+            if !o.consequence.is_empty() {
+                let _ = write!(text, ": {}", o.consequence);
+            }
+            text
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// The option list an amend leaves: the new one, or the old one with
+/// the mark moved. Refused under an answer not yet carried out, on a
+/// to-do, and for a recommendation naming no option.
+fn amended_options(
+    item: &Item,
+    new_options: Option<Vec<ItemOption>>,
+    recommend: Option<&str>,
+) -> Result<Vec<ItemOption>, String> {
+    if new_options.is_none() && recommend.is_none() {
+        return Ok(item.options.clone());
+    }
+    if item.answer.is_some() {
+        return Err(format!(
+            "{} has an answer recorded and not yet carried out; its options stay as the owner saw them",
+            item.key
+        ));
+    }
+    if new_options.is_some() && item.state == ItemState::OwnerTodo {
+        return Err("a to-do takes no options".into());
+    }
+    let mut options = new_options.unwrap_or_else(|| item.options.clone());
+    if let Some(word) = recommend {
+        if !options.iter().any(|o| o.word == word) {
+            return Err(format!(
+                "--recommend {word} names no option of {}",
+                item.key
+            ));
+        }
+        for option in &mut options {
+            option.recommended = option.word == word;
+        }
+    }
+    Ok(options)
+}
+
+/// Changes an open item's title, body, detail or options, with one
+/// history line holding what was there before. The state, the answer and
+/// the links are left alone. Options cannot change under an answer not
+/// yet carried out: the owner chose from the list they saw.
+fn amend(
+    store: &mut ItemStore,
+    key: &str,
+    call: Amending,
+    now: SystemTime,
+) -> Result<String, String> {
+    let title = call
+        .title
+        .as_deref()
+        .map(|t| line(t, TITLE_MAX, "a title"))
+        .transpose()?;
+    let body = call.body.as_deref().map(|b| cut(b.trim(), BODY_MAX));
+    let given_detail = call.detail.as_deref().is_some_and(|d| !d.is_empty());
+    let kept = call.detail.as_deref().map(detail);
+    let new_options = if call.options.is_empty() {
+        None
+    } else {
+        Some(options(call.options)?)
+    };
+    let recommend = call
+        .recommend
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty());
+    let item = store.item_mut(key)?;
+    if !item.state.is_open() {
+        return Err(format!("{} is closed; it cannot be amended", item.key));
+    }
+    if title.is_none()
+        && body.is_none()
+        && kept.is_none()
+        && new_options.is_none()
+        && recommend.is_none()
+    {
+        return Err(
+            "nothing to amend: give --title, --body, --detail-file, --option or --recommend".into(),
+        );
+    }
+    let options = amended_options(item, new_options, recommend.as_deref())?;
+    let mut changed: Vec<&str> = Vec::new();
+    let mut was: Vec<String> = Vec::new();
+    if let Some(title) = title.filter(|t| *t != item.title) {
+        was.push(format!("title was \"{}\"", item.title));
+        changed.push("title");
+        item.title = title;
+    }
+    if options != item.options {
+        was.push(format!("options were {}", options_text(&item.options)));
+        changed.push("options");
+        item.options = options;
+    }
+    if let Some(body) = body.filter(|b| *b != item.body) {
+        if item.body.is_empty() {
+            was.push("body was empty".to_owned());
+        } else {
+            was.push(format!("body was: {}", item.body));
+        }
+        changed.push("body");
+        item.body = body;
+    }
+    let detail_line = kept
+        .as_ref()
+        .filter(|_| given_detail)
+        .map(Detail::reply_line);
+    if let Some(kept) = kept.filter(|k| k.text != item.detail || k.left_out != item.detail_left_out)
+    {
+        // The old detail is not kept, so each edit does not grow the
+        // file by a whole detail.
+        let before = item.detail.chars().count();
+        was.push(match (before, kept.text.is_empty()) {
+            (0, _) => "detail added".to_owned(),
+            (n, true) => format!("detail removed (was {n} characters)"),
+            (n, false) => format!("detail changed (was {n} characters)"),
+        });
+        changed.push("detail");
+        item.detail = kept.text;
+        item.detail_left_out = kept.left_out;
+    }
+    if changed.is_empty() {
+        return Err(format!("nothing changed on {}", item.key));
+    }
+    item.note(
+        now,
+        HistoryKind::Changed,
+        format!("amended: {}", was.join("; ")),
+    );
+    let mut reply = format!("{} amended: {}", item.key, changed.join(", "));
+    if let Some(line) = detail_line {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    Ok(reply)
+}
+
 fn close(
     store: &mut ItemStore,
     key: &str,
@@ -649,64 +915,8 @@ pub fn tap(store: &ItemStore, key: &str, word: &str, now: SystemTime) -> Result<
         by: AnsweredBy::Tapped,
         at: now,
     });
-    item.note(now, HistoryKind::Answered, format!("tapped {word:?}"));
+    item.note(now, HistoryKind::Answered, format!("tapped \"{word}\""));
     Ok(next)
-}
-
-/// The helper's `list`: one line per item, open ones first; `filter` is
-/// `open`, `due`, or every item.
-#[must_use]
-pub fn list_text(store: &ItemStore, filter: Option<&str>, now: SystemTime) -> String {
-    let mut items: Vec<&Item> = store
-        .items
-        .iter()
-        .filter(|i| match filter {
-            Some("open") => i.state.is_open(),
-            Some("due") => i.is_due(now),
-            _ => true,
-        })
-        .collect();
-    items.sort_by_key(|i| !i.state.is_open());
-    if items.is_empty() {
-        return "no items".to_owned();
-    }
-    items
-        .into_iter()
-        .map(|i| {
-            let mut line = format!("{} [{}] {}", i.key, i.state.word(), i.title);
-            if !i.options.is_empty() && i.state == ItemState::NeedsAnswer {
-                let words: Vec<String> = i
-                    .options
-                    .iter()
-                    .map(|o| {
-                        if o.recommended {
-                            format!("{}*", o.word)
-                        } else {
-                            o.word.clone()
-                        }
-                    })
-                    .collect();
-                let _ = write!(line, " ({})", words.join(" | "));
-            }
-            if let Some(answer) = &i.answer {
-                let _ = write!(line, " ANSWERED {:?}, not yet carried out", answer.words);
-            }
-            if let (ItemState::Waiting, Some(w)) = (i.state, &i.waits_on) {
-                if let Some(due) = w.due {
-                    let _ = write!(line, " due {}", rfc3339(due));
-                }
-                if let Some(event) = &w.event {
-                    let _ = write!(line, " on {event}");
-                }
-                let _ = write!(line, " then {}", w.next);
-            }
-            if i.is_due(now) {
-                line.push_str(" DUE");
-            }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// One item as the wire carries it.
@@ -743,19 +953,456 @@ pub fn item_view(item: &Item, now: SystemTime) -> wire::ItemView {
             .to_owned(),
             at_ms: ms(a.at),
         }),
-        history: item
-            .history
-            .iter()
-            .map(|h| wire::ItemHistoryView {
-                at_ms: ms(h.at),
-                kind: h.kind.word().to_owned(),
-                text: h.text.clone(),
-            })
-            .collect(),
+        history: history(item),
         links: item.links.clone(),
         opened_ms: ms(item.opened_at),
         closed_ms: item.closed_at.map(ms),
+        detail: item.detail.clone(),
+        detail_left_out: u64::try_from(item.detail_left_out).unwrap_or(u64::MAX),
     }
+}
+
+/// An item's history as the wire carries it. An item stored with no
+/// `asked` line gets one from its opening, so every read starts with it;
+/// nothing is written.
+fn history(item: &Item) -> Vec<wire::ItemHistoryView> {
+    let asked = (!item.history.iter().any(|h| h.kind == HistoryKind::Asked)).then(|| {
+        wire::ItemHistoryView {
+            at_ms: ms(item.opened_at),
+            kind: HistoryKind::Asked.word().to_owned(),
+            text: item.title.clone(),
+        }
+    });
+    asked
+        .into_iter()
+        .chain(item.history.iter().map(|h| wire::ItemHistoryView {
+            at_ms: ms(h.at),
+            kind: h.kind.word().to_owned(),
+            text: h.text.clone(),
+        }))
+        .collect()
+}
+
+/// A time the wire carries, as RFC 3339 at UTC.
+fn at(ms_: u64) -> String {
+    rfc3339(UNIX_EPOCH + Duration::from_millis(ms_))
+}
+
+/// Line breaks as one kind: `CommonMark` ends a line at a lone `\r`, and
+/// `str::lines` does not.
+fn breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Text meant to be one line, with any break left in it as a space.
+fn one_line(text: &str) -> String {
+    breaks(text).replace('\n', " ")
+}
+
+/// `text`'s lines after the first, each started with `prefix`.
+fn continued(text: &str, prefix: &str) -> String {
+    breaks(text).replace('\n', &format!("\n{prefix}"))
+}
+
+/// Every line of `text` started with `prefix`.
+fn prefixed(text: &str, prefix: &str) -> String {
+    breaks(text)
+        .split('\n')
+        .map(|l| {
+            if l.is_empty() {
+                prefix.trim_end().to_owned()
+            } else {
+                format!("{prefix}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Which items `list` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListFilter {
+    /// Every item, open ones first.
+    All,
+    /// Items not done and not dropped.
+    Open,
+    /// Waiting items past their due time.
+    Due,
+    /// Done and dropped items, oldest close first, closed at or after
+    /// `since` when given.
+    Closed { since: Option<SystemTime> },
+}
+
+/// Whether `needle` (already lower-case) is in the item's title, body,
+/// detail, current answer or any history line.
+fn found(item: &wire::ItemView, needle: &str) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(needle);
+    has(&item.title)
+        || has(&item.body)
+        || has(&item.detail)
+        || item.answer.as_ref().is_some_and(|a| has(&a.words))
+        || item.history.iter().any(|h| has(&h.text))
+}
+
+/// [`ItemState::is_open`] for a view, which carries the state's word.
+fn is_open(item: &wire::ItemView) -> bool {
+    item.state != ItemState::Done.word() && item.state != ItemState::Dropped.word()
+}
+
+/// The helper's `list`: one line per item. Runs over views already
+/// masked, so a search cannot find a secret's value and no line splits
+/// one.
+#[must_use]
+pub fn list_text(items: &[wire::ItemView], filter: ListFilter, search: Option<&str>) -> String {
+    let needle = search
+        .map(str::to_lowercase)
+        .filter(|n| !n.trim().is_empty());
+    let mut items: Vec<&wire::ItemView> = items
+        .iter()
+        .filter(|i| match filter {
+            ListFilter::All => true,
+            ListFilter::Open => is_open(i),
+            ListFilter::Due => i.due,
+            ListFilter::Closed { since } => {
+                !is_open(i) && since.is_none_or(|s| i.closed_ms.is_some_and(|c| c >= ms(s)))
+            }
+        })
+        .filter(|i| needle.as_deref().is_none_or(|n| found(i, n)))
+        .collect();
+    if let ListFilter::Closed { .. } = filter {
+        items.sort_by_key(|i| i.closed_ms);
+    } else {
+        items.sort_by_key(|i| !is_open(i));
+    }
+    if items.is_empty() {
+        return "no items".to_owned();
+    }
+    items
+        .into_iter()
+        .map(list_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn list_line(i: &wire::ItemView) -> String {
+    let mut line = format!("{} [{}] {}", i.key, i.state, one_line(&i.title));
+    if !i.options.is_empty() && i.state == ItemState::NeedsAnswer.word() {
+        let words: Vec<String> = i
+            .options
+            .iter()
+            .map(|o| {
+                if o.recommended {
+                    format!("{}*", one_line(&o.word))
+                } else {
+                    one_line(&o.word)
+                }
+            })
+            .collect();
+        let _ = write!(line, " ({})", words.join(" | "));
+    }
+    if let Some(answer) = &i.answer {
+        let _ = write!(
+            line,
+            " ANSWERED \"{}\", not yet carried out",
+            one_line(&answer.words)
+        );
+    }
+    if let (true, Some(w)) = (i.state == ItemState::Waiting.word(), &i.waits_on) {
+        if let Some(due) = w.due_ms {
+            let _ = write!(line, " due {}", at(due));
+        }
+        if let Some(event) = &w.event {
+            let _ = write!(line, " on {}", one_line(event));
+        }
+        let _ = write!(line, " then {}", one_line(&w.next));
+    }
+    if i.due {
+        line.push_str(" DUE");
+    }
+    line
+}
+
+/// The owner's answer as `show` states it: the one recorded now, else
+/// the last one in the history, with when it was carried out.
+struct OwnersAnswer {
+    /// `typed "..." (as the agent recorded it) at <t>` and the like.
+    said: String,
+    /// `None` when no answer was ever recorded.
+    carried_out: Option<String>,
+}
+
+fn owners_answer(item: &wire::ItemView) -> OwnersAnswer {
+    let describe = |by: &str, words: &str, at_ms: u64| match by {
+        "typed" => format!(
+            "typed \"{}\" (as the agent recorded it) at {}",
+            one_line(words),
+            at(at_ms)
+        ),
+        "tapped" => format!("tapped the option \"{}\" at {}", one_line(words), at(at_ms)),
+        other => format!("{other} \"{}\" at {}", one_line(words), at(at_ms)),
+    };
+    if let Some(answer) = &item.answer {
+        return OwnersAnswer {
+            said: describe(&answer.by, &answer.words, answer.at_ms),
+            carried_out: Some("not yet".to_owned()),
+        };
+    }
+    let Some(index) = item
+        .history
+        .iter()
+        .rposition(|h| h.kind == HistoryKind::Answered.word())
+    else {
+        return OwnersAnswer {
+            said: "none recorded".to_owned(),
+            carried_out: None,
+        };
+    };
+    let entry = &item.history[index];
+    // `typed "words"`; a line stored before quoting changed holds the
+    // words escaped, and is shown as it is.
+    let said = entry
+        .text
+        .split_once(' ')
+        .and_then(|(by, rest)| {
+            let words = rest.strip_prefix('"')?.strip_suffix('"')?;
+            Some(describe(by, words, entry.at_ms))
+        })
+        .unwrap_or_else(|| format!("{} at {}", one_line(&entry.text), at(entry.at_ms)));
+    let carried_out = item.history[index..]
+        .iter()
+        .find(|h| h.kind == HistoryKind::CarriedOut.word())
+        .map_or_else(
+            || "not recorded".to_owned(),
+            |h| format!("at {}", at(h.at_ms)),
+        );
+    OwnersAnswer {
+        said,
+        carried_out: Some(carried_out),
+    }
+}
+
+/// A history line as `show` and `export` name it.
+fn history_line(h: &wire::ItemHistoryView) -> String {
+    match h.kind.as_str() {
+        "asked" => format!("opened: {}", h.text),
+        "answered" => format!("answered: {}", h.text),
+        "note" => format!("note: {}", h.text),
+        _ => h.text.clone(),
+    }
+}
+
+/// The close note of a closed item: its last `changed` line.
+fn closed_line(item: &wire::ItemView) -> Option<&str> {
+    if is_open(item) {
+        return None;
+    }
+    item.history
+        .iter()
+        .rev()
+        .find(|h| h.kind == HistoryKind::Changed.word())
+        .map(|h| h.text.as_str())
+}
+
+/// The lines `show` and `export` share, in order, each a label and its
+/// text. `multi` marks text that may hold several lines.
+struct Field {
+    label: String,
+    text: String,
+    multi: bool,
+}
+
+fn fields(item: &wire::ItemView) -> Vec<Field> {
+    let mut out = Vec::new();
+    let mut push = |label: &str, text: String, multi: bool| {
+        out.push(Field {
+            label: label.to_owned(),
+            text,
+            multi,
+        });
+    };
+    if let Some(parent) = &item.parent {
+        push("sub-item of", parent.clone(), false);
+    }
+    push("opened", at(item.opened_ms), false);
+    if let Some(closed) = item.closed_ms {
+        push("closed at", at(closed), false);
+    }
+    let answer = owners_answer(item);
+    push("owner's answer", answer.said, false);
+    if let Some(carried) = answer.carried_out {
+        push("carried out", carried, false);
+    }
+    if let Some(note) = closed_line(item) {
+        push("closed", note.to_owned(), true);
+    }
+    if let (true, Some(w)) = (item.state == ItemState::Waiting.word(), &item.waits_on) {
+        if let Some(due) = w.due_ms {
+            push(
+                "due",
+                format!("{}{}", at(due), if item.due { " (DUE)" } else { "" }),
+                false,
+            );
+        }
+        if let Some(event) = &w.event {
+            push("event", one_line(event), false);
+        }
+        push("then", one_line(&w.next), false);
+        push(
+            "authorized",
+            if w.authorized { "yes" } else { "no" }.to_owned(),
+            false,
+        );
+    }
+    out
+}
+
+fn option_line(o: &wire::ItemOptionView) -> String {
+    let mut text = one_line(&o.word);
+    if o.recommended {
+        text.push_str(" (recommended)");
+    }
+    if !o.consequence.is_empty() {
+        let _ = write!(text, ": {}", o.consequence);
+    }
+    text
+}
+
+/// The helper's `show`: one item, its decision first, so it is in the
+/// first lines even when a long history pushes the output past what the
+/// agent sees inline; the detail last and whole.
+#[must_use]
+pub fn show_text(item: &wire::ItemView) -> String {
+    const MORE: &str = "    ";
+    let mut out = format!("{} [{}] {}", item.key, item.state, one_line(&item.title));
+    for field in fields(item) {
+        let text = if field.multi {
+            continued(&field.text, MORE)
+        } else {
+            one_line(&field.text)
+        };
+        let _ = write!(out, "\n{}: {text}", field.label);
+    }
+    if !item.options.is_empty() {
+        out.push_str("\noptions:");
+        for option in &item.options {
+            let _ = write!(out, "\n  {}", continued(&option_line(option), MORE));
+        }
+    }
+    if !item.links.is_empty() {
+        out.push_str("\nlinks:");
+        for link in &item.links {
+            let _ = write!(out, "\n  {}", one_line(link));
+        }
+    }
+    if !item.body.is_empty() {
+        let _ = write!(out, "\nbody:\n{}", prefixed(&item.body, "  "));
+    }
+    out.push_str("\nhistory:");
+    for h in &item.history {
+        let _ = write!(
+            out,
+            "\n  {} {}",
+            at(h.at_ms),
+            continued(&history_line(h), MORE)
+        );
+    }
+    if !item.detail.is_empty() {
+        if item.detail_left_out > 0 {
+            let _ = write!(
+                out,
+                "\ndetail (cut: {} characters left out):",
+                item.detail_left_out
+            );
+        } else {
+            out.push_str("\ndetail:");
+        }
+        let _ = write!(out, "\n{}", breaks(&item.detail));
+    }
+    out
+}
+
+/// The helper's `export` as markdown. Everything an agent wrote is
+/// quoted (every line started with `>`), so a heading or an open fence
+/// in it stays inside the quote and the export keeps one heading per
+/// item.
+#[must_use]
+pub fn export_text(agent: &str, items: &[wire::ItemView], since: Option<SystemTime>) -> String {
+    let mut out = format!(
+        "# Items of {agent}\n\nOnly the secret values of the environment sets granted to this agent and its project are masked; everything else is as written. Treat this export as private.\n"
+    );
+    for item in exported(items, since) {
+        let _ = write!(
+            out,
+            "\n## {} — {}\n\n- state: {}\n",
+            item.key,
+            one_line(&item.title),
+            item.state
+        );
+        for field in fields(item) {
+            let text = if field.multi {
+                continued(&field.text, "> ")
+            } else {
+                one_line(&field.text)
+            };
+            let _ = writeln!(out, "- {}: {text}", field.label);
+        }
+        if !item.options.is_empty() {
+            out.push_str("\n### options\n\n");
+            for option in &item.options {
+                let _ = writeln!(out, "- {}", continued(&option_line(option), "> "));
+            }
+        }
+        if !item.links.is_empty() {
+            out.push_str("\n### links\n\n");
+            for link in &item.links {
+                let _ = writeln!(out, "- {}", one_line(link));
+            }
+        }
+        if !item.body.is_empty() {
+            let _ = write!(out, "\n### body\n\n{}\n", prefixed(&item.body, "> "));
+        }
+        out.push_str("\n### history\n\n");
+        for h in &item.history {
+            let _ = writeln!(
+                out,
+                "- {} {}",
+                at(h.at_ms),
+                continued(&history_line(h), "> ")
+            );
+        }
+        if !item.detail.is_empty() {
+            let cut = if item.detail_left_out > 0 {
+                format!(" (cut: {} characters left out)", item.detail_left_out)
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                out,
+                "\n### detail{cut}\n\n{}\n",
+                prefixed(&item.detail, "> ")
+            );
+        }
+    }
+    out
+}
+
+/// The items an export keeps: every one, or those with any history at
+/// or after `since`.
+fn exported(items: &[wire::ItemView], since: Option<SystemTime>) -> Vec<&wire::ItemView> {
+    items
+        .iter()
+        .filter(|i| since.is_none_or(|s| i.history.iter().any(|h| h.at_ms >= ms(s))))
+        .collect()
+}
+
+/// The helper's `export --json`: `{ "agent", "items" }`, pretty-printed.
+#[must_use]
+pub fn export_json(agent: &str, items: &[wire::ItemView], since: Option<SystemTime>) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "agent": agent,
+        "items": exported(items, since),
+    }))
+    .unwrap_or_default()
 }
 
 /// What a finished save does next.
@@ -1207,24 +1854,26 @@ impl AppCore {
         }
     }
 
-    /// `switchboard-item list` for the token's holder.
+    /// The token holder's own items as the wire carries them, with its
+    /// agent name: what every helper read renders, once masked.
     ///
     /// # Errors
-    /// The token does not match, or the record is not a standing agent.
-    pub fn items_list(
+    /// The token does not match, the record is not a standing agent, or
+    /// its items file could not be read.
+    pub fn agent_items(
         &self,
         id: RecordId,
         token: &str,
-        filter: Option<&str>,
         now: SystemTime,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<wire::ItemView>), String> {
         self.check_token(id, token)?;
         let agent = self.standing_agent_name(id).ok_or("not a standing agent")?;
         let store = self
             .items
             .get(&agent)
             .ok_or_else(|| format!("{agent}'s items file could not be read"))?;
-        Ok(list_text(store, filter, now))
+        let views = store.items.iter().map(|i| item_view(i, now)).collect();
+        Ok((agent, views))
     }
 
     /// The items files to read for every standing record, at load.

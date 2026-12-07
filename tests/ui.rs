@@ -8585,6 +8585,7 @@ fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboar
         ],
         todo: false,
         links: vec![],
+        detail: String::new(),
     };
     let calls = vec![
         question("Merge the branch?"),
@@ -8595,6 +8596,7 @@ fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboar
             options: vec![],
             todo: true,
             links: vec![],
+            detail: String::new(),
         },
         question("Deploy tonight?"),
         ItemCall::Answer {

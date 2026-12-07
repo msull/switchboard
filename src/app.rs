@@ -5495,11 +5495,13 @@ impl SwitchboardApp {
                 session,
                 token,
                 filter,
-            } => match parse_uuid("session", session) {
-                Ok(id) => match core.items_list(RecordId(id), token, filter.as_deref(), now) {
-                    Ok(text) => wire::Reply::Text { text },
-                    Err(reason) => wire::Reply::failed(reason),
-                },
+            } => self.items_list(session, token, filter.as_deref(), now),
+            wire::Body::SessionItemsRead {
+                session,
+                token,
+                read,
+            } => match self.items_read(session, token, read, now) {
+                Ok(text) => wire::Reply::Text { text },
                 Err(reason) => wire::Reply::failed(reason),
             },
             wire::Body::StandingItems { name } => self.standing_items_masked(name, now),
@@ -5517,19 +5519,114 @@ impl SwitchboardApp {
         ) else {
             return wire::Reply::failed("no such standing agent");
         };
-        let policy = match self.resolve_policy(id) {
-            Ok(policy) => policy,
-            Err(reason) => {
-                return wire::Reply::failed(format!(
-                    "the secret set could not be resolved ({reason}); nothing is sent unredacted"
-                ));
-            }
-        };
+        match self.mask_items(id, &mut items) {
+            Ok(()) => wire::Reply::StandingItems { items },
+            Err(reason) => wire::Reply::failed(reason),
+        }
+    }
+
+    /// The secret values of `id`'s project's and record's sets masked in
+    /// every item, or why the set could not be resolved, in which case
+    /// nothing may be sent.
+    fn mask_items(&self, id: RecordId, items: &mut [wire::ItemView]) -> Result<(), String> {
+        let policy = self.resolve_policy(id).map_err(|reason| {
+            format!("the secret set could not be resolved ({reason}); nothing is sent unredacted")
+        })?;
         let mask = |s: &mut String| *s = redact(s, &policy.secrets);
-        for item in &mut items {
+        for item in items {
             mask_item(item, &mask);
         }
-        wire::Reply::StandingItems { items }
+        Ok(())
+    }
+
+    /// The helper's own items, token checked and masked: what every
+    /// `switchboard-item` read renders. An agent's text may quote a
+    /// secret it read, and the reply lands in its tool result.
+    fn agent_items_masked(
+        &self,
+        session: &str,
+        token: &str,
+        now: SystemTime,
+    ) -> Result<(String, Vec<wire::ItemView>), String> {
+        let id = RecordId(parse_uuid("session", session)?);
+        let (agent, mut items) = self.core.agent_items(id, token, now)?;
+        self.mask_items(id, &mut items)?;
+        Ok((agent, items))
+    }
+
+    /// The helper's plain `list`; `filter` is `open`, `due`, or every
+    /// item.
+    fn items_list(
+        &self,
+        session: &str,
+        token: &str,
+        filter: Option<&str>,
+        now: SystemTime,
+    ) -> wire::Reply {
+        use crate::core::items::{ListFilter, list_text};
+        let filter = match filter {
+            Some("open") => ListFilter::Open,
+            Some("due") => ListFilter::Due,
+            _ => ListFilter::All,
+        };
+        self.agent_items_masked(session, token, now).map_or_else(
+            wire::Reply::failed,
+            |(_, items)| wire::Reply::Text {
+                text: list_text(&items, filter, None),
+            },
+        )
+    }
+
+    /// `show`, the closed or searched `list`, and `export`, rendered from
+    /// the masked items.
+    fn items_read(
+        &self,
+        session: &str,
+        token: &str,
+        read: &wire::ItemRead,
+        now: SystemTime,
+    ) -> Result<String, String> {
+        use crate::core::items::{
+            ListFilter, export_json, export_text, list_text, normal_key, show_text,
+        };
+        let since = |text: &Option<String>| text.as_deref().map(local_day_start).transpose();
+        match read {
+            wire::ItemRead::Show { key } => {
+                let (_, items) = self.agent_items_masked(session, token, now)?;
+                let key = normal_key(key);
+                items
+                    .iter()
+                    .find(|i| i.key == key)
+                    .map(show_text)
+                    .ok_or_else(|| format!("no item {key}"))
+            }
+            wire::ItemRead::List {
+                closed,
+                since: day,
+                search,
+            } => {
+                let since = since(day)?;
+                if since.is_some() && !closed {
+                    return Err("--since goes with --closed".into());
+                }
+                let (_, items) = self.agent_items_masked(session, token, now)?;
+                let filter = if *closed {
+                    ListFilter::Closed { since }
+                } else {
+                    ListFilter::All
+                };
+                Ok(list_text(&items, filter, search.as_deref()))
+            }
+            wire::ItemRead::Export { since: day, json } => {
+                let since = since(day)?;
+                let (agent, items) = self.agent_items_masked(session, token, now)?;
+                Ok(if *json {
+                    export_json(&agent, &items, since)
+                } else {
+                    export_text(&agent, &items, since)
+                })
+            }
+        }
     }
 
     /// The variables of a session's granted sets, for `switchboard-env`,
@@ -6036,6 +6133,19 @@ fn bound_strings(value: &mut serde_json::Value, longs: &[(&str, usize)]) {
     }
 }
 
+/// Local midnight at the start of `day` (`YYYY-MM-DD`): the owner's
+/// day, as the board counts it, so the core is handed a plain time.
+fn local_day_start(day: &str) -> Result<SystemTime, String> {
+    use chrono::{Local, TimeZone};
+    let date = chrono::NaiveDate::parse_from_str(day.trim(), "%Y-%m-%d")
+        .map_err(|_| format!("--since {day:?} is not a date such as 2026-12-07"))?;
+    Local
+        .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
+        .earliest()
+        .map(SystemTime::from)
+        .ok_or_else(|| format!("--since {day:?} has no local midnight"))
+}
+
 /// Every free-text field of an item put through `mask`: what the agent
 /// wrote, which may quote a secret it read.
 fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
@@ -6060,6 +6170,7 @@ fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
     for link in &mut item.links {
         mask(link);
     }
+    mask(&mut item.detail);
 }
 
 #[cfg(test)]
