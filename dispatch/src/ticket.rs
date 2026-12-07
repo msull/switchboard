@@ -1942,19 +1942,26 @@ pub struct Supervision {
     /// `session.prompt` as unknown, in Unix ms.
     pub delivery_waits_ms: u64,
     /// Messages an orchestrating agent sent the supervisor through the
-    /// owner channel, newest last; only the last `ASKS_KEPT`. A queued
-    /// one is typed before any subscription burst.
+    /// owner channel, newest last. A queued one is kept until it is
+    /// typed, dropped or withdrawn, and typed before any subscription
+    /// burst; any other is kept for `ASK_RETAIN_MS`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<Ask>,
 }
 
-/// How many owner-channel messages a project's supervision keeps.
+/// How many owner-channel messages may wait queued at once.
 pub const ASKS_KEPT: usize = 20;
+
+/// How long an owner-channel message that is no longer queued is kept,
+/// from when it settled (else was typed): seven days. Dispatch cannot
+/// tell when one was answered, so the clock covers all of them.
+pub const ASK_RETAIN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// One message to the supervisor through the owner channel: written
 /// when it is accepted, typed into the pane when the supervisor is
-/// ready, and final once typed. The reply is not kept here: the
-/// supervisor's transcript is its durable copy.
+/// ready, and confirmed once its header is seen in the supervisor's
+/// transcript. The reply is not kept here: the transcript is its
+/// durable copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {
     /// `ask-` and 12 hex digits; the pane sees it in the header.
@@ -1972,19 +1979,94 @@ pub struct Ask {
     pub op: Option<String>,
     /// When it was accepted, in Unix ms.
     pub created_ms: u64,
-    /// When it was typed, in Unix ms.
+    /// When its header was seen in the supervisor's transcript, in Unix
+    /// ms; on a record from before `typed`, when it was typed.
     #[serde(default)]
     pub delivered_ms: Option<u64>,
+    /// The sender's paired device id: only that device reads or
+    /// withdraws it by id. `None` on a message from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The supervisor session it was accepted for. `None` (a message
+    /// from before it was kept) means the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The conversation it was typed into: the resume handle the
+    /// supervisor had when the delivery was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    /// That conversation's transcript file, read for the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<std::path::PathBuf>,
+    /// The transcript's length before the send: the header is looked
+    /// for after it.
+    #[serde(default)]
+    pub mark: u64,
+    /// When `session.prompt` answered that it was typed, in Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_ms: Option<u64>,
+    /// When it became delivered, dropped or withdrawn, in Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_ms: Option<u64>,
+    /// Why it was dropped, or why a typed one is not confirmed yet. A
+    /// queued one's reason is read live, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Ask {
+    /// The supervisor session this message is for: `to`, else the
+    /// project's current one.
+    #[must_use]
+    pub fn target<'a>(&'a self, current: Option<&'a str>) -> Option<&'a str> {
+        self.to.as_deref().or(current)
+    }
+
+    /// When it stopped being queued, for the retention clock.
+    #[must_use]
+    pub fn settled_at(&self) -> Option<u64> {
+        self.settled_ms.or(self.typed_ms).or(self.delivered_ms)
+    }
+
+    /// Mark it `state` at `now_ms` with `reason`, and drop its text: a
+    /// settled message is kept only as a receipt.
+    pub fn settle(&mut self, state: AskState, reason: Option<String>, now_ms: u64) {
+        self.state = state;
+        self.settled_ms = Some(now_ms);
+        self.reason = reason;
+        self.text.clear();
+    }
 }
 
 /// Where an owner-channel message stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AskState {
-    /// Accepted, not typed yet.
+    /// Accepted, nothing typed yet; can be withdrawn.
     Queued,
-    /// Typed into the supervisor's pane; never typed again.
+    /// Keys sent to the supervisor's pane, not yet seen in its
+    /// conversation; never typed again.
+    Typed,
+    /// Its header was seen in the supervisor's conversation.
     Delivered,
+    /// The supervisor it was for was replaced or killed first.
+    Dropped,
+    /// The sender took it back while it was queued.
+    Withdrawn,
+}
+
+impl AskState {
+    /// The word the port and `brief` show.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Typed => "typed",
+            Self::Delivered => "delivered",
+            Self::Dropped => "dropped",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
 }
 
 /// One ticket a supervisor follows: the runner types its settled bursts

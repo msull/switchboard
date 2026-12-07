@@ -5058,6 +5058,59 @@ Known gaps in dialing:
   hand. A follow-up that remembers resolved IPs has to settle first how
   to treat a `Pin` failure from a promoted address.
 
+Owner-channel receipts (2026-12-07, #469): a message says what became
+of it. Dispatch's `Ask` (record version 36) gains the states `typed`,
+`dropped` and `withdrawn` and the fields `device`, `to`, `resume`,
+`transcript`, `mark`, `typed_ms`, `settled_ms` and `reason`.
+`session.prompt`'s `Ok` makes a message `typed`, since it says the keys
+were queued, not submitted; the delivery pass makes it `delivered` once
+`subscribe::reached_prompt` finds its header in a main-chain prompt
+(a `user` record's text, or a `queued_command` attachment of mode
+`prompt`) after the transcript length taken before the send, read at
+most 1 MiB, for ten minutes; after a minute unseen it says a dialog may
+have taken the keys. A pass that first comes later than that still
+reads once. A queued message is for the supervisor current
+when it was accepted (`to`): replaced or killed first, it is
+`dropped`, never typed into the next one. A queued message no delivery
+carries can be withdrawn by the device that sent it, and the pass
+checks again under the lock before it writes a delivery, so a withdraw
+that lands between its read and its write sends nothing. Every message
+not queued is kept seven days from when it settled, its text dropped.
+The supervisor's standing is worded once in `dispatch-control`
+(`supervisor_state`, `queued_reason`); the app fills it into a receipt
+and a brief from its own core, and `dispatch brief` asks the app on
+its own, reading `unknown` when it cannot. The app's reply match takes
+the header anywhere in a turn's prompt and the first such turn: a
+multi-line message goes as a paste, which Claude Code records inside
+`<pasted_content>` tags, so the match on the prompt's start never saw
+it and every answer to a wrapped message read `delivered` with no
+reply. After a `/clear` the reply is read from the conversation the
+message was typed into, keyed as ticket text so the read moves nothing
+kept for the current one. The MCP keeps the id once the POST is
+answered (a failed status read is tried again, and the result carries
+`poll_error`), reports a POST with no reply as unknown and never sends
+it again, and gains `ask_status` and `withdraw_ask`; its session tools
+take a unique id prefix of at least 8 characters. An idle compaction
+(`SessionStart` of source `compact` on an `Idle` record) no longer sets
+`Working`, which after a relaunch read as busy until the next hook.
+
+Known gaps in the receipts:
+- A record already saved as `Working` by an idle compaction, and a
+  launch or `/clear` followed by a relaunch before any prompt, still
+  read busy until the next hook: "no turn is open" is not on the
+  record.
+- A dialog is not detected before typing; a message it swallows stays
+  `typed` with its reason, and the dialog can still take the Enter.
+  The one known dialog can be turned off with
+  `"skillOverrides": {"auto-mode-setup": "off"}`, not yet tried through
+  `--settings`.
+- Subscription deliveries are still counted delivered on `Ok`.
+- A message that lands mid-turn reads `delivered` and never
+  `answered`: it opens no turn of its own.
+- A message accepted before device ids were kept is `not_found` to
+  every device, and none withdraws it; only a status request with no
+  device, from an older app, reads it.
+
 ## Bonjour through mDNSResponder (2026-11-10)
 
 Built: the host's `_switchboard._tcp` record is registered with the

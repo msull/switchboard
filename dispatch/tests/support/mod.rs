@@ -109,6 +109,16 @@ pub struct FakeSwitchboard {
     /// Each new agent session's transcript is written here, named by
     /// its resume id, holding `TRANSCRIPT`, and named on its view.
     pub transcripts: Option<std::path::PathBuf>,
+    /// Append each prompt typed with `session.prompt` to the session's
+    /// transcript as Claude Code records it: a multi-line one goes as a
+    /// paste, inside `<pasted_content>` tags. Off, a prompt reaches no
+    /// transcript, as when a dialog took the keys.
+    pub record_prompts: bool,
+    /// On the next session query, before answering, withdraw this
+    /// owner-channel message through a second runner over the data
+    /// directory: data root, project, message id, device. It lands
+    /// between the delivery pass's read and its write.
+    pub withdraw_on_session_query: Option<(std::path::PathBuf, String, String, String)>,
     counter: u64,
 }
 
@@ -501,6 +511,23 @@ impl FakeSwitchboard {
                 }
                 self.session_mut(session).card = "working".into();
                 self.sent.push((session.clone(), text.clone()));
+                if self.record_prompts
+                    && let Some(path) = self.session(session).transcript.clone()
+                {
+                    let content = if text.contains('\n') {
+                        format!(
+                            "\n\n<pasted_content id=\"p1\">\n{text}\n</pasted_content id=\"p1\">\n"
+                        )
+                    } else {
+                        text.clone()
+                    };
+                    let line = serde_json::json!({
+                        "type": "user",
+                        "message": { "role": "user", "content": content },
+                    });
+                    let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                    std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()).unwrap();
+                }
                 // The app logs every command's reply; a repeat of the op
                 // is answered from it.
                 self.log.push(LogLine {
@@ -676,7 +703,17 @@ impl FakeSwitchboard {
                     .cloned()
                     .collect(),
             },
-            Body::Session { session } => match self.fail_session_query.take() {
+            Body::Session { session } => match self.fail_session_query.take().or_else(|| {
+                if let Some((root, project, id, device)) = self.withdraw_on_session_query.take() {
+                    let mut other = dispatch::scheduler::Runner::new(
+                        dispatch::store::DataDir::new(root),
+                        Box::new(SharedPort(Arc::new(Mutex::new(FakeSwitchboard::new())))),
+                        Box::new(Arc::new(Mutex::new(dispatch::git::FakeRepo::default()))),
+                    );
+                    other.withdraw_ask(&project, &id, &device, 0).unwrap();
+                }
+                None
+            }) {
                 Some(reason) => Reply::failed(reason),
                 None => match self.sessions.iter().find(|s| &s.id == session) {
                     Some(s) => {

@@ -13090,6 +13090,44 @@ mod prompting {
         (error, typed)
     }
 
+    /// A `SessionStart` of source `compact`, as an idle compaction or a
+    /// compaction inside a turn sends it.
+    fn compacted(core: &mut AppCore, id: RecordId, at: u64) {
+        core.dispatch(
+            AppAction::Events(vec![SessionEvent {
+                source: Some("compact".into()),
+                record_id: Some(id),
+                ..event(EventKind::SessionStart, at)
+            }]),
+            Clock::at(at + 1),
+        );
+    }
+
+    #[test]
+    fn an_idle_compaction_leaves_the_session_idle_across_a_relaunch() {
+        let (mut core, id) = idle(agent());
+        compacted(&mut core, id, 2_500);
+        assert_eq!(core.session(id).unwrap().activity, Activity::Idle);
+        assert_eq!(prompt(&mut core, id, 3_000).0, None);
+        // A core rebuilt from the saved record, as after an app
+        // relaunch, still takes a prompt.
+        let (mut core, id) = idle(agent());
+        compacted(&mut core, id, 2_500);
+        let saved = core.workspaces.clone();
+        let (mut relaunched, _) = loaded(saved, vec![]);
+        relaunched.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(2_600));
+        assert_eq!(prompt(&mut relaunched, id, 3_000).0, None);
+    }
+
+    #[test]
+    fn a_compaction_inside_a_turn_still_reads_busy() {
+        let (mut core, id) = idle(agent());
+        hook(&mut core, id, EventKind::PromptSubmitted, 3_000);
+        assert_eq!(prompt(&mut core, id, 3_500).0.as_deref(), Some("busy"));
+        compacted(&mut core, id, 4_000);
+        assert_eq!(prompt(&mut core, id, 4_500).0.as_deref(), Some("busy"));
+    }
+
     #[test]
     fn an_idle_claude_session_takes_the_prompt() {
         let (mut core, id) = idle(agent());

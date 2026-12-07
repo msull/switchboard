@@ -66,6 +66,7 @@ impl Handler {
         ))
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per request kind
     fn answer(&mut self, body: &Body, now_ms: u64) -> Result<Reply> {
         Ok(match body {
             Body::Status => Reply::Status(status(&self.runner)?),
@@ -140,13 +141,32 @@ impl Handler {
                 "dispatch decide",
                 now_ms,
             )?),
-            Body::SupervisorAsk { project, text, by } => {
+            Body::SupervisorAsk {
+                project,
+                text,
+                by,
+                device,
+            } => {
                 agent_by(by)?;
-                let ask = self.runner.supervisor_ask(project, text, by, now_ms)?;
+                let ask =
+                    self.runner
+                        .supervisor_ask(project, text, by, device.as_deref(), now_ms)?;
                 Reply::Ask(crate::brief::ask_view(project, &ask))
             }
-            Body::SupervisorAskStatus { project, id } => {
-                let ask = self.runner.ask_status(project, id)?;
+            Body::SupervisorAskStatus {
+                project,
+                id,
+                device,
+            } => {
+                let ask = self.runner.ask_status(project, id, device.as_deref())?;
+                Reply::Ask(crate::brief::ask_view(project, &ask))
+            }
+            Body::SupervisorAskWithdraw {
+                project,
+                id,
+                device,
+            } => {
+                let ask = self.runner.withdraw_ask(project, id, device, now_ms)?;
                 Reply::Ask(crate::brief::ask_view(project, &ask))
             }
             Body::Report { ticket } => {
@@ -1671,6 +1691,7 @@ slots = 1
                     project: "P".into(),
                     text: "Where does #7 stand?".into(),
                     by: by.into(),
+                    device: Some("dev-1".into()),
                 },
             ),
             2_000,
@@ -1712,11 +1733,28 @@ slots = 1
                 Body::SupervisorAskStatus {
                     project: "P".into(),
                     id: a.id.clone(),
+                    device: Some("dev-1".into()),
                 },
             ),
             3_000,
         );
-        assert_eq!(status, Reply::Ask(a));
+        assert_eq!(status, Reply::Ask(a.clone()));
+        assert_eq!(a.to.as_deref(), Some("s-1"));
+        let other = h.handle(
+            &Request::new(
+                "s2",
+                Body::SupervisorAskStatus {
+                    project: "P".into(),
+                    id: a.id.clone(),
+                    device: Some("dev-2".into()),
+                },
+            ),
+            3_000,
+        );
+        assert!(
+            matches!(&other, Reply::Failed { reason } if reason.starts_with(dispatch_control::NO_SUCH_MESSAGE)),
+            "{other:?}"
+        );
         let Reply::Brief(b) = h.handle(
             &Request::new(
                 "b",
@@ -1729,7 +1767,53 @@ slots = 1
             panic!("a brief")
         };
         assert_eq!(b.asks.len(), 1);
-        assert!(crate::brief::render(&b).contains("owner messages not typed yet:"));
+        assert_eq!(b.supervisor_session.as_deref(), Some("s-1"));
+        let text = crate::brief::render(&b);
+        assert!(text.contains("owner messages not delivered yet:"), "{text}");
+        assert!(
+            text.contains(&format!("{} [queued] from mcp:laptop", a.id)),
+            "{text}"
+        );
+        let withdraw = |h: &mut Handler, device: &str| {
+            h.handle(
+                &Request::new(
+                    "w",
+                    Body::SupervisorAskWithdraw {
+                        project: "P".into(),
+                        id: a.id.clone(),
+                        device: device.into(),
+                    },
+                ),
+                4_000,
+            )
+        };
+        let refused = withdraw(&mut h, "dev-2");
+        assert!(
+            matches!(&refused, Reply::Failed { reason } if reason.starts_with(dispatch_control::NO_SUCH_MESSAGE)),
+            "{refused:?}"
+        );
+        let Reply::Ask(w) = withdraw(&mut h, "dev-1") else {
+            panic!("withdrawn")
+        };
+        assert_eq!(w.state, "withdrawn");
+    }
+
+    #[test]
+    fn a_brief_reads_unknown_when_the_app_cannot_be_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = dispatch_control::BriefView {
+            supervisor: "supervisor: session s-1".into(),
+            supervisor_session: Some("s-1".into()),
+            ..Default::default()
+        };
+        let mut port = crate::port::SocketPort::new(&dir.path().join("no-app"));
+        let unasked = b.clone();
+        crate::brief::add_standing(&mut b, Some(&mut port));
+        assert_eq!(b.supervisor, "supervisor: session s-1; unknown");
+        // With no port to ask at all, the same word.
+        let mut none = unasked;
+        crate::brief::add_standing(&mut none, None);
+        assert_eq!(none.supervisor, b.supervisor);
     }
 
     #[test]

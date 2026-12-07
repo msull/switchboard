@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 35;
+pub const RECORD_VERSION: u32 = 36;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -660,6 +660,15 @@ pub fn migrate(mut value: Value) -> Value {
         // always was. Nothing is transformed. A build that would drop
         // them must refuse the record, or a keep restart would be read
         // as a discard and reset the branches it was told to keep.
+        //
+        // 35 to 36: an owner-channel message gains the states `typed`,
+        // `dropped` and `withdrawn`, and `device`, `to`, `resume`,
+        // `transcript`, `mark`, `typed_ms`, `settled_ms` and `reason`,
+        // all absent from their serde defaults; a message without `to`
+        // goes to the current supervisor, as it always did. Nothing is
+        // transformed. An older build must refuse the record: it cannot
+        // parse the new states, and dropping `to` would type a message
+        // into a later supervisor than the one it was sent to.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1101,6 +1110,31 @@ mod tests {
         assert!(value["supervisor"].get("asks").is_none());
         ps.version = RECORD_VERSION + 1;
         assert!(write_project(&project, &ps).is_err(), "never written back");
+    }
+
+    #[test]
+    fn a_version_thirty_five_ask_reads_as_sent_to_the_current_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p.json");
+        let text = PROJECT_V0.replacen(
+            '{',
+            r#"{"version": 35, "supervisor": {"current": {"session": "s-1", "seed_hash": "h", "created_ms": 1}, "asks": [{"id": "ask-0123456789ab", "text": "hi", "by": "mcp:x", "state": "queued", "created_ms": 2}, {"id": "ask-0123456789ac", "text": "yo", "by": "mcp:x", "state": "delivered", "session": "s-1", "created_ms": 3, "delivered_ms": 4}]},"#,
+            1,
+        );
+        fs::write(&project, text).unwrap();
+        let ps = read_project(&project).unwrap();
+        assert_eq!(ps.version, RECORD_VERSION);
+        let asks = &ps.supervisor.asks;
+        assert_eq!(asks[0].state, crate::ticket::AskState::Queued);
+        assert_eq!(asks[0].to, None);
+        assert_eq!(asks[0].device, None);
+        assert_eq!(asks[0].target(Some("s-1")), Some("s-1"));
+        assert_eq!(asks[1].state, crate::ticket::AskState::Delivered);
+        assert_eq!(asks[1].settled_at(), Some(4));
+        write_project(&project, &ps).unwrap();
+        let value: Value = read_json(&project).unwrap();
+        assert!(value["supervisor"]["asks"][0].get("to").is_none());
+        assert_eq!(read_project(&project).unwrap(), ps);
     }
 
     #[test]

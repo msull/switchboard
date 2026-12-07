@@ -1990,22 +1990,39 @@ impl Env {
     fn owner_message(&mut self, text: &str) -> String {
         let now = self.tick();
         self.runner
-            .supervisor_ask(ORCHARD, text, "mcp:laptop", now)
+            .supervisor_ask(ORCHARD, text, "mcp:laptop", Some(DEVICE), now)
             .unwrap()
             .id
     }
 
     fn ask_state(&self, id: &str) -> dispatch::ticket::Ask {
-        self.runner.ask_status(ORCHARD, id).unwrap()
+        self.runner.ask_status(ORCHARD, id, None).unwrap()
+    }
+
+    /// Transcripts for every new agent session under the test's
+    /// directory; with `record`, each prompt typed is written to it.
+    fn with_transcripts(&mut self, record: bool) {
+        let dir = self.dir.path().join("transcripts");
+        let mut sb = self.sb();
+        sb.transcripts = Some(dir);
+        sb.record_prompts = record;
+    }
+
+    fn withdraw(&mut self, id: &str, device: &str) -> anyhow::Result<dispatch::ticket::Ask> {
+        let now = self.tick();
+        self.runner.withdraw_ask(ORCHARD, id, device, now)
     }
 }
+
+/// The paired device the test's messages come from.
+const DEVICE: &str = "dev-laptop";
 
 #[test]
 fn an_ask_with_no_supervisor_is_refused() {
     let mut env = Env::new();
     let e = env
         .runner
-        .supervisor_ask(ORCHARD, "hello", "mcp:laptop", 5)
+        .supervisor_ask(ORCHARD, "hello", "mcp:laptop", None, 5)
         .unwrap_err();
     assert!(
         e.to_string().starts_with(dispatch_control::NO_SUPERVISOR),
@@ -2019,12 +2036,12 @@ fn asks_waiting_to_be_typed_are_capped() {
     env.idle_supervisor();
     for i in 0..dispatch::ticket::ASKS_KEPT {
         env.runner
-            .supervisor_ask(ORCHARD, &format!("m{i}"), "mcp:laptop", 5)
+            .supervisor_ask(ORCHARD, &format!("m{i}"), "mcp:laptop", None, 5)
             .unwrap();
     }
     let e = env
         .runner
-        .supervisor_ask(ORCHARD, "one more", "mcp:laptop", 6)
+        .supervisor_ask(ORCHARD, "one more", "mcp:laptop", None, 6)
         .unwrap_err();
     assert!(
         e.to_string().starts_with(dispatch_control::QUEUE_FULL),
@@ -2051,10 +2068,13 @@ fn a_queued_ask_is_typed_before_a_due_burst_with_its_header() {
              asks; answer in your next response.\nIs #1 blocked?"
         )
     );
+    // Typed, not delivered: `Ok` says the keys were queued.
     let a = env.ask_state(&id);
-    assert_eq!(a.state, dispatch::ticket::AskState::Delivered);
+    assert_eq!(a.state, dispatch::ticket::AskState::Typed);
     assert_eq!(a.session.as_deref(), Some(sup.as_str()));
-    assert!(a.delivered_ms.is_some() && a.op.is_some());
+    assert_eq!(a.to.as_deref(), Some(sup.as_str()));
+    assert!(a.typed_ms.is_some() && a.op.is_some());
+    assert_eq!(a.delivered_ms, None);
     // The burst goes on the next pass, once the pane is ready again.
     env.sb().stop(&sup, 1);
     env.deliver();
@@ -2065,7 +2085,7 @@ fn a_queued_ask_is_typed_before_a_due_burst_with_its_header() {
         "{}",
         sent[1].1
     );
-    // A delivered ask is never sent again.
+    // A typed ask is never sent again.
     env.sb().stop(&sup, 2);
     env.deliver();
     assert_eq!(env.sent().len(), 2);
@@ -2083,10 +2103,7 @@ fn an_ask_to_a_busy_pane_stays_queued_and_says_why() {
     env.sb().stop(&sup, 1);
     env.deliver();
     assert_eq!(env.sent().len(), 1);
-    assert_eq!(
-        env.ask_state(&id).state,
-        dispatch::ticket::AskState::Delivered
-    );
+    assert_eq!(env.ask_state(&id).state, dispatch::ticket::AskState::Typed);
     assert_eq!(env.supervision().delivery_waits, None);
 }
 
@@ -2106,10 +2123,7 @@ fn an_ask_whose_reply_was_lost_is_sent_again_under_its_op_and_typed_once() {
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[0], prompts[1], "the same op, to the same session");
     assert_eq!(env.sent().len(), 1, "answered from the log");
-    assert_eq!(
-        env.ask_state(&id).state,
-        dispatch::ticket::AskState::Delivered
-    );
+    assert_eq!(env.ask_state(&id).state, dispatch::ticket::AskState::Typed);
 }
 
 #[test]
@@ -2131,10 +2145,229 @@ fn a_runner_restarted_mid_delivery_reads_the_ask_back_and_types_it_once() {
     let ops: std::collections::BTreeSet<String> =
         env.prompts().into_iter().map(|(op, _)| op).collect();
     assert_eq!(ops.len(), 1, "one op for the one message");
+    assert_eq!(env.ask_state(&id).state, dispatch::ticket::AskState::Typed);
+}
+
+#[test]
+fn a_typed_ask_is_delivered_once_its_header_is_in_the_transcript() {
+    use dispatch::ticket::AskState;
+    let mut env = Env::new();
+    env.with_transcripts(true);
+    let sup = env.idle_supervisor();
+    let id = env.owner_message("Is #1 blocked?");
+    env.deliver();
+    let a = env.ask_state(&id);
+    assert_eq!(a.state, AskState::Typed);
+    assert!(a.transcript.is_some(), "the conversation it went to");
+    assert_eq!(a.resume.as_deref(), Some(format!("resume-{sup}").as_str()));
     assert_eq!(
-        env.ask_state(&id).state,
-        dispatch::ticket::AskState::Delivered
+        a.mark,
+        support::TRANSCRIPT.len() as u64,
+        "its length before the send"
     );
+    env.deliver();
+    let a = env.ask_state(&id);
+    assert_eq!(a.state, AskState::Delivered);
+    assert!(a.delivered_ms.is_some() && a.settled_ms.is_some());
+    assert!(a.text.is_empty(), "a settled message keeps no text");
+    assert_eq!(env.sent().len(), 1);
+}
+
+#[test]
+fn an_ask_a_dialog_swallowed_stays_typed_says_why_and_is_never_sent_again() {
+    use dispatch::ticket::AskState;
+    let mut env = Env::new();
+    env.with_transcripts(false);
+    let sup = env.idle_supervisor();
+    let id = env.owner_message("Status?");
+    env.deliver();
+    assert_eq!(env.ask_state(&id).state, AskState::Typed);
+    env.sb().stop(&sup, env.now);
+    env.deliver();
+    let a = env.ask_state(&id);
+    assert_eq!(a.state, AskState::Typed);
+    assert_eq!(a.reason, None, "not yet a minute");
+    env.now += dispatch::subscribe::UNSEEN_AFTER_MS;
+    env.deliver();
+    let a = env.ask_state(&id);
+    assert_eq!(a.state, AskState::Typed);
+    assert_eq!(a.reason.as_deref(), Some(dispatch::subscribe::TYPED_UNSEEN));
+    // Past the confirmation window the reads stop; it is still typed,
+    // and was typed once.
+    env.now += dispatch::subscribe::CONFIRM_FOR_MS;
+    env.deliver();
+    assert_eq!(env.ask_state(&id).state, AskState::Typed);
+    assert_eq!(env.sent().len(), 1);
+}
+
+#[test]
+fn an_ask_no_pass_looked_at_in_the_window_is_still_read_once() {
+    use dispatch::ticket::AskState;
+    for (recorded, state, reason) in [
+        (true, AskState::Delivered, None),
+        (
+            false,
+            AskState::Typed,
+            Some(dispatch::subscribe::TYPED_UNSEEN),
+        ),
+    ] {
+        let mut env = Env::new();
+        env.with_transcripts(recorded);
+        env.idle_supervisor();
+        let id = env.owner_message("Status?");
+        env.deliver();
+        // The runner was down, or the Mac asleep, past the window.
+        env.now += dispatch::subscribe::CONFIRM_FOR_MS;
+        env.deliver();
+        let a = env.ask_state(&id);
+        assert_eq!(a.state, state);
+        assert_eq!(a.reason.as_deref(), reason);
+    }
+}
+
+#[test]
+fn a_queued_ask_can_be_withdrawn_and_is_never_typed() {
+    use dispatch::ticket::AskState;
+    let mut env = Env::new();
+    let sup = env.fresh().unwrap().session;
+    let id = env.owner_message("Status?");
+    env.deliver();
+    assert_eq!(env.ask_state(&id).state, AskState::Queued, "busy");
+    // Only the device that sent it, and an unknown id, answer alike.
+    for (who, what) in [("dev-other", id.as_str()), (DEVICE, "ask-000000000000")] {
+        let e = env.withdraw(what, who).unwrap_err();
+        assert!(
+            e.to_string().starts_with(dispatch_control::NO_SUCH_MESSAGE),
+            "{e}"
+        );
+    }
+    let a = env.withdraw(&id, DEVICE).unwrap();
+    assert_eq!(a.state, AskState::Withdrawn);
+    assert!(a.text.is_empty());
+    assert_eq!(
+        env.withdraw(&id, DEVICE).unwrap().state,
+        AskState::Withdrawn
+    );
+    env.sb().stop(&sup, env.now);
+    env.deliver();
+    assert!(env.sent().is_empty());
+}
+
+#[test]
+fn an_ask_with_a_delivery_in_flight_cannot_be_withdrawn() {
+    let mut env = Env::new();
+    env.idle_supervisor();
+    let id = env.owner_message("Status?");
+    env.sb().drop_reply_for = Some("session.prompt".into());
+    env.deliver();
+    assert!(env.supervision().delivery.is_some());
+    let e = env.withdraw(&id, DEVICE).unwrap_err();
+    assert!(
+        e.to_string().starts_with(dispatch_control::NOT_QUEUED),
+        "{e}"
+    );
+    env.deliver();
+    let e = env.withdraw(&id, DEVICE).unwrap_err();
+    assert!(
+        e.to_string().starts_with(dispatch_control::NOT_QUEUED),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_withdraw_between_the_pass_read_and_its_write_sends_nothing() {
+    use dispatch::ticket::AskState;
+    let mut env = Env::new();
+    env.idle_supervisor();
+    let id = env.owner_message("Status?");
+    env.sb().withdraw_on_session_query = Some((
+        env.data.root.clone(),
+        ORCHARD.to_owned(),
+        id.clone(),
+        DEVICE.to_owned(),
+    ));
+    env.deliver();
+    assert!(env.prompts().is_empty(), "nothing was sent");
+    assert_eq!(env.supervision().delivery, None);
+    assert_eq!(env.ask_state(&id).state, AskState::Withdrawn);
+}
+
+#[test]
+fn an_ask_for_a_replaced_supervisor_is_dropped_never_typed_into_the_new_one() {
+    use dispatch::ticket::AskState;
+    let mut env = Env::new();
+    env.fresh().unwrap();
+    let id = env.owner_message("Status?");
+    let withdrawn = env.owner_message("Never mind");
+    env.withdraw(&withdrawn, DEVICE).unwrap();
+    env.deliver();
+    assert_eq!(env.ask_state(&id).state, AskState::Queued, "busy");
+    let fresh = env.fresh().unwrap().session;
+    env.sb().stop(&fresh, env.now);
+    env.deliver();
+    let a = env.ask_state(&id);
+    assert_eq!(a.state, AskState::Dropped);
+    assert_eq!(
+        a.reason.as_deref(),
+        Some(dispatch::subscribe::DROPPED_REPLACED)
+    );
+    assert_eq!(env.ask_state(&withdrawn).state, AskState::Withdrawn);
+    env.deliver();
+    assert!(env.sent().is_empty(), "{:?}", env.sent());
+}
+
+#[test]
+fn an_ask_is_read_only_by_the_device_that_sent_it() {
+    let mut env = Env::new();
+    env.idle_supervisor();
+    let id = env.owner_message("Status?");
+    let old = env
+        .runner
+        .supervisor_ask(ORCHARD, "from an old app", "mcp:laptop", None, env.now)
+        .unwrap()
+        .id;
+    assert_eq!(
+        env.runner
+            .ask_status(ORCHARD, &id, Some(DEVICE))
+            .unwrap()
+            .id,
+        id
+    );
+    for (who, what) in [
+        ("dev-other", id.as_str()),
+        (DEVICE, old.as_str()),
+        (DEVICE, "ask-000000000000"),
+    ] {
+        let e = env.runner.ask_status(ORCHARD, what, Some(who)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "{}: {ORCHARD} has no message {what}",
+                dispatch_control::NO_SUCH_MESSAGE
+            )
+        );
+    }
+    // An app from before devices were sent reads it as it always did.
+    assert_eq!(env.runner.ask_status(ORCHARD, &old, None).unwrap().id, old);
+}
+
+#[test]
+fn settled_asks_are_pruned_after_a_week_and_queued_ones_never() {
+    use dispatch::ticket::AskState;
+    let mut env = Env::new();
+    env.fresh().unwrap();
+    let queued = env.owner_message("Still waiting");
+    let gone = env.owner_message("Never mind");
+    env.withdraw(&gone, DEVICE).unwrap();
+    env.now += dispatch::ticket::ASK_RETAIN_MS;
+    env.owner_message("A week later");
+    let asks = env.supervision().asks;
+    assert!(
+        asks.iter()
+            .any(|a| a.id == queued && a.state == AskState::Queued)
+    );
+    assert!(!asks.iter().any(|a| a.id == gone), "{asks:?}");
+    assert_eq!(asks.len(), 2);
 }
 
 #[test]

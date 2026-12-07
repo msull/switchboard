@@ -2172,6 +2172,12 @@ impl SwitchboardApp {
                             &[("notes", LONG_TEXT_CAP), ("body", LONG_TEXT_CAP)]
                         }
                         ContentKey::TicketText(_, TicketPart::File(_)) => &[("text", FILE_CAP)],
+                        // A reply read from a past conversation is a
+                        // turn's answer, cut as the conversation's own
+                        // read cuts it.
+                        ContentKey::TicketText(_, TicketPart::Ask(_)) => {
+                            &[("reply", TURN_BYTES_CAP)]
+                        }
                         _ => &[],
                     };
                     let label = format!("{} {}", key.kind(), key.id());
@@ -3228,6 +3234,7 @@ impl SwitchboardApp {
                 project: project.to_owned(),
                 text: text.to_owned(),
                 by: agent_name(device),
+                device: Some(device.id.to_string()),
             },
             reply,
             Some(key),
@@ -3248,14 +3255,18 @@ impl SwitchboardApp {
         }
     }
 
-    /// Where an owner-channel message stands: `queued` until Dispatch
-    /// typed it, then `delivered`, and `answered` with the supervisor's
-    /// reply once the turn it was typed as has ended. The reply is read
-    /// from the supervisor's transcript and masked with its project's
-    /// secrets, as every conversation read is.
+    /// Where an owner-channel message stands: `queued` (with why it
+    /// waits), `typed`, `delivered` once its header is in the
+    /// supervisor's transcript, `answered` with the supervisor's reply
+    /// once the turn it was typed as has ended, or `dropped` or
+    /// `withdrawn`. The reply is read from the conversation it was typed
+    /// into and masked with its project's secrets, as every conversation
+    /// read is. Only the device that sent it reads it: another device's
+    /// id answers as an unknown one.
     fn remote_ask_status(
         &mut self,
         request: &RemoteRequest,
+        device: &PairedDevice,
         project: &str,
         id: &str,
         reply: &mpsc::SyncSender<RemoteReply>,
@@ -3276,6 +3287,7 @@ impl SwitchboardApp {
             Body::SupervisorAskStatus {
                 project: project.to_owned(),
                 id: id.to_owned(),
+                device: Some(device.id.to_string()),
             },
             reply,
             None,
@@ -3283,8 +3295,95 @@ impl SwitchboardApp {
         Served::Deferred
     }
 
-    /// A delivered message's standing from the supervisor's transcript;
-    /// without a transcript to read it is `delivered` with no reply.
+    /// Take back an owner-channel message while it is still queued: as
+    /// the ask itself, only a `control` device paired as an agent, and
+    /// only the one that sent it. Refused `not_queued` once a delivery
+    /// carries it; withdrawing it again answers with it as it stands.
+    fn remote_ask_withdraw(
+        &mut self,
+        request: &RemoteRequest,
+        device: &PairedDevice,
+        project: &str,
+        id: &str,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        if let Some(refused) = self.control_only(request, device) {
+            return Served::Now(refused);
+        }
+        if !device.agent {
+            return Served::Now(self.refuse(
+                request,
+                403,
+                "agent_only",
+                "only a device paired as an agent messages a supervisor",
+                true,
+            ));
+        }
+        if content::ask_number(id).is_none() {
+            return Served::Now(self.refuse(
+                request,
+                400,
+                "bad_request",
+                "the id is the message's, ask- and 12 hex digits",
+                true,
+            ));
+        }
+        if let Some(off) = self.dispatch_off(request) {
+            return Served::Now(off);
+        }
+        self.ask_dispatch(
+            Body::SupervisorAskWithdraw {
+                project: project.to_owned(),
+                id: id.to_owned(),
+                device: device.id.to_string(),
+            },
+            reply,
+            None,
+        );
+        Served::Deferred
+    }
+
+    /// A supervisor session's standing from the core: whether its pane
+    /// runs and why a prompt now would be refused. A session the core
+    /// does not know reads as not running.
+    fn supervisor_standing(&self, session: &str) -> (bool, Option<String>) {
+        uuid::Uuid::parse_str(session)
+            .ok()
+            .and_then(|id| self.core.session_view(RecordId(id), SystemTime::now()))
+            .map_or((false, None), |v| {
+                (v.liveness == wire::Liveness::Running, v.prompt_refusal)
+            })
+    }
+
+    /// Dispatch's view of an owner-channel message with the supervisor's
+    /// standing, and a queued one's reason, filled in from the core.
+    fn with_standing(&self, mut a: dispatch_control::AskView) -> dispatch_control::AskView {
+        let current = self
+            .core
+            .dispatch_state()
+            .status
+            .projects
+            .iter()
+            .find(|p| p.name == a.project)
+            .and_then(|p| p.supervisor.as_ref())
+            .and_then(|s| s.session.clone());
+        let Some(session) = a.to.clone().or(current) else {
+            return a;
+        };
+        let (running, refusal) = self.supervisor_standing(&session);
+        a.supervisor = Some(dispatch_control::supervisor_state(
+            running,
+            refusal.as_deref(),
+        ));
+        if a.state == "queued" {
+            a.reason = Some(dispatch_control::queued_reason(running, refusal.as_deref()));
+        }
+        a
+    }
+
+    /// A delivered message's standing from the conversation it was
+    /// typed into; without a transcript to read it is `delivered` with
+    /// no reply.
     fn answer_delivered_ask(
         &mut self,
         project: &str,
@@ -3299,6 +3398,9 @@ impl SwitchboardApp {
         let job = record
             .zip(content::ask_number(&ask.id))
             .and_then(|(id, n)| {
+                if let Some(job) = self.past_ask_job(project, id, ask, n, reply) {
+                    return Some(job);
+                }
                 self.content_job(
                     &ContentKey::Conversation(id),
                     ContentView::AskReply { id: n },
@@ -3319,6 +3421,50 @@ impl SwitchboardApp {
                 true,
             ));
         }
+    }
+
+    /// The read of a message typed into a conversation the supervisor
+    /// has since left (a `/clear` moved the record on): its handle is
+    /// the one the message went to, its file beside the current
+    /// transcript, so no path Dispatch sent is opened. Keyed as ticket
+    /// text, not under the record, so the read moves neither the
+    /// record's cache nor its revision and emits no `changed`; masked
+    /// with the record's policy. `None` while the record still holds
+    /// that conversation, or when nothing names one.
+    fn past_ask_job(
+        &self,
+        project: &str,
+        id: RecordId,
+        ask: &dispatch_control::AskView,
+        n: u64,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Option<ContentJob> {
+        let record = self.core.session(id)?;
+        let resume = ask.resume.as_deref()?;
+        let Some(ResumeHandle::ClaudeCode {
+            session_id,
+            transcript: Some(current),
+        }) = &record.resume
+        else {
+            return None;
+        };
+        let past = uuid::Uuid::parse_str(resume).ok()?;
+        if past == *session_id {
+            return None;
+        }
+        let path = current.parent()?.join(format!("{past}.jsonl"));
+        Some(ContentJob {
+            key: ContentKey::TicketText(Some(project.to_owned()), TicketPart::Ask(ask.id.clone())),
+            source: Source::PastTranscript {
+                handle: ResumeHandle::ClaudeCode {
+                    session_id: past,
+                    transcript: Some(path),
+                },
+            },
+            view: ContentView::AskReply { id: n },
+            policies: vec![self.policy_spec(record.project, Some(record))],
+            reply: Some(reply.clone()),
+        })
     }
 
     /// A new run of a command session under `control` scope (§4.3):
@@ -3597,6 +3743,10 @@ impl SwitchboardApp {
         if pending.is_empty() {
             return;
         }
+        // The supervisor's standing is the app's to say: filled in from
+        // the core before the text is masked.
+        let filled = self.with_standing_reply(result);
+        let result = filled.as_ref().unwrap_or(result);
         if let (Body::SupervisorAskStatus { project, .. }, Ok(Reply::Ask(a))) = (body, result)
             && a.state == "delivered"
         {
@@ -3654,6 +3804,12 @@ impl SwitchboardApp {
                 self.count_refusal("queue_full");
                 RemoteReply::new(409, self.error_json("queue_full", reason), true)
             }
+            (Body::SupervisorAskWithdraw { .. }, Ok(Reply::Failed { reason }))
+                if reason.starts_with(dispatch_control::NOT_QUEUED) =>
+            {
+                self.count_refusal("not_queued");
+                RemoteReply::new(409, self.error_json("not_queued", reason), true)
+            }
             (_, Ok(Reply::Failed { reason })) => {
                 let (status, code) = if reason.starts_with("no such") {
                     (404, "not_found")
@@ -3678,6 +3834,28 @@ impl SwitchboardApp {
         }
     }
 
+    /// Dispatch's reply with the supervisor's standing filled in from
+    /// the core: on a message, its `supervisor` and a queued one's
+    /// `reason`; on a brief, after its supervisor line. `None` for a
+    /// reply with no standing to fill.
+    fn with_standing_reply(&self, result: &Result<Reply, String>) -> Option<Result<Reply, String>> {
+        match result {
+            Ok(Reply::Ask(a)) => Some(Ok(Reply::Ask(self.with_standing(a.clone())))),
+            Ok(Reply::Brief(b)) => {
+                let mut b = b.clone();
+                if let Some(session) = b.supervisor_session.clone() {
+                    let (running, refusal) = self.supervisor_standing(&session);
+                    b.supervisor = dispatch_control::with_standing(
+                        &b.supervisor,
+                        &dispatch_control::supervisor_state(running, refusal.as_deref()),
+                    );
+                }
+                Some(Ok(Reply::Brief(b)))
+            }
+            _ => None,
+        }
+    }
+
     /// The masked text a device gets for Dispatch's reply to `body`:
     /// the ticket slot of its key, the part, and the value; `None` for a
     /// reply answered as it is.
@@ -3698,7 +3876,9 @@ impl SwitchboardApp {
                 serde_json::json!({ "report": r }),
             )),
             (
-                Body::SupervisorAsk { project, .. } | Body::SupervisorAskStatus { project, .. },
+                Body::SupervisorAsk { project, .. }
+                | Body::SupervisorAskStatus { project, .. }
+                | Body::SupervisorAskWithdraw { project, .. },
                 Ok(Reply::Ask(a)),
             ) => Some((
                 Some(project.clone()),
@@ -4474,7 +4654,21 @@ impl SwitchboardApp {
                 return self.remote_ask(request, &device, project, reply);
             }
             ("GET", ["dispatch", "projects", project, "supervisor", "ask", id]) => {
-                return self.remote_ask_status(request, project, id, reply);
+                return self.remote_ask_status(request, &device, project, id, reply);
+            }
+            (
+                "POST",
+                [
+                    "dispatch",
+                    "projects",
+                    project,
+                    "supervisor",
+                    "ask",
+                    id,
+                    "withdraw",
+                ],
+            ) => {
+                return self.remote_ask_withdraw(request, &device, project, id, reply);
             }
             ("GET", ["dispatch", "tickets"]) => return self.remote_tickets(request, reply),
             ("GET", ["dispatch", "tickets", ticket]) => {
@@ -5035,7 +5229,7 @@ impl SwitchboardApp {
             "server_id": identity.server_id,
             "server_name": identity.server_name,
             "protocol": REMOTE_PROTOCOL,
-            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items"],
+            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt"],
             "spki_sha256": identity.spki_sha256,
             "version": self.core.version(),
             "limits": {
@@ -6024,18 +6218,12 @@ fn same_call(a: &Body, body: &Body) -> bool {
         | (Body::Events { ticket, .. }, Body::Events { ticket: t, .. }) => ticket == t,
         (Body::Artifact { path, .. }, Body::Artifact { path: p, .. }) => path == p,
         (Body::Brief { project }, Body::Brief { project: p }) => project == p,
-        (
-            Body::SupervisorAsk { project, text, by },
-            Body::SupervisorAsk {
-                project: p,
-                text: x,
-                by: b,
-            },
-        ) => project == p && text == x && by == b,
-        (
-            Body::SupervisorAskStatus { project, id },
-            Body::SupervisorAskStatus { project: p, id: i },
-        ) => project == p && id == i,
+        // Every field of an owner-channel call counts, the device's id
+        // among them: one device's pending read must never be answered
+        // with another's message.
+        (Body::SupervisorAsk { .. }, Body::SupervisorAsk { .. })
+        | (Body::SupervisorAskStatus { .. }, Body::SupervisorAskStatus { .. })
+        | (Body::SupervisorAskWithdraw { .. }, Body::SupervisorAskWithdraw { .. }) => a == body,
         _ => false,
     }
 }

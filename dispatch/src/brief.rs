@@ -100,9 +100,10 @@ pub fn build(runner: &Runner, project: &str, decide: &str, now: u64) -> Result<B
         .supervisor
         .asks
         .iter()
-        .filter(|a| a.state == AskState::Queued)
+        .filter(|a| matches!(a.state, AskState::Queued | AskState::Typed))
         .map(|a| ask_view(project, a))
         .collect();
+    let supervisor_session = ps.supervisor.current.as_ref().map(|c| c.session.clone());
     Ok(BriefView {
         project: project.to_owned(),
         supervisor,
@@ -122,7 +123,44 @@ pub fn build(runner: &Runner, project: &str, decide: &str, now: u64) -> Result<B
         handoff_path,
         handoff,
         asks,
+        supervisor_session,
     })
+}
+
+/// The standing of supervisor session `session` as the app at `port`
+/// sees it, worded as the app words it. Any failure to ask, or an
+/// answer that is not about the session, reads `unknown`, never `not
+/// running`: an app that cannot be reached says nothing of the pane.
+pub fn standing_over(port: &mut dyn crate::port::Port, session: &str) -> String {
+    use switchboard_control::{Body, Liveness, Reply, Request};
+    let request = Request::new(
+        format!("q-{}", uuid::Uuid::new_v4().simple()),
+        Body::Session {
+            session: session.to_owned(),
+        },
+    );
+    match port.call(&request) {
+        Ok(Reply::Session { session }) => dispatch_control::supervisor_state(
+            session.liveness == Liveness::Running,
+            session.prompt_refusal.as_deref(),
+        ),
+        Ok(Reply::Failed { reason }) if reason.starts_with("no such session") => {
+            dispatch_control::supervisor_state(false, None)
+        }
+        _ => dispatch_control::STANDING_UNKNOWN.to_owned(),
+    }
+}
+
+/// `b`'s supervisor line with the standing `port` gives, when it has a
+/// session; `unknown` with no port to ask.
+pub fn add_standing(b: &mut BriefView, port: Option<&mut dyn crate::port::Port>) {
+    if let Some(session) = b.supervisor_session.clone() {
+        let standing = port.map_or_else(
+            || dispatch_control::STANDING_UNKNOWN.to_owned(),
+            |p| standing_over(p, &session),
+        );
+        b.supervisor = dispatch_control::with_standing(&b.supervisor, &standing);
+    }
 }
 
 /// The brief as `dispatch brief` prints it, without a final newline.
@@ -171,10 +209,16 @@ pub fn render(b: &BriefView) -> String {
         }
     }
     if !b.asks.is_empty() {
-        out.push("\nowner messages not typed yet:".into());
+        out.push("\nowner messages not delivered yet:".into());
     }
     for a in &b.asks {
-        out.push(format!("  {} from {}: {}", a.id, a.by, a.text));
+        out.push(format!(
+            "  {} [{}] from {}: {}",
+            a.id, a.state, a.by, a.text
+        ));
+        if let Some(reason) = &a.reason {
+            out.push(format!("    {reason}"));
+        }
     }
     out.push("\nopen worktrees:".into());
     if b.worktrees.is_empty() {
@@ -199,14 +243,14 @@ pub fn ask_view(project: &str, a: &Ask) -> AskView {
         project: project.to_owned(),
         text: a.text.clone(),
         by: a.by.clone(),
-        state: match a.state {
-            AskState::Queued => "queued",
-            AskState::Delivered => "delivered",
-        }
-        .to_owned(),
+        state: a.state.word().to_owned(),
         session: a.session.clone(),
         created_ms: a.created_ms,
         delivered_ms: a.delivered_ms,
+        to: a.to.clone(),
+        resume: a.resume.clone(),
+        reason: a.reason.clone(),
+        supervisor: None,
     }
 }
 
