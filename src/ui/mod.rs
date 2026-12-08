@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod document;
 pub mod env;
 pub mod files;
+pub mod hosts;
 pub mod items;
 pub mod lan;
 pub mod markdown;
@@ -171,6 +172,8 @@ pub struct UiState {
     pub env_dialog: Option<env::EnvDraft>,
     /// The Remote devices dialog, while open.
     pub remote_dialog: Option<remote::RemoteDraft>,
+    /// The Paired hosts dialog, while open.
+    pub hosts_dialog: Option<hosts::HostsDraft>,
     /// The What's new dialog, while open.
     pub whats_new_dialog: bool,
     /// The Local network dialog, while open.
@@ -338,6 +341,7 @@ pub struct UiState {
 }
 
 impl Default for UiState {
+    #[allow(clippy::too_many_lines)] // one line per field
     fn default() -> Self {
         Self {
             embed_terminals: true,
@@ -379,6 +383,7 @@ impl Default for UiState {
             palette: None,
             env_dialog: None,
             remote_dialog: None,
+            hosts_dialog: None,
             whats_new_dialog: false,
             lan_dialog: false,
             config_dialog: None,
@@ -585,6 +590,7 @@ fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     palette::show(cx, ui.ctx());
     env::show(cx, ui.ctx());
     remote::show(cx, ui.ctx());
+    hosts::show(cx, ui.ctx());
     whats_new::show(cx, ui.ctx());
     lan::show(cx, ui.ctx());
     config::show(cx, ui.ctx());
@@ -803,6 +809,7 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
         || cx.state.palette.is_some()
         || cx.state.env_dialog.is_some()
         || cx.state.remote_dialog.is_some()
+        || cx.state.hosts_dialog.is_some()
         || cx.state.whats_new_dialog
         || cx.state.lan_dialog
         || cx.state.config_dialog.is_some()

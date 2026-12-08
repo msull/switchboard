@@ -183,14 +183,27 @@ impl AppCore {
     }
 
     /// A device record for a pairing that matched: the window's scope
-    /// and agent mark, the token's hash, and the time. Nothing the
-    /// device sent decides either.
+    /// and agent mark, the token's hash, and the time. A device that
+    /// `asked` for a scope gets the narrower of it and the window's, so
+    /// a request can narrow a scope and never raise it. Nothing it sent
+    /// touches the agent mark.
     #[must_use]
-    pub fn new_device(&self, name: &str, token_sha256: String, at: SystemTime) -> PairedDevice {
+    pub fn new_device_asking(
+        &self,
+        name: &str,
+        token_sha256: String,
+        at: SystemTime,
+        asked: Option<Scope>,
+    ) -> PairedDevice {
+        let window = self.pairing.as_ref().map_or(Scope::Read, |p| p.scope);
+        let scope = match asked {
+            Some(Scope::Read) => Scope::Read,
+            Some(Scope::Control) | None => window,
+        };
         PairedDevice {
             id: Uuid::new_v4(),
             name: name.trim().chars().take(64).collect(),
-            scope: self.pairing.as_ref().map_or(Scope::Read, |p| p.scope),
+            scope,
             agent: self.pairing.as_ref().is_some_and(|p| p.agent),
             token_sha256,
             created: at,

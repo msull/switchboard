@@ -74,7 +74,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key>
   <string>Switchboard listens to your voice to dictate prompts to an agent.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Switchboard announces this Mac to the devices you pair with on your local network and answers them.</string>
+  <string>Switchboard announces this Mac to the devices you pair with on your local network and answers them, and connects to the other Macs you pair it with.</string>
   <key>NSBonjourServices</key>
   <array><string>_switchboard._tcp</string></array>
 </dict>

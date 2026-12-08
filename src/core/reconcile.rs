@@ -107,6 +107,7 @@ impl AppCore {
                     ));
                 }
                 self.load_all_items(out);
+                out.push(Effect::LoadPairedHosts);
                 for notice in loaded.notices {
                     if notice == StoreError::Locked {
                         self.read_only = true;

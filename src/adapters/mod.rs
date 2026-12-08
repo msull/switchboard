@@ -22,6 +22,7 @@ pub mod hooks;
 pub mod items;
 #[cfg(target_os = "macos")]
 pub mod keychain;
+pub mod paired_hosts;
 pub mod project_config;
 pub mod remote;
 pub mod round_files;

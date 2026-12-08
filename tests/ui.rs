@@ -8495,6 +8495,122 @@ fn remote_devices_dialog_opens_pairing_and_revokes_a_device() {
     assert!(harness.state().ui_state.remote_dialog.is_none());
 }
 
+/// The Paired hosts dialog: opened from the settings menu, it looks a
+/// host up, shows its key to compare, pairs with the code, and removes a
+/// pairing after asking once; a host that granted `control` says this
+/// Mac only reads. Every step is an action.
+#[test]
+#[allow(clippy::too_many_lines)] // the dialog's steps, read in order
+fn paired_hosts_dialog_looks_up_pairs_and_removes_a_host() {
+    use switchboard::adapters::fakes::{FakeHostLink, FakePairedHosts};
+    use switchboard::core::paired_hosts::PairFlow;
+    use switchboard::ports::paired_hosts::{FoundHost, PairedHost};
+    use switchboard::ports::remote::Scope;
+    let link = FakeHostLink::default();
+    let files = FakePairedHosts::default();
+    let old = PairedHost {
+        server_id: uuid::Uuid::from_u128(1),
+        name: "garage".into(),
+        addresses: vec!["garage.local:43187".into()],
+        scope: Scope::Control,
+        paired: at(0),
+        token_id: uuid::Uuid::from_u128(2),
+        broken: None,
+    };
+    let found = FoundHost {
+        addresses: vec!["studio.local:43187".into()],
+        server_id: uuid::Uuid::from_u128(3),
+        name: "studio".into(),
+        spki_sha256: "ab12".repeat(16),
+        pairing_open: true,
+        tickets: true,
+    };
+    link.state().found = Some(Ok(found.clone()));
+    link.state().paired = Some(Ok(PairedHost {
+        server_id: found.server_id,
+        name: "studio".into(),
+        addresses: found.addresses.clone(),
+        scope: Scope::Read,
+        paired: at(0),
+        token_id: uuid::Uuid::from_u128(4),
+        broken: None,
+    }));
+    let services = Services {
+        host_link: Box::new(link.clone()),
+        paired_hosts: Box::new(files.clone()),
+        ..fakes::services()
+    };
+    let (mut harness, _) = harness_sized(services, egui::vec2(1200.0, 1000.0));
+    harness
+        .state_mut()
+        .dispatch(AppAction::PairedHostsLoaded(Ok(vec![old.clone()])));
+    click(&mut harness, "Settings");
+    click(&mut harness, "Paired hosts…");
+    harness.get_by_label(switchboard::ui::hosts::CONTROL_GRANT);
+    let field = harness
+        .query_all_by_role(Role::TextInput)
+        .find(|n| {
+            n.accesskit_node()
+                .placeholder()
+                .is_some_and(|p| p.starts_with("studio.local"))
+        })
+        .expect("the address field");
+    field.focus();
+    field.type_text("studio.local");
+    harness.run_steps(2);
+    click(&mut harness, "Look up");
+    assert!(actions(&harness).contains(&AppAction::LookUpHost {
+        addresses: "studio.local".into()
+    }));
+    assert_eq!(
+        link.state().lookups,
+        [vec!["studio.local:43187".to_owned()]]
+    );
+    harness.run_steps(2);
+    // The key in groups of four, to compare with the other Mac's dialog.
+    harness.get_by_label("studio — key ab12 ab12 ab12 ab12");
+    let code = harness
+        .query_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder() == Some("the code it shows"))
+        .expect("the code field");
+    code.focus();
+    code.type_text("ABCD2345");
+    harness.run_steps(2);
+    click(&mut harness, "Key matches, pair");
+    assert!(actions(&harness).contains(&AppAction::PairHost {
+        code: "ABCD2345".into()
+    }));
+    assert_eq!(link.state().pairs[0].spki_sha256, found.spki_sha256);
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().core().pair_flow(),
+        &PairFlow::Paired("studio".into())
+    );
+    harness.get_by_label("Paired with studio.");
+    assert_eq!(files.state().hosts.len(), 2);
+    // Remove asks once and says it ends the waits.
+    let buttons: Vec<_> = harness.query_all_by_label("Remove pairing").collect();
+    assert_eq!(buttons.len(), 2, "one per pairing");
+    buttons[0].click();
+    // The confirmation grows the window; a frame settles its place
+    // before the next click.
+    harness.run_steps(4);
+    click(&mut harness, "Remove and end its waits");
+    let removed = actions(&harness)
+        .into_iter()
+        .find_map(|a| match a {
+            AppAction::RemoveHostPairing(id) => Some(id),
+            _ => None,
+        })
+        .expect("a pairing removed");
+    assert!([old.server_id, found.server_id].contains(&removed));
+    assert_eq!(files.state().hosts.len(), 1);
+    assert!(files.state().hosts.iter().all(|h| h.server_id != removed));
+    harness.run_steps(4);
+    click(&mut harness, "Close");
+    assert!(harness.state().ui_state.hosts_dialog.is_none());
+}
+
 /// While pairing is open the dialog lists each address locked out of
 /// it, and says what locks one out; with none locked, no such line.
 #[test]
@@ -8845,6 +8961,88 @@ fn the_items_card_shows_a_ticket_wait_armed_and_fired_and_a_note_that_never_fire
     harness.get_by_label("on CI is green (a note; does not fire)");
     harness.get_by_label(line);
     harness.get_by_label("waits to be typed");
+}
+
+/// A wait on a paired host names the host on the card, and says when
+/// the host, or its runner, is not answering.
+#[test]
+fn the_items_card_names_a_paired_host_and_says_when_it_or_its_runner_is_silent() {
+    use switchboard::core::items::{ItemState, ItemStore, TicketWait, TicketWhat, apply};
+    use switchboard::ports::paired_hosts::{HostReport, HostTicket, PairedHost};
+    use switchboard::ports::remote::Scope;
+    use switchboard_control::ItemCall;
+    let (mut harness, _) = items_harness(true);
+    let studio = uuid::Uuid::from_u128(5);
+    harness
+        .state_mut()
+        .dispatch(AppAction::PairedHostsLoaded(Ok(vec![PairedHost {
+            server_id: studio,
+            name: "studio".into(),
+            addresses: vec!["studio.local:43187".into()],
+            scope: Scope::Read,
+            paired: at(0),
+            token_id: uuid::Uuid::from_u128(6),
+            broken: None,
+        }])));
+    let mut store = apply(
+        &ItemStore::default(),
+        ItemCall::Open {
+            parent: None,
+            title: "Plan review".into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+            detail: String::new(),
+        },
+        SystemTime::now(),
+    )
+    .unwrap()
+    .0;
+    let item = &mut store.items[0];
+    item.state = ItemState::Waiting;
+    item.waits_on = Some(switchboard::core::items::WaitsOn {
+        due: None,
+        event: None,
+        next: "read the plan".into(),
+        authorized: false,
+        ticket: Some(TicketWait {
+            ticket: "8a0dd2c1".into(),
+            host: Some(studio.to_string()),
+            what: TicketWhat::Decision,
+            stage: 0,
+            told: vec![],
+            fired: None,
+        }),
+    });
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(store)),
+    });
+    harness.run_steps(2);
+    harness.get_by_label("on ticket 8a0dd2c1 on studio (decision)");
+    assert!(
+        harness.query_by_label("runner not answering").is_none(),
+        "this Mac's runner is not the wait's"
+    );
+    harness.state_mut().dispatch(AppAction::HostReported {
+        server_id: studio,
+        report: HostReport::Silent("timed out".into()),
+    });
+    harness.run_steps(2);
+    harness.get_by_label("host not answering");
+    harness.state_mut().dispatch(AppAction::HostReported {
+        server_id: studio,
+        report: HostReport::Ticket {
+            ticket: "8a0dd2c1".into(),
+            read: HostTicket {
+                connected: false,
+                view: None,
+            },
+        },
+    });
+    harness.run_steps(2);
+    harness.get_by_label("its runner not answering");
 }
 
 /// `calls` applied in order to an empty store, installed as `ops`'s

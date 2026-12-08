@@ -425,6 +425,24 @@ fn row_fold(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
     }
 }
 
+/// Why an armed ticket wait cannot fire now: this Mac's runner, or the
+/// paired host or its runner, not answering.
+fn silent_chips(ui: &mut Ui, row: &BoardItem) {
+    let p = theme::palette(ui);
+    if row.runner_down {
+        ui.label(
+            RichText::new("runner not answering")
+                .color(p.accent_2_text)
+                .strong(),
+        )
+        .on_hover_text("The wait cannot fire until Dispatch's runner answers");
+    }
+    if let Some(chip) = row.host_chip {
+        ui.label(RichText::new(chip).color(p.accent_2_text).strong())
+            .on_hover_text("The wait cannot fire until the paired host and its runner answer");
+    }
+}
+
 fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
     let p = theme::palette(ui);
     ui.add_space(4.0);
@@ -510,14 +528,7 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
                     ui.label(RichText::new("due").color(p.accent_2_text).strong());
                 }
                 ui.label(theme::meta_text(ui, on.join(" or ")));
-                if row.runner_down {
-                    ui.label(
-                        RichText::new("runner not answering")
-                            .color(p.accent_2_text)
-                            .strong(),
-                    )
-                    .on_hover_text("The wait cannot fire until Dispatch's runner answers");
-                }
+                silent_chips(ui, row);
             });
             if let Some(then) = &row.then {
                 ui.label(theme::meta_text(ui, format!("then: {then}")));

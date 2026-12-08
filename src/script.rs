@@ -36,6 +36,7 @@ const SETTINGS_WORDS: &[&str] = &[
     "pairing",
     "pairing-agent",
     "remote-devices",
+    "paired-hosts",
     "remote-listen",
     "restart-tmux-server",
 ];
@@ -995,6 +996,9 @@ fn settings_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         }),
         ["remote-devices"] => {
             app.ui_state.remote_dialog = Some(crate::ui::remote::RemoteDraft::open(app.core()));
+        }
+        ["paired-hosts"] => {
+            app.ui_state.hosts_dialog = Some(crate::ui::hosts::HostsDraft::default());
         }
         // `remote-listen lan 43187` puts the port on the local network.
         ["remote-listen", place, port] => {

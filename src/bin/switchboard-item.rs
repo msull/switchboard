@@ -48,7 +48,8 @@ const USAGE: &str = "usage:
   switchboard-item export [--since <YYYY-MM-DD>] [--json]
 An option's <word> is one word, with no spaces or commas. Anything longer
 than one line goes in a file passed with --detail-file. Only --on-ticket
-fires: --on is a note.";
+fires: --on is a note. --host names a Mac paired in Settings > Paired
+hosts; an arm there may ask you to run the same command again.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]

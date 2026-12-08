@@ -36,6 +36,7 @@ use crate::ports::agent::AgentLaunch;
 use crate::ports::controller::{ControllerEvent, Direction};
 use crate::ports::events::SessionEvent;
 use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
+use crate::ports::paired_hosts::{FoundHost, HostReport, HostWatch, PairRequest, PairedHost};
 use crate::ports::project_config::ProjectConfig;
 use crate::ports::remote::{Identity, PairedDevice, Scope};
 use crate::ports::round_files::Probed;
@@ -877,6 +878,36 @@ pub enum AppAction {
     },
     /// Hide the local network toast for this run.
     DismissLanNotice,
+    /// `paired-hosts.json`, read at start. An error leaves the pairings
+    /// unknown: nothing on another host is armed or ended until a start
+    /// reads it.
+    PairedHostsLoaded(Result<Vec<PairedHost>, String>),
+    /// Look up the host at the addresses typed in Settings, comma
+    /// separated, each given the default port when it has none.
+    LookUpHost {
+        addresses: String,
+    },
+    /// The lookup's answer.
+    HostFound(Result<FoundHost, String>),
+    /// Pair with the host last found, with the code its dialog shows.
+    PairHost {
+        code: String,
+    },
+    /// The pairing's answer: the record, its token already kept.
+    HostPaired(Result<PairedHost, String>),
+    /// Forget the pairing with this host and end the waits on it.
+    RemoveHostPairing(uuid::Uuid),
+    /// A save of `paired-hosts.json` came back.
+    PairedHostsSaved {
+        hosts: Vec<PairedHost>,
+        result: Result<(), String>,
+        then: crate::core::paired_hosts::HostsThen,
+    },
+    /// What the link found out about a paired host.
+    HostReported {
+        server_id: uuid::Uuid,
+        report: HostReport,
+    },
 }
 
 /// Work the shell performs on the core's behalf.
@@ -895,6 +926,26 @@ pub enum Effect {
     /// `identity.json` and `devices.json`, the remote port's files.
     SaveIdentity(Identity),
     SaveDevices(Vec<PairedDevice>),
+    /// Read `paired-hosts.json` (reports `PairedHostsLoaded`).
+    LoadPairedHosts,
+    /// Write `paired-hosts.json` (reports `PairedHostsSaved`).
+    SavePairedHosts {
+        hosts: Vec<PairedHost>,
+        then: crate::core::paired_hosts::HostsThen,
+    },
+    /// Look up a host at these addresses (reports `HostFound`).
+    LookUpHost(Vec<String>),
+    /// Pair with a looked-up host (reports `HostPaired`).
+    PairHost(PairRequest),
+    /// Delete a pairing's Keychain item: its token and pin.
+    ForgetHostToken(uuid::Uuid),
+    /// Read one ticket on a paired host once (reports `HostReported`).
+    ReadHostTicket {
+        host: PairedHost,
+        ticket: String,
+    },
+    /// Follow exactly these hosts and tickets.
+    FollowHosts(Vec<HostWatch>),
     /// Compose a fresh launch for an agent record (worker; reports `LaunchPrepared`).
     PrepareLaunch {
         id: RecordId,
@@ -1514,6 +1565,8 @@ pub struct AppCore {
     /// The agents whose ticket wait writes are failing and were said so;
     /// any save that lands for one removes it. Transient.
     pub(super) ticket_saves_failing: std::collections::BTreeSet<String>,
+    /// The hosts this Mac paired with, and what each last said.
+    pub(super) paired: crate::core::paired_hosts::PairedState,
 }
 
 impl AppCore {
@@ -1665,6 +1718,14 @@ impl AppCore {
             | AppAction::HostServerChecked(_)
             | AppAction::LanRefused { .. }
             | AppAction::DismissLanNotice => self.lan_action(action),
+            AppAction::PairedHostsLoaded(_)
+            | AppAction::LookUpHost { .. }
+            | AppAction::HostFound(_)
+            | AppAction::PairHost { .. }
+            | AppAction::HostPaired(_)
+            | AppAction::RemoveHostPairing(_)
+            | AppAction::PairedHostsSaved { .. }
+            | AppAction::HostReported { .. } => self.paired_action(action, now, &mut out),
 
             AppAction::StartWorkflow { .. }
             | AppAction::ShowWorkflow(_)
@@ -2498,6 +2559,7 @@ impl AppCore {
             self.finish_removal(id, project, out);
         }
         self.workflow_tick(now, out);
+        self.paired_tick(now, out);
     }
 
     fn expire_notices(&mut self, now: Clock) {

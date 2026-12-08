@@ -142,6 +142,10 @@ impl Gate {
             dispatch: Some(Box::new(FakeDispatch::default())),
             wake: None,
             updates: std::sync::Arc::new(switchboard::adapters::fakes::FakeUpdates::default()),
+            paired_hosts: Box::new(switchboard::adapters::paired_hosts::PairedHostFiles::new(
+                self.data_dir.clone(),
+            )),
+            host_link: Box::new(switchboard::adapters::fakes::FakeHostLink::default()),
         })
     }
 

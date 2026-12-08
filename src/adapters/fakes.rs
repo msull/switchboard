@@ -57,6 +57,96 @@ pub fn services() -> Services {
         dispatch: Some(Box::new(FakeDispatch::default())),
         wake: None,
         updates: Arc::new(FakeUpdates::default()),
+        paired_hosts: Box::new(FakePairedHosts::default()),
+        host_link: Box::new(FakeHostLink::default()),
+    }
+}
+
+/// `paired-hosts.json` in memory, shared so a test can read back what
+/// was saved or pre-fill what loads.
+#[derive(Debug, Clone, Default)]
+pub struct FakePairedHosts(pub Arc<Mutex<FakePairedHostsState>>);
+
+#[derive(Debug, Default)]
+pub struct FakePairedHostsState {
+    pub hosts: Vec<crate::ports::paired_hosts::PairedHost>,
+    /// Every load and save fails with this message.
+    pub fail: Option<String>,
+    pub saves: usize,
+}
+
+impl FakePairedHosts {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, FakePairedHostsState> {
+        self.0.lock().expect("fake paired hosts lock")
+    }
+}
+
+impl crate::ports::paired_hosts::HostStore for FakePairedHosts {
+    fn load(&self) -> Result<Vec<crate::ports::paired_hosts::PairedHost>, String> {
+        let state = self.state();
+        state.fail.clone().map_or(Ok(state.hosts.clone()), Err)
+    }
+    fn save(&self, hosts: &[crate::ports::paired_hosts::PairedHost]) -> Result<(), String> {
+        let mut state = self.state();
+        if let Some(e) = &state.fail {
+            return Err(e.clone());
+        }
+        state.hosts = hosts.to_vec();
+        state.saves += 1;
+        Ok(())
+    }
+}
+
+/// A host link that records what it was asked and reports what the
+/// test queued. A lookup or a pairing answers at once with `found` or
+/// `paired` when set.
+#[derive(Debug, Clone, Default)]
+pub struct FakeHostLink(pub Arc<Mutex<FakeHostLinkState>>);
+
+#[derive(Debug, Default)]
+pub struct FakeHostLinkState {
+    pub lookups: Vec<Vec<String>>,
+    pub pairs: Vec<crate::ports::paired_hosts::PairRequest>,
+    pub reads: Vec<(uuid::Uuid, String)>,
+    /// Every follow set it was given, oldest first.
+    pub follows: Vec<Vec<crate::ports::paired_hosts::HostWatch>>,
+    pub found: Option<Result<crate::ports::paired_hosts::FoundHost, String>>,
+    pub paired: Option<Result<crate::ports::paired_hosts::PairedHost, String>>,
+    /// What the next `poll` hands over.
+    pub events: Vec<crate::ports::paired_hosts::HostEvent>,
+}
+
+impl FakeHostLink {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, FakeHostLinkState> {
+        self.0.lock().expect("fake host link lock")
+    }
+}
+
+impl crate::ports::paired_hosts::HostLink for FakeHostLink {
+    fn lookup(&self, addresses: Vec<String>) {
+        let mut s = self.state();
+        s.lookups.push(addresses);
+        if let Some(found) = s.found.clone() {
+            s.events
+                .push(crate::ports::paired_hosts::HostEvent::Found(found));
+        }
+    }
+    fn pair(&self, request: crate::ports::paired_hosts::PairRequest) {
+        let mut s = self.state();
+        s.pairs.push(request);
+        if let Some(paired) = s.paired.clone() {
+            s.events
+                .push(crate::ports::paired_hosts::HostEvent::Paired(paired));
+        }
+    }
+    fn read(&self, host: crate::ports::paired_hosts::PairedHost, ticket: String) {
+        self.state().reads.push((host.server_id, ticket));
+    }
+    fn follow(&self, watches: Vec<crate::ports::paired_hosts::HostWatch>) {
+        self.state().follows.push(watches);
+    }
+    fn poll(&self) -> Vec<crate::ports::paired_hosts::HostEvent> {
+        std::mem::take(&mut self.state().events)
     }
 }
 

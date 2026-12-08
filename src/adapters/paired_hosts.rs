@@ -1,0 +1,1093 @@
+//! The hosts this Mac paired with: `paired-hosts.json` on disk, and the
+//! connections that follow their tickets.
+//!
+//! Every connection but a lookup is pinned to the key in the pairing's
+//! Keychain item, and that item alone: the file holds no key, so an
+//! address rewritten in it cannot get the token sent anywhere else. A
+//! lookup has no pin yet; it sends `GET /info` only, with no code and
+//! no token, and takes the key from the certificate the connection
+//! showed.
+//!
+//! A follow is one thread per host: `/info`, then the events socket with
+//! the bearer token, then a read of every watched ticket, and again on
+//! every `tickets` frame. A read pass is the ticket list first, since
+//! only the list says whether the host's runner answered, so a later
+//! 404 is a real absence. The thread pings every [`PING_EVERY`] and
+//! drops a socket that sent nothing for [`DEAD_AFTER`], since a host
+//! sends no heartbeat and a dead link reads like an idle one.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use switchboard_mcp::http::{self, Failure, Reply, Tls};
+use switchboard_mcp::pin::{pinned_client, spki_sha256_of_cert};
+use tungstenite::client::IntoClientRequest as _;
+use uuid::Uuid;
+
+use crate::adapters::store::JsonStore;
+use crate::ports::dispatch::{DecisionView, TicketView};
+use crate::ports::paired_hosts::{
+    Broken, FoundHost, HostEvent, HostLink, HostReport, HostStore, HostTicket, HostWatch,
+    PAIRED_HOSTS_FILE, PAIRED_HOSTS_SCHEMA_VERSION, PairRequest, PairedHost, PairedHostsFile,
+    token_account,
+};
+use crate::ports::remote::Scope;
+use crate::ports::secrets::SecretStore;
+
+// --- the file
+
+/// `paired-hosts.json` in the data directory.
+pub struct PairedHostFiles {
+    dir: PathBuf,
+}
+
+impl PairedHostFiles {
+    #[must_use]
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join(PAIRED_HOSTS_FILE)
+    }
+
+    /// The file's version, `None` when it is missing, an error when it
+    /// is there and unreadable.
+    fn version_on_disk(&self) -> Result<Option<u64>, String> {
+        let path = self.path();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .map(Some)
+            .ok_or_else(|| format!("{}: no schema_version", path.display()))
+    }
+}
+
+impl HostStore for PairedHostFiles {
+    fn load(&self) -> Result<Vec<PairedHost>, String> {
+        let path = self.path();
+        let Some(version) = self.version_on_disk()? else {
+            return Ok(Vec::new());
+        };
+        if version > u64::from(PAIRED_HOSTS_SCHEMA_VERSION) {
+            return Err(format!("{} is from a newer build", path.display()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice::<PairedHostsFile>(&bytes)
+            .map(|f| f.hosts)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn save(&self, hosts: &[PairedHost]) -> Result<(), String> {
+        // A file this build cannot read is reported at load and never
+        // written over, so nothing in it is lost to a guess.
+        if let Some(v) = self.version_on_disk()?
+            && v > u64::from(PAIRED_HOSTS_SCHEMA_VERSION)
+        {
+            return Err(format!(
+                "{} is from a newer build; not writing over it",
+                self.path().display()
+            ));
+        }
+        let file = PairedHostsFile {
+            schema_version: PAIRED_HOSTS_SCHEMA_VERSION,
+            hosts: hosts.to_vec(),
+        };
+        let json = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+        JsonStore::write_atomic(&self.dir, &self.path(), &json, true).map_err(|e| e.to_string())
+    }
+}
+
+// --- the Keychain item
+
+/// What the pairing's Keychain item holds: the token and the key it may
+/// be sent to.
+#[derive(Serialize, Deserialize)]
+struct Credentials {
+    token: String,
+    spki_sha256: String,
+}
+
+/// The pairing's token and pin, or why there are none.
+fn credentials(secrets: &dyn SecretStore, token_id: Uuid) -> Result<Credentials, HostReport> {
+    match secrets.get(&token_account(token_id)) {
+        Ok(Some(text)) => {
+            serde_json::from_str(&text).map_err(|_| HostReport::Broken(Broken::TokenMissing))
+        }
+        Ok(None) => Err(HostReport::Broken(Broken::TokenMissing)),
+        // A Keychain that does not answer now may answer later, as
+        // `load_identity` treats its own key.
+        Err(e) => Err(HostReport::Silent(format!("the Keychain: {e}"))),
+    }
+}
+
+// --- lookup's verifier
+
+/// A verifier that takes any certificate whose holder proves it has the
+/// key: lookup's alone, which sends nothing secret and reads the key
+/// for the owner to compare.
+#[derive(Debug)]
+struct AnyKey {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for AnyKey {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn any_key_client() -> Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyKey { provider }))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+// --- what the port says
+
+/// What a failed exchange means for a pairing: a key other than the
+/// pinned one breaks it; anything else is a host not answering.
+fn report_of(failure: &Failure) -> HostReport {
+    match failure {
+        Failure::Pin => HostReport::Broken(Broken::KeyChanged),
+        Failure::Io(e) | Failure::Unanswered(e) => HostReport::Silent(silent_text(e)),
+    }
+}
+
+/// A connect error as Settings and a refusal show it. A denied dial
+/// looks like an unreachable host, so the line names the setting.
+fn silent_text(error: &str) -> String {
+    format!(
+        "{error}; if the host is up, check System Settings > Privacy & Security > Local Network for Switchboard"
+    )
+}
+
+/// A reply that is not 2xx: a 401 breaks the pairing.
+fn refused(reply: &Reply) -> HostReport {
+    if reply.status == 401 {
+        return HostReport::Broken(Broken::Refused);
+    }
+    let (code, message) = reply.error();
+    HostReport::Silent(format!("{}: {code}: {message}", reply.status))
+}
+
+/// A path segment for a ticket id, or `None` for one that cannot be
+/// named in a path.
+fn segment(id: &str) -> Option<&str> {
+    (!id.is_empty()
+        && !id
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '%' | ' ') || c.is_control()))
+    .then_some(id)
+}
+
+/// A ticket as `GET /dispatch/tickets/<id>` shows it, as the runner's
+/// own view: what a wait judges. The current stage is named, so its
+/// index is its place among the stages, past the last when none.
+#[must_use]
+pub fn view_of(detail: &serde_json::Value) -> TicketView {
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+    let stages: Vec<String> = detail["stages"]
+        .as_array()
+        .map(|a| a.iter().filter_map(text).collect())
+        .unwrap_or_default();
+    let stage = detail["stage"]
+        .as_str()
+        .and_then(|name| stages.iter().position(|s| s == name))
+        .unwrap_or(stages.len());
+    let decisions = detail["decisions"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|d| DecisionView {
+                    id: text(&d["id"]).unwrap_or_default(),
+                    stage: text(&d["stage"]).unwrap_or_default(),
+                    name: text(&d["name"]).unwrap_or_default(),
+                    state: text(&d["state"]).unwrap_or_default(),
+                    head: text(&d["head"]),
+                    ..DecisionView::default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    TicketView {
+        id: text(&detail["id"]).unwrap_or_default(),
+        project: text(&detail["project"]).unwrap_or_default(),
+        title: text(&detail["title"]).unwrap_or_default(),
+        state: text(&detail["state"]).unwrap_or_default(),
+        reason: text(&detail["reason"]),
+        stages,
+        stage,
+        decisions,
+        ..TicketView::default()
+    }
+}
+
+// --- the dead link
+
+/// How often a follow pings its socket.
+pub const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a socket may send nothing, pongs included, before it is
+/// taken for dead.
+pub const DEAD_AFTER: Duration = Duration::from_secs(75);
+
+/// The longest wait between two tries to reach a host.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// How long a reader blocks before it looks up.
+const TICK: Duration = Duration::from_millis(500);
+
+/// Whether a link that last heard from its host `quiet` ago is dead.
+#[must_use]
+pub fn dead(quiet: Duration) -> bool {
+    quiet >= DEAD_AFTER
+}
+
+/// Whether a link that last pinged `since` ago pings now.
+#[must_use]
+pub fn ping_due(since: Duration) -> bool {
+    since >= PING_EVERY
+}
+
+/// The wait after `last`, doubling to [`BACKOFF_MAX`].
+#[must_use]
+pub fn next_backoff(last: Duration) -> Duration {
+    (last * 2).min(BACKOFF_MAX)
+}
+
+// --- the link
+
+/// One host's thread as the link holds it.
+struct Follow {
+    token_id: Uuid,
+    addresses: Vec<String>,
+    tickets: Arc<Mutex<Vec<String>>>,
+    /// Set when a ticket is newly watched, so the thread reads it.
+    nudge: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+/// What a thread needs to report.
+#[derive(Clone)]
+struct Reporter {
+    tx: Sender<HostEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Reporter {
+    fn send(&self, event: HostEvent) {
+        let _ = self.tx.send(event);
+        (self.wake)();
+    }
+
+    fn report(&self, server_id: Uuid, report: HostReport) {
+        self.send(HostEvent::Report { server_id, report });
+    }
+}
+
+/// The real link: threads that dial paired hosts over the pinned
+/// client. `wake` repaints the frame that drains them.
+pub struct HostThreads {
+    secrets: Arc<dyn SecretStore>,
+    reporter: Reporter,
+    rx: Mutex<Receiver<HostEvent>>,
+    follows: Mutex<HashMap<Uuid, Follow>>,
+}
+
+impl HostThreads {
+    #[must_use]
+    pub fn new(secrets: Arc<dyn SecretStore>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            secrets,
+            reporter: Reporter { tx, wake },
+            rx: Mutex::new(rx),
+            follows: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Drop for HostThreads {
+    fn drop(&mut self) {
+        for f in self
+            .follows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            f.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl HostLink for HostThreads {
+    fn lookup(&self, addresses: Vec<String>) {
+        let reporter = self.reporter.clone();
+        std::thread::spawn(move || reporter.send(HostEvent::Found(lookup(&addresses))));
+    }
+
+    fn pair(&self, request: PairRequest) {
+        let reporter = self.reporter.clone();
+        let secrets = Arc::clone(&self.secrets);
+        std::thread::spawn(move || {
+            reporter.send(HostEvent::Paired(pair(secrets.as_ref(), &request)));
+        });
+    }
+
+    fn read(&self, host: PairedHost, ticket: String) {
+        let reporter = self.reporter.clone();
+        let secrets = Arc::clone(&self.secrets);
+        std::thread::spawn(move || {
+            let server_id = host.server_id;
+            let tickets = [ticket];
+            if let Err(report) = info_and_read(secrets.as_ref(), &host, &tickets, &reporter) {
+                reporter.report(server_id, report);
+            }
+        });
+    }
+
+    fn follow(&self, watches: Vec<HostWatch>) {
+        let mut follows = self.follows.lock().unwrap_or_else(PoisonError::into_inner);
+        follows.retain(|id, f| {
+            let kept = watches.iter().any(|w| {
+                w.host.server_id == *id
+                    && w.host.token_id == f.token_id
+                    && w.host.addresses == f.addresses
+            });
+            if !kept {
+                f.stop.store(true, Ordering::SeqCst);
+            }
+            kept
+        });
+        for watch in watches {
+            if let Some(f) = follows.get(&watch.host.server_id) {
+                let mut tickets = f.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+                if watch.tickets.iter().any(|t| !tickets.contains(t)) {
+                    f.nudge.store(true, Ordering::SeqCst);
+                }
+                *tickets = watch.tickets;
+                continue;
+            }
+            let follow = Follow {
+                token_id: watch.host.token_id,
+                addresses: watch.host.addresses.clone(),
+                tickets: Arc::new(Mutex::new(watch.tickets)),
+                nudge: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(AtomicBool::new(false)),
+            };
+            let run = Run {
+                host: watch.host.clone(),
+                tickets: Arc::clone(&follow.tickets),
+                nudge: Arc::clone(&follow.nudge),
+                stop: Arc::clone(&follow.stop),
+                secrets: Arc::clone(&self.secrets),
+                reporter: self.reporter.clone(),
+            };
+            std::thread::spawn(move || run.follow());
+            follows.insert(watch.host.server_id, follow);
+        }
+    }
+
+    fn poll(&self) -> Vec<HostEvent> {
+        self.rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_iter()
+            .collect()
+    }
+}
+
+/// `/info` at the first address that answers, with any key; the key is
+/// the certificate's.
+fn lookup(addresses: &[String]) -> Result<FoundHost, String> {
+    let config = any_key_client()?;
+    let (tls, address) = http::connect_config(addresses, &config, http::TIMEOUT)
+        .map_err(|e| silent_text(&e.to_string()))?;
+    let spki = tls
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .and_then(|c| spki_sha256_of_cert(c))
+        .ok_or("the host showed no certificate")?;
+    let reply = http::request_on(tls, address.clone(), "GET", "/api/v1/info", None, None)
+        .map_err(|e| e.to_string())?;
+    if !reply.ok() {
+        let (code, message) = reply.error();
+        return Err(format!("{address}: {code}: {message}"));
+    }
+    let body = reply.body();
+    let server_id = body["server_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or("the host sent no server id; is it a Switchboard?")?;
+    Ok(FoundHost {
+        addresses: addresses.to_vec(),
+        server_id,
+        name: body["server_name"].as_str().unwrap_or_default().to_owned(),
+        spki_sha256: spki,
+        pairing_open: body["pairing_open"].as_bool().unwrap_or(false),
+        tickets: serves_tickets(body),
+    })
+}
+
+fn serves_tickets(info: &serde_json::Value) -> bool {
+    info["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|v| v == "tickets"))
+}
+
+/// The pair call, pinned to the key the owner compared, and the token
+/// and pin kept in a fresh Keychain item.
+fn pair(secrets: &dyn SecretStore, request: &PairRequest) -> Result<PairedHost, String> {
+    let config = pinned_client(&request.spki_sha256)?;
+    let body = serde_json::json!({
+        "code": request.code.trim(),
+        "device_name": request.device_name,
+        "spki_sha256": request.spki_sha256,
+        "scope": request.scope.word(),
+    });
+    let reply = http::request_config(
+        &request.addresses,
+        &config,
+        "POST",
+        "/api/v1/pair",
+        None,
+        Some(&body),
+    )
+    .map_err(|e| match e {
+        Failure::Pin => "the host's key is not the one looked up; look it up again".to_owned(),
+        other => silent_text(&other.to_string()),
+    })?;
+    if !reply.ok() {
+        let (code, message) = reply.error();
+        return Err(format!("pairing refused: {code}: {message}"));
+    }
+    let b = reply.body();
+    if b["server_id"].as_str() != Some(request.server_id.to_string().as_str()) {
+        return Err("the host that answered is not the one looked up".into());
+    }
+    let token = b["token"].as_str().ok_or("the host sent no token")?;
+    let scope = match b["scope"].as_str() {
+        Some("control") => Scope::Control,
+        _ => Scope::Read,
+    };
+    let token_id = Uuid::new_v4();
+    let item = serde_json::to_string(&Credentials {
+        token: token.to_owned(),
+        spki_sha256: request.spki_sha256.clone(),
+    })
+    .map_err(|e| e.to_string())?;
+    secrets
+        .set(&token_account(token_id), &item)
+        .map_err(|e| format!("the Keychain did not take the token: {e}"))?;
+    Ok(PairedHost {
+        server_id: request.server_id,
+        name: request.name.clone(),
+        addresses: request.addresses.clone(),
+        scope,
+        paired: SystemTime::now(),
+        token_id,
+        broken: None,
+    })
+}
+
+/// A pinned exchange with the pairing's token.
+struct Pinned<'a> {
+    host: &'a PairedHost,
+    config: Arc<ClientConfig>,
+    token: String,
+}
+
+impl Pinned<'_> {
+    fn open<'a>(secrets: &dyn SecretStore, host: &'a PairedHost) -> Result<Pinned<'a>, HostReport> {
+        let creds = credentials(secrets, host.token_id)?;
+        let config = pinned_client(&creds.spki_sha256).map_err(HostReport::Silent)?;
+        Ok(Pinned {
+            host,
+            config,
+            token: creds.token,
+        })
+    }
+
+    fn get(&self, path: &str) -> Result<Reply, HostReport> {
+        http::request_config(
+            &self.host.addresses,
+            &self.config,
+            "GET",
+            path,
+            Some(&self.token),
+            None,
+        )
+        .map_err(|e| report_of(&e))
+    }
+
+    /// `/info`, reported: whether the host serves tickets.
+    fn info(&self, reporter: &Reporter) -> Result<bool, HostReport> {
+        let reply = self.get("/api/v1/info")?;
+        if !reply.ok() {
+            return Err(refused(&reply));
+        }
+        let body = reply.body();
+        let tickets = serves_tickets(body);
+        reporter.report(
+            self.host.server_id,
+            HostReport::Reached {
+                name: body["server_name"]
+                    .as_str()
+                    .unwrap_or(&self.host.name)
+                    .to_owned(),
+                tickets,
+            },
+        );
+        Ok(tickets)
+    }
+
+    /// The list, for whether the runner answers, then each ticket.
+    fn read_pass(&self, tickets: &[String], reporter: &Reporter) -> Result<(), HostReport> {
+        if tickets.is_empty() {
+            return Ok(());
+        }
+        let list = self.get("/api/v1/dispatch/tickets")?;
+        if !list.ok() {
+            return Err(refused(&list));
+        }
+        let connected = list.body()["connected"].as_bool().unwrap_or(false);
+        for ticket in tickets {
+            let Some(id) = segment(ticket) else {
+                continue;
+            };
+            let reply = self.get(&format!("/api/v1/dispatch/tickets/{id}"))?;
+            let view = match reply.status {
+                200..=299 => Some(Box::new(view_of(reply.body()))),
+                404 => None,
+                _ => return Err(refused(&reply)),
+            };
+            reporter.report(
+                self.host.server_id,
+                HostReport::Ticket {
+                    ticket: ticket.clone(),
+                    read: HostTicket { connected, view },
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The events socket, with the token.
+    fn events(&self) -> Result<tungstenite::WebSocket<Tls>, HostReport> {
+        let (tls, _) = http::connect_config(&self.host.addresses, &self.config, http::TIMEOUT)
+            .map_err(|e| report_of(&e))?;
+        let mut request = "wss://localhost/api/v1/events"
+            .into_client_request()
+            .map_err(|e| HostReport::Silent(e.to_string()))?;
+        let bearer = format!("Bearer {}", self.token)
+            .parse()
+            .map_err(|_| HostReport::Broken(Broken::TokenMissing))?;
+        request.headers_mut().insert("Authorization", bearer);
+        let (ws, _) = tungstenite::client(request, tls).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
+                if r.status() == 401 =>
+            {
+                HostReport::Broken(Broken::Refused)
+            }
+            e => HostReport::Silent(format!("event stream: {e}")),
+        })?;
+        ws.get_ref()
+            .sock
+            .set_read_timeout(Some(TICK))
+            .map_err(|e| HostReport::Silent(e.to_string()))?;
+        Ok(ws)
+    }
+}
+
+/// A one-shot read: `/info`, then the tickets.
+fn info_and_read(
+    secrets: &dyn SecretStore,
+    host: &PairedHost,
+    tickets: &[String],
+    reporter: &Reporter,
+) -> Result<(), HostReport> {
+    let pinned = Pinned::open(secrets, host)?;
+    if pinned.info(reporter)? {
+        pinned.read_pass(tickets, reporter)?;
+    }
+    Ok(())
+}
+
+/// One follow's thread.
+struct Run {
+    host: PairedHost,
+    tickets: Arc<Mutex<Vec<String>>>,
+    nudge: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    secrets: Arc<dyn SecretStore>,
+    reporter: Reporter,
+}
+
+/// How a connected stretch ended.
+enum Ended {
+    Stopped,
+    /// Reconnect at once: the host asked for a resync.
+    Again,
+    Failed(HostReport),
+}
+
+impl Run {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn watched(&self) -> Vec<String> {
+        self.tickets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sleep `d` in ticks, so a stop is seen within one.
+    fn pause(&self, d: Duration) {
+        let until = Instant::now() + d;
+        while !self.stopped() && Instant::now() < until {
+            std::thread::sleep(TICK.min(until.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    fn follow(self) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            if self.stopped() {
+                return;
+            }
+            match self.connected() {
+                Ended::Stopped => return,
+                Ended::Again => backoff = Duration::from_secs(1),
+                Ended::Failed(report) => {
+                    if self.stopped() {
+                        return;
+                    }
+                    let broken = matches!(report, HostReport::Broken(_));
+                    self.reporter.report(self.host.server_id, report);
+                    if broken {
+                        return;
+                    }
+                    self.pause(backoff);
+                    backoff = next_backoff(backoff);
+                }
+            }
+        }
+    }
+
+    /// One connection: `/info`, the socket, a read, then a read on
+    /// every `tickets` frame until it ends.
+    fn connected(&self) -> Ended {
+        let pinned = match Pinned::open(self.secrets.as_ref(), &self.host) {
+            Ok(p) => p,
+            Err(r) => return Ended::Failed(r),
+        };
+        match pinned.info(&self.reporter) {
+            Ok(true) => {}
+            // Too old to serve tickets: look again later, in case it
+            // is updated.
+            Ok(false) => {
+                self.pause(BACKOFF_MAX);
+                return Ended::Again;
+            }
+            Err(r) => return Ended::Failed(r),
+        }
+        let mut ws = match pinned.events() {
+            Ok(ws) => ws,
+            Err(r) => return Ended::Failed(r),
+        };
+        let mut dirty = true;
+        let mut heard = Instant::now();
+        let mut last_ping = Instant::now();
+        let mut draining: Option<Instant> = None;
+        loop {
+            if self.stopped() {
+                let _ = ws.close(None);
+                return Ended::Stopped;
+            }
+            if self.nudge.swap(false, Ordering::SeqCst) {
+                dirty = true;
+            }
+            match ws.read() {
+                Ok(tungstenite::Message::Text(text)) => {
+                    heard = Instant::now();
+                    let frame: serde_json::Value =
+                        serde_json::from_str(text.as_str()).unwrap_or_default();
+                    if frame["type"] == "resync_required" {
+                        return Ended::Again;
+                    }
+                    if frame["resource"]["kind"] == "tickets" {
+                        dirty = true;
+                    }
+                    // Frames already queued are drained into one pass,
+                    // for a tick at most: a busy host is never quiet.
+                    if draining.get_or_insert_with(Instant::now).elapsed() < TICK {
+                        continue;
+                    }
+                }
+                Ok(tungstenite::Message::Close(_)) => {
+                    return Ended::Failed(HostReport::Silent("the host closed the link".into()));
+                }
+                Ok(_) => heard = Instant::now(),
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Ended::Failed(HostReport::Silent(e.to_string())),
+            }
+            if dead(heard.elapsed()) {
+                return Ended::Failed(HostReport::Silent(format!(
+                    "no answer for {} s",
+                    DEAD_AFTER.as_secs()
+                )));
+            }
+            if ping_due(last_ping.elapsed()) {
+                last_ping = Instant::now();
+                if let Err(e) = ws.send(tungstenite::Message::Ping(Vec::new().into())) {
+                    return Ended::Failed(HostReport::Silent(e.to_string()));
+                }
+            }
+            draining = None;
+            if dirty {
+                dirty = false;
+                if let Err(r) = pinned.read_pass(&self.watched(), &self.reporter) {
+                    return Ended::Failed(r);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::fakes::FakeSecrets;
+
+    fn host(token_id: Uuid) -> PairedHost {
+        PairedHost {
+            server_id: Uuid::from_u128(7),
+            name: "studio".into(),
+            addresses: vec!["studio.local:43187".into()],
+            scope: Scope::Read,
+            paired: SystemTime::UNIX_EPOCH,
+            token_id,
+            broken: None,
+        }
+    }
+
+    #[test]
+    fn the_file_round_trips_and_a_newer_one_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = PairedHostFiles::new(dir.path().to_path_buf());
+        assert_eq!(files.load().unwrap(), Vec::new());
+        let hosts = vec![host(Uuid::from_u128(9))];
+        files.save(&hosts).unwrap();
+        assert_eq!(files.load().unwrap(), hosts);
+        let text = std::fs::read_to_string(dir.path().join(PAIRED_HOSTS_FILE)).unwrap();
+        assert!(
+            !text.contains("spki") && !text.contains("token\""),
+            "{text}"
+        );
+
+        std::fs::write(
+            dir.path().join(PAIRED_HOSTS_FILE),
+            r#"{"schema_version": 99, "hosts": []}"#,
+        )
+        .unwrap();
+        assert!(files.load().unwrap_err().contains("newer build"));
+        assert!(files.save(&hosts).unwrap_err().contains("newer build"));
+
+        std::fs::write(dir.path().join(PAIRED_HOSTS_FILE), "{not json").unwrap();
+        assert!(files.load().is_err());
+        assert!(files.save(&hosts).is_err(), "a malformed file stays");
+    }
+
+    #[test]
+    fn a_ticket_read_becomes_the_runners_view() {
+        let detail = serde_json::json!({
+            "id": "t1",
+            "state": "active",
+            "reason": null,
+            "stage": "review",
+            "stages": ["plan", "review", "build"],
+            "decisions": [
+                {"id": "d1", "name": "finalize", "state": "pending", "head": "abc123", "extra": 1},
+                {"id": "d0", "name": "lanes", "state": "answered"}
+            ],
+            "unknown": {"nested": true}
+        });
+        let view = view_of(&detail);
+        assert_eq!(view.stage, 1);
+        assert_eq!(view.decisions.len(), 2);
+        assert_eq!(view.decisions[0].head.as_deref(), Some("abc123"));
+        assert_eq!(view.decisions[1].head, None, "an older host sends none");
+        let done = view_of(&serde_json::json!({
+            "id": "t1", "state": "closed", "reason": "done", "stage": null,
+            "stages": ["plan", "build"]
+        }));
+        assert_eq!(done.stage, 2, "past the last");
+        assert_eq!(done.reason.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn a_link_is_dead_after_seventy_five_quiet_seconds_and_pings_every_thirty() {
+        assert!(!dead(Duration::from_secs(74)));
+        assert!(dead(Duration::from_secs(75)));
+        assert!(!ping_due(Duration::from_secs(29)));
+        assert!(ping_due(Duration::from_secs(30)));
+        let mut b = Duration::from_secs(1);
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            seen.push(b.as_secs());
+            b = next_backoff(b);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_item_breaks_the_pairing_and_a_keychain_error_does_not() {
+        let secrets = FakeSecrets::default();
+        let id = Uuid::from_u128(3);
+        assert!(matches!(
+            credentials(&secrets, id),
+            Err(HostReport::Broken(Broken::TokenMissing))
+        ));
+        secrets.set(&token_account(id), "garbage").unwrap();
+        assert!(matches!(
+            credentials(&secrets, id),
+            Err(HostReport::Broken(Broken::TokenMissing))
+        ));
+        secrets
+            .set(&token_account(id), r#"{"token":"t","spki_sha256":"ab"}"#)
+            .unwrap();
+        assert_eq!(
+            credentials(&secrets, id).ok().map(|c| c.token),
+            Some("t".into())
+        );
+    }
+
+    type Served = rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>;
+
+    /// A TLS listener with a fresh key that hands each connection to
+    /// `serve`; its address and its pin.
+    fn listener(serve: impl Fn(Served) + Send + Sync + 'static) -> (String, String) {
+        use rcgen::PublicKeyData as _;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin = switchboard_mcp::pin::sha256_hex(&key.subject_public_key_info());
+        let der = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], der.into())
+            .unwrap(),
+        );
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap().to_string();
+        let serve = Arc::new(serve);
+        std::thread::spawn(move || {
+            for stream in tcp.incoming() {
+                let Ok(stream) = stream else { return };
+                let serve = Arc::clone(&serve);
+                let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                std::thread::spawn(move || serve(rustls::StreamOwned::new(conn, stream)));
+            }
+        });
+        (addr, pin)
+    }
+
+    /// A host whose events socket is never quiet: a session frame every
+    /// 50 ms, and one ticket to read.
+    fn busy(mut s: Served) {
+        use std::io::{Read as _, Write as _};
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let path = head.split_whitespace().nth(1).unwrap_or_default();
+        if path == "/api/v1/events" {
+            let key = head
+                .lines()
+                .filter_map(|l| l.split_once(": "))
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                .map(|(_, key)| key)
+                .unwrap();
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let _ = write!(
+                s,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let frame = br#"{"resource":{"kind":"sessions"}}"#;
+            let len = u8::try_from(frame.len()).unwrap();
+            // An unmasked text frame, as a server sends one.
+            while s
+                .write_all(&[&[0x81, len], &frame[..]].concat())
+                .and_then(|()| s.flush())
+                .is_ok()
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return;
+        }
+        let body = match path {
+            "/api/v1/info" => r#"{"body":{"server_name":"studio","capabilities":["tickets"]}}"#,
+            "/api/v1/dispatch/tickets" => r#"{"body":{"connected":true}}"#,
+            _ => r#"{"body":{"id":"t1"}}"#,
+        };
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.conn.send_close_notify();
+        let _ = s.flush();
+    }
+
+    #[test]
+    fn a_host_that_is_never_quiet_still_has_its_tickets_read() {
+        let (addr, pin) = listener(busy);
+        let secrets = FakeSecrets::default();
+        let mut h = host(Uuid::from_u128(5));
+        h.addresses = vec![addr];
+        secrets
+            .set(
+                &h.account(),
+                &format!(r#"{{"token":"t","spki_sha256":"{pin}"}}"#),
+            )
+            .unwrap();
+        let link = HostThreads::new(Arc::new(secrets), Arc::new(|| {}));
+        link.follow(vec![HostWatch {
+            host: h,
+            tickets: vec!["t1".into()],
+        }]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !link.poll().iter().any(|e| {
+            matches!(
+                e,
+                HostEvent::Report {
+                    report: HostReport::Ticket { .. },
+                    ..
+                }
+            )
+        }) {
+            assert!(Instant::now() < deadline, "no read pass ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_address_rewritten_to_another_key_is_sent_no_token() {
+        let told = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&told);
+        let (stranger, _) = listener(move |mut s| {
+            use std::io::Read as _;
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = s.read(&mut buf)
+                && String::from_utf8_lossy(&buf[..n]).contains("Bearer")
+            {
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+        let (_, pin) = listener(|_| {});
+        let secrets = FakeSecrets::default();
+        let mut h = host(Uuid::from_u128(5));
+        h.addresses = vec![stranger];
+        secrets
+            .set(
+                &h.account(),
+                &format!(r#"{{"token":"secret-token","spki_sha256":"{pin}"}}"#),
+            )
+            .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let reporter = Reporter {
+            tx,
+            wake: Arc::new(|| {}),
+        };
+        let result = info_and_read(&secrets, &h, &["t1".into()], &reporter);
+        assert_eq!(result, Err(HostReport::Broken(Broken::KeyChanged)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !told.load(Ordering::SeqCst),
+            "no token went to the stranger"
+        );
+    }
+}
