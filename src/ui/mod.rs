@@ -265,6 +265,12 @@ pub struct UiState {
     /// Options chosen on an items card and not yet sent: `(agent as
     /// drawn, item key)` to the option word. Send takes them all at once.
     pub item_staged: crate::core::items::Staged,
+    /// The text of each "other" chosen on an items card, keyed as
+    /// `item_staged`; dropped when its row stops waiting.
+    pub item_own: crate::core::items::Staged,
+    /// Each items card's message box, by lower-case agent name. Cleared
+    /// by a Send; a message the core could not type comes back here.
+    pub item_messages: HashMap<String, String>,
     /// Prompts primed for a session's Prompt Box editor (a clone's or a
     /// discard's, or an editor Send that found no pane, from the core; or
     /// one whose write failed, which the app puts back), taken when that
@@ -403,6 +409,8 @@ impl Default for UiState {
             sending: HashSet::new(),
             ask_drafts: HashMap::new(),
             item_staged: HashMap::new(),
+            item_own: HashMap::new(),
+            item_messages: HashMap::new(),
             primed: HashMap::new(),
             terminals: HashMap::new(),
             applied_theme: None,

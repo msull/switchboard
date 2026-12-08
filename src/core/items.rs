@@ -186,7 +186,9 @@ pub struct Fired {
 pub enum AnsweredBy {
     /// The owner typed it in the pane and the agent recorded it.
     Typed,
-    /// The owner tapped an option on the board.
+    /// The board recorded it: an option the owner tapped, or an answer in
+    /// their own words. The history line tells which (`tapped "..."` from
+    /// [`tap`], `other "..."` from [`tap_own`]).
     Tapped,
 }
 
@@ -379,6 +381,119 @@ pub fn typed_batch(answers: &[(String, String)]) -> String {
         .map(|(key, word)| typed_answer(key, word))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// What the board stages for a row whose "other" is chosen. It has a
+/// space, so it can never be an option word, even if the options change.
+pub const OWN_CHOICE: &str = "own words";
+
+/// The option word an agent may give itself; a question that has one
+/// gets no second "other" from the board.
+pub const OTHER_WORD: &str = "other";
+
+/// The most characters one items send types, what is already held for
+/// the pane included. Typed text past 4.2 KB was never measured
+/// (`spikes/20261207-2116-typed-newline`).
+pub const SEND_MAX: usize = 4000;
+
+/// Why the board types nothing into a Codex agent's pane.
+const CODEX_REFUSAL: &str = "Codex takes typed answers only";
+
+/// The most characters an answer in the owner's own words keeps.
+pub const OWN_MAX: usize = TEXT_MAX;
+
+/// What starts the owner's message in a typed send.
+pub const MESSAGE_LABEL: &str = "Owner message: ";
+
+/// The line that answers `key` in the owner's own words: `d7 other: ship
+/// it, but not on Friday`. The text runs to the end of the line, so it
+/// needs no escaping.
+#[must_use]
+pub fn typed_own(key: &str, text: &str) -> String {
+    format!("{} {OTHER_WORD}: {text}", key.to_ascii_lowercase())
+}
+
+/// An own-words answer as it is recorded and typed: every line break
+/// and run of spaces folded into one space, trimmed, cut at [`OWN_MAX`].
+/// Empty when nothing is left.
+#[must_use]
+pub fn own_text(text: &str) -> String {
+    let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    cut(&folded, OWN_MAX)
+}
+
+/// The owner's message as it is typed: line breaks as LF, trimmed, and
+/// `None` when blank.
+#[must_use]
+pub fn message_text(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// What one items send hands the pane, joined with any send that is
+/// still held for it: the option words for one comma-joined line, one
+/// line per own-words answer, and the owner's messages, each labelled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldSend {
+    /// `d5 file, d6 no`, or empty.
+    pub words: String,
+    /// Each [`typed_own`] line, in card order.
+    pub own: Vec<String>,
+    /// Each message as sent, without its label.
+    pub messages: Vec<String>,
+}
+
+impl HeldSend {
+    /// Only option words: typed through the one-line path
+    /// (`Effect::SendAnswer`).
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.own.is_empty() && self.messages.is_empty()
+    }
+
+    /// `later` after this one. Option words stay on one line, never
+    /// mixed into the own-words or message lines.
+    pub fn join(&mut self, later: Self) {
+        if self.words.is_empty() {
+            self.words = later.words;
+        } else if !later.words.is_empty() {
+            self.words.push_str(", ");
+            self.words.push_str(&later.words);
+        }
+        self.own.extend(later.own);
+        self.messages.extend(later.messages);
+    }
+
+    /// The text typed: the words line when there is one, then the own
+    /// lines, then each message after its label.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let words = (!self.words.is_empty()).then(|| self.words.clone());
+        words
+            .into_iter()
+            .chain(self.own.iter().cloned())
+            .chain(self.messages.iter().map(|m| format!("{MESSAGE_LABEL}{m}")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Why an items send is refused: the item it names, if any, and the
+/// reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendBlock {
+    pub key: Option<String>,
+    pub why: String,
+}
+
+impl SendBlock {
+    fn on(key: &str, why: impl Into<String>) -> Self {
+        Self {
+            key: Some(normal_key(key)),
+            why: why.into(),
+        }
+    }
 }
 
 /// `text` as one trimmed line of at most `max` characters, or an error
@@ -1025,6 +1140,40 @@ pub fn tap(store: &ItemStore, key: &str, word: &str, now: SystemTime) -> Result<
     Ok(next)
 }
 
+/// The record of an answer in the owner's own words to a question with
+/// options, recorded as tapped since the board recorded it. `text` is
+/// already one line ([`own_text`]).
+///
+/// # Errors
+/// The item is missing, not a question with options, or already
+/// answered.
+pub fn tap_own(
+    store: &ItemStore,
+    key: &str,
+    text: &str,
+    now: SystemTime,
+) -> Result<ItemStore, String> {
+    let mut next = store.clone();
+    let item = next.item_mut(key)?;
+    if item.state != ItemState::NeedsAnswer || item.options.is_empty() {
+        return Err(format!("{} is not a question with options", item.key));
+    }
+    if item.answer.is_some() {
+        return Err(format!("{} is already answered", item.key));
+    }
+    item.answer = Some(ItemAnswer {
+        words: text.to_owned(),
+        by: AnsweredBy::Tapped,
+        at: now,
+    });
+    item.note(
+        now,
+        HistoryKind::Answered,
+        format!("{OTHER_WORD} \"{text}\""),
+    );
+    Ok(next)
+}
+
 /// One item as the wire carries it.
 #[must_use]
 pub fn item_view(item: &Item, now: SystemTime) -> wire::ItemView {
@@ -1158,6 +1307,18 @@ fn found(item: &wire::ItemView, needle: &str) -> bool {
         || item.history.iter().any(|h| has(&h.text))
 }
 
+/// Whether the answer recorded now is the owner's own words, not an
+/// option: its history line is `other "<text>"` ([`tap_own`]). The
+/// record's `by` says only that the board recorded it.
+fn in_own_words(item: &wire::ItemView) -> bool {
+    item.answer.is_some()
+        && item
+            .history
+            .iter()
+            .rfind(|h| h.kind == HistoryKind::Answered.word())
+            .is_some_and(|h| h.text.starts_with(&format!("{OTHER_WORD} \"")))
+}
+
 /// [`ItemState::is_open`] for a view, which carries the state's word.
 fn is_open(item: &wire::ItemView) -> bool {
     item.state != ItemState::Done.word() && item.state != ItemState::Dropped.word()
@@ -1215,9 +1376,14 @@ fn list_line(i: &wire::ItemView) -> String {
         let _ = write!(line, " ({})", words.join(" | "));
     }
     if let Some(answer) = &i.answer {
+        let own = if in_own_words(i) {
+            " in their own words"
+        } else {
+            ""
+        };
         let _ = write!(
             line,
-            " ANSWERED \"{}\", not yet carried out",
+            " ANSWERED{own} \"{}\", not yet carried out",
             one_line(&answer.words)
         );
     }
@@ -1259,19 +1425,29 @@ fn owners_answer(item: &wire::ItemView) -> OwnersAnswer {
             at(at_ms)
         ),
         "tapped" => format!("tapped the option \"{}\" at {}", one_line(words), at(at_ms)),
+        OTHER_WORD => format!(
+            "answered in their own words on the board, \"{}\", at {}",
+            one_line(words),
+            at(at_ms)
+        ),
         other => format!("{other} \"{}\" at {}", one_line(words), at(at_ms)),
     };
+    let last = item
+        .history
+        .iter()
+        .rposition(|h| h.kind == HistoryKind::Answered.word());
     if let Some(answer) = &item.answer {
+        // The line names how it was given; the record's `by` does not
+        // tell a tap from the owner's own words.
+        let by = last
+            .and_then(|i| item.history[i].text.split_once(' '))
+            .map_or(answer.by.as_str(), |(by, _)| by);
         return OwnersAnswer {
-            said: describe(&answer.by, &answer.words, answer.at_ms),
+            said: describe(by, &answer.words, answer.at_ms),
             carried_out: Some("not yet".to_owned()),
         };
     }
-    let Some(index) = item
-        .history
-        .iter()
-        .rposition(|h| h.kind == HistoryKind::Answered.word())
-    else {
+    let Some(index) = last else {
         return OwnersAnswer {
             said: "none recorded".to_owned(),
             carried_out: None,
@@ -1305,7 +1481,15 @@ fn owners_answer(item: &wire::ItemView) -> OwnersAnswer {
 fn history_line(h: &wire::ItemHistoryView) -> String {
     match h.kind.as_str() {
         "asked" => format!("opened: {}", h.text),
-        "answered" => format!("answered: {}", h.text),
+        "answered" => match h
+            .text
+            .strip_prefix(OTHER_WORD)
+            .and_then(|t| t.strip_prefix(' '))
+        {
+            // `other "<text>"` from [`tap_own`]: the words are not an option.
+            Some(words) => format!("answered: in their own words on the board, {words}"),
+            None => format!("answered: {}", h.text),
+        },
         "note" => format!("note: {}", h.text),
         _ => h.text.clone(),
     }
@@ -1545,11 +1729,14 @@ pub enum ItemsThen {
         op: String,
         text: String,
     },
-    /// Type the owner's tapped answers into the agent's pane, as one
-    /// line, once it is between turns.
+    /// Type the owner's tapped answers into the agent's pane once it is
+    /// between turns: `text` the option words' line (may be empty), `own`
+    /// the own-words lines, then the owner's `message`.
     Send {
         id: RecordId,
         text: String,
+        own: Vec<String>,
+        message: Option<String>,
     },
     /// Ticket waits of the agent `id` fired and are on disk: type the
     /// oldest owed line when the agent is between turns.
@@ -1562,6 +1749,14 @@ pub enum ItemsThen {
         id: RecordId,
         text: String,
     },
+}
+
+/// A question's "other" choice on the board, with why it cannot be
+/// chosen now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherChoice {
+    /// `None` when it can be sent.
+    pub disabled: Option<&'static str>,
 }
 
 /// One option on the board, with why it cannot be tapped now.
@@ -1600,6 +1795,9 @@ pub struct BoardItem {
     /// Where that line stands: waits to be typed, sent, or not
     /// delivered to Codex.
     pub delivery: Option<&'static str>,
+    /// An unanswered question with options and none named `other` takes
+    /// an answer in the owner's own words.
+    pub other: Option<OtherChoice>,
 }
 
 /// A standing agent's items as the board groups them.
@@ -1613,46 +1811,63 @@ pub struct ItemBoard {
     pub waiting: Vec<BoardItem>,
     /// Closed since `day_start`.
     pub done_today: usize,
-    /// Answers are recorded and their line waits for the agent to be
-    /// between turns.
+    /// A send, answers or a message, waits for the agent to be between
+    /// turns.
     pub held: bool,
+    /// Why the message box takes no text; `None` when it does.
+    pub message_disabled: Option<&'static str>,
 }
 
 /// Choices made on an items card and not yet sent: `(agent, item key)`
-/// to an option word.
+/// to an option word, or [`OWN_CHOICE`]; the same map type also holds
+/// the own-words drafts.
 pub type Staged = HashMap<(String, String), String>;
 
 /// What a Send on an items card would carry: the staged answers in the
-/// card's row order, and the first of them that cannot go now.
+/// card's row order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StagedSend {
     pub answers: Vec<(String, String)>,
-    /// The first staged answer whose option is disabled, with the
-    /// reason: Send waits while there is one.
-    pub blocked: Option<(String, &'static str)>,
+    /// `(key, text)` of each "other" chosen with text in it, in row order.
+    pub own: Vec<(String, String)>,
 }
 
 impl ItemBoard {
-    /// `agent`'s staged answers, in the card's row order. Drops from
-    /// `staged` only those whose row no longer waits on the owner with no
-    /// answer or whose option word is gone, so an accepted Send empties
-    /// the draft; one whose option is disabled for now (the agent at a
-    /// prompt, or not running) is kept and blocks the Send.
-    pub fn staged_answers(&self, agent: &str, staged: &mut Staged) -> StagedSend {
+    /// `agent`'s staged answers, in the card's row order, with the
+    /// own-words answers whose text in `own` is not blank. Drops from
+    /// `staged` and `own` only those whose row no longer waits on the
+    /// owner with no answer or whose choice is gone, so an accepted Send
+    /// empties the draft; one whose option is disabled for now (the agent
+    /// at a prompt, or not running) is kept, and an "other" with no text
+    /// yet stays chosen and is not counted.
+    pub fn staged_answers(&self, agent: &str, staged: &mut Staged, own: &mut Staged) -> StagedSend {
         let mut send = StagedSend::default();
+        let mut kept: Vec<String> = Vec::new();
         for row in self.needs_you.iter().filter(|row| row.answer.is_none()) {
-            let Some(word) = staged.get(&(agent.to_owned(), row.key.clone())) else {
+            let draft = (agent.to_owned(), row.key.clone());
+            let Some(word) = staged.get(&draft) else {
                 continue;
             };
-            let Some(option) = row.options.iter().find(|o| o.word == *word) else {
-                continue;
-            };
-            if let (None, Some(why)) = (&send.blocked, option.disabled) {
-                send.blocked = Some((normal_key(&row.key), why));
+            if word == OWN_CHOICE {
+                if row.other.is_none() {
+                    continue;
+                }
+                kept.push(row.key.clone());
+                let text = own_text(own.get(&draft).map_or("", String::as_str));
+                if text.is_empty() {
+                    continue;
+                }
+                send.own.push((row.key.clone(), text));
+            } else if row.options.iter().any(|o| o.word == *word) {
+                kept.push(row.key.clone());
+                send.answers.push((row.key.clone(), word.clone()));
             }
-            send.answers.push((row.key.clone(), word.clone()));
         }
-        staged.retain(|(a, key), _| a != agent || send.answers.iter().any(|(k, _)| k == key));
+        staged.retain(|(a, key), _| a != agent || kept.contains(key));
+        own.retain(|(a, key), _| {
+            a != agent
+                || staged.get(&(a.clone(), key.clone())).map(String::as_str) == Some(OWN_CHOICE)
+        });
         send
     }
 }
@@ -1672,10 +1887,15 @@ impl AppCore {
                 then,
             } => self.items_saved(&agent, store, result, then, now, out),
             AppAction::ItemAnswer { agent, key, word } => {
-                self.item_send(&agent, &[(key, word)], now, out);
+                self.item_send(&agent, &[(key, word)], &[], None, now, out);
             }
-            AppAction::ItemsSend { agent, answers } => {
-                self.item_send(&agent, &answers, now, out);
+            AppAction::ItemsSend {
+                agent,
+                answers,
+                own,
+                message,
+            } => {
+                self.item_send(&agent, &answers, &own, message.as_deref(), now, out);
             }
             _ => unreachable!("not an items action"),
         }
@@ -1708,16 +1928,18 @@ impl AppCore {
                             outcome.text = Some(text);
                         }
                     }
-                    ItemsThen::Send { id, text } => {
-                        if let Some((_, held)) = self.held_items.iter_mut().find(|(h, _)| *h == id)
-                        {
-                            // Still one line when a second send joins it.
-                            held.push_str(", ");
-                            held.push_str(&text);
-                        } else {
-                            self.held_items.push((id, text));
-                        }
-                        self.deliver_held_items(id, out);
+                    ItemsThen::Send {
+                        id,
+                        text,
+                        own,
+                        message,
+                    } => {
+                        let send = HeldSend {
+                            words: text,
+                            own,
+                            messages: message.into_iter().collect(),
+                        };
+                        self.hold_items(id, send, out);
                     }
                     ItemsThen::TicketFired { id } => self.deliver_at_stop(id, now.wall, out),
                     ItemsThen::TicketType { id, text } => self.type_ticket_line(id, text, now, out),
@@ -1740,7 +1962,16 @@ impl AppCore {
                         self.answer_typed.retain(|r| *r != id);
                         self.ticket_save_failed(agent, error);
                     }
-                    ItemsThen::Nothing | ItemsThen::Send { .. } => self.error(error),
+                    ItemsThen::Nothing => self.error(error),
+                    ItemsThen::Send { message, .. } => {
+                        self.error(error);
+                        if let Some(text) = message {
+                            out.push(Effect::ReturnItemMessage {
+                                agent: agent_key(agent),
+                                text,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1755,63 +1986,169 @@ impl AppCore {
     }
 
     /// The owner sends the answers chosen on the board, `(key, word)` in
-    /// the card's order: every one recorded in one save, then typed into
-    /// the pane as one line once the agent is between turns. One answer
-    /// that cannot be taken refuses them all, and nothing is stored.
-    fn item_send(&mut self, agent: &str, answers: &[(String, String)], now: Clock, out: &mut Out) {
-        if self.read_only {
-            self.error("another Switchboard owns the store; nothing is written");
+    /// the card's order, the answers in their own words, `(key, text)`,
+    /// and a message: every answer recorded in one save, then typed into
+    /// the pane once the agent is between turns. One answer that cannot
+    /// be taken refuses them all, and nothing is stored. A message alone
+    /// stores nothing and goes straight to the pane's held send.
+    fn item_send(
+        &mut self,
+        agent: &str,
+        answers: &[(String, String)],
+        own: &[(String, String)],
+        message: Option<&str>,
+        now: Clock,
+        out: &mut Out,
+    ) {
+        let own: Vec<(String, String)> = own
+            .iter()
+            .map(|(key, text)| (key.clone(), own_text(text)))
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        let message = message.and_then(message_text);
+        if answers.is_empty() && own.is_empty() && message.is_none() {
             return;
         }
-        if answers.is_empty() {
+        // The card empties its box on Send, so a message that is not
+        // taken goes back to it.
+        let give_back = |message: Option<String>, out: &mut Out| {
+            if let Some(text) = message {
+                out.push(Effect::ReturnItemMessage {
+                    agent: agent_key(agent),
+                    text,
+                });
+            }
+        };
+        let id = match self.item_send_blocked(agent, answers, &own, message.as_deref()) {
+            Ok(id) => id,
+            Err(block) => {
+                self.error(match block.key {
+                    Some(key) => format!("{key} not sent: {}; nothing was sent", block.why),
+                    None => format!("Not sent: {}; nothing was sent", block.why),
+                });
+                give_back(message, out);
+                return;
+            }
+        };
+        let own_lines: Vec<String> = own.iter().map(|(k, t)| typed_own(k, t)).collect();
+        if answers.is_empty() && own.is_empty() {
+            let send = HeldSend {
+                messages: message.into_iter().collect(),
+                ..HeldSend::default()
+            };
+            self.hold_items(id, send, out);
             return;
         }
+        let Some(mut next) = self.items.get(&agent_key(agent)).cloned() else {
+            give_back(message, out);
+            return;
+        };
         let refuse =
             |key: &str, why: &str| format!("{} not sent: {why}; nothing was sent", normal_key(key));
-        if let Some((key, _)) = answers.iter().find(|(_, word)| word.contains(',')) {
-            self.error(refuse(key, "its option has a comma"));
-            return;
-        }
-        let mut gated = None;
-        for (key, _) in answers {
-            match self.item_tap_gate(agent, key) {
-                Ok(id) => gated = Some(id),
-                Err(why) => {
-                    self.error(refuse(key, why));
-                    return;
-                }
-            }
-        }
-        let Some(id) = gated else {
-            return;
-        };
-        let agent = agent_key(agent);
-        let Some(mut next) = self.items.get(&agent).cloned() else {
-            return;
-        };
         for (key, word) in answers {
             match tap(&next, key, word, now.wall) {
                 Ok(tapped) => next = tapped,
                 Err(e) => {
                     self.error(refuse(key, &e));
+                    give_back(message, out);
+                    return;
+                }
+            }
+        }
+        for (key, text) in &own {
+            match tap_own(&next, key, text, now.wall) {
+                Ok(tapped) => next = tapped,
+                Err(e) => {
+                    self.error(refuse(key, &e));
+                    give_back(message, out);
                     return;
                 }
             }
         }
         out.push(Effect::SaveItems {
-            agent,
+            agent: agent_key(agent),
             store: next,
             then: ItemsThen::Send {
                 id,
                 text: typed_batch(answers),
+                own: own_lines,
+                message,
             },
         });
     }
 
-    /// What waits for a turn's end: an answered ask first, else a held
-    /// line of item answers, else a fired ticket wait's line. Only one is
-    /// typed, since the first starts a turn and the second would queue
-    /// behind it; the next waits for that turn's `Stop`. Each marks
+    /// Whether an items send can go now: the agent's record when it can,
+    /// else what refuses it. Every key must pass [`Self::item_tap_gate`];
+    /// a message alone needs only [`Self::item_agent_gate`]; an option
+    /// word may not hold a comma; and the text typed, with what is still
+    /// held for the pane, stays within [`SEND_MAX`]. `own` and `message`
+    /// are as [`own_text`] and [`message_text`] leave them. The card asks
+    /// the same, so Send is disabled for exactly what the core refuses.
+    ///
+    /// # Errors
+    /// The first thing that refuses the send.
+    pub fn item_send_blocked(
+        &self,
+        agent: &str,
+        answers: &[(String, String)],
+        own: &[(String, String)],
+        message: Option<&str>,
+    ) -> Result<RecordId, SendBlock> {
+        if let Some((key, _)) = answers.iter().find(|(_, word)| word.contains(',')) {
+            return Err(SendBlock::on(key, "its option has a comma"));
+        }
+        let mut gated = None;
+        for (key, _) in answers.iter().chain(own) {
+            gated = Some(
+                self.item_tap_gate(agent, key)
+                    .map_err(|why| SendBlock::on(key, why))?,
+            );
+        }
+        let id = match gated {
+            Some(id) => id,
+            None => self.item_agent_gate(agent).map_err(|why| SendBlock {
+                key: None,
+                why: why.to_owned(),
+            })?,
+        };
+        let mut send = self
+            .held_items
+            .iter()
+            .find(|(h, _)| *h == id)
+            .map(|(_, held)| held.clone())
+            .unwrap_or_default();
+        send.join(HeldSend {
+            words: typed_batch(answers),
+            own: own.iter().map(|(k, t)| typed_own(k, t)).collect(),
+            messages: message.map(str::to_owned).into_iter().collect(),
+        });
+        let length = send.text().chars().count();
+        if length > SEND_MAX {
+            return Err(SendBlock {
+                key: None,
+                why: format!(
+                    "{length} characters with what is held, over the {SEND_MAX} one send takes"
+                ),
+            });
+        }
+        Ok(id)
+    }
+
+    /// Joins `send` to what is held for `id`, then types it if the pane
+    /// is between turns.
+    fn hold_items(&mut self, id: RecordId, send: HeldSend, out: &mut Out) {
+        if let Some((_, held)) = self.held_items.iter_mut().find(|(h, _)| *h == id) {
+            held.join(send);
+        } else {
+            self.held_items.push((id, send));
+        }
+        self.deliver_held_items(id, out);
+    }
+
+    /// What waits for a turn's end: an answered ask first, else the held
+    /// items send, else a fired ticket wait's line. Only one is typed,
+    /// since the first starts a turn and the second would queue behind
+    /// it; the next waits for that turn's `Stop`. Each marks
     /// `answer_typed` when it types, which holds the ones after it.
     pub(super) fn deliver_at_stop(&mut self, id: RecordId, now: SystemTime, out: &mut Out) {
         if self.deliver_answer(id, out) {
@@ -1821,26 +2158,47 @@ impl AppCore {
         self.deliver_ticket_line(id, now, out);
     }
 
-    /// Types the line of answers held for `id` once the pane is between
-    /// turns, removing it in the same step so it goes out once; drops it
-    /// with a notice when the pane is gone. The answers stay recorded
-    /// either way. Called after a save, and through `deliver_at_stop` at
-    /// a `Stop` and on every host list.
+    /// Types the send held for `id` once the pane is between turns,
+    /// removing it in the same step so it goes out once; drops it with a
+    /// notice when the pane is gone, handing its messages back to the
+    /// card. The answers stay recorded either way. Option words alone go
+    /// as one line (`Effect::SendAnswer`); anything more is typed with its
+    /// line breaks as one prompt, not pasted, so the agent reads it as the
+    /// owner's (`spikes/20261207-2116-typed-newline`). Called after a save, and
+    /// through `deliver_at_stop` at a `Stop` and on every host list.
     pub(super) fn deliver_held_items(&mut self, id: RecordId, out: &mut Out) {
         let Some(at) = self.held_items.iter().position(|(h, _)| *h == id) else {
             return;
         };
+        // Kept through a server restart, which refuses every pane write;
+        // the host list after it finds the pane gone and hands any
+        // message back.
+        if self.host_restarting() {
+            return;
+        }
         if !self.is_running(id) {
-            self.held_items.remove(at);
+            let (_, held) = self.held_items.remove(at);
             let name = self.session_name(id);
             self.error(format!("{name} is not running; return to it first"));
+            if let (Some(agent), false) = (self.standing_agent_name(id), held.messages.is_empty()) {
+                out.push(Effect::ReturnItemMessage {
+                    agent,
+                    text: held.messages.join("\n\n"),
+                });
+            }
             return;
         }
         if !self.between_turns(id) || self.answer_typed.contains(&id) {
             return;
         }
-        let (_, text) = self.held_items.remove(at);
-        self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
+        let (_, held) = self.held_items.remove(at);
+        if held.is_plain() {
+            let text = held.words;
+            self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
+        } else {
+            let text = held.text();
+            self.aim_at_pane(id, out, |host| Effect::SendTyped { host, text });
+        }
         self.answer_typed.push(id);
     }
 
@@ -1854,22 +2212,7 @@ impl AppCore {
     /// # Errors
     /// The reason a tap is not offered.
     pub fn item_tap_gate(&self, agent: &str, key: &str) -> Result<RecordId, &'static str> {
-        if self.host_restarting() {
-            return Err(HOST_RESTARTING);
-        }
-        let id = self.standing_named(agent).ok_or("not running")?;
-        let record = self.session(id).ok_or("not running")?;
-        if record.kind != SessionKind::Agent(AgentKind::ClaudeCode) {
-            return Err("Codex takes typed answers only");
-        }
-        // A pane whose agent exited can still run a shell, which would
-        // take the line as a command.
-        if !self.is_running(id) || record.activity == Activity::Ended {
-            return Err("not running");
-        }
-        if record.activity == Activity::WaitingOnYou || self.at_trust_prompt(id) {
-            return Err("at a prompt");
-        }
+        let id = self.item_agent_gate(agent)?;
         let item = self
             .items
             .get(&agent_key(agent))
@@ -1880,6 +2223,34 @@ impl AppCore {
         }
         if item.answer.is_some() {
             return Err("already answered");
+        }
+        Ok(id)
+    }
+
+    /// The agent half of [`Self::item_tap_gate`]: whether anything from
+    /// the board can be typed into `agent`'s pane now, whatever the item.
+    ///
+    /// # Errors
+    /// The reason nothing is typed.
+    pub fn item_agent_gate(&self, agent: &str) -> Result<RecordId, &'static str> {
+        if self.host_restarting() {
+            return Err(HOST_RESTARTING);
+        }
+        if self.read_only {
+            return Err("another Switchboard owns the store");
+        }
+        let id = self.standing_named(agent).ok_or("not running")?;
+        let record = self.session(id).ok_or("not running")?;
+        if record.kind != SessionKind::Agent(AgentKind::ClaudeCode) {
+            return Err(CODEX_REFUSAL);
+        }
+        // A pane whose agent exited can still run a shell, which would
+        // take the line as a command.
+        if !self.is_running(id) || record.activity == Activity::Ended {
+            return Err("not running");
+        }
+        if record.activity == Activity::WaitingOnYou || self.at_trust_prompt(id) {
+            return Err("at a prompt");
         }
         Ok(id)
     }
@@ -1905,6 +2276,10 @@ impl AppCore {
         let record = self.standing_named(agent);
         let mut board = ItemBoard {
             held: record.is_some_and(|id| self.held_items.iter().any(|(h, _)| *h == id)),
+            message_disabled: record
+                .and_then(|id| self.session(id))
+                .is_some_and(|r| r.kind != SessionKind::Agent(AgentKind::ClaudeCode))
+                .then_some(CODEX_REFUSAL),
             ..ItemBoard::default()
         };
         let codex = record
@@ -1954,6 +2329,11 @@ impl AppCore {
                 runner_down: false,
                 fired: None,
                 delivery: None,
+                other: (item.state == ItemState::NeedsAnswer
+                    && item.answer.is_none()
+                    && !item.options.is_empty()
+                    && !item.options.iter().any(|o| o.word == OTHER_WORD))
+                .then_some(OtherChoice { disabled: gate }),
             };
             let row = ticket_row(row, item, codex, runner_down);
             match (item.state, row.answer.is_some() || row.fired.is_some()) {

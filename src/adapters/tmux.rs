@@ -442,6 +442,12 @@ impl ProcessHost for TmuxHost {
         self.write(id, b"\r")
     }
 
+    fn send_typed(&self, id: &HostId, text: &str) -> io::Result<()> {
+        self.write(id, typed_body(text).as_bytes())?;
+        std::thread::sleep(ENTER_DELAY);
+        self.write(id, b"\r")
+    }
+
     fn kill(&self, id: &HostId) -> io::Result<()> {
         self.run(&["kill-session", "-t", &session_target(id)])?;
         Ok(())
@@ -551,6 +557,28 @@ fn paste_body(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\x1b', "")
+}
+
+/// The keys of a typed send: line breaks as LF, which Claude Code takes
+/// as a new line rather than Enter; TAB as a space, since a typed TAB is
+/// lost; every other control character removed, since each is a keypress
+/// (ESC, Ctrl+C, CR as Enter). One trailing space ends it, so a final `\`
+/// or an open emoji popup does not take the Enter; Claude Code trims it
+/// (`spikes/20261207-2116-typed-newline`).
+fn typed_body(text: &str) -> String {
+    let mut out: String = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    out.push(' ');
+    out
 }
 
 /// `=name`: exact session match, so `foo` never resolves to `foobar`.
@@ -1109,6 +1137,16 @@ mod tests {
         assert_eq!(paste_body("plain"), "plain");
     }
 
+    #[test]
+    fn typed_body_keeps_line_breaks_and_drops_other_keys() {
+        assert_eq!(
+            typed_body("a\r\nb\rc\n\nd\x1b[201~e\tf é\x03\x7f"),
+            "a\nb\nc\n\nd[201~e f é "
+        );
+        assert_eq!(typed_body("ends in \\"), "ends in \\ ");
+        assert_eq!(typed_body(""), " ");
+    }
+
     /// A pane running `cat -u` in raw mode, writing every byte it gets
     /// to a file, after enabling bracketed paste when `bracketed`. Waits
     /// until `cat` runs, so a send does not race the terminal setup.
@@ -1228,6 +1266,25 @@ mod tests {
         s.host.send_line(&id, "first").unwrap();
         s.host.send_line(&id, "second").unwrap();
         expect_bytes(&s, &out, b"first\rsecond\r");
+        s.host.kill(&id).unwrap();
+    }
+
+    /// A typed send keeps its line breaks as LF with no paste markers,
+    /// even in a pane that asked for bracketed paste, then one Enter.
+    #[test]
+    fn a_typed_send_has_line_breaks_and_no_paste_markers() {
+        let Some(s) = server() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (id, out) = raw_cat(&s, "typed", dir.path(), true);
+        s.host
+            .send_typed(&id, "d1 merge\nd2 other: a, b\nOwner message: hi\n\nbye")
+            .unwrap();
+        expect_bytes(
+            &s,
+            &out,
+            b"d1 merge\nd2 other: a, b\nOwner message: hi\n\nbye \r",
+        );
+        assert_eq!(s.host.run(&["list-buffers"]).unwrap(), "");
         s.host.kill(&id).unwrap();
     }
 

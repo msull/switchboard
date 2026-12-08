@@ -895,7 +895,18 @@ impl SwitchboardApp {
             Effect::SendInput { .. }
             | Effect::SendMessage { .. }
             | Effect::SendAnswer { .. }
+            | Effect::SendTyped { .. }
             | Effect::SendKeys { .. } => self.run_pane_write(effect),
+            Effect::ReturnItemMessage { agent, text } => {
+                // Ahead of anything typed into the box since.
+                let draft = self.ui_state.item_messages.entry(agent).or_default();
+                *draft = if draft.trim().is_empty() {
+                    text
+                } else {
+                    format!("{text}\n\n{draft}")
+                };
+                None
+            }
             Effect::ReadProjectConfig { project, root } => {
                 self.config_seen
                     .insert(project, s.project_config.modified(&root));
@@ -1025,6 +1036,11 @@ impl SwitchboardApp {
                 what: format!("send an answer to {}", host.0),
                 host,
                 kind: WriteKind::Line(text),
+            },
+            Effect::SendTyped { host, text } => PaneWrite {
+                what: format!("send answers and a message to {}", host.0),
+                host,
+                kind: WriteKind::Typed(text),
             },
             Effect::SendKeys { host, bytes } => PaneWrite {
                 what: format!("send keys to {}", host.0),

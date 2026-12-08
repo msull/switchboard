@@ -55,6 +55,9 @@ pub enum WriteKind {
         text: String,
         from: Composer,
     },
+    /// Text with line breaks typed as keys, then Enter
+    /// (`ProcessHost::send_typed`).
+    Typed(String),
     /// Raw bytes.
     Keys(Vec<u8>),
 }
@@ -306,6 +309,7 @@ fn write_lane(host: &dyn ProcessHost, jobs: &Receiver<PaneWrite>, answers: &Answ
             WriteKind::Line(text) | WriteKind::Message { text, .. } => {
                 host.send_line(&write.host, text)
             }
+            WriteKind::Typed(text) => host.send_typed(&write.host, text),
             WriteKind::Keys(bytes) => host.write(&write.host, bytes),
         });
         answers.send(Done::Wrote { write, result });
@@ -377,6 +381,28 @@ mod tests {
                 b"\r".to_vec()
             ]
         );
+    }
+
+    #[test]
+    fn a_typed_write_goes_through_send_typed() {
+        let fake = FakeHost::default();
+        let mut work = work(&fake);
+        work.write(PaneWrite {
+            host: HostId("a".into()),
+            what: "typed".into(),
+            kind: WriteKind::Typed("d1 other: x\nOwner message: y".into()),
+        })
+        .unwrap();
+        all_done(&mut work);
+        let state = fake.state();
+        assert_eq!(
+            state.typed,
+            [(
+                HostId("a".into()),
+                "d1 other: x\nOwner message: y".to_owned()
+            )]
+        );
+        assert!(state.written.is_empty(), "not a line");
     }
 
     #[test]

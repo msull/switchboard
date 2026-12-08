@@ -113,6 +113,8 @@ const EXTRA_LINES: &[&str] = &[
     "standing-new",
     "standing-restart",
     "item-open",
+    "item-other",
+    "item-message",
     "add-items-to-working-set",
 ];
 
@@ -613,6 +615,7 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
         }
         ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
         ["item-open", rest @ ..] => item_open(app, rest)?,
+        ["item-other" | "item-message", ..] => item_draft(app, w)?,
         // A standing agent's items card, onto the named set or the first.
         ["add-items-to-working-set", agent, set @ ..] => {
             let name = crate::core::items::agent_key(agent);
@@ -642,6 +645,29 @@ fn show_file(app: &mut SwitchboardApp, n: &str, path: &str, line: &[&str]) -> Re
         path: cwd.join(path),
         line,
     });
+    Ok(())
+}
+
+/// An items card's drafts, as if typed: `item-other <agent> <key>
+/// <text>` chooses "other" on a row and fills it; `item-message <agent>
+/// <text>` fills the message box, `\n` for a line break.
+fn item_draft(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    use crate::core::items::{OWN_CHOICE, agent_key, normal_key};
+    match w {
+        ["item-other", agent, key, text @ ..] => {
+            let draft = (agent_key(agent), normal_key(key));
+            app.ui_state
+                .item_staged
+                .insert(draft.clone(), OWN_CHOICE.to_owned());
+            app.ui_state.item_own.insert(draft, text.join(" "));
+        }
+        ["item-message", agent, text @ ..] => {
+            app.ui_state
+                .item_messages
+                .insert(agent_key(agent), text.join(" ").replace("\\n", "\n"));
+        }
+        _ => return Err("item-other <agent> <key> <text> | item-message <agent> <text>".into()),
+    }
     Ok(())
 }
 

@@ -236,8 +236,8 @@ impl AppCore {
         self.record_exit_codes(out);
         self.close_runs(now, out);
         // A `Stop` replayed after a restart lands before the first host
-        // list, while no pane reads as running; the answer, a held line
-        // of item answers, or a fired ticket wait's line goes out here.
+        // list, while no pane reads as running; the answer, a held items
+        // send, or a fired ticket wait's line goes out here.
         let mut waiting: Vec<_> = self
             .workspaces
             .iter()

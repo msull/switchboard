@@ -143,6 +143,9 @@ pub struct FakeHostState {
     pub spawned: Vec<SpawnSpec>,
     /// Every line `write_line` put in a pane, oldest first.
     pub written: Vec<(HostId, String)>,
+    /// Every text `send_typed` put in a pane, oldest first, apart from
+    /// `written`.
+    pub typed: Vec<(HostId, String)>,
     /// Every raw `write` into a pane, oldest first: keys as well as
     /// the bytes of each line.
     pub keys: Vec<(HostId, Vec<u8>)>,
@@ -222,6 +225,12 @@ impl ProcessHost for FakeHost {
         self.write(id, text.as_bytes())?;
         self.write(id, b"\r")?;
         self.state().written.push((id.clone(), text.to_owned()));
+        Ok(())
+    }
+    fn send_typed(&self, id: &HostId, text: &str) -> std::io::Result<()> {
+        self.write(id, text.as_bytes())?;
+        self.write(id, b"\r")?;
+        self.state().typed.push((id.clone(), text.to_owned()));
         Ok(())
     }
     fn server_pid(&self) -> std::io::Result<Option<u32>> {
