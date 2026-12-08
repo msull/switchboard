@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 37;
+pub const RECORD_VERSION: u32 = 38;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -674,6 +674,12 @@ pub fn migrate(mut value: Value) -> Value {
         // from its serde default. Nothing is transformed. A build that
         // would drop it must refuse the record, or it would forget the
         // checks seen at a head that hold a pass while one is rerun.
+        //
+        // 37 to 38: a close progress gains `allow_untracked` and
+        // `untracked_kept`, off and empty from their serde defaults.
+        // Nothing is transformed. A build that would drop them must
+        // refuse the record, or it would forget where a close copied a
+        // tree's untracked files.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1876,6 +1882,27 @@ mod tests {
         let pr = t.attempts[0].pr.as_ref().unwrap();
         assert_eq!(pr.checks, "pending");
         assert!(pr.checks_read.is_empty());
+    }
+
+    /// A close progress written before `--allow-untracked` reads with
+    /// the flag off and nothing copied aside.
+    #[test]
+    fn a_version_thirty_seven_close_reads_with_untracked_files_not_allowed() {
+        let text = TICKET_V0
+            .replacen('{', "{\n  \"version\": 37,", 1)
+            .replacen(
+                '{',
+                "{\n  \"close\": {\"trees_kept\": \"notes.txt\", \"drop_evidence\": true},",
+                1,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, text).unwrap();
+        let t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        assert!(t.close.drop_evidence);
+        assert!(!t.close.allow_untracked);
+        assert!(t.close.untracked_kept.is_empty());
     }
 
     #[test]

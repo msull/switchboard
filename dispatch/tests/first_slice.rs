@@ -12505,6 +12505,23 @@ fn a_close_is_refused_while_anything_runs_or_a_tree_has_changes() {
         .changes
         .insert(tree.clone(), vec!["notes.txt".into()]);
     refused(&mut env, &id, "commit or clean it");
+    // Each file is named with its status, under its lane or tree.
+    let lane = tree.join("orchard-backend");
+    env.repo
+        .lock()
+        .unwrap()
+        .changes
+        .insert(lane.clone(), vec!["src/a.rs".into()]);
+    refused(
+        &mut env,
+        &id,
+        &format!(
+            "lane backend ({}): src/a.rs (modified); tree ({}): notes.txt (modified); commit or clean it",
+            lane.display(),
+            tree.display()
+        ),
+    );
+    env.repo.lock().unwrap().changes.remove(&lane);
     // The lanes are nested repositories, not changes of the tree.
     env.repo.lock().unwrap().changes.insert(
         tree,
@@ -12512,6 +12529,250 @@ fn a_close_is_refused_while_anything_runs_or_a_tree_has_changes() {
     );
     let now = env.tick();
     env.runner.close_by_hand(&id, None, false, now).unwrap();
+}
+
+/// `name` written in `dir` with `text` and reported by status as
+/// untracked (`??`), as git would.
+fn untracked(env: &Env, dir: &std::path::Path, name: &str, text: &str) -> PathBuf {
+    let file = dir.join(name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    let mut repo = env.repo.lock().unwrap();
+    repo.changes
+        .entry(dir.to_path_buf())
+        .or_default()
+        .push(name.into());
+    repo.status_codes.insert(file.clone(), *b"??");
+    file
+}
+
+#[test]
+fn closing_over_untracked_files_copies_them_aside_and_removes_the_trees() {
+    let (mut env, id) = parked_workspace();
+    let tree = env.worktrees.join(&id);
+    untracked(&env, &tree, "notes.txt", "mine");
+    refused(
+        &mut env,
+        &id,
+        &format!(
+            "tree ({}): notes.txt (untracked); commit or clean it, then close again, or the owner runs dispatch close {id} --allow-untracked to copy them aside",
+            tree.display()
+        ),
+    );
+    let mut t = env.ticket(&id);
+    let evidence = env.data.ticket_dir(&id).join("evidence");
+    std::fs::create_dir_all(&evidence).unwrap();
+    t.attempts[0].evidence = Some(dispatch::ticket::Evidence {
+        name: "evidence".into(),
+        dir: evidence.clone(),
+        ..Default::default()
+    });
+    env.runner.save_ticket(&mut t, env.now).unwrap();
+    let now = env.tick();
+    let t = env
+        .runner
+        .close_allowing_untracked(&id, None, true, now)
+        .unwrap();
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    assert_eq!(env.repo.lock().unwrap().removed, workspace_trees(&env, &id));
+    assert!(t.close.tree_removed && t.close.trees_kept.is_none());
+    let aside = env
+        .data
+        .ticket_dir(&id)
+        .join("untracked")
+        .join(now.to_string())
+        .join("tree");
+    assert_eq!(t.close.untracked_kept, std::slice::from_ref(&aside));
+    assert_eq!(
+        env.ticket(&id).close.untracked_kept,
+        std::slice::from_ref(&aside)
+    );
+    assert_eq!(
+        std::fs::read_to_string(aside.join("notes.txt")).unwrap(),
+        "mine"
+    );
+    // `--drop-evidence` dropped the evidence, not the copy.
+    assert!(!evidence.exists());
+    assert!(t.attempts[0].evidence.as_ref().unwrap().swept.is_some());
+}
+
+#[test]
+fn closing_over_untracked_files_still_refuses_a_modified_tracked_file() {
+    let (mut env, id) = parked_workspace();
+    let tree = env.worktrees.join(&id);
+    untracked(&env, &tree, "notes.txt", "mine");
+    env.repo
+        .lock()
+        .unwrap()
+        .changes
+        .get_mut(&tree)
+        .unwrap()
+        .push("src/lib.rs".into());
+    let before = std::fs::read(env.data.ticket_file(&id)).unwrap();
+    let now = env.tick();
+    let e = env
+        .runner
+        .close_allowing_untracked(&id, None, false, now)
+        .unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("src/lib.rs (modified), notes.txt (untracked)")
+            && e.ends_with("(--allow-untracked covers untracked files only)"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(env.data.ticket_file(&id)).unwrap(), before);
+    assert!(env.repo.lock().unwrap().removed.is_empty());
+    assert!(!env.data.ticket_dir(&id).join("untracked").exists());
+    assert!(tree.join("notes.txt").exists());
+}
+
+/// A ticket closed past its last stage with its tree kept for an
+/// untracked file.
+fn closed_over_an_untracked_file(env: &mut Env) -> (String, PathBuf) {
+    let id = at_merge_decision(env);
+    let tree = env.ticket(&id).tree.clone().unwrap();
+    let file = untracked(env, &tree, "notes.txt", "mine");
+    env.pr_is(&id, "base0000", "merged", Checks::Passed);
+    env.wait(PR_POLL_MS);
+    env.steps_until(&id, "the ticket closing", |t, _| !t.active());
+    let t = env.ticket(&id);
+    assert!(matches!(&t.state, TicketState::Closed { .. }), "{t:#?}");
+    let kept = t.close.trees_kept.clone().unwrap();
+    assert!(
+        kept.contains(&format!("tree ({}): notes.txt (untracked)", tree.display())),
+        "{kept}"
+    );
+    assert!(file.exists() && t.close.untracked_kept.is_empty());
+    (id, file)
+}
+
+#[test]
+fn a_closed_ticket_kept_for_an_untracked_file_closes_over_it_with_the_flag() {
+    let mut env = Env::new();
+    let (id, file) = closed_over_an_untracked_file(&mut env);
+    let now = env.tick();
+    let e = env.runner.close_by_hand(&id, None, false, now).unwrap_err();
+    assert!(format!("{e:#}").contains("notes.txt (untracked)"), "{e:#}");
+    let now = env.tick();
+    let t = env
+        .runner
+        .close_allowing_untracked(&id, None, false, now)
+        .unwrap();
+    assert!(
+        t.close.tree_removed && t.close.trees_kept.is_none(),
+        "{t:#?}"
+    );
+    assert_eq!(t.close.untracked_kept.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(t.close.untracked_kept[0].join("notes.txt")).unwrap(),
+        "mine"
+    );
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_plain_retry_never_inherits_an_earlier_untracked_flag() {
+    let mut env = Env::new();
+    let (id, file) = closed_over_an_untracked_file(&mut env);
+    let mut t = env.ticket(&id);
+    t.close.allow_untracked = true;
+    env.runner.save_ticket(&mut t, env.now).unwrap();
+    let now = env.tick();
+    let e = env.runner.request_close(&id, None, false, now).unwrap_err();
+    assert!(format!("{e:#}").contains("trees kept"), "{e:#}");
+    let t = env.ticket(&id);
+    assert!(!t.close.allow_untracked && t.close.untracked_kept.is_empty());
+    assert!(t.close.trees_kept.is_some() && !t.close.tree_removed);
+    assert!(file.exists());
+    assert!(!env.data.ticket_dir(&id).join("untracked").exists());
+}
+
+#[test]
+fn a_closing_ticket_takes_the_untracked_flag_for_the_pass_that_finishes_it() {
+    // Before the removal ran, and after it kept the tree while a later
+    // step of the close failed.
+    for kept in [None, Some("notes.txt (untracked)")] {
+        closing_takes_the_untracked_flag(kept);
+    }
+}
+
+fn closing_takes_the_untracked_flag(kept: Option<&str>) {
+    let (mut env, id) = parked_workspace();
+    let tree = env.worktrees.join(&id);
+    let file = untracked(&env, &tree, "notes.txt", "mine");
+    write_closing(&env, &id, |t| t.close.trees_kept = kept.map(str::to_owned));
+    let now = env.tick();
+    let t = env
+        .runner
+        .close_allowing_untracked(&id, None, false, now)
+        .unwrap();
+    assert!(matches!(t.state, TicketState::Closing { .. }), "{t:#?}");
+    assert!(env.ticket(&id).close.allow_untracked);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    assert!(
+        t.close.tree_removed && t.close.trees_kept.is_none(),
+        "{t:#?}"
+    );
+    assert_eq!(t.close.untracked_kept.len(), 1);
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_tree_status_cannot_read_is_kept_and_the_close_finishes() {
+    let (mut env, id) = parked_workspace();
+    let tree = env.worktrees.join(&id);
+    std::fs::create_dir_all(&tree).unwrap();
+    env.repo.lock().unwrap().fail_status.push(tree);
+    write_closing(&env, &id, |t| t.close.allow_untracked = true);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    let kept = t.close.trees_kept.unwrap();
+    assert!(
+        kept.contains("untracked files not copied: fatal: not a git repository"),
+        "{kept}"
+    );
+}
+
+#[test]
+fn a_refused_retry_names_where_another_tree_s_files_were_copied() {
+    let (mut env, id) = parked_workspace();
+    let tree = env.worktrees.join(&id);
+    let lane = tree.join("orchard-backend");
+    untracked(&env, &lane, "notes.txt", "mine");
+    env.repo
+        .lock()
+        .unwrap()
+        .changes
+        .insert(tree, vec!["src/lib.rs".into()]);
+    // Closed with every tree kept, as a runner's close leaves them.
+    let mut t = env.ticket(&id);
+    t.state = TicketState::Closed {
+        reason: "merged".into(),
+    };
+    t.close.trees_kept = Some("kept".into());
+    env.runner.save_ticket(&mut t, env.now).unwrap();
+    env.repo.lock().unwrap().fail_remove = Some(env.worktrees.join(&id));
+    let now = env.tick();
+    let e = env
+        .runner
+        .close_allowing_untracked(&id, None, false, now)
+        .unwrap_err();
+    let aside = env
+        .data
+        .ticket_dir(&id)
+        .join("untracked")
+        .join(now.to_string())
+        .join("lanes")
+        .join("backend");
+    let e = format!("{e:#}");
+    assert!(
+        e.contains(&format!("untracked files copied to {}", aside.display())),
+        "{e}"
+    );
+    assert!(aside.join("notes.txt").exists());
 }
 
 // --- a retake after close: the kept branches of the closed ticket are

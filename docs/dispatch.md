@@ -232,7 +232,35 @@ while an attempt is open (park first, so the cancellation sequence
 runs) or a tree has changes, before anything is written; the preflight
 reads each lane with a repository of its own on its own terms and the
 ticket's tree with those lanes left out, since a clean nested lane is
-untracked content in the outer tree. Then the ticket is written
+untracked content in the outer tree. The refusal lists the files on one
+line, grouped by worktree (`lane backend (/path): src/a.rs (modified),
+notes.txt (untracked); tree (/path): ...`), each with its status in
+words (`untracked`, `unmerged`, `staged`, `modified`, or `staged,
+modified`), tracked changes first and at most ten per tree, the rest
+counted; a control character in a name prints as `?`. When every change
+is untracked it says the owner can run `dispatch close <ticket>
+--allow-untracked`. That flag, the owner's alone (see "The actor"),
+lets the close through when every change in every tree is untracked:
+each such tree's files are copied to
+`tickets/<id>/untracked/<now_ms>/tree/` or `.../lanes/<name>/`, relative
+paths kept, directories `0700`, a symlink made again as a link and a
+nested repository copied whole; only once every file copied are they
+deleted from the tree, which is then removed, still unforced. The copy's
+directory is saved as `close.untracked_kept` before anything is deleted,
+`close` prints it, and it stays until a person deletes it: neither the
+evidence sweep nor `--drop-evidence` touches it. A failed copy is taken
+away again and the tree kept. A tracked change, even one made after the
+copy, still refuses the removal (`--allow-untracked covers untracked
+files only`). Ignored files do not count and go with the tree, as do
+empty directories and FIFOs, which status never lists. The flag is kept
+on the intent as `close.allow_untracked`, so a later pass finishing the
+close copies too; a closing ticket only gains it (and one whose trees
+were already kept has them tried again), and a retry on a
+closed ticket takes the latest call's value, so the page's Remove trees
+or an agent's plain `close` never copies under an earlier flag. The
+removal runs with `-c status.showUntrackedFiles=normal`: with that key
+set to `no` in a repository, git's own check would delete untracked
+files without refusing. Then the ticket is written
 `closing` and moved from the project's `queue` to its `closing` list.
 `dispatch close` goes on to run the rest itself; the port's `close`
 answers with the ticket `closing` right there, because the rest asks
@@ -251,8 +279,10 @@ deletes a kept branch that has nothing beyond its base, and asks
 `reuse | fresh | park` about one that has commits (see Decisions);
 `dispatch close` lists the branches it keeps. A ticket past its last stage
 closes the same way; there a refusal by git does not hold the close,
-it is recorded as the trees kept, and `close` on the closed ticket
-tries the removal again. A closing ticket starts nothing, cuts no
+it is recorded as the trees kept, with git's refusal and the tree's
+files listed as above, and `close` on the closed ticket tries the
+removal again (with `--allow-untracked`, copying untracked files
+aside first). A closing ticket starts nothing, cuts no
 tree, cannot be resumed, and counts against neither `slots` nor
 `waiting_on_me`, on the page as in the scheduler: the runner reports
 its pending decisions as `cancelling`, and recovery on a closing
@@ -306,7 +336,9 @@ recorded head, a branch is left where it is when nothing after the
 target can have moved it, or when it has no commits beyond its base and
 a clean tree; otherwise the restart is refused, and the refusal names
 the branch and says whether it moved, has uncommitted changes, is
-mid-rebase, is off its branch, or could not be read. This rests on an
+mid-rebase, is off its branch, or could not be read; uncommitted
+changes are listed by worktree and status as a close's refusal lists
+them, the ticket's tree called `root`. This rests on an
 assumption: a gate-only stage's command is taken not to commit, so its
 attempt does not count, and a commit such a command does make is kept
 and recorded in the new entry. A ranged restart is refused for a
@@ -1384,8 +1416,9 @@ removed first and then marked `evidence.swept` (`{at_ms, why}`, why
 --drop-evidence` removes them as the close finishes (the flag is kept
 on the close intent as `close.drop_evidence`, so a close finished by a
 later pass still drops them), and on a ticket already closed removes
-them at once. Switchboard's ticket page offers Open only for
-documents and images (`png jpg jpeg gif webp heic pdf csv tsv txt md
+them at once. It never touches the untracked files a `close
+--allow-untracked` copied under `tickets/<id>/untracked/`.
+Switchboard's ticket page offers Open only for documents and images (`png jpg jpeg gif webp heic pdf csv tsv txt md
 json log mp4 mov`), since a file an agent wrote carries no quarantine
 flag; every file gets Reveal. The port reads an evidence file inline
 only up to 768 KiB, the bound on every ticket file.
@@ -3304,8 +3337,9 @@ supervisor's pane sets and its Bash tool inherits. When it names a
 project's current or past supervisor, the command is that
 supervisor's: it may read anything, `take` and `queue` on its own
 project, and `decide`, `park`, `resume --no-rerun` and `close` on its
-own project's tickets; a plain `resume`, which reruns what the park
-cancelled, needs `rerun` in `decides`. `run`, `restart` and `runner` (each
+own project's tickets, but not `close --allow-untracked`; a plain
+`resume`, which reruns what the park cancelled, needs `rerun` in
+`decides`. `run`, `restart` and `runner` (each
 unless `may` lists it), `worktrees` with a path or `--migrate`, `supervisor --fresh`, `--resume` and
 `--kill`, any verb not on the list, and any other project are refused
 with exit 1. A `decide` on a name outside `decides` saves a refusal on
@@ -3714,7 +3748,7 @@ and one against the real one:
 | The head moved while `review-code` was pending | The answer is stale: the ticket parks with both heads named and nothing launches (`an_answer_for_a_moved_head_is_stale_and_parks_the_ticket`) |
 | The runner lost a running command reviewer | Failed on the next pass, not started again (`a_lost_command_reviewer_is_failed_not_started_again`) |
 | The socket fails mid-pass (Switchboard quit or restarted under the runner) | Nothing is parked; the pass ends with a log line and the next one goes on; the port remakes its connection and sends the request again, which the operations log makes safe |
-| `close` on a parked ticket; on an active one with an open attempt; on a dirty tree; a ticket past its last stage | Each lane with its own repository, then the ticket's tree, is removed with `git worktree remove`; the branch, the ticket directory, the record and the Switchboard projects stay; the ticket leaves the queue and its card the set; pending decisions are cancelled and the session unmarked. Refused before anything is written while an attempt is open (park first) or a tree has changes. At the pipeline's end a refusal is recorded as the tree kept and the ticket still closes (`closing_by_hand_removes_the_lanes_then_the_tree_and_keeps_the_rest`, `a_close_is_refused_while_anything_runs_or_a_tree_has_changes`, `a_dirty_tree_at_the_pipelines_end_is_kept_and_removed_by_hand_later`) |
+| `close` on a parked ticket; on an active one with an open attempt; on a dirty tree; a ticket past its last stage | Each lane with its own repository, then the ticket's tree, is removed with `git worktree remove`; the branch, the ticket directory, the record and the Switchboard projects stay; the ticket leaves the queue and its card the set; pending decisions are cancelled and the session unmarked. Refused before anything is written while an attempt is open (park first) or a tree has changes, the files listed by worktree and status; `--allow-untracked` copies a tree's files aside when all are untracked and still refuses a tracked change (`closing_over_untracked_files_copies_them_aside_and_removes_the_trees`, `closing_over_untracked_files_still_refuses_a_modified_tracked_file`, `a_plain_retry_never_inherits_an_earlier_untracked_flag`). At the pipeline's end a refusal is recorded as the tree kept and the ticket still closes (`closing_by_hand_removes_the_lanes_then_the_tree_and_keeps_the_rest`, `a_close_is_refused_while_anything_runs_or_a_tree_has_changes`, `a_dirty_tree_at_the_pipelines_end_is_kept_and_removed_by_hand_later`) |
 | The same issue taken again after a close, its kept branches in the clones | A kept branch with nothing beyond its base is deleted and the trees are cut; one with commits holds the ticket at the `cut`/`branch` question naming only that repository; `reuse` checks it out at its head, `fresh` renames it to `.closed-<yyyymmdd>` and cuts a new one, `park` parks (`a_retake_deletes_an_unmoved_kept_branch_and_cuts`, `a_retake_asks_about_a_kept_branch_with_commits`, `a_retake_with_one_moved_lane_of_three_deletes_the_others_and_names_only_it`, `fresh_renames_every_moved_branch_to_the_one_name_the_question_gave`); a cut that fails after `reuse` parks and a resume asks again (`a_reuse_whose_cut_fails_is_spent_and_a_resume_asks_again`); a kept branch git cannot read parks (`a_kept_branch_that_cannot_be_read_parks_the_retake`) |
 | Dispatch killed at any point of a close | The ticket reads `closing` and starts nothing; the next pass finishes from the saved flags; nothing counts as done without its read-back (`a_close_cut_off_before_the_project_save_finishes_and_clears_the_set_once_answered` and its siblings) |
 | User is viewing another workspace during the whole path | The window stays on it through every launch and the review start; no terminal window opens |

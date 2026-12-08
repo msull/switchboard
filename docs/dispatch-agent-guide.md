@@ -38,9 +38,10 @@ dispatch queue <project>                          the project's queue in order
 dispatch queue <project> <ticket>...              reorder it
 dispatch park <ticket> [--reason <text>]          a ticket's work stopped, its questions withdrawn
 dispatch resume <ticket> [--no-rerun]             a parked ticket back to active; what the park cancelled runs again
-dispatch close <ticket> [--reason <text>] [--drop-evidence]
+dispatch close <ticket> [--reason <text>] [--drop-evidence] [--allow-untracked]
                                                   a ticket closed, its trees removed (its branches are kept; close lists them);
-                                                  --drop-evidence removes its evidence directories now
+                                                  --drop-evidence removes its evidence directories now;
+                                                  --allow-untracked (the owner's alone) copies untracked files aside first
 dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] [--note <text> | --file <path>]
                                                   a ticket at its stage, or an earlier one, under the live pipeline; at an
                                                   earlier stage --keep builds on the branches, --discard puts them back;
@@ -594,8 +595,16 @@ The ticket's worktrees are removed and it is closed for good; the
 branches and the record stay (`close` lists them); taking the issue
 again deletes an unmoved one and asks about one with commits. It is
 refused while anything of the ticket runs (park it first) or a tree
-has uncommitted changes; the refusal names them. Closing is the
+has uncommitted changes; the refusal lists them by worktree with
+each file's status (`modified`, `untracked`, ...). Closing is the
 owner's call unless you were told to close that ticket.
+
+When every change is untracked, the owner can run `dispatch close
+<ticket> --allow-untracked`, which copies those files under the
+ticket's `untracked/` directory and then removes the trees. Only the
+owner may pass it: from a supervisor's pane or an agent it is refused,
+so pass the refusal on to the owner rather than cleaning the tree
+yourself.
 
 A closed ticket's evidence directories stay for the pipeline's
 `evidence_keep_days` (30 by default) and are then removed by the

@@ -1326,6 +1326,16 @@ pub struct CloseProgress {
     /// Remove the evidence directories as the close finishes, asked
     /// for with `close --drop-evidence`.
     pub drop_evidence: bool,
+    /// Copy a tree's untracked files aside and remove it, when they are
+    /// all that stands in the way: asked for with `close
+    /// --allow-untracked`. Saved with the intent, so a later pass that
+    /// finishes the close sees it; on a closed ticket it is what the
+    /// latest `close` said, so a plain retry never inherits it.
+    pub allow_untracked: bool,
+    /// Each directory a removal copied untracked files into, saved
+    /// before any original is deleted. Kept until a person deletes it:
+    /// neither the evidence sweep nor `--drop-evidence` touches it.
+    pub untracked_kept: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

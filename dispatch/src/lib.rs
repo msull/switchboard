@@ -191,9 +191,10 @@ pub const USAGE: &str = "usage:
   dispatch queue <project> [<ticket>...]   show, or reorder, a project's queue
   dispatch park <ticket> [--reason <text>]  a ticket's work stopped, its questions withdrawn; resume brings it back
   dispatch resume <ticket> [--no-rerun]    a parked ticket back to active; what the park cancelled runs again
-  dispatch close <ticket> [--reason <text>] [--drop-evidence]
+  dispatch close <ticket> [--reason <text>] [--drop-evidence] [--allow-untracked]
                                            a ticket closed, its trees removed (its branches are kept; close lists them);
-                                           --drop-evidence removes its evidence now rather than days after
+                                           --drop-evidence removes its evidence now rather than days after;
+                                           --allow-untracked (the owner's) copies untracked files aside and removes the trees
   dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] [--note <text> | --file <path>]
                                            a ticket at its stage, or an earlier one, under the live pipeline; at an
                                            earlier stage --keep builds on the branches as they are and runs every later

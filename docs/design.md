@@ -4699,7 +4699,7 @@ context's tree is the ticket's tree, a clean lane worktree nested in it
 is untracked content to the outer repository's `git status`, and the
 plain `is_clean` refused it. `git::is_clean_beside` reads each nested
 lane on its own and the tree beside them, as a close's preflight
-(`uncommitted`) does, and falls back to the plain check with no lanes
+(`git::dirty`) does, and falls back to the plain check with no lanes
 or with the tree gone, so a vanished tree still errors. The
 scheduler's `tree_clean` lists, in the root or joined context only, the
 lanes that `removes_lane` names and that sit strictly inside the
@@ -4735,7 +4735,7 @@ is served: the stage setup that finishes a lane's setup before the
 stage serves it (`ensure_stage_setup`) counts a served unchosen lane
 as served, parking on a failure. A restart
 leaves an unchosen lane out of its reset targets and out of the root's
-cleanliness check, unread (`git::uncommitted_leaving`); a chosen lane is
+cleanliness check, unread (`git::dirty`'s `left_out`); a chosen lane is
 still checked on its own terms. One across the `lanes` gate puts every
 detached lane back on its branch first.
 
