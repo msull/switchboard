@@ -8847,6 +8847,211 @@ fn the_items_card_shows_a_ticket_wait_armed_and_fired_and_a_note_that_never_fire
     harness.get_by_label("waits to be typed");
 }
 
+/// `calls` applied in order to an empty store, installed as `ops`'s
+/// items in place of the harness's own.
+fn install_items(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    calls: Vec<switchboard_control::ItemCall>,
+) {
+    use switchboard::core::items::{ItemStore, apply};
+    let now = SystemTime::now();
+    let mut store = ItemStore::default();
+    for call in calls {
+        store = apply(&store, call, now).expect("a valid call").0;
+    }
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(store)),
+    });
+    harness.run_steps(2);
+}
+
+/// A click on a widget the card's list may have scrolled out of reach.
+fn click_in_list(harness: &mut Harness<'static, SwitchboardApp>, label: &str) {
+    harness.get_by_label(label).scroll_to_me();
+    // The scroll animates; let it settle before clicking where it ends.
+    harness.run_steps(30);
+    click(harness, label);
+}
+
+/// Scrolls the card's list down until `label` is drawn in view.
+fn scroll_list_to(harness: &mut Harness<'static, SwitchboardApp>, label: &str) {
+    for _ in 0..300 {
+        if harness.query_by_label(label).is_some() {
+            return;
+        }
+        harness
+            .query_all_by_label_contains("detail")
+            .last()
+            .expect("a row in view")
+            .scroll_down();
+        harness.run_steps(10);
+    }
+    panic!("{label} never came into view");
+}
+
+fn one_question(title: &str, detail: &str) -> switchboard_control::ItemCall {
+    switchboard_control::ItemCall::Open {
+        parent: None,
+        title: title.into(),
+        body: String::new(),
+        options: vec![switchboard_control::ItemOptionView {
+            word: "merge".into(),
+            consequence: String::new(),
+            recommended: false,
+        }],
+        todo: false,
+        links: vec![],
+        detail: detail.into(),
+    }
+}
+
+fn amend_detail(key: &str, text: &str) -> switchboard_control::ItemCall {
+    switchboard_control::ItemCall::Amend {
+        key: key.into(),
+        title: None,
+        body: None,
+        detail: Some(text.into()),
+        options: vec![],
+        recommend: None,
+    }
+}
+
+#[test]
+fn an_items_detail_and_history_open_in_place() {
+    let (mut harness, _) = items_harness(true);
+    let detail = format!("Why it matters\n\n{}", "lorem ipsum ".repeat(1300));
+    install_items(&mut harness, vec![one_question("Merge it?", &detail)]);
+    harness.get_by_label("merge");
+    assert_eq!(
+        harness
+            .query_all_by_label_contains("Why it matters")
+            .count(),
+        0
+    );
+    click(&mut harness, "Show detail");
+    harness.get_by_label("Why it matters");
+    harness.get_by_label("HISTORY");
+    harness.get_by_label_contains("opened: Merge it?");
+    harness.get_by_label("merge");
+    click(&mut harness, "Hide detail");
+    assert_eq!(
+        harness
+            .query_all_by_label_contains("Why it matters")
+            .count(),
+        0
+    );
+    assert!(harness.query_by_label("HISTORY").is_none());
+}
+
+#[test]
+fn an_answered_item_still_opens_its_history() {
+    let (mut harness, _) = items_harness(true);
+    install_items(
+        &mut harness,
+        vec![
+            one_question("Merge it?", ""),
+            switchboard_control::ItemCall::Answer {
+                key: "D1".into(),
+                words: "merge".into(),
+            },
+        ],
+    );
+    harness.get_by_label("answered \"merge\", not yet carried out");
+    click(&mut harness, "Show detail");
+    harness.get_by_label_contains("answered: typed \"merge\"");
+}
+
+#[test]
+fn an_amended_item_is_marked_until_it_is_opened() {
+    let (mut harness, _) = items_harness(true);
+    install_items(
+        &mut harness,
+        vec![
+            one_question("Merge it?", ""),
+            amend_detail("D1", "New reasons"),
+        ],
+    );
+    harness.get_by_label("amended since you last opened it");
+    click(&mut harness, "Show detail");
+    let seen: Vec<AppAction> = actions(&harness)
+        .into_iter()
+        .filter(|a| matches!(a, AppAction::ItemSeen { .. }))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![AppAction::ItemSeen {
+            agent: "ops".into(),
+            key: "D1".into(),
+        }]
+    );
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("amended since you last opened it")
+            .is_none()
+    );
+    harness.get_by_label_contains("amended: detail added");
+}
+
+#[test]
+fn closed_items_are_listed_only_when_asked_and_read_only() {
+    let (mut harness, _) = items_harness(true);
+    assert!(harness.query_by_label("Old question").is_none());
+    click_in_list(&mut harness, "Show closed (1)");
+    scroll_list_to(&mut harness, "Old question");
+    harness.get_by_label_contains("dropped ");
+    // The open question's merge and hold, and none for the closed one.
+    assert_eq!(harness.query_all_by_label("hold").count(), 1);
+    let folds = harness.query_all_by_label("Show detail").count();
+    harness
+        .query_all_by_label("Show detail")
+        .nth(folds - 1)
+        .unwrap()
+        .scroll_to_me();
+    harness.run_steps(30);
+    harness
+        .query_all_by_label("Show detail")
+        .nth(folds - 1)
+        .unwrap()
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label_contains("opened: Old question");
+    // The close line beside the state line.
+    assert_eq!(harness.query_all_by_label_contains("dropped").count(), 2);
+    click_in_list(&mut harness, "Hide closed");
+    assert!(harness.query_by_label("Old question").is_none());
+}
+
+#[test]
+fn the_closed_list_shows_more_on_request() {
+    let (mut harness, _) = items_harness(true);
+    let mut calls = Vec::new();
+    for i in 1..=51 {
+        calls.push(switchboard_control::ItemCall::Open {
+            parent: None,
+            title: format!("Chore {i}"),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+            detail: String::new(),
+        });
+        calls.push(switchboard_control::ItemCall::Done {
+            key: format!("D{i}"),
+            note: None,
+        });
+    }
+    install_items(&mut harness, calls);
+    click_in_list(&mut harness, "Show closed (51)");
+    scroll_list_to(&mut harness, "Chore 51");
+    scroll_list_to(&mut harness, "Show more");
+    assert!(harness.query_by_label("Chore 1").is_none());
+    click_in_list(&mut harness, "Show more");
+    scroll_list_to(&mut harness, "Chore 1");
+    assert!(harness.query_by_label("Show more").is_none());
+}
+
 fn sent_items(harness: &Harness<'static, SwitchboardApp>) -> Vec<AppAction> {
     actions(harness)
         .into_iter()

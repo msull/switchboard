@@ -271,6 +271,13 @@ pub struct UiState {
     /// Each items card's message box, by lower-case agent name. Cleared
     /// by a Send; a message the core could not type comes back here.
     pub item_messages: HashMap<String, String>,
+    /// Items card rows whose detail and history are open, keyed as
+    /// `item_staged`. Folds start shut and nothing opens them all: an
+    /// open detail is laid out every frame.
+    pub item_unfolded: HashSet<(String, String)>,
+    /// By agent as drawn, how many closed items its card lists; no entry
+    /// means the closed list is shut.
+    pub item_closed: HashMap<String, usize>,
     /// Prompts primed for a session's Prompt Box editor (a clone's or a
     /// discard's, or an editor Send that found no pane, from the core; or
     /// one whose write failed, which the app puts back), taken when that
@@ -411,6 +418,8 @@ impl Default for UiState {
             item_staged: HashMap::new(),
             item_own: HashMap::new(),
             item_messages: HashMap::new(),
+            item_unfolded: HashSet::new(),
+            item_closed: HashMap::new(),
             primed: HashMap::new(),
             terminals: HashMap::new(),
             applied_theme: None,

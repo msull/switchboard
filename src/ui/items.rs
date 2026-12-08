@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use egui::{Button, RichText, Sense, Ui, vec2};
 
 use super::{DrawCtx, theme};
-use crate::core::items::{self, BoardItem, ItemState, OWN_CHOICE};
+use crate::core::items::{self, BoardItem, Item, ItemState, OWN_CHOICE};
 use crate::core::{AppAction, PinTarget, SetId};
 
 /// Room kept under the scrolling list for the card's footer: the
@@ -27,6 +27,9 @@ const MESSAGE_ROWS: usize = 2;
 /// Said wherever the card offers a form the agent reads from its base
 /// text, which a running agent has only from its last launch.
 const RESTART_NOTE: &str = "An agent started before this build learns this at its next Restart.";
+
+/// How many more closed items each "Show more" lists.
+pub const CLOSED_PAGE: usize = 50;
 
 /// The least height the list keeps when the card is squeezed.
 const MIN_BODY_HEIGHT: f32 = 20.0;
@@ -105,6 +108,9 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                     }
                     ui.add_space(8.0);
                     theme::kicker(ui, &format!("Done today {}", board.done_today), p.n600);
+                    if board.closed > 0 {
+                        closed_list(cx, ui, agent, board.closed);
+                    }
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
@@ -266,15 +272,168 @@ fn other_button(
     }
 }
 
+/// The closed items under "Done today": a toggle with the count, then,
+/// shown, the newest [`CLOSED_PAGE`] at a time, read-only.
+fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, total: usize) {
+    let shown = cx.state.item_closed.get(agent).copied();
+    let label = match shown {
+        Some(_) => "Hide closed".to_owned(),
+        None => format!("Show closed ({total})"),
+    };
+    if theme::ghost(ui, &label).clicked() {
+        match shown {
+            Some(_) => cx.state.item_closed.remove(agent),
+            None => cx.state.item_closed.insert(agent.to_owned(), CLOSED_PAGE),
+        };
+    }
+    let Some(shown) = shown else {
+        return;
+    };
+    // `core` is a shared reference held apart from `cx`, so the items it
+    // lends stay readable while `cx.state` is borrowed mutably below.
+    let core = cx.core;
+    for item in core.closed_items(agent, shown) {
+        ui.add_space(4.0);
+        let (open, _) = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(theme::strong_text(&item.key));
+                ui.label(&item.title);
+                fold_button(cx, ui, agent, &item.key)
+            })
+            .inner;
+        let closed = match item.closed_at {
+            Some(at) => format!("{} {}", item.state.word(), local_time(at)),
+            None => item.state.word().to_owned(),
+        };
+        ui.label(theme::meta_text(ui, closed));
+        if !item.body.is_empty() {
+            ui.label(theme::meta_text(ui, &item.body));
+        }
+        if open {
+            unfolded(cx, ui, agent, item);
+        }
+    }
+    if shown < total && theme::ghost(ui, "Show more").clicked() {
+        cx.state
+            .item_closed
+            .insert(agent.to_owned(), shown + CLOSED_PAGE);
+    }
+}
+
+/// A row's `Show detail` / `Hide detail` toggle; returns whether the
+/// fold is open after this frame, and whether this frame's click is what
+/// opened it.
+fn fold_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, key: &str) -> (bool, bool) {
+    let fold_key = (agent.to_owned(), key.to_owned());
+    let open = cx.state.item_unfolded.contains(&fold_key);
+    let label = if open { "Hide detail" } else { "Show detail" };
+    if !theme::ghost(ui, label).clicked() {
+        return (open, false);
+    }
+    if open {
+        cx.state.item_unfolded.remove(&fold_key);
+    } else {
+        cx.state.item_unfolded.insert(fold_key);
+    }
+    (!open, !open)
+}
+
+/// An open fold: the detail, what the cap left out of it, and the
+/// history, oldest first. Salted by agent and key, because the markdown
+/// viewer's own ids would collide between two open rows.
+fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, item: &Item) {
+    let p = theme::palette(ui);
+    ui.push_id(("item-fold", agent, &item.key), |ui| {
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                ..egui::Margin::ZERO
+            })
+            .show(ui, |ui| {
+                if !item.detail.is_empty() {
+                    super::markdown::show(ui, &mut cx.state.markdown, &item.detail);
+                }
+                if item.detail_left_out > 0 {
+                    ui.label(
+                        theme::meta_text(
+                            ui,
+                            format!(
+                                "{} more characters were cut by the cap",
+                                item.detail_left_out
+                            ),
+                        )
+                        .color(p.accent_text),
+                    );
+                }
+                ui.add_space(4.0);
+                theme::kicker(ui, "History", p.n600);
+                for (at, line) in items::card_history(item) {
+                    ui.add(
+                        egui::Label::new(theme::meta_text(
+                            ui,
+                            format!("{}  {line}", local_time(at)),
+                        ))
+                        .wrap(),
+                    );
+                }
+            });
+    });
+}
+
+/// An open item's title line: key, title, the fold toggle and, for an
+/// amended item, its mark, so a shut row is no taller than one without
+/// a fold. Returns whether the fold is open after this frame.
+fn title_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) -> bool {
+    let p = theme::palette(ui);
+    let (open, opened) = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(theme::strong_text(&row.key));
+            ui.label(&row.title);
+            let fold = fold_button(cx, ui, agent, &row.key);
+            if row.changed {
+                // Unwrapped, so the wrapped layout moves the mark whole
+                // to a line of its own when it does not fit beside the
+                // toggle, rather than breaking it mid-phrase.
+                ui.add(
+                    egui::Label::new(
+                        theme::meta_text(ui, "amended since you last opened it")
+                            .color(p.accent_text),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
+            fold
+        })
+        .inner;
+    // Sent on the click that opens the row, never from drawing, so a
+    // failed save is not retried every frame.
+    if opened && row.changed {
+        cx.dispatch(AppAction::ItemSeen {
+            agent: agent.to_owned(),
+            key: row.key.clone(),
+        });
+    }
+    open
+}
+
+/// An open row's unfolded detail and history. Every group has it,
+/// answered and fired rows too.
+fn row_fold(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
+    let core = cx.core;
+    if let Some(item) = core.standing_items(agent).and_then(|s| s.item(&row.key)) {
+        unfolded(cx, ui, agent, item);
+    }
+}
+
 fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
     let p = theme::palette(ui);
     ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(theme::strong_text(&row.key));
-        ui.label(&row.title);
-    });
+    let open = title_line(cx, ui, agent, row);
     if !row.body.is_empty() {
         ui.label(theme::meta_text(ui, &row.body));
+    }
+    if open {
+        row_fold(cx, ui, agent, row);
     }
     if let Some(words) = &row.answer {
         ui.label(

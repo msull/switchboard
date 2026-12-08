@@ -179,6 +179,7 @@ mod tests {
         let item: &Item = &read.items[0];
         assert_eq!(item.state, ItemState::OwnerTodo);
         assert_eq!(item.next_child, 1);
+        assert_eq!(item.seen_history, 0);
 
         std::fs::write(root.join("ops.json"), r#"{"schema_version":99}"#).unwrap();
         let err = files.save("ops", &ItemStore::default()).unwrap_err();

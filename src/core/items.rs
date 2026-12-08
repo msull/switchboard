@@ -24,10 +24,13 @@ use super::ticket_waits::unsent_line;
 
 /// Schema of an items file. A reader takes older versions; the adapter
 /// refuses to write over a newer one.
-pub const ITEMS_SCHEMA_VERSION: u32 = 3;
+pub const ITEMS_SCHEMA_VERSION: u32 = 4;
 
 /// The data directory's folder that holds the items files.
 pub const ITEMS_DIR: &str = "standing-items";
+
+/// How an amend's history line starts.
+const AMENDED_PREFIX: &str = "amended: ";
 
 /// The letter every top-level key starts with.
 const KEY_PREFIX: char = 'D';
@@ -267,6 +270,12 @@ pub struct Item {
     /// only what the agent wrote.
     #[serde(default)]
     pub detail_left_out: usize,
+    /// How many history lines there were when the owner last opened this
+    /// item on the card; an amend line past it is news to them. A count
+    /// rather than a time: history only appends, so it needs no clock and
+    /// cannot tie with an amend made in the same instant.
+    #[serde(default)]
+    pub seen_history: usize,
 }
 
 fn one() -> u32 {
@@ -283,6 +292,19 @@ impl Item {
                 .as_ref()
                 .and_then(|w| w.due)
                 .is_some_and(|due| due <= now)
+    }
+
+    /// An open item the agent amended after the owner last opened it on
+    /// the card. Only an `amended: ` line counts, because a wait and a
+    /// close write `changed` lines too.
+    #[must_use]
+    pub fn amended_since_seen(&self) -> bool {
+        self.state.is_open()
+            && self
+                .history
+                .iter()
+                .skip(self.seen_history)
+                .any(|h| h.kind == HistoryKind::Changed && h.text.starts_with(AMENDED_PREFIX))
     }
 
     pub(super) fn note(&mut self, at: SystemTime, kind: HistoryKind, text: impl Into<String>) {
@@ -814,6 +836,7 @@ fn open(store: &mut ItemStore, call: Opening, now: SystemTime) -> Result<String,
         closed_at: None,
         detail: kept.text.clone(),
         detail_left_out: kept.left_out,
+        seen_history: 0,
     });
     // The key stays the first line: it is what the agent quotes.
     if call.detail.is_empty() {
@@ -1071,7 +1094,7 @@ fn amend(
     item.note(
         now,
         HistoryKind::Changed,
-        format!("amended: {}", was.join("; ")),
+        format!("{AMENDED_PREFIX}{}", was.join("; ")),
     );
     let mut reply = format!("{} amended: {}", item.key, changed.join(", "));
     if let Some(line) = detail_line {
@@ -1477,6 +1500,17 @@ fn owners_answer(item: &wire::ItemView) -> OwnersAnswer {
     }
 }
 
+/// An item's history as the card shows it, oldest first: each line named
+/// as `show` and `export` name it, with the opening line supplied when
+/// the item was stored without one.
+#[must_use]
+pub fn card_history(item: &Item) -> Vec<(SystemTime, String)> {
+    history(item)
+        .iter()
+        .map(|h| (UNIX_EPOCH + Duration::from_millis(h.at_ms), history_line(h)))
+        .collect()
+}
+
 /// A history line as `show` and `export` name it.
 fn history_line(h: &wire::ItemHistoryView) -> String {
     match h.kind.as_str() {
@@ -1798,6 +1832,8 @@ pub struct BoardItem {
     /// An unanswered question with options and none named `other` takes
     /// an answer in the owner's own words.
     pub other: Option<OtherChoice>,
+    /// The agent amended the item after the owner last opened it.
+    pub changed: bool,
 }
 
 /// A standing agent's items as the board groups them.
@@ -1811,6 +1847,8 @@ pub struct ItemBoard {
     pub waiting: Vec<BoardItem>,
     /// Closed since `day_start`.
     pub done_today: usize,
+    /// Closed, done or dropped, at any time.
+    pub closed: usize,
     /// A send, answers or a message, waits for the agent to be between
     /// turns.
     pub held: bool,
@@ -1897,8 +1935,30 @@ impl AppCore {
             } => {
                 self.item_send(&agent, &answers, &own, message.as_deref(), now, out);
             }
+            AppAction::ItemSeen { agent, key } => self.item_seen(&agent, &key, out),
             _ => unreachable!("not an items action"),
         }
+    }
+
+    /// Mark an amended item seen. The copy is installed only when its
+    /// save lands, so a failed save leaves the mark.
+    fn item_seen(&self, agent: &str, key: &str, out: &mut Out) {
+        let agent = agent_key(agent);
+        let Some(store) = self.items.get(&agent) else {
+            return;
+        };
+        if !store.item(key).is_some_and(Item::amended_since_seen) {
+            return;
+        }
+        let mut next = store.clone();
+        if let Ok(item) = next.item_mut(key) {
+            item.seen_history = item.history.len();
+        }
+        out.push(Effect::SaveItems {
+            agent,
+            store: next,
+            then: ItemsThen::Nothing,
+        });
     }
 
     fn install_items(&mut self, agent: &str, store: ItemStore) {
@@ -2291,6 +2351,7 @@ impl AppCore {
         };
         for item in &store.items {
             if !item.state.is_open() {
+                board.closed += 1;
                 if item.closed_at.is_some_and(|t| t >= day_start) {
                     board.done_today += 1;
                 }
@@ -2334,6 +2395,7 @@ impl AppCore {
                     && !item.options.is_empty()
                     && !item.options.iter().any(|o| o.word == OTHER_WORD))
                 .then_some(OtherChoice { disabled: gate }),
+                changed: item.amended_since_seen(),
             };
             let row = ticket_row(row, item, codex, runner_down);
             match (item.state, row.answer.is_some() || row.fired.is_some()) {
@@ -2344,6 +2406,21 @@ impl AppCore {
         }
         board.waiting.sort_by_key(|r| (!r.due, r.due_at));
         board
+    }
+
+    /// `agent`'s closed items, newest close first, at most `limit`.
+    #[must_use]
+    pub fn closed_items(&self, agent: &str, limit: usize) -> Vec<&Item> {
+        let Some(store) = self.standing_items(agent) else {
+            return Vec::new();
+        };
+        let mut closed: Vec<&Item> = store.items.iter().filter(|i| !i.state.is_open()).collect();
+        // The sort is stable, so of items closed in one instant the
+        // later-filed comes first.
+        closed.reverse();
+        closed.sort_by_key(|i| std::cmp::Reverse(i.closed_at));
+        closed.truncate(limit);
+        closed
     }
 
     /// `agent`'s items as the wire carries them, or `None` when no

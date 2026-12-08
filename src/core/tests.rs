@@ -16967,6 +16967,164 @@ mod items {
         core.standing_items("ops").cloned().expect("items read")
     }
 
+    fn amend_detail(key: &str, text: &str) -> ItemCall {
+        ItemCall::Amend {
+            key: key.into(),
+            title: None,
+            body: None,
+            detail: Some(text.into()),
+            options: vec![],
+            recommend: None,
+        }
+    }
+
+    fn seen(core: &mut AppCore, key: &str, at: u64) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::ItemSeen {
+                agent: "ops".into(),
+                key: key.into(),
+            },
+            Clock::at(at),
+        )
+    }
+
+    fn changed(core: &AppCore, key: &str) -> bool {
+        let board = core.item_board("ops", Clock::at(99).wall, UNIX_EPOCH);
+        board
+            .needs_you
+            .iter()
+            .chain(&board.answered)
+            .chain(&board.waiting)
+            .find(|r| r.key == key)
+            .expect("row")
+            .changed
+    }
+
+    #[test]
+    fn an_amend_marks_an_item_until_the_owner_opens_it() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o1", question("Merge?"), 10);
+        assert!(!changed(&core, "D1"), "a new item is not marked");
+        call_ok(&mut core, id, "o2", question("Deploy?"), 11);
+        let wait = ItemCall::Wait {
+            key: "D2".into(),
+            due: Some("2023-11-14T22:14:00Z".into()),
+            event: None,
+            next: "deploy".into(),
+            authorized: true,
+            note: None,
+            ticket: None,
+            host: None,
+            what: None,
+        };
+        call_ok(&mut core, id, "w", wait, 12);
+        assert!(
+            !changed(&core, "D2"),
+            "a wait writes a changed line, not an amend"
+        );
+
+        call_ok(&mut core, id, "a1", amend_detail("D1", "# Why\nlong"), 13);
+        assert!(changed(&core, "D1"));
+        let effects = seen(&mut core, "d1", 14);
+        finish(&mut core, &effects, Ok(()));
+        assert!(!changed(&core, "D1"));
+        assert_eq!(seen(&mut core, "D1", 15), vec![], "nothing left to mark");
+
+        call_ok(&mut core, id, "a2", amend_detail("D1", "shorter"), 16);
+        assert!(changed(&core, "D1"), "a further amend marks again");
+    }
+
+    #[test]
+    fn a_failed_seen_save_keeps_the_mark_and_a_read_only_core_saves_nothing() {
+        let (mut core, id) = core_with(agent(), true);
+        call_ok(&mut core, id, "o1", question("Merge?"), 10);
+        call_ok(&mut core, id, "a1", amend_detail("D1", "more"), 11);
+        let effects = seen(&mut core, "D1", 12);
+        finish(&mut core, &effects, Err("disk full".into()));
+        assert!(changed(&core, "D1"));
+        assert_eq!(store(&core).item("D1").unwrap().seen_history, 0);
+
+        core.read_only = true;
+        let effects = seen(&mut core, "D1", 13);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SaveItems { .. })),
+            "{effects:?}"
+        );
+        assert!(changed(&core, "D1"));
+    }
+
+    #[test]
+    fn closed_items_are_counted_and_listed_newest_first() {
+        let (mut core, id) = core_with(agent(), true);
+        for (i, title) in ["One", "Two", "Three"].into_iter().enumerate() {
+            let at = 10 + i as u64;
+            call_ok(&mut core, id, &format!("o{i}"), question(title), at);
+        }
+        call_ok(&mut core, id, "o3", question("Open"), 13);
+        // The wall clock moves in whole seconds.
+        for (key, at) in [("D2", 20_000), ("D1", 30_000), ("D3", 40_000)] {
+            let done = ItemCall::Done {
+                key: key.into(),
+                note: None,
+            };
+            call_ok(&mut core, id, key, done, at);
+        }
+        let board = core.item_board("ops", Clock::at(50_000).wall, Clock::at(25_000).wall);
+        assert_eq!(board.closed, 3);
+        assert_eq!(board.done_today, 2);
+        let keys: Vec<&str> = core
+            .closed_items("ops", 10)
+            .iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(keys, ["D3", "D1", "D2"]);
+        assert_eq!(core.closed_items("ops", 2).len(), 2);
+        assert!(core.closed_items("nobody", 2).is_empty());
+    }
+
+    #[test]
+    fn the_card_history_names_every_line() {
+        use crate::core::items::card_history;
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "o1", question("Merge?"), 10);
+        // A store written before items kept an opening line.
+        let mut old = store(&core).item("D1").unwrap().clone();
+        old.history.clear();
+        let lines: Vec<String> = card_history(&old).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lines, ["opened: Merge?"]);
+
+        let effects = core.dispatch(
+            AppAction::ItemAnswer {
+                agent: "ops".into(),
+                key: "D1".into(),
+                word: "merge".into(),
+            },
+            Clock::at(20),
+        );
+        finish(&mut core, &effects, Ok(()));
+        let done = ItemCall::Done {
+            key: "D1".into(),
+            note: Some("merged in 4f2".into()),
+        };
+        call_ok(&mut core, id, "d", done, 30);
+        let item = store(&core).item("D1").unwrap().clone();
+        let history = card_history(&item);
+        let lines: Vec<&str> = history.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "opened: Merge?",
+                "answered: tapped \"merge\"",
+                "carried out \"merge\"",
+                "done: merged in 4f2",
+            ]
+        );
+        assert_eq!(history[0].0, Clock::at(10).wall);
+    }
+
     #[test]
     fn an_item_lives_from_question_to_done_with_its_history_in_order() {
         let (mut core, id) = core_with(agent(), true);
