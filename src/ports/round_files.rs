@@ -1,6 +1,8 @@
 //! The files a workflow run exchanges with its agents: probing for the
 //! one it waits on, copying a finished round into the data directory,
 //! and deleting the round files the run named once the user is done.
+//! Outside any run, listing a directory's names finds a ticket's plan
+//! review rounds.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -28,4 +30,7 @@ pub trait RoundFiles: Send + Sync {
     fn snapshot(&self, files: &[PathBuf], dir: &Path, note: Option<&str>) -> Result<(), String>;
     /// Delete the files; a file already gone is fine.
     fn remove(&self, files: &[PathBuf]) -> Result<(), String>;
+    /// The names of the files in `dir`, in no set order; none when it
+    /// cannot be read.
+    fn names(&self, dir: &Path) -> Vec<String>;
 }

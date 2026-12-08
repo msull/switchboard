@@ -9,6 +9,8 @@
 //! - `config`: the paired hosts, a private file in the config dir.
 //! - `events`: one shared event subscription per host, for `wait`.
 //! - `tools`: what an agent can ask, each mapped to the port.
+//! - `shape`: ticket replies filtered, windowed and fitted to a tool
+//!   result, and the ticket waits' judgement.
 //! - `server`: the stdio JSON-RPC loop.
 //! - `pair`: the command line's pairing, listing and forgetting.
 
@@ -26,6 +28,8 @@ pub mod pair;
 pub mod pin;
 /// The stdio JSON-RPC loop.
 pub mod server;
+/// Ticket replies fitted to a tool result.
+pub mod shape;
 /// What an agent can ask, each mapped to the port.
 pub mod tools;
 

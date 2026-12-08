@@ -14278,11 +14278,19 @@ mod revision {
         assert_eq!(open, ["d3", "d4"]);
         assert!(listing.tickets[1].decisions.is_empty());
         assert_eq!(
-            core.ticket_detail("open").unwrap().summary.decisions.len(),
+            core.ticket_detail("open", &[])
+                .unwrap()
+                .summary
+                .decisions
+                .len(),
             4
         );
         assert_eq!(
-            core.ticket_detail("old").unwrap().summary.decisions.len(),
+            core.ticket_detail("old", &[])
+                .unwrap()
+                .summary
+                .decisions
+                .len(),
             1
         );
 
@@ -15070,7 +15078,7 @@ mod tickets {
     fn a_file_is_found_by_the_key_that_stands_for_its_path() {
         let (mut core, _) = loaded(vec![], vec![]);
         core.dispatch(AppAction::DispatchStatus(Some(status())), Clock::at(2));
-        let detail = core.ticket_detail("t1").unwrap();
+        let detail = core.ticket_detail("t1", &[]).unwrap();
         let files = &detail.attempts[0].files;
         let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
@@ -15096,14 +15104,14 @@ mod tickets {
             files[0].key, key,
             "the key is the path's, so a device may hold it"
         );
-        let (found, path) = core.ticket_file("t1", &key).unwrap();
+        let (found, path) = core.ticket_file("t1", &key, &[]).unwrap();
         assert_eq!(found.name, "notes");
         assert_eq!(
             path,
             std::path::PathBuf::from("/d/t1/try/2/joined/notes.md")
         );
-        assert!(core.ticket_file("t1", "nope").is_none());
-        assert!(core.ticket_file("t2", &key).is_none());
+        assert!(core.ticket_file("t1", "nope", &[]).is_none());
+        assert!(core.ticket_file("t2", &key, &[]).is_none());
     }
 
     #[test]
@@ -15114,7 +15122,7 @@ mod tickets {
         a.artifacts
             .push(("r1/checks".into(), "/d/t1/try/2/joined/checks.log".into()));
         core.dispatch(AppAction::DispatchStatus(Some(status)), Clock::at(2));
-        let detail = core.ticket_detail("t1").unwrap();
+        let detail = core.ticket_detail("t1", &[]).unwrap();
         let files = &detail.attempts[0].files;
         let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
@@ -15207,6 +15215,157 @@ mod tickets {
         assert_eq!(read.last, 7);
         assert_eq!(read.events[0].attempt.as_deref(), Some("try/2"));
         assert_eq!(read.events[0].text, "joined #2 agent");
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn plan_rounds_finds_feedback_and_response_past_a_gap_and_a_response_alone() {
+        use crate::core::tickets::plan_rounds;
+        let subject = std::path::Path::new("/d/t1/review/1/repo/plan.md");
+        let found = plan_rounds(
+            "review",
+            1,
+            subject,
+            &names(&[
+                "plan.md",
+                "plan.feedback-1.md",
+                "plan.response-1.md",
+                "plan.feedback-3.md",
+                "plan.response-4.md",
+                "plan.feedback-x.md",
+                "other.feedback-2.md",
+                "plan.feedback-2.md.tmp",
+            ]),
+        );
+        let rounds: Vec<(u32, bool, bool)> = found
+            .iter()
+            .map(|r| (r.n, r.feedback.is_some(), r.response.is_some()))
+            .collect();
+        assert_eq!(
+            rounds,
+            [(1, true, true), (3, true, false), (4, false, true)]
+        );
+        assert_eq!(
+            found[0].feedback.as_deref(),
+            Some(std::path::Path::new(
+                "/d/t1/review/1/repo/plan.feedback-1.md"
+            ))
+        );
+        assert!(found.iter().all(|r| r.stage == "review" && r.attempt == 1));
+    }
+
+    fn reviews() -> Status {
+        let review = |stage: &str, n: u32, state: &str, copy: &str| AttemptView {
+            stage: stage.into(),
+            n,
+            kind: "workflow".into(),
+            state: state.into(),
+            artifacts: vec![("plan".into(), copy.into())],
+            ..AttemptView::default()
+        };
+        let mut status = status();
+        status.tickets[0].attempts = vec![
+            review("review", 1, "complete", "/d/t1/review/1/repo/plan.md"),
+            review("review", 2, "running", "/d/t1/review/2/repo/plan.md"),
+            review("review", 2, "running", "/d/t1/review/2/web/plan.md"),
+            AttemptView {
+                secret: vec!["plan".into()],
+                ..review("review", 3, "complete", "/d/t1/review/3/repo/plan.md")
+            },
+        ];
+        // Two lanes share a number; tell them apart by the artifact.
+        status.tickets[0].attempts[2].n = 4;
+        status
+    }
+
+    #[test]
+    fn plan_review_rounds_are_listed_for_open_and_finished_reviews_and_each_lane() {
+        use crate::core::tickets::{PlanRound, plan_rounds};
+        let (mut core, _) = loaded(vec![], vec![]);
+        core.dispatch(AppAction::DispatchStatus(Some(reviews())), Clock::at(2));
+        let subjects = core.plan_review_subjects("t1");
+        // The secret copy is never looked beside.
+        assert_eq!(
+            subjects
+                .iter()
+                .map(|(s, n, _)| (s.as_str(), *n))
+                .collect::<Vec<_>>(),
+            [("review", 1), ("review", 2), ("review", 4)]
+        );
+        let rounds: Vec<PlanRound> = subjects
+            .iter()
+            .flat_map(|(stage, n, subject)| {
+                plan_rounds(
+                    stage,
+                    *n,
+                    subject,
+                    &names(&["plan.feedback-1.md", "plan.response-1.md"]),
+                )
+            })
+            .collect();
+        let detail = core.ticket_detail("t1", &rounds).unwrap();
+        for a in &detail.attempts[..3] {
+            let listed: Vec<(&str, &str)> = a
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.kind.as_str()))
+                .collect();
+            assert_eq!(
+                listed,
+                [
+                    ("plan", "artifact"),
+                    ("round 1 findings", "findings"),
+                    ("round 1 response", "response"),
+                ],
+                "attempt {}/{}",
+                a.stage,
+                a.n
+            );
+            assert!(a.files.iter().all(|f| f.inline));
+            assert!(a.rounds.is_empty(), "rounds stay code review only");
+        }
+        assert_eq!(detail.attempts[3].files.len(), 1);
+
+        let lane = std::path::Path::new("/d/t1/review/2/web/plan.response-1.md");
+        let (file, path) = core.ticket_file("t1", &file_key(lane), &rounds).unwrap();
+        assert_eq!((file.name.as_str(), file.n), ("round 1 response", 4));
+        assert_eq!(path, lane);
+        assert!(core.ticket_file("t1", &file_key(lane), &[]).is_none());
+    }
+
+    #[test]
+    fn events_fit_drops_the_oldest_and_counts_them() {
+        use crate::core::tickets::{TicketEvent, TicketEvents};
+        let event = |seq: u64| TicketEvent {
+            seq,
+            at_ms: seq,
+            stage: "try".into(),
+            kind: "note".into(),
+            text: "x".repeat(100),
+            attempt: None,
+            decision: None,
+            head: None,
+            url: None,
+        };
+        let mut events = TicketEvents {
+            events: (1..=10).map(event).collect(),
+            last: 10,
+            unavailable: false,
+            dropped: 0,
+        };
+        let whole = serde_json::to_vec(&events).unwrap().len();
+        events.fit(whole);
+        assert_eq!((events.events.len(), events.dropped), (10, 0));
+        assert!(!serde_json::to_string(&events).unwrap().contains("dropped"));
+        events.fit(whole / 2);
+        assert!(events.dropped > 0);
+        assert_eq!(events.events.len() + events.dropped, 10);
+        assert_eq!(events.events.last().unwrap().seq, 10, "the newest stay");
+        assert_eq!(events.events[0].seq, 1 + events.dropped as u64);
+        assert!(serde_json::to_vec(&events.events).unwrap().len() <= whole / 2);
     }
 }
 

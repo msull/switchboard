@@ -14,6 +14,7 @@ use crate::config::{self, Host};
 use crate::events::{self, Waited};
 use crate::http;
 use crate::server::Server;
+use crate::shape;
 
 /// `wait`'s default and largest timeouts, in seconds: under the minute
 /// a desktop client allows a call, and under the 30-minute idle limit.
@@ -106,26 +107,42 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         ),
         (
             "tickets",
-            "Dispatch's tickets on the host, with their standing and the decisions still open; `ticket` has one ticket's settled decisions.",
-            json!({}),
+            "Dispatch's tickets on the host, one line each: `id | #number | project | state | stage | standing | title`, then the decisions waiting on the owner. Open tickets by default. Projects say how many decisions wait (`waiting_on_me`) against their limit. A list too long to fit says how many it left out (`omitted`): narrow it by `project` or `state`.",
+            json!({
+                "state": s("open (default: every state but closed), all, active, parking, parked, closing or closed"),
+                "project": s("Dispatch project name, as tickets carry it"),
+                "full": b("Every field of each ticket rather than one line"),
+            }),
             vec![],
         ),
         (
             "ticket",
-            "One Dispatch ticket: summary, body, attempts, lanes, decisions.",
-            json!({ "ticket": s("Ticket id") }),
+            "One Dispatch ticket: summary, body, attempts with their files (each with a key for `ticket_file`), lanes, decisions. A ticket too large to fit is trimmed and says so; `attempt` then returns one attempt's record and every file key, a page at a time.",
+            json!({
+                "ticket": s("Ticket id"),
+                "attempt": s("One attempt as stage/n, as an event's `attempt` names it"),
+                "files_from": n("With `attempt`: the `next_from` of the last page"),
+            }),
             vec!["ticket"],
         ),
         (
             "ticket_events",
-            "A ticket's event log.",
-            json!({ "ticket": s("Ticket id") }),
+            "A ticket's event log, oldest to newest: the newest `limit` (default 20), or with `since` the first `limit` after it. `last` is the event seq to pass as `since` next; `earlier` and `more` count what lies outside the page. Seqs are Dispatch's event sequence, shared by every ticket, so they skip.",
+            json!({
+                "ticket": s("Ticket id"),
+                "since": n("An event seq: return the events after it"),
+                "limit": n("How many events (default 20, at most 500)"),
+            }),
             vec!["ticket"],
         ),
         (
             "ticket_file",
-            "One file of a ticket's attempt, by the key the ticket lists.",
-            json!({ "ticket": s("Ticket id"), "key": s("File key") }),
+            "One file of a ticket's attempt, by the key `ticket` lists. Text comes back as plain text in windows of at most 39,000 characters under one header line (`characters A-B of N`, the next offset, and whether the host cut a longer file); an image comes back as a picture. A failed check is at the end of the checks log: read it with `offset: -39000`.",
+            json!({
+                "ticket": s("Ticket id"),
+                "key": s("File key"),
+                "offset": n("Characters from the start; negative counts from the end"),
+            }),
             vec!["ticket", "key"],
         ),
         (
@@ -142,8 +159,15 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         ),
         (
             "wait",
-            "Block until a session, a ticket or a project changes on the host, or the timeout passes. Loop on it for longer waits.",
-            json!({ "session": s(SESSION_ARG), "ticket": s("Ticket id"), "project": s("Project id"), "timeout": n("Seconds (default 45, at most 1500)") }),
+            "Block until a session, a ticket or a project changes on the host, or the timeout passes. Loop on it for longer waits. On a ticket, `for` picks what to wait for: `decision` (one waiting on the owner; without `since` a pending one returns at once), `stage` (a stage entered, sent back or restarted), `done` (closed with every stage done) or `any` (the default: any event). A parked or closed ticket ends every wait with `ended: true`, after any decision still pending. The reply carries `last`, the event seq to pass back as `since` so a loop misses nothing, except that a pending decision is reported ahead of earlier events and `last` is then its seq: read those with `ticket_events` from your previous `since`; on a timeout it is `{changed: false, last}`.",
+            json!({
+                "session": s(SESSION_ARG),
+                "ticket": s("Ticket id"),
+                "project": s("Project id"),
+                "for": s("With `ticket`: decision, stage, done or any (default)"),
+                "since": n("With `ticket`: the event seq (a reply's `last`) to wait past; not the event feed's revision"),
+                "timeout": n("Seconds (default 45, at most 1500)"),
+            }),
             vec![],
         ),
         (
@@ -246,7 +270,25 @@ fn need<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
 fn number(args: &Value, name: &str) -> Option<u64> {
     args[name]
         .as_u64()
-        .or_else(|| args[name].as_str().and_then(|s| s.parse().ok()))
+        .or_else(|| args[name].as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn signed(args: &Value, name: &str) -> Option<i64> {
+    args[name]
+        .as_i64()
+        .or_else(|| args[name].as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// What a tool returns: JSON (or a string sent as it is), or a picture
+/// with a line of text naming it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    Json(Value),
+    Image {
+        data: String,
+        mime: String,
+        caption: String,
+    },
 }
 
 /// A value that goes into a path as one segment; anything that would
@@ -267,10 +309,9 @@ fn op() -> String {
 }
 
 /// Run tool `name`.
-#[allow(clippy::too_many_lines)] // one arm per tool
-pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
+pub fn run(call: &Call, name: &str, args: &Value) -> Result<Output, String> {
     if name == "hosts" {
-        return hosts(call);
+        return hosts(call).map(Output::Json);
     }
     let host = pick_host(call, arg(args, "host"))?;
     let c = Conn {
@@ -278,6 +319,32 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
         addresses: RefCell::new(host.addresses.clone()),
         host,
     };
+    if name == "ticket_file" {
+        let reply = c.get(&format!(
+            "/api/v1/dispatch/tickets/{}/files/{}",
+            segment(need(args, "ticket")?)?,
+            segment(need(args, "key")?)?
+        ))?;
+        return Ok(match shape::file(&reply, signed(args, "offset")) {
+            shape::FileReply::Text(text) => Output::Json(Value::String(text)),
+            shape::FileReply::Image {
+                data,
+                mime,
+                caption,
+            } => Output::Image {
+                data,
+                mime,
+                caption,
+            },
+        });
+    }
+    run_json(&c, name, args).map(Output::Json)
+}
+
+/// Every tool that answers in JSON but `hosts`; `run` handles that one
+/// and `ticket_file`.
+#[allow(clippy::too_many_lines)] // one arm per tool
+fn run_json(c: &Conn, name: &str, args: &Value) -> Outcome {
     match name {
         "projects" => c.get(if args["all"].as_bool() == Some(true) {
             "/api/v1/projects?scope=all"
@@ -311,19 +378,32 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
             ))
         }
         "waiting" => c.get("/api/v1/waiting"),
-        "tickets" => c.get("/api/v1/dispatch/tickets"),
-        "ticket" => c.get(&format!(
-            "/api/v1/dispatch/tickets/{}",
-            segment(need(args, "ticket")?)?
-        )),
-        "ticket_events" => c.get(&format!(
-            "/api/v1/dispatch/tickets/{}/events",
-            segment(need(args, "ticket")?)?
-        )),
-        "ticket_file" => c.get(&format!(
-            "/api/v1/dispatch/tickets/{}/files/{}",
-            segment(need(args, "ticket")?)?,
-            segment(need(args, "key")?)?
+        "tickets" => shape::tickets(
+            &c.get("/api/v1/dispatch/tickets")?,
+            arg(args, "state"),
+            arg(args, "project"),
+            args["full"].as_bool() == Some(true),
+        ),
+        "ticket" => {
+            let detail = c.get(&format!(
+                "/api/v1/dispatch/tickets/{}",
+                segment(need(args, "ticket")?)?
+            ))?;
+            match arg(args, "attempt") {
+                Some(which) => {
+                    let from = number(args, "files_from").unwrap_or(0);
+                    shape::attempt(&detail, which, usize::try_from(from).unwrap_or(usize::MAX))
+                }
+                None => Ok(shape::ticket(&detail)),
+            }
+        }
+        "ticket_events" => Ok(shape::events(
+            &c.get(&format!(
+                "/api/v1/dispatch/tickets/{}/events",
+                segment(need(args, "ticket")?)?
+            ))?,
+            number(args, "since"),
+            number(args, "limit"),
         )),
         "brief" => {
             c.owner_channel()?;
@@ -332,8 +412,8 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
                 segment(need(args, "project")?)?
             ))
         }
-        "run_output" => run_output(&c, args),
-        "wait" => wait(&c, args),
+        "run_output" => run_output(c, args),
+        "wait" => wait(c, args),
         "new_session" => {
             let p = c.project_id(need(args, "project")?)?;
             let mut body = json!({
@@ -348,7 +428,7 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
             }
             c.post(&format!("/api/v1/projects/{p}/sessions"), &body)
         }
-        "run" => run_entry(&c, args),
+        "run" => run_entry(c, args),
         "decide" => {
             c.agent_device()?;
             let mut body = json!({
@@ -376,7 +456,7 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
                 &json!({}),
             )
         }
-        "ask_supervisor" => ask_supervisor(&c, args),
+        "ask_supervisor" => ask_supervisor(c, args),
         "ask_status" => {
             c.owner_channel()?;
             let project = segment(need(args, "project")?)?;
@@ -387,7 +467,7 @@ pub fn run(call: &Call, name: &str, args: &Value) -> Outcome {
                 let feed = c.feed()?;
                 let mut since = feed.mark();
                 let first = c.get(&path)?;
-                poll_ask(&c, &feed, &mut since, &path, first, until)
+                poll_ask(c, &feed, &mut since, &path, first, until)
             } else {
                 c.get(&path)
             }
@@ -778,9 +858,13 @@ fn seconds(args: &Value, default: u64) -> Duration {
 /// `wait`: one target, a change to it or the timeout.
 fn wait(c: &Conn, args: &Value) -> Outcome {
     let until = Instant::now() + seconds(args, WAIT_DEFAULT_SECS);
+    let ticket_only = arg(args, "for").is_some() || !args["since"].is_null();
     let feed = c.feed()?;
     let mut since = feed.mark();
     if let Some(session) = arg(args, "session") {
+        if ticket_only {
+            return Err("`for` and `since` go with `ticket`, not `session`".into());
+        }
         let session = c.session_id(session)?;
         let frame = c.wake(&feed, &mut since, until, &|f| {
             events::is_change(f, &["session", "runs", "conversation"], &session)
@@ -788,6 +872,9 @@ fn wait(c: &Conn, args: &Value) -> Outcome {
         return Ok(changed(frame));
     }
     if let Some(project) = arg(args, "project") {
+        if ticket_only {
+            return Err("`for` and `since` go with `ticket`, not `project`".into());
+        }
         let project = c.project_id(project)?;
         let frame = c.wake(&feed, &mut since, until, &|f| {
             events::is_change(f, &["project", "sessions"], &project)
@@ -798,27 +885,98 @@ fn wait(c: &Conn, args: &Value) -> Outcome {
         need(args, "ticket")
             .map_err(|_| "`wait` takes one of `session`, `ticket` or `project`".to_owned())?,
     )?;
-    // The tickets are one collection on the port: every move of it is
-    // read against the ticket's own time.
-    let before = updated_ms(&c.get(&format!("/api/v1/dispatch/tickets/{ticket}"))?);
-    loop {
-        let frame = c.wake(&feed, &mut since, until, &|f| {
-            events::is_change(f, &["tickets"], "")
-        })?;
-        let Some(frame) = frame else {
-            return Ok(changed(None));
-        };
-        let now = c.get(&format!("/api/v1/dispatch/tickets/{ticket}"))?;
-        if frame["type"] == "resync_required" || updated_ms(&now) != before {
-            return Ok(json!({ "changed": true, "reason": "ticket", "ticket": now }));
-        }
-    }
+    let what = shape::WaitFor::parse(arg(args, "for"))?;
+    let cursor = number(args, "since");
+    wait_ticket(c, &feed, &mut since, ticket, what, cursor, until)
 }
 
-fn updated_ms(ticket: &Value) -> Option<u64> {
-    ticket["updated_ms"]
-        .as_u64()
-        .or_else(|| ticket["ticket"]["updated_ms"].as_u64())
+/// A ticket's record and its events, as one read. The events are
+/// `None` when the host serves no log, an error for a wait that needs it.
+fn read_ticket(
+    c: &Conn,
+    ticket: &str,
+    what: shape::WaitFor,
+) -> Result<(Value, Option<Vec<Value>>), String> {
+    let record = c.get(&format!("/api/v1/dispatch/tickets/{ticket}"))?;
+    let log = c.get(&format!("/api/v1/dispatch/tickets/{ticket}/events"))?;
+    if log["unavailable"].as_bool() == Some(true) {
+        if what.needs_events() {
+            return Err(
+                "the host's Dispatch serves no event log, so this wait cannot be answered; wait `for: decision` or `done`, which the record answers"
+                    .into(),
+            );
+        }
+        return Ok((record, None));
+    }
+    let events = log["events"].as_array().cloned().unwrap_or_default();
+    Ok((record, Some(events)))
+}
+
+/// A ticket wait: judge the first read, then each read after a
+/// `tickets` frame, or after `POLL` when the record and the log are out
+/// of step or a read failed. A failed first read is the error; a failed
+/// later one is retried until the timeout and reported as `poll_error`.
+fn wait_ticket(
+    c: &Conn,
+    feed: &events::Feed,
+    mark: &mut u64,
+    ticket: &str,
+    what: shape::WaitFor,
+    since: Option<u64>,
+    until: Instant,
+) -> Outcome {
+    let (mut record, mut log) = read_ticket(c, ticket, what)?;
+    let base = shape::base(&record, log.as_deref().unwrap_or_default());
+    let mut error: Option<String> = None;
+    let mut last = since.unwrap_or(base);
+    loop {
+        let mut settle = error.is_some();
+        if error.is_none() {
+            match shape::judge(what, since, base, &record, log.as_deref()) {
+                shape::Judged::Return(v) => return Ok(v),
+                shape::Judged::Wait { last: l, settle: s } => {
+                    last = l;
+                    settle = s;
+                }
+            }
+        }
+        if Instant::now() >= until {
+            let mut out = json!({ "changed": false, "last": last });
+            if let Some(e) = error {
+                out["poll_error"] = json!(e);
+            }
+            return Ok(out);
+        }
+        let step = if settle {
+            until.min(Instant::now() + POLL)
+        } else {
+            until
+        };
+        let woke = c.wake(feed, mark, step, &|f| {
+            events::is_change(f, &["tickets"], "")
+        });
+        if let Err(e) = woke {
+            if e == "cancelled" {
+                return Err(e);
+            }
+            // A closed stream answers at once; keep the reads a step apart.
+            let step = until.min(Instant::now() + POLL);
+            if !c.call.cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(step.saturating_duration_since(Instant::now()));
+            }
+            if c.call.cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
+            }
+        }
+        match read_ticket(c, ticket, what) {
+            Ok((r, l)) => {
+                record = r;
+                log = l;
+                error = None;
+            }
+            Err(e) => error = Some(e),
+        }
+    }
 }
 
 fn changed(frame: Option<Value>) -> Value {

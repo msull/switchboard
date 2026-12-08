@@ -1,0 +1,1 @@
+Changed: Agents reading Dispatch through switchboard-mcp get replies that fit: open tickets one line each, events since a sequence, waits for a decision, stage or finish, long files in parts, screenshots as pictures, and plan review round files (also listed on the headset).

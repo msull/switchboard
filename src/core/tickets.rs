@@ -202,7 +202,7 @@ impl From<&AttemptView> for TicketAttempt {
                     open_points: r.open_points,
                 })
                 .collect(),
-            files: attempt_files(a).into_iter().map(|(f, _)| f).collect(),
+            files: attempt_files(a, &[]).into_iter().map(|(f, _)| f).collect(),
             env: false,
             evidence_swept_ms: a.evidence_swept_ms,
             started_ms: a.started_ms,
@@ -211,9 +211,12 @@ impl From<&AttemptView> for TicketAttempt {
     }
 }
 
-/// Evidence a device reads as text: what an agent's probes and the
-/// tester's notes are written as.
-const EVIDENCE_TEXT: [&str; 6] = ["md", "txt", "log", "json", "csv", "tsv"];
+/// Evidence a device reads as text: the tester's notes, what an agent's
+/// probes print, and a spike's scripts and configuration.
+const EVIDENCE_TEXT: [&str; 15] = [
+    "md", "txt", "log", "json", "csv", "tsv", "py", "sh", "rs", "swift", "js", "ts", "toml",
+    "yaml", "yml",
+];
 /// Evidence a device shows as a picture: the tester's screenshots.
 const EVIDENCE_IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -246,12 +249,79 @@ pub fn file_key(path: &Path) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// A plan review round's files found beside the reviewed copy: the
+/// runner never records them on the attempt, so they are found on disk
+/// whenever a ticket is read. Either file may be there without the
+/// other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRound {
+    /// The plan review attempt's stage and number.
+    pub stage: String,
+    pub attempt: u32,
+    /// The round.
+    pub n: u32,
+    pub feedback: Option<PathBuf>,
+    pub response: Option<PathBuf>,
+}
+
+/// The rounds of attempt `attempt` of `stage` whose files are among
+/// `names`, the files in the directory of `subject`, the reviewed copy:
+/// `<stem>.feedback-<n>.md` and `<stem>.response-<n>.md`, as the review
+/// names them. Rounds come first to last, gaps in the numbering kept.
+#[must_use]
+pub fn plan_rounds(stage: &str, attempt: u32, subject: &Path, names: &[String]) -> Vec<PlanRound> {
+    let stem = subject
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plan");
+    let mut found: std::collections::BTreeMap<u32, PlanRound> = std::collections::BTreeMap::new();
+    for name in names {
+        let Some(rest) = name
+            .strip_prefix(stem)
+            .and_then(|r| r.strip_prefix('.'))
+            .and_then(|r| r.strip_suffix(".md"))
+        else {
+            continue;
+        };
+        let (feedback, number) = if let Some(n) = rest.strip_prefix("feedback-") {
+            (true, n)
+        } else if let Some(n) = rest.strip_prefix("response-") {
+            (false, n)
+        } else {
+            continue;
+        };
+        let Ok(n) = number.parse::<u32>() else {
+            continue;
+        };
+        // The review's own namer has the last word on the spelling.
+        let (f, r) = super::workflow::round_paths(subject, n);
+        let path = if feedback { f } else { r };
+        if path.file_name().and_then(|x| x.to_str()) != Some(name.as_str()) {
+            continue;
+        }
+        let round = found.entry(n).or_insert_with(|| PlanRound {
+            stage: stage.to_owned(),
+            attempt,
+            n,
+            feedback: None,
+            response: None,
+        });
+        if feedback {
+            round.feedback = Some(path);
+        } else {
+            round.response = Some(path);
+        }
+    }
+    found.into_values().collect()
+}
+
 /// Every file of an attempt with its path, in the order the Mac's page
-/// lists them: artifacts, the checks log, each round's files, then the
-/// evidence. The runner lists the checks log among the artifacts too;
-/// it is listed once, as `checks`, under the artifact's name when there
-/// is one (`r1/checks` for a review round).
-fn attempt_files(a: &AttemptView) -> Vec<(TicketFile, PathBuf)> {
+/// lists them: artifacts, the checks log, each round's files (a code
+/// review's from the record, a plan review's from `plan`, found on
+/// disk), then the evidence. The runner lists the checks log among the
+/// artifacts too; it is listed once, as `checks`, under the artifact's
+/// name when there is one (`r1/checks` for a review round).
+fn attempt_files(a: &AttemptView, plan: &[PlanRound]) -> Vec<(TicketFile, PathBuf)> {
     let file = |name: String, kind: &str, path: &PathBuf, inline: bool| TicketFile {
         key: file_key(path),
         stage: a.stage.clone(),
@@ -279,13 +349,18 @@ fn attempt_files(a: &AttemptView) -> Vec<(TicketFile, PathBuf)> {
         let name = checks_name.unwrap_or_else(|| "checks".into());
         files.push((file(name, "checks", &c.log, true), c.log.clone()));
     }
-    for r in &a.rounds {
-        if let Some(p) = &r.feedback {
-            let name = format!("round {} findings", r.n);
+    let review = a.rounds.iter().map(|r| (r.n, &r.feedback, &r.response));
+    let planned = plan
+        .iter()
+        .filter(|r| r.stage == a.stage && r.attempt == a.n)
+        .map(|r| (r.n, &r.feedback, &r.response));
+    for (n, feedback, response) in review.chain(planned) {
+        if let Some(p) = feedback {
+            let name = format!("round {n} findings");
             files.push((file(name, "findings", p, true), p.clone()));
         }
-        if let Some(p) = &r.response {
-            let name = format!("round {} response", r.n);
+        if let Some(p) = response {
+            let name = format!("round {n} response");
             files.push((file(name, "response", p, true), p.clone()));
         }
     }
@@ -472,6 +547,27 @@ pub struct TicketEvents {
     pub last: u64,
     /// The runner does not serve events (an older build).
     pub unavailable: bool,
+    /// The oldest events left out by [`TicketEvents::fit`].
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped: usize,
+}
+
+impl TicketEvents {
+    /// Leave out the oldest events until the rest serialize within
+    /// `budget` bytes, and count them in `dropped`, so the reply is never
+    /// refused for its size whatever the log holds.
+    pub fn fit(&mut self, budget: usize) {
+        // One more byte an event for the comma after it.
+        let sizes: Vec<usize> = self.events.iter().map(|e| bytes(e) + 1).collect();
+        let mut total: usize = sizes.iter().sum();
+        let mut cut = 0;
+        while total > budget && cut < sizes.len() {
+            total -= sizes[cut];
+            cut += 1;
+        }
+        self.events.drain(..cut);
+        self.dropped += cut;
+    }
 }
 
 impl AppCore {
@@ -532,9 +628,10 @@ impl AppCore {
     }
 
     /// One ticket read alone, from the last status (a single-ticket
-    /// read through the port adds only paths, which stay on the Mac).
+    /// read through the port adds only paths, which stay on the Mac),
+    /// with the plan review rounds found on disk among its files.
     #[must_use]
-    pub fn ticket_detail(&self, id: &str) -> Option<TicketDetail> {
+    pub fn ticket_detail(&self, id: &str, rounds: &[PlanRound]) -> Option<TicketDetail> {
         let t = self.ticket(id)?;
         Some(TicketDetail {
             summary: self.ticket_summary(t),
@@ -544,6 +641,10 @@ impl AppCore {
                 .iter()
                 .map(|a| TicketAttempt {
                     env: self.ran_with_env(a),
+                    files: attempt_files(a, rounds)
+                        .into_iter()
+                        .map(|(f, _)| f)
+                        .collect(),
                     ..TicketAttempt::from(a)
                 })
                 .collect(),
@@ -552,15 +653,40 @@ impl AppCore {
         })
     }
 
-    /// The file a device named by its key on ticket `id`, with the path
-    /// the Mac reads it at.
+    /// The file a device named by its key on ticket `id`, among them
+    /// the plan review rounds found on disk, with the path the Mac reads
+    /// it at.
     #[must_use]
-    pub fn ticket_file(&self, id: &str, key: &str) -> Option<(TicketFile, PathBuf)> {
+    pub fn ticket_file(
+        &self,
+        id: &str,
+        key: &str,
+        rounds: &[PlanRound],
+    ) -> Option<(TicketFile, PathBuf)> {
         self.ticket(id)?
             .attempts
             .iter()
-            .flat_map(attempt_files)
+            .flat_map(|a| attempt_files(a, rounds))
             .find(|(f, _)| f.key == key)
+    }
+
+    /// Every plan review attempt of ticket `id` as `(stage, n, copy)`:
+    /// a workflow attempt's one artifact is the reviewed copy, and its
+    /// rounds' files sit beside it. A secret artifact is never looked
+    /// beside.
+    #[must_use]
+    pub fn plan_review_subjects(&self, id: &str) -> Vec<(String, u32, PathBuf)> {
+        let Some(t) = self.ticket(id) else {
+            return Vec::new();
+        };
+        t.attempts
+            .iter()
+            .filter(|a| a.kind == "workflow")
+            .filter_map(|a| {
+                let (name, path) = a.artifacts.first()?;
+                (!a.is_secret(name)).then(|| (a.stage.clone(), a.n, path.clone()))
+            })
+            .collect()
     }
 
     /// Whether attempt `n` of `stage` on ticket `id` ran with
@@ -595,12 +721,14 @@ impl AppCore {
                 events: Vec::new(),
                 last: 0,
                 unavailable: false,
+                dropped: 0,
             };
         };
         TicketEvents {
             events: e.events.iter().map(TicketEvent::from).collect(),
             last: e.last,
             unavailable: e.unavailable,
+            dropped: 0,
         }
     }
 }

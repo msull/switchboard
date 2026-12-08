@@ -194,24 +194,33 @@ impl Server {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            let (text, is_error) = match result {
-                Ok(value) => (
-                    match value {
-                        Value::String(s) => s,
-                        v => serde_json::to_string_pretty(&v).unwrap_or_default(),
-                    },
-                    false,
-                ),
-                Err(e) => (e, true),
+            let (content, is_error) = match result {
+                Ok(output) => (content(output), false),
+                Err(e) => (json!([{ "type": "text", "text": e }]), true),
             };
-            server.reply(
-                &id,
-                &json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": is_error,
-                }),
-            );
+            server.reply(&id, &json!({ "content": content, "isError": is_error }));
         }))
+    }
+}
+
+/// A tool's result as MCP content blocks: one text block (a string as
+/// it is, JSON indented), or an image block then a text block naming it.
+/// No `structuredContent`: a client may then show the image as text.
+fn content(output: tools::Output) -> Value {
+    match output {
+        tools::Output::Json(Value::String(s)) => json!([{ "type": "text", "text": s }]),
+        tools::Output::Json(v) => json!([{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&v).unwrap_or_default(),
+        }]),
+        tools::Output::Image {
+            data,
+            mime,
+            caption,
+        } => json!([
+            { "type": "image", "data": data, "mimeType": mime },
+            { "type": "text", "text": caption },
+        ]),
     }
 }
 
@@ -229,4 +238,6 @@ const INSTRUCTIONS: &str = "Watch and drive paired Switchboard hosts: their proj
     unknown, so check `brief` first. `withdraw_ask` takes back a message still queued. Session \
     tools take an id or a unique prefix of at least 8 characters. `resume` spends a paid turn: \
     set `confirm` only when the owner said to resume that session. `run` starts only commands \
-    the owner made or approved.";
+    the owner made or approved. Ticket replies are fitted to a tool result: `ticket_events` and \
+    a ticket `wait` return `last`, an event seq; pass it back as `since` to read on from there \
+    without missing an event.";

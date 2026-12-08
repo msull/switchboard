@@ -1,0 +1,48 @@
+tickets by state: {'active': 5, 'closed': 118}
+
+list reply, 123 tickets: pretty 127944, compact 91687 chars
+not closed, 5 tickets: pretty 5304 chars
+pending decisions in list: 0  settled on records: 352
+
+per field, pretty chars the list loses without it:
+  stages              27635    224/ticket
+  title               15265    124/ticket
+  current_session      7995     65/ticket
+  url                  7902     64/ticket
+  root_project         7626     62/ticket
+  standing             7626     62/ticket
+  reason               5617     45/ticket
+  labels               5154     41/ticket
+  created_ms           4305     35/ticket
+  updated_ms           4305     35/ticket
+  project              3934     31/ticket
+  waiting_for          3321     27/ticket
+  state                3075     25/ticket
+  closable             3074     24/ticket
+  id                   2952     24/ticket
+  kind                 2952     24/ticket
+  urgent               2829     23/ticket
+  decisions            2829     23/ticket
+  stage                2768     22/ticket
+  waits                2706     22/ticket
+  number               2577     20/ticket
+
+the same list with settled decisions kept: pretty 640412 chars (5206/ticket)
+
+six-field form, all 123: pretty 33773, compact 28606
+one text line each, all 123: 21866 chars (177/ticket)
+
+detail median: 19099 chars; body 1815, attempts 11177, decisions 3837, lanes 176
+
+detail p90: 26008 chars; body 4109, attempts 15144, decisions 4062, lanes 177
+
+detail max: 52476 chars; body 2530, attempts 30044, decisions 16649, lanes 177
+details over 50,000 chars: 1 of 123
+
+event log: 5739 lines, 123 tickets
+  whole-log reply median: 15895 chars, 54 events
+  whole-log reply p90: 21228 chars, 70 events
+  whole-log reply max: 29123 chars, 94 events
+  tickets whose reply is over 50,000 chars: 0
+  newest 20 events, largest reply: 6343 chars; per event mean 245
+  text length median 17, p90 134, max 510; over 200: 455 of 5739
