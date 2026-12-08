@@ -105,6 +105,14 @@ pub trait Repo: Send {
     /// `git rebase <onto>` at `dir`; `false` when it stopped on a
     /// conflict, in which case it is aborted and the tree is as it was.
     fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool>;
+    /// `git rebase --onto <onto> <from>` at `dir`: only the commits of
+    /// `from..HEAD` are replayed, so a base's own commits stay behind
+    /// after it was squashed, rebased or force-pushed. `false` when it
+    /// stopped on a conflict, aborted as `rebase_onto` is.
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool>;
+    /// Whether `a` is an ancestor of `b` (or the same commit) in `dir`:
+    /// `git merge-base --is-ancestor`.
+    fn is_ancestor(&self, dir: &Path, a: &str, b: &str) -> Result<bool>;
     /// The commits of `base..head` whose replay onto `onto` conflicts,
     /// oldest first, read without touching the tree or any ref: each
     /// commit is merged onto the result of the one before, so once one
@@ -763,6 +771,30 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+impl GitCli {
+    /// `git rebase <args>` at `dir`; `false` when it stopped on a
+    /// conflict, in which case it is aborted.
+    fn rebase(&self, dir: &Path, args: &[&str]) -> Result<bool> {
+        // A rebase someone else began is theirs: starting another would
+        // fail, and aborting on that failure would throw their work away.
+        if self.rebase_in_progress(dir)? {
+            bail!("a rebase is already in progress at {}", dir.display());
+        }
+        let status = git_in(dir)
+            .arg("rebase")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .context("git rebase")?;
+        if status.success() {
+            return Ok(true);
+        }
+        let _ = git_in(dir).args(["rebase", "--abort"]).status();
+        Ok(false)
+    }
+}
+
 impl Repo for GitCli {
     fn ensure_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<CloneState> {
         // `.git` is never the test for a clone this code makes: it is
@@ -1057,22 +1089,28 @@ impl Repo for GitCli {
     }
 
     fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool> {
-        // A rebase someone else began is theirs: starting another would
-        // fail, and aborting on that failure would throw their work away.
-        if self.rebase_in_progress(dir)? {
-            bail!("a rebase is already in progress at {}", dir.display());
-        }
+        self.rebase(dir, &[onto])
+    }
+
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool> {
+        self.rebase(dir, &["--onto", onto, from])
+    }
+
+    fn is_ancestor(&self, dir: &Path, a: &str, b: &str) -> Result<bool> {
         let status = git_in(dir)
-            .args(["rebase", onto])
+            .args(["merge-base", "--is-ancestor", a, b])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .context("git rebase")?;
-        if status.success() {
-            return Ok(true);
+            .context("git merge-base --is-ancestor")?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "git merge-base --is-ancestor {a} {b} failed in {}",
+                dir.display()
+            ),
         }
-        let _ = git_in(dir).args(["rebase", "--abort"]).status();
-        Ok(false)
     }
 
     fn conflicting_commits(
@@ -2393,6 +2431,13 @@ pub struct FakeRepo {
     pub conflicting: std::collections::BTreeMap<PathBuf, Vec<String>>,
     /// What `conflicting_files` lists for a tree; absent, nothing.
     pub conflicting_files: std::collections::BTreeMap<PathBuf, Vec<String>>,
+    /// Rebases with `--onto` done: dir, onto, from. A conflict, the
+    /// head after and the behind count follow `rebase_conflicts`,
+    /// `rebase_heads` and `behind`, as for a plain rebase.
+    pub rebased_from: Vec<(PathBuf, String, String)>,
+    /// Pairs `(a, b)` where `a` is not an ancestor of `b`; any other
+    /// pair is.
+    pub not_ancestors: Vec<(String, String)>,
     /// Rebases done: dir, onto.
     pub rebased: Vec<(PathBuf, String)>,
     /// The head a successful rebase leaves in a tree; a tree not listed
@@ -2808,6 +2853,24 @@ impl Repo for FakeRepo {
             self.heads.insert(dir.to_path_buf(), head.clone());
         }
         Ok(true)
+    }
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool> {
+        if self.mid_rebase.iter().any(|d| d == dir) {
+            bail!("a rebase is already in progress at {}", dir.display());
+        }
+        self.rebased_from
+            .push((dir.to_path_buf(), onto.to_owned(), from.to_owned()));
+        if self.rebase_conflicts.iter().any(|d| d == dir) {
+            return Ok(false);
+        }
+        self.behind.remove(dir);
+        if let Some(head) = self.rebase_heads.get(dir) {
+            self.heads.insert(dir.to_path_buf(), head.clone());
+        }
+        Ok(true)
+    }
+    fn is_ancestor(&self, _dir: &Path, a: &str, b: &str) -> Result<bool> {
+        Ok(!self.not_ancestors.iter().any(|(x, y)| x == a && y == b))
     }
     fn conflicting_commits(
         &self,
@@ -3305,6 +3368,12 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool> {
         self.lock().unwrap().rebase_onto(dir, onto)
+    }
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool> {
+        self.lock().unwrap().rebase_from(dir, onto, from)
+    }
+    fn is_ancestor(&self, dir: &Path, a: &str, b: &str) -> Result<bool> {
+        self.lock().unwrap().is_ancestor(dir, a, b)
     }
     fn conflicting_commits(
         &self,

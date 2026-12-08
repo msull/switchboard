@@ -74,8 +74,14 @@ pub enum Body {
         #[serde(default)]
         order: Vec<String>,
     },
-    /// Make a ticket from the project's source and queue it.
-    Take { project: String, issue: String },
+    /// Make a ticket from the project's source and queue it. `base`
+    /// holds `take --base` values, `pr <spec>` for the pull-request form.
+    Take {
+        project: String,
+        issue: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        base: Vec<String>,
+    },
     /// A parked ticket back to active.
     Resume { ticket: String },
     /// Close a ticket: its worktrees are removed, and its branch,
@@ -1030,6 +1036,11 @@ pub struct LaneView {
     pub pr_reported_head: Option<String>,
     /// Every fast-forward of the lane to a new head, oldest first.
     pub pr_moves: Vec<HeadMoveView>,
+    /// The base the ticket was taken on for this lane, when it is not
+    /// the pipeline's: `feature-x`, `feature-x (PR #12)`, `commit
+    /// 1a2b3c4d`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// A pull request's lane fast-forwarded to a new head before a stage.
@@ -1755,6 +1766,12 @@ mod tests {
             Body::Take {
                 project: "Orchard".into(),
                 issue: "104".into(),
+                base: Vec::new(),
+            },
+            Body::Take {
+                project: "Orchard".into(),
+                issue: "104".into(),
+                base: vec!["feature-x".into(), "pr web/12".into()],
             },
             Body::Resume {
                 ticket: "t1".into(),
@@ -1845,6 +1862,20 @@ mod tests {
                 by: None,
             }
         );
+    }
+
+    #[test]
+    fn a_take_without_a_base_is_written_as_before() {
+        let take = Body::Take {
+            project: "Orchard".into(),
+            issue: "104".into(),
+            base: Vec::new(),
+        };
+        let line = serde_json::to_string(&take).unwrap();
+        assert!(!line.contains("base"), "{line}");
+        let old: Body =
+            serde_json::from_str(r#"{"kind":"take","project":"Orchard","issue":"104"}"#).unwrap();
+        assert_eq!(old, take);
     }
 
     #[test]

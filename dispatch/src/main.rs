@@ -170,15 +170,23 @@ fn command(args: &[&str]) -> Result<()> {
             m.line(&printed_command("runner restart"), may_restart(&data))
         );
     }
-    match args {
+    // Every `--base` of a take comes out first, so it goes with an
+    // issue number and with `--title` alike.
+    let (args, bases) = take_bases(args);
+    match args.as_slice() {
+        ["take", _, "pr", ..] if !bases.is_empty() => {
+            anyhow::bail!(
+                "--base is not taken with `take ... pr`: a pull request's lanes are its branches"
+            )
+        }
         ["take", project, "pr", specs @ ..] => take_prs(project, specs),
         // Before `<issue>`, which would take `--title` for an issue
         // number; any leading flag is a typed ticket, whose parser
         // names the flags it does not know.
         ["take", project, rest @ ..] if rest.first().is_some_and(|w| w.starts_with("--")) => {
-            take_typed(project, rest)
+            take_typed(project, rest, &bases)
         }
-        ["take", project, issue] => take(project, issue),
+        ["take", project, issue] => take(project, issue, &bases),
         ["run"] => run(false),
         ["run", "--once"] => run(true),
         ["runner", "stop"] => runner_verb(RunnerVerb::Stop),
@@ -290,9 +298,35 @@ fn take_prs(project: &str, specs: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn take(project: &str, issue: &str) -> Result<()> {
+/// A take's words without its `--base` values, and those values: each
+/// one word, or `pr <spec>` for `--base pr <spec>`. Any other command is
+/// left as it is.
+fn take_bases<'a>(args: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
+    if args.first() != Some(&"take") {
+        return (args.to_vec(), Vec::new());
+    }
+    let (mut rest, mut bases) = (Vec::new(), Vec::new());
+    let mut words = args.iter();
+    while let Some(&word) = words.next() {
+        if word != "--base" {
+            rest.push(word);
+            continue;
+        }
+        match words.next() {
+            Some(&"pr") => match words.next() {
+                Some(spec) => bases.push(format!("pr {spec}")),
+                None => usage(),
+            },
+            Some(value) => bases.push((*value).to_owned()),
+            None => usage(),
+        }
+    }
+    (rest, bases)
+}
+
+fn take(project: &str, issue: &str, bases: &[String]) -> Result<()> {
     let mut runner = runner()?;
-    let ticket = take_issue(&mut runner, &Gh, project, issue, now_ms())?;
+    let ticket = take_issue(&mut runner, &Gh, project, issue, bases, now_ms())?;
     say!(
         "{} {} {}",
         ticket.id,
@@ -305,7 +339,7 @@ fn take(project: &str, issue: &str) -> Result<()> {
 /// `take <project> --title <text> (--body <text> | --body-file <path>)
 /// [--key <id>] [--lane <name>]...`: a ticket typed on the command line.
 /// The body file is read here, so the library takes text only.
-fn take_typed(project: &str, args: &[&str]) -> Result<()> {
+fn take_typed(project: &str, args: &[&str], bases: &[String]) -> Result<()> {
     let flags = Flags::parse(
         args,
         &["--title", "--body", "--body-file", "--key", "--lane"],
@@ -342,6 +376,7 @@ fn take_typed(project: &str, args: &[&str]) -> Result<()> {
             key: flags.value("--key"),
             lanes: &flags.all("--lane"),
         },
+        bases,
         now_ms(),
     )?;
     say!(
@@ -1132,6 +1167,41 @@ fn plan_revised_line(r: &dispatch_control::PlanRevision) -> String {
     )
 }
 
+/// `show`'s lanes: each with its branch, tree, base and heads, and the
+/// base `take --base` recorded for it; before the cut, the bases alone.
+fn print_lanes(t: &Ticket, view: &dispatch_control::TicketView) -> Result<()> {
+    if !view.lanes.is_empty() {
+        say!("lanes:");
+    }
+    for l in &view.lanes {
+        let sha = |s: &Option<String>| s.as_deref().map_or("-".to_owned(), |s| short(s).to_owned());
+        say!(
+            "  {} {} {} base {} head {} pushed {}{}{}",
+            l.name,
+            l.branch,
+            l.worktree.display(),
+            sha(&l.base_sha),
+            sha(&l.head),
+            sha(&l.pushed_head),
+            if l.removed { " (removed)" } else { "" },
+            brought_up_clause(view, l)
+        );
+        if let Some(base) = &l.base {
+            say!("    base {base} at {}", sha(&l.base_sha));
+        }
+        for line in dispatch::brief::pull_request_lines(t, &l.name, now_ms()) {
+            say!("    {line}");
+        }
+    }
+    // Before the cut there are no lanes to hang a base on.
+    if view.lanes.is_empty() {
+        for (key, base) in &t.bases {
+            say!("base {key}: {}", base.label());
+        }
+    }
+    Ok(())
+}
+
 fn show(args: &[&str]) -> Result<()> {
     let f = Flags::parse(args, &[], &["--json"]);
     let runner = offline_runner()?;
@@ -1166,26 +1236,7 @@ fn show(args: &[&str]) -> Result<()> {
             base_name(&r.after)
         );
     }
-    if !view.lanes.is_empty() {
-        say!("lanes:");
-    }
-    for l in &view.lanes {
-        let sha = |s: &Option<String>| s.as_deref().map_or("-".to_owned(), |s| short(s).to_owned());
-        say!(
-            "  {} {} {} base {} head {} pushed {}{}{}",
-            l.name,
-            l.branch,
-            l.worktree.display(),
-            sha(&l.base_sha),
-            sha(&l.head),
-            sha(&l.pushed_head),
-            if l.removed { " (removed)" } else { "" },
-            brought_up_clause(&view, l)
-        );
-        for line in dispatch::brief::pull_request_lines(&t, &l.name, now_ms()) {
-            say!("    {line}");
-        }
-    }
+    print_lanes(&t, &view)?;
     if let Some(order) = merge_order_line(&view, pipeline.as_ref()) {
         say!("merge order: {order}");
     }
@@ -2047,6 +2098,29 @@ mod tests {
         );
         assert_eq!(close_flags(&["--reason", "a", "--reason", "b"]), None);
         assert_eq!(close_flags(&["--force"]), None);
+    }
+
+    #[test]
+    fn every_base_of_a_take_comes_out_before_the_route() {
+        let (rest, bases) = take_bases(&[
+            "take",
+            "P",
+            "--base",
+            "feature-x",
+            "12",
+            "--base",
+            "pr",
+            "web/3",
+        ]);
+        assert_eq!(rest, vec!["take", "P", "12"]);
+        assert_eq!(bases, vec!["feature-x".to_owned(), "pr web/3".to_owned()]);
+        let (rest, bases) = take_bases(&["take", "P", "--title", "t", "--base", "api=dev"]);
+        assert_eq!(rest, vec!["take", "P", "--title", "t"]);
+        assert_eq!(bases, vec!["api=dev".to_owned()]);
+        // Any other command keeps its words.
+        let (rest, bases) = take_bases(&["show", "--base", "x"]);
+        assert_eq!(rest, vec!["show", "--base", "x"]);
+        assert_eq!(bases, Vec::<String>::new());
     }
 
     fn ticket() -> Ticket {

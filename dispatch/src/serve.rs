@@ -174,8 +174,19 @@ impl Handler {
                 let r = crate::brief::report_of(&self.runner, &t, now_ms);
                 Reply::Report(serde_json::to_value(&r)?)
             }
-            Body::Take { project, issue } => {
-                let t = take_issue(&mut self.runner, &*self.issues, project, issue, now_ms)?;
+            Body::Take {
+                project,
+                issue,
+                base,
+            } => {
+                let t = take_issue(
+                    &mut self.runner,
+                    &*self.issues,
+                    project,
+                    issue,
+                    base,
+                    now_ms,
+                )?;
                 Reply::Taken(self.view(&t))
             }
             Body::SupervisorFresh { project } => {
@@ -255,12 +266,14 @@ fn agent_by(by: &str) -> Result<()> {
     }
 }
 
-/// Make a ticket from the project's source, as `dispatch take` does.
+/// Make a ticket from the project's source, as `dispatch take` does,
+/// on the bases `--base` named (`bases`, empty for the pipeline's).
 pub fn take_issue(
     runner: &mut Runner,
     issues: &dyn Issues,
     project: &str,
     issue: &str,
+    bases: &[String],
     now_ms: u64,
 ) -> Result<Ticket> {
     let path = runner.data.pipeline(project);
@@ -274,8 +287,22 @@ pub fn take_issue(
         .trim_start_matches('#')
         .parse()
         .context("an issue number")?;
+    let bases = parse_bases(runner, &pipeline, bases)?;
     let source = issues.fetch(repo, number, now_ms)?;
-    runner.take(project, &text, source, now_ms)
+    runner.take_on(project, &text, source, bases, now_ms)
+}
+
+/// `take --base` values, read against the pipeline; the `pr` form reads
+/// its pull request from the provider.
+fn parse_bases(
+    runner: &Runner,
+    pipeline: &Pipeline,
+    bases: &[String],
+) -> Result<std::collections::BTreeMap<String, crate::ticket::TicketBase>> {
+    let lanes: Vec<&str> = pipeline.lanes.iter().map(|l| l.name.as_str()).collect();
+    crate::base::parse(pipeline, bases, |spec| {
+        pull_request_source(runner, pipeline, &lanes, spec)
+    })
 }
 
 /// What `take --title` was given: a title and body, the tracker key the
@@ -356,6 +383,7 @@ pub fn take_manual(
     runner: &mut Runner,
     project: &str,
     ticket: &ManualTicket,
+    bases: &[String],
     now_ms: u64,
 ) -> Result<Ticket> {
     let path = runner.data.pipeline(project);
@@ -369,7 +397,8 @@ pub fn take_manual(
         );
     }
     let source = manual_source(&pipeline, ticket, now_ms)?;
-    runner.take(project, &text, source, now_ms)
+    let bases = parse_bases(runner, &pipeline, bases)?;
+    runner.take_on(project, &text, source, bases, now_ms)
 }
 
 /// Make a ticket from someone else's pull requests, one per lane, on
@@ -483,14 +512,9 @@ fn pull_request_source(
         .with_context(|| {
             format!("lane {lane} has no remote {remote_name:?} to read a pull request from")
         })?;
-    let provider = crate::scheduler::guess_provider(&remote).to_owned();
-    let repo = match provider.as_str() {
-        "github" => crate::github::github_repo(&remote),
-        "bitbucket" => crate::bitbucket::bitbucket_repo(&remote),
-        _ => None,
-    }
-    .with_context(|| format!("lane {lane}: {remote:?} is not on a provider Dispatch reads"))?;
-    let pr = runner.prs_for(&provider).by_number(&repo, number)?;
+    let (provider, repo) = crate::scheduler::provider_repo(&remote)
+        .with_context(|| format!("lane {lane}: {remote:?} is not on a provider Dispatch reads"))?;
+    let pr = runner.prs_for(provider).by_number(&repo, number)?;
     if pr.state != "open" {
         bail!("PR #{number} in {repo} is {}", pr.state);
     }
@@ -503,7 +527,7 @@ fn pull_request_source(
     };
     Ok(PullRequestSource {
         lane,
-        provider,
+        provider: provider.to_owned(),
         repo,
         number,
         url: pr.url,
@@ -862,6 +886,9 @@ fn lane_view(t: &Ticket, p: Option<&Pipeline>, l: &crate::ticket::LaneRecord) ->
             DeployWait::Step(step) => Some(step.to_owned()),
             DeployWait::Merge | DeployWait::Run => None,
         }),
+        base: spec
+            .and_then(|s| crate::base::recorded(t, s))
+            .map(crate::ticket::TicketBase::label),
         pr_ticket_head: pr.map(|pr| pr.ticket_head().to_owned()),
         pr_seen_head: pr.and_then(|pr| pr.seen.as_ref()).map(|r| r.head.clone()),
         pr_reported_head: pr
@@ -1427,7 +1454,7 @@ slots = 1
     fn a_manual_take_is_refused_on_a_github_pipeline() {
         let dir = tempfile::tempdir().unwrap();
         let mut h = handler(dir.path());
-        let e = take_manual(&mut h.runner, "P", &typed("t", None), 5).unwrap_err();
+        let e = take_manual(&mut h.runner, "P", &typed("t", None), &[], 5).unwrap_err();
         assert!(e.to_string().contains("kind = \"github\""), "{e}");
     }
 
@@ -1440,9 +1467,16 @@ slots = 1
             MANUAL_SOURCE,
         );
         fs::write(h.runner.data.pipeline("P"), manual).unwrap();
-        let keyed = take_manual(&mut h.runner, "P", &typed("Fix it", Some("ABC-123")), 5).unwrap();
+        let keyed = take_manual(
+            &mut h.runner,
+            "P",
+            &typed("Fix it", Some("ABC-123")),
+            &[],
+            5,
+        )
+        .unwrap();
         assert_eq!(ticket_view(&keyed, None).key.as_deref(), Some("ABC-123"));
-        let keyless = take_manual(&mut h.runner, "P", &typed("Other", None), 6).unwrap();
+        let keyless = take_manual(&mut h.runner, "P", &typed("Other", None), &[], 6).unwrap();
         assert_eq!(keyless.source.identity, keyless.id);
         assert_eq!(
             ticket_view(&keyless, None).key.as_deref(),
@@ -1475,6 +1509,7 @@ slots = 1
                 Body::Take {
                     project: "P".into(),
                     issue: "#7".into(),
+                    base: Vec::new(),
                 },
             ),
             1_000,
@@ -1552,6 +1587,7 @@ slots = 1
                 Body::Take {
                     project: "P".into(),
                     issue: "#7".into(),
+                    base: Vec::new(),
                 },
             ),
             1_000,
@@ -1663,6 +1699,7 @@ slots = 1
                 Body::Take {
                     project: "P".into(),
                     issue: "7".into(),
+                    base: Vec::new(),
                 },
             ),
             1_000,
@@ -1911,6 +1948,7 @@ slots = 1
                 Body::Take {
                     project: "P".into(),
                     issue: "7".into(),
+                    base: Vec::new(),
                 },
             ),
             1_000,
@@ -2462,6 +2500,7 @@ slots = 1
                 Body::Take {
                     project: "P".into(),
                     issue: "#7".into(),
+                    base: Vec::new(),
                 },
             ),
             1_000,

@@ -1,0 +1,62 @@
+git version 2.54.0 (Apple Git-157)
+== A: a branch pushed after the clone
+no fetch: fatal: invalid reference: origin/base
+after fetch --prune: cut at B1
+== B: base commits=one, merged by squash
+  before bring-up: main..ticket = [T1,B1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [b.txt t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=files, merged by squash
+  before bring-up: main..ticket = [T1,B2,B1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [b.txt d.txt t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=same, merged by squash
+  before bring-up: main..ticket = [T1,B2,B1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [b.txt t.txt ]
+  git rebase main: CONFLICT in b.txt 
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=one, merged by merge
+  before bring-up: main..ticket = [T1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=files, merged by merge
+  before bring-up: main..ticket = [T1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=same, merged by merge
+  before bring-up: main..ticket = [T1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=one, merged by rebase
+  before bring-up: main..ticket = [T1,B1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [b.txt t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=files, merged by rebase
+  before bring-up: main..ticket = [T1,B2,B1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [b.txt d.txt t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== B: base commits=same, merged by rebase
+  before bring-up: main..ticket = [T1,B2,B1,] cut..ticket = [T1,]
+  three-dot main...ticket files = [b.txt t.txt ]
+  git rebase main: ok; main..head = [T1,]
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== C: base gained a commit (B3, rewriting b.txt) the ticket never had, then squashed
+  git rebase main: CONFLICT in b.txt 
+  git rebase --onto main <cut>: ok; main..head = [T1,]
+== D: base force-pushed (amend)
+  cut is NOT an ancestor of new base (merge-base --is-ancestor exits 1)
+  rev-list HEAD..origin/base count = 1
+  git rebase origin/base: CONFLICT in d.txt 
+  git rebase --onto origin/base <cut>: ok; origin/base..head = [T1,]
+== D: base force-pushed (drop)
+  cut is NOT an ancestor of new base (merge-base --is-ancestor exits 1)
+  rev-list HEAD..origin/base count = 0
+  git rebase origin/base: ok; origin/base..head = [T1,B2,]
+  git rebase --onto origin/base <cut>: ok; origin/base..head = [T1,]

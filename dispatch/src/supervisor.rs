@@ -74,6 +74,12 @@ fn decision_words(name: &str) -> Option<&'static str> {
         }
         "lanes" => "the lanes the ticket works in, joined by commas",
         "refresh" => "`recheck` brings the lanes up to their bases again",
+        "base" => {
+            "a base taken with `take --base` moved, merged or went away: `move` records the \
+             branch the question names as the base and rebases only the ticket's own commits \
+             onto it; `keep` stays on a merged base that still exists; `recheck` reads it \
+             again (after a pull request is pointed at the right branch); `park` stops it"
+        }
         "merge" => {
             "`recheck` sends the ticket back through the `pr-checks` stage before it to bring \
              the branch up and read the checks again; `park` stops it; you never merge"

@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 38;
+pub const RECORD_VERSION: u32 = 39;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -680,6 +680,13 @@ pub fn migrate(mut value: Value) -> Value {
         // Nothing is transformed. A build that would drop them must
         // refuse the record, or it would forget where a close copied a
         // tree's untracked files.
+        //
+        // 38 to 39: a ticket and its stage entries gain `bases`, empty
+        // from their serde default: every context on the pipeline's base,
+        // as before. Nothing is transformed. A build that would drop
+        // them must refuse the record, or a ticket taken on another base
+        // would be refreshed, diffed and merged against the default
+        // branch.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1830,6 +1837,7 @@ mod tests {
             heads: std::collections::BTreeMap::from([("root".into(), "head0001".into())]),
             lanes: std::collections::BTreeMap::new(),
             tree_refreshed: None,
+            bases: std::collections::BTreeMap::new(),
         });
         write_ticket(&path, &t).unwrap();
         let written: Value = read_json(&path).unwrap();
@@ -1903,6 +1911,35 @@ mod tests {
         assert!(t.close.drop_evidence);
         assert!(!t.close.allow_untracked);
         assert!(t.close.untracked_kept.is_empty());
+    }
+
+    #[test]
+    fn a_version_thirty_eight_ticket_reads_with_no_bases() {
+        let text = TICKET_V0.replacen('{', "{\n  \"version\": 38,", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, text).unwrap();
+        let t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        assert!(t.bases.is_empty());
+        assert!(t.entered.iter().all(|e| e.bases.is_empty()));
+        // An empty map is not written, so the record reads as before.
+        write_ticket(&path, &t).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"bases\""));
+    }
+
+    #[test]
+    fn a_ticket_base_round_trips() {
+        use crate::ticket::{BaseKind, TicketBase};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        let mut t: Ticket = serde_json::from_str(TICKET_V0).unwrap();
+        let mut base = TicketBase::new(BaseKind::Pr, "feature-x", Some(12));
+        base.leaving = Some("abc".into());
+        t.bases.insert("root".into(), base);
+        write_ticket(&path, &t).unwrap();
+        let read = read_ticket(&path).unwrap();
+        assert_eq!(read.bases, t.bases);
     }
 
     #[test]

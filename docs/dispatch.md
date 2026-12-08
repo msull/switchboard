@@ -485,6 +485,9 @@ Version 35 adds a restart's and a restart intent's `mode` (`keep` or
 `discard`) and a head reset's `saved_as`, the ref its old head was kept
 under; all are absent in older records, and a ranged intent without a
 mode applies as a discard.
+Version 39 adds a ticket's and a stage entry's `bases`, the bases
+`take --base` recorded (see "A ticket on another base"); they are empty
+in older records, which every context reads as its pipeline's base.
 
 A runner cannot read a record that a newer build wrote at a higher
 record version, and one record it cannot read takes its whole `status`
@@ -1238,7 +1241,8 @@ an artifact a later review stage names as its `subject`.
 
 A command gate runs with `DISPATCH_TICKET`, `DISPATCH_LANE` and
 `DISPATCH_BRANCH` (in a lane context), `DISPATCH_STAGE`,
-`DISPATCH_CONTEXT`, `DISPATCH_TREE` and `DISPATCH_HEAD`. A gate-only
+`DISPATCH_CONTEXT`, `DISPATCH_TREE`, `DISPATCH_HEAD` and `DISPATCH_BASE`,
+the commit the context sits on (its lane's `base_sha`), when known. A gate-only
 command stage's command also gets `DISPATCH_WRITES_<NAME>` for each
 artifact it writes: the name upper-cased with anything not a letter or
 digit as `_`. Nothing names the environment it deploys to; a pipeline
@@ -2642,6 +2646,15 @@ conflicts again, and one still stopped asks the `refresh` question. A
 stage held on a lane is not marked refreshed, so a park and resume,
 which withdraws the question, reads the lane again.
 
+A lane on a recorded base (see "A ticket on another base") is read the
+same way with three differences: the base is the recorded branch; the
+refresh first reads whether that branch merged, went away or was
+force-pushed, and asks a `base` question before anything moves when it
+did; and a bring-up is `git rebase --onto <onto> <base_sha>`, so only
+the ticket's own commits are replayed, with "already up" read by
+ancestry rather than the behind count. The rebaser's and the rebase
+remedy's prompts name that command.
+
 A stage that holds a resource past the first stage of its `needs` run,
 a gate-only stage and one that serves lanes are not refreshed: they
 look at what was inspected or deployed earlier, and moving the branch
@@ -2888,6 +2901,72 @@ its key, or by its id without one, never `#0`. The ticket page's row
 shows the key. A supervisor may take one on its own project with
 `--body` only; `--body-file` is refused to it. The control socket's
 `take` stays GitHub-only: a ticket is typed in from a shell.
+
+## A ticket on another base
+
+A ticket can start from a branch other than its pipeline's base, from
+an open pull request's head, or from a commit:
+
+```
+dispatch take Orchard 104 --base feature-x
+dispatch take Orchard 104 --base backend=feature-x --base frontend=commit:1a2b3c4d
+dispatch take Orchard 104 --base pr backend/12
+dispatch take Orchard --title "Stack on #12" --body "..." --base pr backend/12
+```
+
+An unqualified `--base` applies to every lane, and a `<lane>=` or `pr`
+value overrides it for its lane; text before `=` that is no lane name is
+part of the branch. `pr <lane>/<n>` (`pr <n>` with one lane) reads the
+pull request, which must be open, and records its branch. The lanes
+without a repository of their own share the tree's branch, so they take
+one base; two different ones are refused, as are an unknown lane, a lane
+named twice, an empty value, a leading `-`, a space, a `<remote>/`
+prefix, a pull request on a mirror (`pr <remote>:...`: a pull request
+can only be opened against a branch of the lane's own remote), and
+`--base` with `take ... pr`. A value equal to the lane's pipeline base
+records nothing. The branch is checked at the cut, after the fetch: a
+missing one parks the ticket naming it, and a pull request whose head
+is not `<remote>/<branch>` (a fork's, or one that moved) parks it too.
+The repository is assumed to allow a pull request into any branch.
+
+The record is `Ticket.bases`, by lane for a lane with a repository and
+`root` for the tree; `dispatch show` prints `base feature-x (PR #12) at
+1a2b3c4d` under each lane. The lane's `base_sha` is the commit it sits
+on, and every range, review, summary and commit limit counts from it.
+`{base.branch}` names the branch a pull request goes into: the recorded
+branch, else the pipeline's (for a commit base or a pinned lane, the
+pipeline's, since a pull request needs a branch; a pin off that branch
+shows its extra commits in the pull request).
+
+Each stage-start refresh, and each merge-watch poll, reads the base
+(not with `refresh = false`). One `base` question is open at a time, and
+its answer acts on the base it names; another context's is asked after:
+
+- a fast-forward is followed;
+- a force push (the commit the lane sits on is no longer on the branch)
+  asks `base` with `move` (rebase only the ticket's commits onto the new
+  head) and `park`;
+- a merge asks `base` with `move` (record the branch it merged into and
+  rebase only the ticket's commits onto it), `keep` (only while the
+  branch exists: stay on it, and do not ask about that merge again) and
+  `park`; when the provider already moved the ticket's pull request
+  there, the move is recorded as the provider's and nothing is asked;
+- a deleted branch that did not merge asks `move` (to the pipeline's
+  base, dropping the base's commits, which are not known to be there),
+  `recheck` and `park`; one whose merge could not be read asks only
+  `recheck` and `park`, since it may have merged into a third branch.
+
+At `pr-checks` and the merge watch the ticket's pull request is read
+back: one going into another branch asks `base` (`recheck`, `park`),
+naming `gh pr edit <n> --base <branch>` on GitHub and the destination
+branch elsewhere, and the attempt does not pass until it is fixed. A
+closed pull request whose base was deleted cannot be retargeted: the
+question gives the push line and asks for a new one. At the merge watch
+a base that moved sends the ticket back through `pr-checks` to be
+brought up, or, where no refresh runs there, the merge question says
+so. A merge question on a base branch other than the pipeline's always
+names the branch it merges into. A `merge_after` is not implied by a
+base, and nothing waits for the other ticket.
 
 ## Tickets from pull requests
 
@@ -3666,6 +3745,22 @@ and one against the real one:
 | A stage begins with the worktree's `HEAD` detached off its branch | A `refresh` question says it is not on the branch; nothing is rebased or recorded and the stage waits (`a_detached_worktree_is_held_not_brought_up`) |
 | A park on the mid-rebase `refresh` question, then resume | The lane is read again and asked about again; `pr` still waits (`a_park_on_the_mid_rebase_question_asks_again_on_resume`) |
 | A park on a stopped rebaser's `rerun` question, then resume | The mid-rebase `refresh` question is asked; `pr` still waits (`a_park_on_a_stopped_rebasers_rerun_asks_again_on_resume`) |
+| A ticket with no recorded base at a stage start | A plain rebase onto the pipeline's base; no ancestry reading, no provider lookup, no `base` question (`without_a_recorded_base_the_stage_start_refresh_is_unchanged`) |
+| A ticket with no recorded base at the merge watch | One lookup of its pull request a poll and the probe's fetch, as before (`without_a_recorded_base_the_merge_watch_is_unchanged`) |
+| A ticket taken on a branch, which moves on | Cut at its head; the next stage rebases the ticket's commits onto the new one and `{base.branch}` names it (`a_ticket_is_cut_at_its_base_and_follows_a_fast_forward`) |
+| The recorded base is not on the remote at the cut | The ticket parks naming it (`a_base_branch_the_origin_lacks_parks_at_the_cut`) |
+| The recorded base is force-pushed | `base` with `move` and `park`; `move` leaves only the ticket's commits on the new head (`a_force_pushed_base_asks_and_move_leaves_only_the_tickets_commits`) |
+| The recorded base merged and was deleted | `base` before anything moves; `move` records where it merged and rebases with `--onto` (`a_merged_and_deleted_base_asks_and_move_rebases_onto_where_it_merged`); with no provider to read it, `move` goes to the pipeline's base, and a `--discard` restores head, commit and name (`a_base_squashed_into_main_and_deleted_moves_to_main_with_the_tickets_commits_only`) |
+| The recorded base merged and its branch is still there | `keep` is offered, and that merge is not asked about again (`a_merged_base_still_there_offers_keep_and_keep_holds`) |
+| The base merged and the provider moved the pull request | The move is recorded and brought up, nothing asked (`a_provider_retarget_is_recorded_and_asks_nothing`) |
+| The ticket's pull request goes into another branch | `base` with `recheck` and `park`; the attempt does not pass meanwhile (`a_pull_request_against_the_wrong_branch_asks_and_recheck_passes_once_fixed`, `a_pull_request_into_where_a_moved_on_base_once_merged_is_asked_about`) |
+| The same, closed with that branch deleted | The question says its base cannot be changed (`a_closed_pull_request_on_a_deleted_branch_asks_for_a_new_one`) |
+| The same, under a pending merge question | The merge question is withdrawn (`a_retarget_under_a_pending_merge_question_withdraws_it`) |
+| The base merged while the ticket waits at `merge` | The merge question gives way to `base`; `move` goes back through `ready` (`a_base_merged_at_the_merge_watch_goes_back_through_pr_checks`) |
+| A move agreed at `merge` where no refresh can make it | No trip back; the merge question says why (`a_move_no_refresh_can_make_is_said_in_the_merge_question`) |
+| `refresh = false` | The merge watch reads no base (`without_refresh_the_merge_watch_does_not_read_the_base`) |
+| Two lanes of the tree and one moved base | One question, and `move` brings both up (`one_move_brings_up_every_lane_of_the_tree_and_asks_once`) |
+| Two lanes with bases of their own both move | One `base` question at a time, and its answer moves only the lane it names, a withdrawn question's offer included (`an_answer_moves_only_the_lane_its_question_names`, `a_withdrawn_questions_offer_is_not_taken_by_the_next_answer`) |
 | The PR's checks are red at the tree's head and the policy names a `fixer` | The fixer starts in the lane, cloned from the implementer, with the PR and the failed check names in its prompt; no question; when it stops the gate reads again and green checks pass it |
 | Red checks with no fixer, or `max_fixes` spent | A `pr` decision with `recheck` and `park` |
 | The provider reports the merge | The attempt completes at the merged head, the decision reads as answered `merged` by `dispatch`, and the ticket goes on (closes) |

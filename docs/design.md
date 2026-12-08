@@ -6011,6 +6011,99 @@ Known gaps:
   launches is not established.
 - The closed list was not measured in the running app.
 
+## A ticket on a base of its own (2026-12-07)
+
+Built (#474): `dispatch take <project> … --base <branch>` (also
+`<lane>=<branch>`, `commit:<sha>`, `<lane>=commit:<sha>`, and `pr
+<lane>/<n>` for an open pull request's head on the lane's own remote)
+cuts a ticket's branches there instead of at the pipeline's base, and
+every range, question and prompt is read from that record. Spike:
+`spikes/20261208-0131-base-merge-rebase`.
+
+- **The record.** `Ticket.bases`, a map from key to
+  `TicketBase { kind: Branch | Pr | Commit, name, pr, offer, leaving,
+  kept }` (`RECORD_VERSION` 39; an older record reads with an empty
+  map). The key is a lane's name for a lane with a repository of its
+  own, `root` for the tree and every repo-less lane, which share one
+  branch. It sits on the ticket because take saves it before any lane
+  exists. An absent key is today's behaviour at every site.
+  `LaneRecord.base_sha` keeps its meaning, the commit the lane sits on,
+  and every range counts from it, so a base's own commits are never the
+  ticket's. `StageEntry.bases` keeps the map at each stage entry, and a
+  `--discard` restart puts it back with the heads and `base_sha`
+  (`restore_bases`). A value equal to the lane's pipeline base records
+  nothing.
+- **One resolver.** `base::lane_start`, `base::tree_start` and
+  `Runner::ticket_base_ref` give `<remote>/<name>`, or the commit, else
+  what `lane_base_ref` gives. The cut, `lane_base_sha`, the refresh and
+  the tree's bring-up, the unchosen-lane detach (falling back to
+  `base_sha` when the ref was pruned), the merge watch's base probe, the
+  human gate's question (`over origin/feature-x (PR #12)`, its summary
+  from `base_sha`), the rebase remedy, the review base of a root
+  context and the restart fallbacks use it. The deploy of a lane's base
+  keeps the pipeline's base tree. A branch is checked after the cut's
+  fetch: missing, the ticket parks naming it; a `Pr` base also parks
+  unless `<remote>/<branch>` is at the pull request's head, which is
+  what catches a fork.
+- **The verdict** (`base::verdict`, pure) is read at the stage-start
+  refresh after the fetch with `--prune`, and at each merge-watch poll,
+  only for a `Branch` or `Pr` record. The base's own pull request is
+  looked up (by number, or by head branch) only while the base is not
+  the pipeline's branch; a remote on no provider Dispatch reads counts
+  as not merged. A deleted ref is a reading, not an error. First match
+  wins:
+
+  | Reading | What happens |
+  |---|---|
+  | merged, the ticket's PR already goes where it merged | record the move as the provider's (`leaving` set), ask nothing, bring up |
+  | merged, ref present, not `kept` | `base`: move, keep, park |
+  | merged, ref gone | `base`: move, park |
+  | ref gone, lookup unreadable | `base`: recheck, park |
+  | ref gone, not merged | `base`: move (to the pipeline base, dropping the base's commits), recheck, park |
+  | `base_sha` not under the new head, not agreed in `leaving` | `base`: move, park (a force push, told by ancestry: a dropped commit leaves behind at 0) |
+  | anything else | bring up as now |
+
+  A branch base's merged pull request counts only while the ref is gone
+  or still at the head that merged, so a long-lived branch that merged
+  once and moved on is not read as merged. A merge answered `keep` is
+  not recorded as the provider's move while the ref exists. One `base`
+  question is open at a time and only its context carries an `offer`, so
+  an answer never moves a base it did not name. `move` records the offered
+  branch (a plain `Branch` from then on when the name changes) and sets
+  `leaving` to the lane's `base_sha`; the next bring-up is `git rebase
+  --onto <onto> <base_sha>` (`Repo::rebase_from`) while that commit is
+  under the head, which replays only the ticket's own commits, and then
+  clears `leaving`. "Up" on a recorded base is ancestry
+  (`Repo::is_ancestor`), not the behind count. A move of `root` moves
+  every repo-less lane's `base_sha` together. The tree's own refresh
+  never asks: it follows a fast-forward or an agreed move and otherwise
+  leaves the tree with a warning.
+- **The pull request read back.** At `pr-checks` and `pr-merged`, a
+  recorded lane's pull request is compared with the base's name; a
+  difference (unless the verdict above reads it as the provider's move,
+  never with `refresh = false`) withdraws a pending merge question and
+  asks `base` (recheck, park) naming `gh pr edit <n>
+  --base <name>` on GitHub, the provider's destination branch elsewhere;
+  the attempt does not pass meanwhile. A closed pull request on a
+  deleted base says it cannot be retargeted and gives the push line.
+- **At the merge watch** a `base` question cancels the merge question;
+  while `leaving` is set the ticket goes back through the `pr-checks`
+  stage before it (whose refresh brings the branch up), or, refused or
+  with no refresh at that stage, the
+  merge question says why and that the branch holds the old base's
+  commits. With `refresh = false` the watch reads no base. A merge
+  question on a base other than the pipeline's names
+  the branch it merges into.
+- **Prompts.** `{base.branch}` is the recorded branch, else the
+  pipeline's (for a commit or a pin, the pipeline's); command gates get
+  `DISPATCH_BASE`, the lane's `base_sha`.
+
+Known gaps: the deploy of a lane's base still deploys the pipeline's base
+for a ticket that did not choose the lane; Bitbucket's behaviour when a
+destination branch is deleted, and GitHub's closing of dependent pull
+requests, are unverified; a base that merges while a ticket waits at a
+human gate is noticed at the next refresh stage, not at once.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

@@ -48,6 +48,7 @@
 // crate is held to the lint.
 #![cfg_attr(test, allow(clippy::assert_is_empty))]
 
+pub mod base;
 pub mod bitbucket;
 pub mod branch;
 pub mod brief;
@@ -180,6 +181,8 @@ pub const USAGE: &str = "usage:
   dispatch take <project> --title <text> (--body <text> | --body-file <path>) [--key <id>] [--lane <name>]...
                                            a ticket typed in, for a pipeline with [source] kind = \"manual\";
                                            --key names its branch through {key}, --lane hints its lanes
+                                           either form takes --base <branch> | <lane>=<branch> | commit:<sha>
+                                           | <lane>=commit:<sha> | pr <lane>/<n>, repeated: a base of its own
   dispatch run [--once]                    drive every ticket (once, or until stopped)
   dispatch runner stop|start|restart       stop or start the runner the app runs; restart waits for the new pid
   dispatch decide <ticket> <decision> <answer> [--note <text> | --file <path>]

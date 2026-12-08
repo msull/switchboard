@@ -27234,6 +27234,7 @@ fn a_manual_take_writes_the_ticket_with_its_key_and_no_switchboard() {
             key: Some("ABC-123"),
             lanes: &["repo"],
         },
+        &[],
         now,
     )
     .unwrap();
@@ -27269,6 +27270,7 @@ fn a_manual_take_writes_the_ticket_with_its_key_and_no_switchboard() {
                 key: Some(key),
                 lanes: &[],
             },
+            &[],
             now,
         )
     };
@@ -27297,6 +27299,7 @@ fn a_keyless_manual_take_is_known_by_its_own_id_in_its_branch() {
             key: None,
             lanes: &[],
         },
+        &[],
         now,
     )
     .unwrap();
@@ -29283,4 +29286,495 @@ fn a_hand_push_in_another_lane_holds_the_trip_back() {
         "{:#?}",
         env.pending(&id)
     );
+}
+
+// --- a ticket on a base of its own (`take --base`)
+
+/// The ticket's tree and its one lane on `base`, as `take --base` would
+/// have recorded it.
+fn record_base(env: &Env, id: &str, base: dispatch::ticket::TicketBase) {
+    let mut t = env.ticket(id);
+    t.bases.insert("root".into(), base);
+    dispatch::store::write_ticket(&env.data.ticket_file(id), &t).unwrap();
+}
+
+fn branch_base(name: &str) -> dispatch::ticket::TicketBase {
+    dispatch::ticket::TicketBase::new(dispatch::ticket::BaseKind::Branch, name, None)
+}
+
+/// A pull request the fake provider reports on `branch`.
+fn provider_pr(env: &Env, branch: &str, pr: PullRequest) {
+    env.prs
+        .lock()
+        .unwrap()
+        .prs
+        .push(("msull/switchboard".into(), branch.into(), pr));
+}
+
+fn pr_into(number: u64, branch: &str, base: &str, state: &str, head: &str) -> PullRequest {
+    PullRequest {
+        number,
+        url: format!("https://github.com/msull/switchboard/pull/{number}"),
+        head: head.into(),
+        state: state.into(),
+        mergeable: None,
+        branch: branch.into(),
+        base: base.into(),
+        title: String::new(),
+        merge_commit: None,
+    }
+}
+
+/// The plan finalized with main moved under it, the lane's head not yet
+/// on it: the implement stage's refresh has a bring-up to make.
+fn finalize_with_main_moved(env: &mut Env, id: &str) -> PathBuf {
+    let tree = env.ticket(id).lanes[0].worktree.clone();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.bases
+            .insert(env.data.repo_dir(PROJECT), "main0002".into());
+        repo.behind.insert(tree.clone(), 3);
+        repo.not_ancestors.push(("main0002".into(), "HEAD".into()));
+    }
+    let decision = env.pending(id)[0].id.clone();
+    let now = env.tick();
+    env.runner
+        .decide(id, &decision, "finalize", None, now)
+        .unwrap();
+    tree
+}
+
+fn base_question(env: &Env, id: &str) -> Decision {
+    let pending = env.pending(id);
+    pending
+        .into_iter()
+        .find(|d| d.name == "base")
+        .unwrap_or_else(|| panic!("no base question: {:#?}", env.ticket(id)))
+}
+
+/// A ticket with no recorded base takes today's path at the stage-start
+/// refresh: a plain rebase, no ancestry reading, no provider lookup and
+/// no new question.
+#[test]
+fn without_a_recorded_base_the_stage_start_refresh_is_unchanged() {
+    let mut env = Env::new();
+    let id = at_finalize(&mut env);
+    let tree = finalize_with_main_moved(&mut env, &id);
+    env.steps_until(&id, "the implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(Attempt::is_open)
+    });
+    let repo = env.repo.lock().unwrap();
+    assert_eq!(repo.rebased, vec![(tree, "origin/main".to_owned())]);
+    assert!(repo.rebased_from.is_empty());
+    drop(repo);
+    assert_eq!(env.prs.lock().unwrap().looked, 0, "no provider lookup");
+    let t = env.ticket(&id);
+    assert!(t.bases.is_empty());
+    assert!(t.decisions.iter().all(|d| d.name != "base"));
+    assert_eq!(t.lanes[0].base_sha.as_deref(), Some("main0002"));
+}
+
+/// A ticket with no recorded base at the merge watch: one lookup of its
+/// own pull request per poll, as before, and no `base` question.
+#[test]
+fn without_a_recorded_base_the_merge_watch_is_unchanged() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    let looked = env.prs.lock().unwrap().looked;
+    let fetched = env.repo.lock().unwrap().fetched.len();
+    for _ in 0..3 {
+        env.wait(PR_POLL_MS);
+        env.step();
+    }
+    assert_eq!(
+        env.prs.lock().unwrap().looked,
+        looked + 3,
+        "one lookup a poll"
+    );
+    assert_eq!(
+        env.repo.lock().unwrap().fetched.len(),
+        fetched + 3,
+        "the base probe's fetch alone"
+    );
+    let t = env.ticket(&id);
+    assert!(t.decisions.iter().all(|d| d.name != "base"));
+    assert!(t.pending_decisions().iter().any(|d| d.name == "merge"));
+}
+
+/// The base merged by squash and its branch was deleted: the refresh asks
+/// before anything moves, and `move` records main and rebases only the
+/// ticket's commits onto it, off the commit the lane was cut from.
+#[test]
+fn a_merged_and_deleted_base_asks_and_move_rebases_onto_where_it_merged() {
+    let mut env = Env::new();
+    let id = at_finalize(&mut env);
+    record_base(&env, &id, branch_base("feature-x"));
+    env.repo
+        .lock()
+        .unwrap()
+        .unreadable
+        .push("origin/feature-x".into());
+    provider_pr(
+        &env,
+        "feature-x",
+        pr_into(12, "feature-x", "main", "merged", "base0000"),
+    );
+    let tree = finalize_with_main_moved(&mut env, &id);
+    env.steps_until(&id, "the base question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "base")
+    });
+    let d = base_question(&env, &id);
+    assert_eq!(
+        d.options,
+        vec!["move", "park"],
+        "no keep: the branch is gone"
+    );
+    assert!(d.question.contains("merged into main"), "{}", d.question);
+    assert!(env.repo.lock().unwrap().rebased.is_empty(), "nothing moved");
+    assert_eq!(env.ticket(&id).bases["root"].offer.as_deref(), Some("main"));
+    let now = env.tick();
+    env.runner.decide(&id, &d.id, "move", None, now).unwrap();
+    env.steps_until(&id, "the implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(Attempt::is_open)
+    });
+    let repo = env.repo.lock().unwrap();
+    assert_eq!(
+        repo.rebased_from,
+        vec![(tree, "origin/main".to_owned(), "base0000".to_owned())]
+    );
+    assert!(repo.rebased.is_empty());
+    drop(repo);
+    let t = env.ticket(&id);
+    let base = &t.bases["root"];
+    assert_eq!(base.name, "main");
+    assert_eq!(base.leaving, None, "cleared by the bring-up");
+    assert_eq!(base.offer, None);
+    assert_eq!(t.lanes[0].base_sha.as_deref(), Some("main0002"));
+}
+
+/// The base's pull request merged and the provider moved the ticket's
+/// pull request to where it merged: recorded as the provider's move, and
+/// brought up with nothing asked.
+#[test]
+fn a_provider_retarget_is_recorded_and_asks_nothing() {
+    let mut env = Env::new();
+    let id = at_finalize(&mut env);
+    record_base(
+        &env,
+        &id,
+        dispatch::ticket::TicketBase::new(dispatch::ticket::BaseKind::Pr, "feature-x", Some(12)),
+    );
+    let branch = env.ticket(&id).lanes[0].branch.clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .unreadable
+        .push("origin/feature-x".into());
+    provider_pr(
+        &env,
+        "feature-x",
+        pr_into(12, "feature-x", "main", "merged", "base0000"),
+    );
+    provider_pr(
+        &env,
+        &branch,
+        pr_into(7, &branch, "main", "open", "base0000"),
+    );
+    let tree = finalize_with_main_moved(&mut env, &id);
+    env.steps_until(&id, "the implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(Attempt::is_open)
+    });
+    let t = env.ticket(&id);
+    assert!(t.decisions.iter().all(|d| d.name != "base"), "{t:#?}");
+    let base = &t.bases["root"];
+    assert_eq!(
+        (base.name.as_str(), base.kind, base.pr),
+        ("main", dispatch::ticket::BaseKind::Branch, None)
+    );
+    assert_eq!(
+        env.repo.lock().unwrap().rebased_from,
+        vec![(tree, "origin/main".to_owned(), "base0000".to_owned())]
+    );
+}
+
+/// The base merged but its branch is still there: `keep` is offered,
+/// and once kept that merge is not asked about again.
+#[test]
+fn a_merged_base_still_there_offers_keep_and_keep_holds() {
+    let mut env = Env::new();
+    let id = at_finalize(&mut env);
+    record_base(&env, &id, branch_base("feature-x"));
+    provider_pr(
+        &env,
+        "feature-x",
+        pr_into(12, "feature-x", "main", "merged", "base0000"),
+    );
+    let decision = env.pending(&id)[0].id.clone();
+    let now = env.tick();
+    env.runner
+        .decide(&id, &decision, "finalize", None, now)
+        .unwrap();
+    env.steps_until(&id, "the base question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "base")
+    });
+    let d = base_question(&env, &id);
+    assert_eq!(d.options, vec!["move", "keep", "park"]);
+    let now = env.tick();
+    env.runner.decide(&id, &d.id, "keep", None, now).unwrap();
+    env.steps_until(&id, "the implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(Attempt::is_open)
+    });
+    let t = env.ticket(&id);
+    assert_eq!(t.bases["root"].kept, Some(12));
+    assert_eq!(t.bases["root"].name, "feature-x");
+    assert_eq!(
+        t.decisions.iter().filter(|d| d.name == "base").count(),
+        1,
+        "asked once"
+    );
+}
+
+/// The ticket's pull request goes into main, not its base: the attempt
+/// asks, naming the `gh` command, and passes once it is pointed at the
+/// base and `recheck` is answered.
+#[test]
+fn a_pull_request_against_the_wrong_branch_asks_and_recheck_passes_once_fixed() {
+    let mut env = Env::new();
+    let id = at_inspect(&mut env);
+    record_base(&env, &id, branch_base("feature-x"));
+    let branch = env.ticket(&id).lanes[0].branch.clone();
+    {
+        let mut prs = env.prs.lock().unwrap();
+        prs.prs.push((
+            "msull/switchboard".into(),
+            branch.clone(),
+            pr_into(7, &branch, "main", "open", "base0000"),
+        ));
+        prs.checks
+            .push(("msull/switchboard".into(), 7, Checks::Passed));
+    }
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "the base question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "base")
+    });
+    let d = base_question(&env, &id);
+    assert_eq!(d.options, vec!["recheck", "park"]);
+    assert!(
+        d.question.contains("gh pr edit 7 --base feature-x"),
+        "{}",
+        d.question
+    );
+    assert!(
+        env.ticket(&id)
+            .attempts_of("ready")
+            .last()
+            .unwrap()
+            .is_open()
+    );
+    env.prs.lock().unwrap().prs[0].2.base = "feature-x".into();
+    let now = env.tick();
+    env.runner.decide(&id, &d.id, "recheck", None, now).unwrap();
+    env.wait(PR_YOUNG_HEAD_MS);
+    env.steps_until_aged(&id, "the ready attempt done", |t, _| {
+        t.attempts_of("ready").last().is_some_and(|a| !a.is_open())
+    });
+    let t = env.ticket(&id);
+    assert_eq!(
+        t.attempts_of("ready").last().unwrap().state,
+        AttemptState::Complete
+    );
+}
+
+/// The base merged while the ticket waited at the merge watch: the merge
+/// question gives way to the base question, and `move` sends the ticket
+/// back through `ready`, whose refresh rebases only its own commits.
+#[test]
+fn a_base_merged_at_the_merge_watch_goes_back_through_pr_checks() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    record_base(&env, &id, branch_base("feature-x"));
+    let tree = env.ticket(&id).lanes[0].worktree.clone();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.unreadable.push("origin/feature-x".into());
+        repo.bases
+            .insert(env.data.repo_dir(PROJECT), "main0002".into());
+        repo.not_ancestors.push(("main0002".into(), "HEAD".into()));
+    }
+    provider_pr(
+        &env,
+        "feature-x",
+        pr_into(12, "feature-x", "main", "merged", "base0000"),
+    );
+    env.steps_until_aged(&id, "the base question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "base")
+    });
+    assert!(
+        env.pending(&id).iter().all(|d| d.name != "merge"),
+        "the merge question gives way"
+    );
+    let d = base_question(&env, &id);
+    let now = env.tick();
+    env.runner.decide(&id, &d.id, "move", None, now).unwrap();
+    for _ in 0..12 {
+        if !env.repo.lock().unwrap().rebased_from.is_empty() {
+            break;
+        }
+        env.wait(PR_POLL_MS);
+        env.step();
+    }
+    assert_eq!(
+        env.repo.lock().unwrap().rebased_from,
+        vec![(tree, "origin/main".to_owned(), "base0000".to_owned())]
+    );
+    let t = env.ticket(&id);
+    assert_eq!(t.bases["root"].name, "main");
+    assert!(
+        t.attempts
+            .iter()
+            .any(|a| a.stage == "merge"
+                && matches!(&a.state, AttemptState::Cancelled { reason } if reason.contains("the base moved to main"))),
+        "{t:#?}"
+    );
+}
+
+/// A long-lived base that merged once and moved on is not merged: a pull
+/// request into where it once merged is the wrong branch, not a retarget.
+#[test]
+fn a_pull_request_into_where_a_moved_on_base_once_merged_is_asked_about() {
+    let mut env = Env::new();
+    let id = at_inspect(&mut env);
+    record_base(&env, &id, branch_base("feature-x"));
+    let branch = env.ticket(&id).lanes[0].branch.clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .upstream_tips
+        .insert("origin/feature-x".into(), "later001".into());
+    provider_pr(
+        &env,
+        "feature-x",
+        pr_into(12, "feature-x", "main", "merged", "base0000"),
+    );
+    provider_pr(
+        &env,
+        &branch,
+        pr_into(7, &branch, "main", "open", "base0000"),
+    );
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "the base question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "base")
+    });
+    let d = base_question(&env, &id);
+    assert!(d.question.contains("goes into main"), "{}", d.question);
+    assert_eq!(env.ticket(&id).bases["root"].name, "feature-x");
+}
+
+/// A closed pull request still against a branch that is gone, after the
+/// base moved: it cannot be retargeted, and the question says so.
+#[test]
+fn a_closed_pull_request_on_a_deleted_branch_asks_for_a_new_one() {
+    let mut env = Env::new();
+    let id = at_inspect(&mut env);
+    record_base(&env, &id, branch_base("feature-x"));
+    let branch = env.ticket(&id).lanes[0].branch.clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .unreadable
+        .push("origin/old-x".into());
+    provider_pr(
+        &env,
+        &branch,
+        pr_into(7, &branch, "old-x", "closed", "base0000"),
+    );
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "the base question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "base")
+    });
+    let d = base_question(&env, &id);
+    assert!(d.question.contains("cannot be changed"), "{}", d.question);
+}
+
+/// The pull request retargeted while its merge question waits: the
+/// question that names the old branch is withdrawn.
+#[test]
+fn a_retarget_under_a_pending_merge_question_withdraws_it() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    record_base(&env, &id, branch_base("feature-x"));
+    env.prs.lock().unwrap().prs[0].2.base = "main".into();
+    env.wait(PR_POLL_MS);
+    env.step();
+    let pending = env.pending(&id);
+    assert_eq!(
+        pending.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        vec!["base"]
+    );
+}
+
+/// An agreed move that no refresh can make is not sent back again and
+/// again: the merge question says why the branch is not up.
+#[test]
+fn a_move_no_refresh_can_make_is_said_in_the_merge_question() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    let mut base = branch_base("feature-x");
+    base.leaving = Some("old00000".into());
+    record_base(&env, &id, base);
+    // `ready` inside a `needs` run, past its first stage.
+    let path = env.ticket(&id).pipeline_file;
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    for stage in ["inspect", "ready"] {
+        let name = format!("name = \"{stage}\"\n");
+        text = text.replace(&name, &format!("{name}needs = [\"dev\"]\n"));
+    }
+    text.push_str("\n[[resources]]\nname = \"dev\"\n");
+    std::fs::write(&path, text).unwrap();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.bases
+            .insert(env.data.repo_dir(PROJECT), "main0002".into());
+        repo.not_ancestors.push(("main0002".into(), "HEAD".into()));
+    }
+    env.wait(PR_POLL_MS);
+    env.step();
+    let pending = env.pending(&id);
+    assert!(
+        pending
+            .iter()
+            .any(|d| d.name == "merge" && d.question.contains("no refresh runs at ready")),
+        "{:#?}",
+        env.ticket(&id)
+    );
+}
+
+/// `policy.refresh = false` follows no base at the merge watch either.
+#[test]
+fn without_refresh_the_merge_watch_does_not_read_the_base() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    record_base(&env, &id, branch_base("feature-x"));
+    with_policy(&env, &env.ticket(&id), "refresh = false");
+    env.repo
+        .lock()
+        .unwrap()
+        .unreadable
+        .push("origin/feature-x".into());
+    env.wait(PR_POLL_MS);
+    env.step();
+    assert!(env.ticket(&id).decisions.iter().all(|d| d.name != "base"));
 }

@@ -691,6 +691,7 @@ impl Runner {
             if tree_reset {
                 t.tree_refreshed.clone_from(&entry.tree_refreshed);
             }
+            restore_bases(t, &old, entry, tree_reset);
         }
         remap(t, &old, &checked);
         t.pipeline_file.clone_from(&after);
@@ -877,8 +878,7 @@ impl Runner {
                 .iter()
                 .filter(|l| !l.removed && old.lane(&l.name).is_some_and(|p| p.repo.is_none()))
                 .find_map(|l| l.base_sha.clone());
-            let base =
-                recorded.unwrap_or_else(|| format!("{}/{}", old.project.remote, old.project.base));
+            let base = recorded.unwrap_or_else(|| crate::base::tree_start(t, old));
             branches.push((
                 Target {
                     key: "root".to_owned(),
@@ -894,7 +894,10 @@ impl Runner {
         // below would refuse.
         for lane in t.lanes.iter().filter(|l| !l.removed && l.chosen) {
             if let Some(p) = old.lane(&lane.name).filter(|l| l.repo.is_some()) {
-                let base = lane.base_sha.clone().unwrap_or_else(|| old.lane_start(p));
+                let base = lane
+                    .base_sha
+                    .clone()
+                    .unwrap_or_else(|| crate::base::lane_start(t, old, p));
                 branches.push((
                     Target {
                         key: lane.name.clone(),
@@ -1074,6 +1077,7 @@ impl Runner {
             heads,
             lanes,
             tree_refreshed: t.tree_refreshed.clone(),
+            bases: t.bases.clone(),
         });
     }
 }
@@ -1187,6 +1191,32 @@ fn lane_difference(old: &Lane, new: &Lane) -> Option<String> {
         }
     }
     (!out.is_empty()).then(|| out.join("; "))
+}
+
+/// The bases a discard puts back with the heads and `base_sha` they
+/// describe, from the stage entry: a lane with a repository always, the
+/// tree's (`root`) when the tree was reset.
+fn restore_bases(t: &mut Ticket, old: &Pipeline, entry: &StageEntry, tree_reset: bool) {
+    let keys: std::collections::BTreeSet<String> =
+        t.bases.keys().chain(entry.bases.keys()).cloned().collect();
+    for key in keys {
+        let restored = if key == crate::base::ROOT {
+            tree_reset
+        } else {
+            old.lane(&key).is_some_and(|p| p.repo.is_some())
+        };
+        if !restored {
+            continue;
+        }
+        match entry.bases.get(&key) {
+            Some(b) => {
+                t.bases.insert(key, b.clone());
+            }
+            None => {
+                t.bases.remove(&key);
+            }
+        }
+    }
 }
 
 /// Whether two remote URLs name one repository: the same provider and

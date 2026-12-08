@@ -31,6 +31,8 @@ dispatch take <project> <issue-number>           ticket from a GitHub issue
 dispatch take <project> pr [<remote>:]<lane>/<n>  ticket from someone else's pull request(s)
 dispatch take <project> --title <text> (--body <text> | --body-file <path>) [--key <id>] [--lane <name>]...
                                                   ticket typed in, on a manual pipeline (a supervisor: --body only)
+  ... --base <branch> | <lane>=<branch> | commit:<sha> | <lane>=commit:<sha> | pr <lane>/<n>
+                                                  either take above (not `take ... pr`) on a base of its own, repeated per lane
 dispatch status                                   every ticket: id, project, title, stage, state
 dispatch decisions                                what waits on the owner, with the exact answer command
 dispatch decide <ticket> <decision> <answer> [--note <text> | --file <path>]
@@ -494,6 +496,7 @@ report them instead. The kinds you will see:
 | `rerun` | `rerun`, `park`, and `check` when tests failed, or `keep` when a review's fold or squash failed | an attempt failed (no result, dirty tree, crash, failing tests, a fold that cannot apply); `rerun` is a fresh attempt, `check` runs the same tests again on the same commit, `keep` completes the stage with the history as it is |
 | `pr` | `recheck`, `park` | no pull request was found for the branch, or it needs attention; `recheck` after the owner fixed it |
 | `refresh` | `recheck`, `park` | the branch is behind its base and the rebase conflicts, with no rebaser left to try, or the worktree is mid-rebase or off its branch; `recheck` after the owner rebased, finished, aborted or checked it out by hand |
+| `base` | `move`, `keep`, `recheck`, `park` (each question lists its own) | a base taken with `take --base` was force-pushed, merged, deleted, or the pull request goes into another branch; `move` records the branch the question names and rebases only the ticket's own commits onto it; `keep` stays on a merged base that still exists; `recheck` after the owner fixed the pull request's branch or pushed the base back |
 | `merge` | `park` | a confirmation: Dispatch watches the provider and closes the ticket itself when the PR merges; it cannot be answered by hand |
 
 What a note does depends on the answer it is given with:
