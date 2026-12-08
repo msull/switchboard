@@ -2028,6 +2028,7 @@ mod tests {
             holds: Vec::new(),
             services: Vec::new(),
             transcripts: BTreeMap::new(),
+            bases: BTreeMap::new(),
             created_ms: 0,
             updated_ms: 0,
         }

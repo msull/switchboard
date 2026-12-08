@@ -1,0 +1,1 @@
+Added: dispatch take --base starts a ticket from a branch, an open pull request or a commit, per lane; its diffs, questions and pull request are read against that base, and Dispatch asks before following a force push or a merged base.

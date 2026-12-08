@@ -1418,6 +1418,13 @@ pub struct Ticket {
     /// the list outlives the session's record.
     #[serde(default)]
     pub transcripts: BTreeMap<String, Vec<TranscriptRef>>,
+    /// The base each context was taken on with `take --base`, by key:
+    /// a lane's name for a lane with a repository of its own, `root` for
+    /// the tree and every lane without one, which share its branch. An
+    /// absent key is the pipeline's base. On the ticket, not the lane,
+    /// since take saves it before any lane exists.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bases: BTreeMap<String, TicketBase>,
     pub created_ms: u64,
     pub updated_ms: u64,
 }
@@ -1536,6 +1543,79 @@ pub struct StageEntry {
     /// The ticket's `tree_refreshed` then.
     #[serde(default)]
     pub tree_refreshed: Option<Refreshed>,
+    /// The ticket's `bases` then, so a discard puts the base's name back
+    /// with the head and `base_sha` it goes with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bases: BTreeMap<String, TicketBase>,
+}
+
+/// What a recorded base names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BaseKind {
+    /// A branch of the context's own remote.
+    Branch,
+    /// An open pull request's head branch, on the context's own remote.
+    Pr,
+    /// A commit, which never moves.
+    Commit,
+}
+
+/// A base a context was taken on, other than the pipeline's: where it
+/// is cut, what it is brought up to, and what its diffs, questions and
+/// pull request are read against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketBase {
+    pub kind: BaseKind,
+    /// The branch, without the remote, or the commit for `Commit`.
+    pub name: String,
+    /// The pull request's number, for `Pr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// The branch a pending `base` question's `move` goes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<String>,
+    /// The base commit the owner (a `move` answer) or the provider (a
+    /// retarget) agreed to leave: the next bring-up rebases off it
+    /// without asking, then clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaving: Option<String>,
+    /// The number of a merged pull request answered `keep`: that merge
+    /// is not asked about again while the branch exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<u64>,
+}
+
+impl TicketBase {
+    /// A base as take records it.
+    #[must_use]
+    pub fn new(kind: BaseKind, name: &str, pr: Option<u64>) -> Self {
+        Self {
+            kind,
+            name: name.to_owned(),
+            pr,
+            offer: None,
+            leaving: None,
+            kept: None,
+        }
+    }
+
+    /// Whether it is a branch that can move or merge: not a commit.
+    #[must_use]
+    pub fn follows(&self) -> bool {
+        self.kind != BaseKind::Commit
+    }
+
+    /// How a person reads it: `feature-x`, `feature-x (PR #12)`,
+    /// `commit 1a2b3c4d`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match (self.kind, self.pr) {
+            (BaseKind::Commit, _) => format!("commit {}", short(&self.name)),
+            (BaseKind::Pr, Some(n)) => format!("{} (PR #{n})", self.name),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 /// The lane fields that describe its head at a stage entry, restored
@@ -2269,6 +2349,7 @@ pub(crate) fn blank() -> Ticket {
         holds: Vec::new(),
         services: Vec::new(),
         transcripts: BTreeMap::new(),
+        bases: BTreeMap::new(),
         created_ms: 0,
         updated_ms: 0,
     }

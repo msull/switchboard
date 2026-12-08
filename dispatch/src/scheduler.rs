@@ -13,6 +13,7 @@ use dispatch_control as wire_dispatch;
 use switchboard_control::{self as wire, Body, Reply, Request, RunState};
 
 use crate::UsageError;
+use crate::base::{Lookup, Verdict};
 use crate::bitbucket::{Bitbucket, bitbucket_repo};
 use crate::clone::CloneState;
 use crate::git::{Adopted, Confine, Network, Push, Repo, is_clean_beside, yyyymmdd};
@@ -33,12 +34,12 @@ use crate::store::{
 };
 use crate::template::Vars;
 use crate::ticket::{
-    Attempt, AttemptKind, AttemptState, CheckGroup, CheckRead, CloseProgress, Decision,
+    Attempt, AttemptKind, AttemptState, BaseKind, CheckGroup, CheckRead, CloseProgress, Decision,
     DecisionKind, DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS,
     HeadMove, HeadReading, Held, LaneRecord, MergeWait, Operation, OrphanKill, ProjectState,
     PullRequestRecord, PullRequestSource, RELAUNCH, RefreshConflict, Refreshed, Released,
     RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK, ServiceState, Settle,
-    SourceSnapshot, Ticket, TicketState, TranscriptRef, WaitUntil, held_polls_after,
+    SourceSnapshot, Ticket, TicketBase, TicketState, TranscriptRef, WaitUntil, held_polls_after,
 };
 
 /// What a fetch of one pull request's lane did to it.
@@ -482,6 +483,7 @@ pub const DECISIONS: &[&str] = &[
     STUCK,
     SERVICE,
     RELAUNCH,
+    crate::base::BASE,
 ];
 
 /// The decision a `pr-merged` gate asks when it names none.
@@ -536,6 +538,9 @@ struct Uncut {
     /// read in the clone after the fetch, and the ticket parked naming it
     /// when the clone does not have it.
     commit_pin: bool,
+    /// The branch or pull request `take --base` named, checked after the
+    /// fetch: the ticket parks when the clone does not have it.
+    base: Option<crate::ticket::TicketBase>,
 }
 
 /// What the cut does with a branch an earlier ticket left with commits,
@@ -636,9 +641,28 @@ impl Runner {
         &mut self,
         project: &str,
         pipeline_text: &str,
-        mut source: SourceSnapshot,
+        source: SourceSnapshot,
         now_ms: u64,
     ) -> Result<Ticket> {
+        self.take_on(project, pipeline_text, source, BTreeMap::new(), now_ms)
+    }
+
+    /// `take`, with the bases `take --base` named, by key (see
+    /// `crate::base::parse`): each context is cut there, not at the
+    /// pipeline's base. A ticket from pull requests takes none.
+    pub fn take_on(
+        &mut self,
+        project: &str,
+        pipeline_text: &str,
+        mut source: SourceSnapshot,
+        bases: BTreeMap<String, crate::ticket::TicketBase>,
+        now_ms: u64,
+    ) -> Result<Ticket> {
+        if !bases.is_empty() && source.is_pull_request() {
+            bail!(
+                "--base is not taken with `take ... pr`: a pull request's lanes are its branches"
+            );
+        }
         source.taken_by.clone_from(&self.actor);
         let pipeline = Pipeline::parse(pipeline_text)?;
         pipeline.validate_for_take()?;
@@ -648,7 +672,9 @@ impl Runner {
                 pipeline.project.name
             );
         }
-        self.transaction(|r| r.take_locked(project, &pipeline, pipeline_text, source, now_ms))
+        self.transaction(|r| {
+            r.take_locked(project, &pipeline, pipeline_text, source, bases, now_ms)
+        })
     }
 
     fn take_locked(
@@ -657,6 +683,7 @@ impl Runner {
         pipeline: &Pipeline,
         pipeline_text: &str,
         mut source: SourceSnapshot,
+        bases: BTreeMap<String, crate::ticket::TicketBase>,
         now_ms: u64,
     ) -> Result<Ticket> {
         // A manual ticket taken without a key is known by its own id,
@@ -726,6 +753,7 @@ impl Runner {
             holds: Vec::new(),
             services: Vec::new(),
             transcripts: BTreeMap::new(),
+            bases,
             created_ms: now_ms,
             updated_ms: now_ms,
         };
@@ -1297,7 +1325,10 @@ impl Runner {
             }
             return Ok(true);
         }
-        if t.decisions.iter().any(|d| d.pending() && d.name == REFRESH) {
+        if t.decisions
+            .iter()
+            .any(|d| d.pending() && (d.name == REFRESH || d.name == crate::base::BASE))
+        {
             return Ok(true);
         }
         if t.refreshed_stage == Some(t.stage) {
@@ -1600,6 +1631,9 @@ impl Runner {
                 l.base_sha = Some(up.to.clone());
             }
         }
+        if let Some(b) = t.bases.get_mut(crate::base::ROOT) {
+            b.leaving = None;
+        }
         t.tree_refreshed = Some(up);
         self.save_ticket(t, now_ms)
     }
@@ -1614,7 +1648,11 @@ impl Runner {
     ) -> Result<Option<Refreshed>> {
         let clone = self.data.repo_dir(&p.project.name);
         let remote = p.project.remote.clone();
-        let onto = format!("{remote}/{}", p.project.base);
+        let onto = crate::base::tree_start(t, p);
+        let recorded = t
+            .bases
+            .get(crate::base::ROOT)
+            .is_some_and(TicketBase::follows);
         let branch = tree_branch(t, p, None)?;
         if self.git.rebase_in_progress(tree)? {
             log::info!(
@@ -1637,7 +1675,33 @@ impl Runner {
             return Ok(None);
         }
         let behind = self.git.behind(tree, &onto)?;
-        if behind == 0 {
+        // The tree's cut commit lives on its repo-less lanes. On a
+        // recorded base the tree asks nothing: it follows a fast-forward
+        // or a move already agreed, and is otherwise left with a warning.
+        let old = t
+            .lanes
+            .iter()
+            .filter(|l| !l.removed && p.lane(&l.name).is_some_and(|x| x.repo.is_none()))
+            .find_map(|l| l.base_sha.clone());
+        if recorded {
+            if self.up_on(tree, &onto_sha, old.as_deref())? {
+                return Ok(None);
+            }
+            let leaving = t
+                .bases
+                .get(crate::base::ROOT)
+                .and_then(|b| b.leaving.clone());
+            if let Some(old) = &old
+                && !self.git.is_ancestor(tree, old, &onto_sha)?
+                && leaving.as_deref() != Some(old.as_str())
+            {
+                log::warn!(
+                    "ticket {} root: {onto} no longer holds {old}, the commit the tree sits on (a force push?); the tree is left as it is",
+                    t.id
+                );
+                return Ok(None);
+            }
+        } else if behind == 0 {
             return Ok(None);
         }
         // Lanes nested in the tree are untracked content to it, so the
@@ -1661,7 +1725,8 @@ impl Runner {
         // Read before anything moves.
         let from = self.git.merge_base(tree, "HEAD", &onto).unwrap_or_default();
         let commits = self.git.branch_ahead(&clone, &branch, &onto)? > 0;
-        if !self.git.rebase_onto(tree, &onto)? {
+        let from_old = old.as_deref().unwrap_or_default();
+        if !self.rebase_lane(tree, &onto, from_old, recorded)? {
             log::warn!(
                 "ticket {} root: a rebase onto {onto} conflicts; the tree is left{}",
                 t.id,
@@ -1687,6 +1752,9 @@ impl Runner {
 
     /// One lane's branch against its base; true when the stage must
     /// wait on a rebaser or a question for it.
+    // One pass of reads in order, each needing the one before; split, the
+    // halves would pass a dozen locals between them.
+    #[allow(clippy::too_many_lines)]
     fn refresh_lane(
         &mut self,
         t: &mut Ticket,
@@ -1699,7 +1767,7 @@ impl Runner {
         let Some(lane) = p.lane(&t.lanes[i].name).cloned() else {
             return Ok(false);
         };
-        let (clone, remote, onto) = self.lane_base_ref(p, &lane);
+        let (clone, remote, mut onto) = self.ticket_base_ref(t, p, &lane);
         let worktree = t.lanes[i].worktree.clone();
         // Mid-rebase, `HEAD` is not the branch, so nothing read from it
         // is the branch's, and the stage must not run in a tree someone
@@ -1712,8 +1780,22 @@ impl Runner {
             return self.hold_lane(t, ps, stage, i, &why, now_ms);
         }
         self.git.fetch(&clone, &remote)?;
+        // A recorded branch is read before its ref: a deleted one is a
+        // reading, not an error, and a merged or force-pushed one is
+        // asked about before anything moves.
+        let recorded = crate::base::recorded(t, &lane).is_some_and(TicketBase::follows);
+        if recorded {
+            let at = (stage.name.as_str(), i);
+            let Some(to) = self.verdict_at_refresh(t, ps, p, at, &lane, &clone, now_ms)? else {
+                return Ok(true);
+            };
+            onto = to;
+        }
         let onto_sha = self.git.rev_parse(&clone, &onto)?;
         if t.lanes[i].base_sha.as_deref() == Some(onto_sha.as_str()) {
+            if recorded && left_base(t, &lane) {
+                self.save_ticket(t, now_ms)?;
+            }
             return Ok(false);
         }
         // Read before anything moves. A detached `HEAD` is not the
@@ -1724,10 +1806,20 @@ impl Runner {
             return self.hold_lane(t, ps, stage, i, &why, now_ms);
         };
         let behind = self.git.behind(&worktree, &onto)?;
+        // On a recorded base the behind count says nothing about a base
+        // that dropped commits, so "up" is ancestry: `onto` is under the
+        // head and the old base is not still in it without being in
+        // `onto`. Any other lane is up when nothing is behind.
+        let base_sha = t.lanes[i].base_sha.clone();
+        let up = if recorded {
+            self.up_on(&worktree, &onto_sha, base_sha.as_deref())?
+        } else {
+            behind == 0
+        };
         // A tree with work in it (uncommitted edits, say) is left
         // alone this stage; the base moves under it and is read again
         // on the next stage, or on a recheck.
-        if behind > 0 && !self.git.is_clean(&worktree)? {
+        if !up && !self.git.is_clean(&worktree)? {
             log::info!(
                 "ticket {} lane {}: {behind} behind {onto} but the tree is not clean; left alone",
                 t.id,
@@ -1747,7 +1839,7 @@ impl Runner {
         // unknown and that work is checked.
         if t.lanes[i].base_sha.is_none() && !rebased_since_moved(t, &t.lanes[i]) {
             let fork = self.git.merge_base(&worktree, "HEAD", &onto).ok();
-            let never_moved = behind == 0 && fork.as_deref() == Some(onto_sha.as_str());
+            let never_moved = up && fork.as_deref() == Some(onto_sha.as_str());
             t.lanes[i].base_sha = fork;
             if never_moved {
                 self.save_ticket(t, now_ms)?;
@@ -1760,7 +1852,7 @@ impl Runner {
         let from = t.lanes[i].base_sha.clone().unwrap_or_default();
         let sat_on = if from.is_empty() { &onto_sha } else { &from };
         let commits = head_before != *sat_on;
-        let brought_up = behind == 0 || self.git.rebase_onto(&worktree, &onto)?;
+        let brought_up = up || self.rebase_lane(&worktree, &onto, &from, recorded)?;
         if brought_up {
             log::info!(
                 "ticket {} lane {}: base moved {from} -> {onto_sha}; branch brought up ({behind} behind)",
@@ -1772,14 +1864,14 @@ impl Runner {
             self.record_push(t, p, i, &remote, now_ms)?;
             // Nothing behind means a rebaser (or a hand rebase) already
             // did the work; its notes go to the next reviewer.
-            let notes = if behind == 0 && commits {
+            let notes = if up && commits {
                 rebaser_notes(t, &lane.name, t.lanes[i].refreshed.as_ref())
             } else {
                 None
             };
             let after = self.git.head(&worktree)?;
             let conflict = Self::resolved_conflict(t, p, i, &head_before);
-            t.lanes[i].refreshed = Some(Refreshed {
+            let refreshed = Refreshed {
                 from,
                 to: onto_sha.clone(),
                 commits,
@@ -1787,8 +1879,15 @@ impl Runner {
                 at_ms: now_ms,
                 conflict,
                 after: Some(after),
-            });
+            };
+            if recorded {
+                spread_bring_up(t, p, &lane, &refreshed, &onto_sha);
+            }
+            t.lanes[i].refreshed = Some(refreshed);
             t.lanes[i].base_sha = Some(onto_sha);
+            if recorded {
+                left_base(t, &lane);
+            }
             self.save_ticket(t, now_ms)?;
             return Ok(false);
         }
@@ -1872,6 +1971,306 @@ impl Runner {
         );
         self.ask_refresh(t, ps, stage, question, now_ms)?;
         Ok(true)
+    }
+
+    /// The verdict at a stage-start refresh on lane `i`'s recorded base,
+    /// acted on: the ref to bring the lane up to (moved when the provider
+    /// retargeted), or `None` once a `base` question holds the stage.
+    #[allow(clippy::too_many_arguments)]
+    fn verdict_at_refresh(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        (stage, i): (&str, usize),
+        lane: &Lane,
+        clone: &Path,
+        now_ms: u64,
+    ) -> Result<Option<String>> {
+        match self.read_base(t, p, i, lane, clone) {
+            Verdict::Follow => {}
+            Verdict::Retarget { into } => self.record_retarget(t, lane, &into, now_ms)?,
+            Verdict::Ask(asked) => {
+                self.ask_base(t, ps, p, stage, i, lane, &asked, now_ms)?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.ticket_base_ref(t, p, lane).2))
+    }
+
+    /// The verdict on lane `i`'s recorded branch or pull-request base,
+    /// read after the fetch in `clone`: whether its ref is still there,
+    /// the base's own pull request (looked for only while the base is not
+    /// the pipeline's own branch), the ticket's pull request when the
+    /// base merged, and whether the lane's base commit is still under the
+    /// branch. An unreadable provider is logged and kept apart.
+    fn read_base(
+        &mut self,
+        t: &Ticket,
+        p: &Pipeline,
+        i: usize,
+        lane: &Lane,
+        clone: &Path,
+    ) -> Verdict {
+        let Some(base) = crate::base::recorded(t, lane).cloned() else {
+            return Verdict::Follow;
+        };
+        let start = crate::base::start_of(p, Some(lane), &base);
+        let head = self.git.rev_parse(clone, &start).ok();
+        let pipeline_base = crate::base::pipeline_branch(p, Some(lane));
+        let lookup = self.base_lookup(t, p, lane, &base, &pipeline_base);
+        let ticket_pr_base = match &lookup {
+            Lookup::Merged { .. } => self.ticket_pr_base(t, p, i),
+            _ => None,
+        };
+        let base_sha = t.lanes[i].base_sha.clone();
+        let ancestor = match (&base_sha, &head) {
+            (Some(sha), Some(at)) => self.git.is_ancestor(clone, sha, at).unwrap_or_else(|e| {
+                log::info!(
+                    "ticket {} lane {}: whether {sha} is under {start} could not be read: {e:#}",
+                    t.id,
+                    lane.name
+                );
+                true
+            }),
+            _ => true,
+        };
+        crate::base::verdict(&crate::base::Reading {
+            base: &base,
+            base_sha: base_sha.as_deref(),
+            pipeline_base: &pipeline_base,
+            head: head.as_deref(),
+            lookup,
+            ticket_pr_base: ticket_pr_base.as_deref(),
+            ancestor,
+        })
+    }
+
+    /// The base's own pull request: by number for a pull-request base,
+    /// by head branch for a branch. A remote on no provider Dispatch
+    /// reads has none, so it counts as not merged.
+    fn base_lookup(
+        &self,
+        t: &Ticket,
+        p: &Pipeline,
+        lane: &Lane,
+        base: &TicketBase,
+        pipeline_base: &str,
+    ) -> Lookup {
+        if base.name == pipeline_base {
+            return Lookup::NotMerged;
+        }
+        let def = lane.repo.is_some().then_some(lane);
+        let url = p.remote_url(def, crate::base::remote_of(p, def));
+        let Some((provider, repo)) = url.and_then(|url| provider_repo(&url)) else {
+            return Lookup::NotMerged;
+        };
+        let prs = self.prs_for(provider);
+        let found = match (base.kind, base.pr) {
+            (BaseKind::Pr, Some(n)) => prs.by_number(&repo, n).map(Some),
+            _ => prs.find(&repo, &base.name),
+        };
+        self.health.borrow_mut().gh_call(&found);
+        match found {
+            Ok(Some(pr)) if pr.state == "merged" => Lookup::Merged {
+                number: pr.number,
+                into: pr.base,
+                head: pr.head,
+            },
+            Ok(_) => Lookup::NotMerged,
+            Err(e) => {
+                log::warn!(
+                    "ticket {} lane {}: the base {}'s pull request could not be read: {e:#}",
+                    t.id,
+                    lane.name,
+                    base.label()
+                );
+                Lookup::Unreadable(format!("{e:#}"))
+            }
+        }
+    }
+
+    /// The branch lane `i`'s own pull request goes into, read the way
+    /// the pipeline's PR stage reads it; `None` when it has none or it
+    /// could not be read.
+    fn ticket_pr_base(&self, t: &Ticket, p: &Pipeline, i: usize) -> Option<String> {
+        let (stage, provider) = pr_stage(p)?;
+        let lane = &t.lanes[i];
+        let origin = self.git.remote_url(&lane.worktree).ok().flatten();
+        let target = pr_target(t, p, stage, Some(&lane.name), provider, origin).ok()?;
+        match self.find_pr(&target) {
+            Ok(Some(pr)) => Some(pr.base),
+            Ok(None) => None,
+            Err(e) => {
+                log::info!(
+                    "ticket {} lane {}: its pull request could not be read: {e:#}",
+                    t.id,
+                    lane.name
+                );
+                None
+            }
+        }
+    }
+
+    /// The provider moved the ticket's pull request to `into` after its
+    /// base merged there: recorded as the base, with the lane's base
+    /// commit left behind at the next bring-up, and nothing asked.
+    fn record_retarget(
+        &mut self,
+        t: &mut Ticket,
+        lane: &Lane,
+        into: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        let key = crate::base::key_of(lane).to_owned();
+        let leaving = t
+            .lanes
+            .iter()
+            .find(|l| l.name == lane.name)
+            .and_then(|l| l.base_sha.clone());
+        let Some(base) = t.bases.get_mut(&key) else {
+            return Ok(());
+        };
+        log::info!(
+            "ticket {} lane {}: the base {} merged into {into} and the provider moved the pull request there; {into} recorded as the base",
+            t.id,
+            lane.name,
+            base.label()
+        );
+        move_base(base, into, leaving);
+        self.save_ticket(t, now_ms)
+    }
+
+    /// A `keep` answer: the merge the question was about is recorded as
+    /// kept, so it is not asked about again while the branch exists.
+    fn base_keep(&self, t: &mut Ticket, p: &Pipeline) {
+        t.refreshed_stage = None;
+        let Some(key) = offered_key(t) else {
+            return;
+        };
+        let lane = p.lanes.iter().find(|l| crate::base::key_of(l) == key);
+        let (Some(lane), Some(base)) = (lane, t.bases.get(&key).cloned()) else {
+            return;
+        };
+        let pipeline_base = crate::base::pipeline_branch(p, Some(lane));
+        let kept = match self.base_lookup(t, p, lane, &base, &pipeline_base) {
+            Lookup::Merged { number, .. } => {
+                log::info!(
+                    "ticket {} {key}: the base {} stays after its PR #{number} merged",
+                    t.id,
+                    base.label()
+                );
+                Some(number)
+            }
+            other => {
+                log::info!(
+                    "ticket {} {key}: `keep` found the base {} {other:?}; it is read again",
+                    t.id,
+                    base.label()
+                );
+                None
+            }
+        };
+        if let Some(b) = t.bases.get_mut(&key) {
+            b.kept = kept.or(b.kept);
+            b.offer = None;
+        }
+    }
+
+    /// Whether the branch at `worktree` is up on `onto` for a recorded
+    /// base: `onto` is under its head, and `base_sha` is not still in it
+    /// while gone from `onto` (a base squashed or force-pushed away).
+    fn up_on(&self, worktree: &Path, onto: &str, base_sha: Option<&str>) -> Result<bool> {
+        if !self.git.is_ancestor(worktree, onto, "HEAD")? {
+            return Ok(false);
+        }
+        Ok(match base_sha {
+            Some(b) => {
+                !self.git.is_ancestor(worktree, b, "HEAD")?
+                    || self.git.is_ancestor(worktree, b, onto)?
+            }
+            None => true,
+        })
+    }
+
+    /// The rebase of a lane onto `onto`: from its base commit `from`
+    /// with `--onto` on a recorded base while that commit is still under
+    /// the head, so only the ticket's own commits are replayed; plainly
+    /// otherwise (any other lane, or a branch someone already rewrote).
+    fn rebase_lane(
+        &mut self,
+        worktree: &Path,
+        onto: &str,
+        from: &str,
+        recorded: bool,
+    ) -> Result<bool> {
+        if recorded && !from.is_empty() && self.git.is_ancestor(worktree, from, "HEAD")? {
+            return self.git.rebase_from(worktree, onto, from);
+        }
+        self.git.rebase_onto(worktree, onto)
+    }
+
+    /// The `base` question about lane `i`'s recorded base, with what a
+    /// `move` would move to kept on the record, so a runner restart
+    /// acts on the answer as asked. One is asked at a time, and its
+    /// context's `offer` is the only one set, so `move` and `keep` act on
+    /// the base the question names; another context is read again once
+    /// it is answered.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_base(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        stage: &str,
+        i: usize,
+        lane: &Lane,
+        asked: &crate::base::Asked,
+        now_ms: u64,
+    ) -> Result<()> {
+        if t.decisions
+            .iter()
+            .any(|d| d.pending() && d.name == crate::base::BASE)
+        {
+            return Ok(());
+        }
+        let key = crate::base::key_of(lane).to_owned();
+        let Some(base) = t.bases.get(&key).cloned() else {
+            return Ok(());
+        };
+        let l = &t.lanes[i];
+        let commits = l.base_sha.as_ref().and_then(|b| {
+            self.git
+                .commits(&l.worktree, b, "HEAD")
+                .ok()
+                .map(|c| c.len() as u64)
+        });
+        let remote = crate::base::remote_of(p, Some(lane));
+        let question = crate::base::question(
+            &format!("{stage} ({})", l.name),
+            &base,
+            asked,
+            remote,
+            commits,
+        );
+        for (k, b) in &mut t.bases {
+            b.offer = asked.offer.clone().filter(|_| *k == key);
+        }
+        self.save_ticket(t, now_ms)?;
+        self.ensure_decision(
+            t,
+            ps,
+            Ask {
+                stage,
+                name: crate::base::BASE,
+                kind: DecisionKind::Permission,
+                question,
+                options: asked.options,
+                recommendation: None,
+                attempt: None,
+            },
+            now_ms,
+        )
     }
 
     /// The `refresh` question about a lane the stage waits on, answered
@@ -2015,6 +2414,16 @@ impl Runner {
         }
     }
 
+    /// `lane_base_ref`, with the start this ticket's recorded base gives
+    /// the lane (`take --base`), when it has one.
+    fn ticket_base_ref(&self, t: &Ticket, p: &Pipeline, lane: &Lane) -> (PathBuf, String, String) {
+        let (clone, remote, start) = self.lane_base_ref(p, lane);
+        match crate::base::recorded(t, lane) {
+            Some(b) => (clone, remote, crate::base::start_of(p, Some(lane), b)),
+            None => (clone, remote, start),
+        }
+    }
+
     /// The shape a refresh rebaser's attempt is watched under: the
     /// stage it holds, with no gate and its notes as the one artifact.
     fn refresh_stage(p: &Pipeline, stage: &Stage) -> Stage {
@@ -2060,6 +2469,7 @@ impl Runner {
             Err(e) => return self.fail_unrendered(t, ps, (REFRESH, &name), n, &e, now_ms),
         };
         let plan = plan_clause(t, p, Some(&name));
+        let rebase = rebase_clause(t, p, Some(&name), onto);
         let checks = p
             .stages
             .iter()
@@ -2077,7 +2487,7 @@ impl Runner {
             .unwrap_or_default();
         let _ = write!(
             prompt,
-            "The branch {branch} in {} is behind {onto}, and a rebase onto it stops on conflicts. Fetch, rebase the branch onto {onto}, resolve every conflict keeping the change's intent{plan}, finish the rebase with git rebase --continue (a rebase left stopped holds the stage), run the checks, and do not push; Dispatch pushes the branch.{checks} If a conflict's intent is unclear, abort the rebase, leave the branch as it was, and say why. Write what you did to {}.",
+            "The branch {branch} in {} is behind {onto}, and a rebase onto it stops on conflicts. Fetch, rebase the branch onto {onto}{rebase}, resolve every conflict keeping the change's intent{plan}, finish the rebase with git rebase --continue (a rebase left stopped holds the stage), run the checks, and do not push; Dispatch pushes the branch.{checks} If a conflict's intent is unclear, abort the rebase, leave the branch as it was, and say why. Write what you did to {}.",
             cwd.display(),
             notes.display()
         );
@@ -3788,6 +4198,8 @@ impl Runner {
     }
 
     /// Every answer not yet acted on.
+    // One match over the answers, an arm each.
+    #[allow(clippy::too_many_lines)]
     fn act_on_answers(
         &mut self,
         t: &mut Ticket,
@@ -3851,6 +4263,9 @@ impl Runner {
                 ("rerun", "accept") => self.accept_fix(t, ps, attempt.as_ref(), now_ms)?,
                 ("pr", "recheck") => recheck_pr(t, attempt.as_ref()),
                 (REFRESH, "recheck") => t.refreshed_stage = None,
+                (crate::base::BASE, "recheck") => base_recheck(t, attempt.as_ref()),
+                (crate::base::BASE, "move") => base_move(t, p),
+                (crate::base::BASE, "keep") => self.base_keep(t, p),
                 (_, "recheck") if watches_merge(p, attempt.as_ref()) => {
                     self.merge_recheck(t, ps, p, &name, attempt.as_ref(), now_ms)?;
                 }
@@ -4025,7 +4440,7 @@ impl Runner {
                     now_ms,
                 );
             }
-            let base_sha = self.lane_base_sha(p, lane, pr.as_ref(), &branch);
+            let base_sha = self.lane_base_sha(t, p, lane, pr.as_ref(), &branch);
             t.lanes.push(LaneRecord {
                 name: lane.name.clone(),
                 worktree: dir,
@@ -4147,6 +4562,7 @@ impl Runner {
             .map(|CutContext { what, clone, lane }| {
                 let Some((l, url)) = lane else {
                     let pr = tree_pr(t, p).cloned();
+                    let base = t.bases.get(crate::base::ROOT).cloned();
                     return Ok(Uncut {
                         what,
                         url: url.to_owned(),
@@ -4154,18 +4570,20 @@ impl Runner {
                         remote: p.project.remote.clone(),
                         dir: tree.to_path_buf(),
                         branch: tree_branch(t, p, pr.as_ref())?,
-                        start: format!("{}/{}", p.project.remote, p.project.base),
+                        start: crate::base::tree_start(t, p),
                         extra: pr.as_ref().and_then(|pr| extra_remote(p, None, pr)),
                         pr,
-                        commit_pin: false,
+                        commit_pin: base.as_ref().is_some_and(|b| !b.follows()),
+                        base: base.filter(crate::ticket::TicketBase::follows),
                     });
                 };
                 let lane = &p.lanes[l.index];
+                let base = crate::base::recorded(t, lane).cloned();
                 Ok(Uncut {
                     what,
                     url: url.to_owned(),
                     clone,
-                    start: p.lane_start(lane),
+                    start: crate::base::lane_start(t, p, lane),
                     remote: p.lane_remote(lane).to_owned(),
                     dir: tree.join(&lane.path),
                     branch: l.branch.clone(),
@@ -4173,7 +4591,11 @@ impl Runner {
                     pr: l.pr.clone(),
                     // A lane under a pull request is cut at the request's
                     // branch, so its `base` is not what it is cut from.
-                    commit_pin: l.pr.is_none() && p.lane_pin(lane).is_some(),
+                    commit_pin: l.pr.is_none()
+                        && base
+                            .as_ref()
+                            .map_or(p.lane_pin(lane).is_some(), |b| !b.follows()),
+                    base: base.filter(crate::ticket::TicketBase::follows),
                 })
             })
             .collect()
@@ -4361,6 +4783,7 @@ impl Runner {
     /// `start`, so a review does not show upstream work as reverted.
     fn lane_base_sha(
         &self,
+        t: &Ticket,
         p: &Pipeline,
         lane: &Lane,
         pr: Option<&PullRequestSource>,
@@ -4376,7 +4799,7 @@ impl Runner {
                 .merge_base(&clone, &format!("{}/{}", pr.remote, pr.base), pr.local())
                 .ok();
         }
-        let (clone, _, start) = self.lane_base_ref(p, lane);
+        let (clone, _, start) = self.ticket_base_ref(t, p, lane);
         if self
             .git
             .branch_ahead(&clone, branch, &start)
@@ -4638,6 +5061,7 @@ impl Runner {
             extra,
             start,
             commit_pin,
+            base,
             ..
         } = u;
         let fetched = match pr {
@@ -4672,7 +5096,41 @@ impl Runner {
             )?;
             return Ok(false);
         }
+        if let Some(base) = base
+            && let Some(why) = self.base_unfit(u, base)
+        {
+            self.park(t, ps, &format!("{what}: {why}"), now_ms)?;
+            return Ok(false);
+        }
         Ok(true)
+    }
+
+    /// Why a context cannot be cut at the branch or pull request `take
+    /// --base` named, read after the fetch: the branch is not on the
+    /// remote, or a pull request's head is not that branch's (a fork's
+    /// pull request, or one that moved since); `None` when it can.
+    fn base_unfit(&self, u: &Uncut, base: &crate::ticket::TicketBase) -> Option<String> {
+        let Ok(at) = self.git.rev_parse(&u.clone, &u.start) else {
+            return Some(format!(
+                "base {} is not a branch of {} in {}; push it, then resume",
+                base.name,
+                u.remote,
+                u.clone.display()
+            ));
+        };
+        let number = base.pr?;
+        let (provider, repo) = provider_repo(&u.url)?;
+        match self.prs_for(provider).by_number(&repo, number) {
+            Ok(pr) if same_commit(&pr.head, &at) => None,
+            Ok(pr) => Some(format!(
+                "base PR #{number} is at {} but {} is at {}: its branch is not on the lane's own remote (a fork's pull request) or moved since the fetch; take it on a branch of {} instead",
+                crate::events::short(&pr.head),
+                u.start,
+                crate::events::short(&at),
+                u.remote
+            )),
+            Err(e) => Some(format!("base PR #{number} could not be read: {e:#}")),
+        }
     }
 
     /// One worktree, its clone already prepared: cut from `start` on
@@ -4870,13 +5328,21 @@ impl Runner {
         let Some(lane) = p.lane(&l.name) else {
             return Ok(());
         };
-        let (clone, remote, start) = self.lane_base_ref(p, lane);
+        let (clone, remote, mut start) = self.ticket_base_ref(t, p, lane);
         if let Err(e) = self.git.fetch(&clone, &remote) {
             log::warn!(
                 "ticket {} lane {}: could not fetch {remote}, detaching at the last fetch: {e:#}",
                 t.id,
                 l.name
             );
+        }
+        // A recorded base pruned since the cut is detached at the commit
+        // the lane was cut from.
+        if crate::base::recorded(t, lane).is_some()
+            && self.git.rev_parse(&clone, &start).is_err()
+            && let Some(sha) = &l.base_sha
+        {
+            start.clone_from(sha);
         }
         let at = |step: &str, e: anyhow::Error| {
             format!(
@@ -5401,6 +5867,8 @@ impl Runner {
     }
 
     /// One reading of the PR for an open `pr-checks` attempt.
+    // One match over the reading, whose arms share the attempt's record.
+    #[allow(clippy::too_many_lines)]
     fn poll_pr_checks(
         &mut self,
         t: &mut Ticket,
@@ -5436,6 +5904,11 @@ impl Runner {
         let reading = self.read_pr(&target, none_expected);
         if let Ok(Some((pr, _))) = &reading {
             note_reported(t, &a.context, pr, now_ms);
+        }
+        if let Ok(Some((pr, _))) = &reading
+            && self.base_read_back(t, ps, p, a, lane, pr, &target.provider, now_ms)?
+        {
+            return Ok(());
         }
         let question = match reading {
             Err(e) => match self.record_pr_error(t, a, &target, &head, &e, now_ms)? {
@@ -5726,16 +6199,30 @@ impl Runner {
             let pr = t.source.pull_requests.iter().find(|pr| pr.lane == l.name);
             let base = match pr {
                 Some(pr) if !pr.base.is_empty() => format!("{}/{}", pr.remote, pr.base),
-                _ => p
-                    .lane(&l.name)
-                    .map_or_else(|| p.project.base.clone(), |lane| p.lane_start(lane)),
+                _ => p.lane(&l.name).map_or_else(
+                    || p.project.base.clone(),
+                    |lane| crate::base::lane_start(t, p, lane),
+                ),
+            };
+            // A recorded base is named as such, and its commits are not
+            // the ticket's: the summary counts from where the lane sits.
+            let recorded = p
+                .lane(&l.name)
+                .and_then(|lane| crate::base::recorded(t, lane));
+            let (shown, from) = match (recorded, &l.base_sha) {
+                (Some(rec), Some(sha)) => {
+                    let pr = rec.pr.map(|n| format!(" (PR #{n})")).unwrap_or_default();
+                    (format!("{base}{pr}"), sha.clone())
+                }
+                (Some(rec), None) => (rec.label(), base.clone()),
+                (None, _) => (base.clone(), base.clone()),
             };
             let at = |what: &str| format!("ticket {} lane {}: {what}", t.id, l.name);
             if let Some(head) = left_out(self.git.head(cwd), &at("the branch")) {
                 let short: String = head.chars().take(8).collect();
-                let _ = write!(q, " branch {} at {short} over {base}.", l.branch);
-                let diff = at(&format!("the diff over {base}"));
-                if let Some(summary) = left_out(self.git.summary(cwd, &base), &diff)
+                let _ = write!(q, " branch {} at {short} over {shown}.", l.branch);
+                let diff = at(&format!("the diff over {from}"));
+                if let Some(summary) = left_out(self.git.summary(cwd, &from), &diff)
                     && !summary.trim().is_empty()
                 {
                     q.push_str("\n\n");
@@ -6001,7 +6488,10 @@ impl Runner {
         now_ms: u64,
     ) -> Result<()> {
         let PrPoll {
-            stage, attempt: a, ..
+            stage,
+            attempt: a,
+            lane,
+            ..
         } = *poll;
         let provider = match &stage.gate {
             Some(Gate::External { provider, .. }) => provider.as_deref(),
@@ -6025,6 +6515,16 @@ impl Runner {
                     pr.merge_commit = self.merge_commit_by_number(&target, pr.number);
                 }
                 note_reported(t, &a.context, &pr, now_ms);
+                if pr.state != "merged"
+                    && self.base_read_back(t, ps, p, a, lane, &pr, &target.provider, now_ms)?
+                {
+                    // A merge question already asked names the old branch.
+                    if cancel_pending(t, a, decision) {
+                        self.save_ticket(t, now_ms)?;
+                        self.unmark(t, ps, now_ms)?;
+                    }
+                    return Ok(());
+                }
                 // A failing read of the checks before the merge question
                 // counts its hour across these rewrites; a failing
                 // lookup of the PR (`error: ...`) counts its own.
@@ -6079,6 +6579,11 @@ impl Runner {
         } = *poll;
         let flagged = pr.mergeable.as_deref() == Some("conflicting");
         let a = record_of(t, &a.stage, a.n).clone();
+        if let Some(lane) = lane
+            && self.watch_base(t, ps, p, &a, decision, lane, now_ms)?
+        {
+            return Ok(());
+        }
         let Some(k) = checks_before(p, t.stage) else {
             if flagged {
                 return self.remedy(t, ps, p, &a, cwd, lane, pr, &Remedy::Rebase, now_ms);
@@ -6139,6 +6644,201 @@ impl Runner {
         self.ask_merge(t, ps, p, &a, decision, Some(&conflict), now_ms)
     }
 
+    /// The ticket's pull request read back against lane's recorded base:
+    /// true when the attempt must not go on this poll. A pull request
+    /// into another branch is asked about (`recheck`, `park`), unless the
+    /// verdict on the base says it merged there and the provider moved
+    /// the pull request, which is recorded as the base's move and brought
+    /// up by the next refresh. A lane with no recorded branch is never
+    /// read here, so nothing is looked up.
+    #[allow(clippy::too_many_arguments)]
+    fn base_read_back(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        a: &Attempt,
+        lane: Option<&str>,
+        pr: &crate::github::PullRequest,
+        provider: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let Some(def) = lane.and_then(|l| p.lane(l)).cloned() else {
+            return Ok(false);
+        };
+        let Some(base) = crate::base::recorded(t, &def)
+            .filter(|rec| rec.follows())
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if pr.base == base.name || pr.base.is_empty() {
+            return Ok(false);
+        }
+        let key = (a.stage.clone(), a.n);
+        if pending_decision(t, &a.stage, crate::base::BASE, Some(&key)) {
+            return Ok(true);
+        }
+        let Some(i) = t.lanes.iter().position(|l| l.name == def.name) else {
+            return Ok(false);
+        };
+        let (clone, remote, _) = self.ticket_base_ref(t, p, &def);
+        self.git.fetch(&clone, &remote)?;
+        if p.policy.refresh
+            && let Verdict::Retarget { into } = self.read_base(t, p, i, &def, &clone)
+            && into == pr.base
+        {
+            self.record_retarget(t, &def, &into, now_ms)?;
+            // The stage's refresh brings the branch up and pushes it; at
+            // the merge watch, the watch sends the ticket back for it.
+            t.refreshed_stage = None;
+            self.save_ticket(t, now_ms)?;
+            return Ok(true);
+        }
+        let context = format!("{} ({})", a.stage, a.context);
+        let gone = || {
+            let theirs = format!("{remote}/{}", pr.base);
+            self.git.rev_parse(&clone, &theirs).is_err()
+        };
+        let question = if pr.state == "closed" && gone() {
+            crate::base::closed_on_deleted_question(
+                &context,
+                pr.number,
+                &pr.base,
+                &base.name,
+                &t.lanes[i].branch,
+                &remote,
+            )
+        } else {
+            crate::base::wrong_base_question(&context, pr.number, &pr.base, &base.name, provider)
+        };
+        log::info!(
+            "ticket {} {context}: PR #{} goes into {}, not the base {}",
+            t.id,
+            pr.number,
+            pr.base,
+            base.name
+        );
+        self.ensure_decision(
+            t,
+            ps,
+            Ask {
+                stage: &a.stage,
+                name: crate::base::BASE,
+                kind: DecisionKind::Permission,
+                question,
+                options: &["recheck", "park"],
+                recommendation: None,
+                attempt: Some(key),
+            },
+            now_ms,
+        )?;
+        Ok(true)
+    }
+
+    /// The merge watch's reading of a lane's recorded base, each poll,
+    /// since no refresh runs there: true when the poll ends here. A
+    /// question about the base cancels the merge question, and none is
+    /// asked while one is pending. A move agreed and not yet brought up
+    /// (`leaving`) sends the ticket back through the `pr-checks` stage
+    /// before the watch, whose refresh brings the branch up; when it
+    /// cannot go back, the merge question says why and that the branch
+    /// still holds the old base's commits. A branch already up (rebased
+    /// by hand) is recorded where it is. A lane with no recorded branch,
+    /// or in a pipeline that does not refresh, is not read: no fetch, no
+    /// lookup, no question.
+    #[allow(clippy::too_many_arguments)]
+    fn watch_base(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        a: &Attempt,
+        decision: &str,
+        lane: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let Some(def) = p.lane(lane).cloned() else {
+            return Ok(false);
+        };
+        if !p.policy.refresh || !crate::base::recorded(t, &def).is_some_and(TicketBase::follows) {
+            return Ok(false);
+        }
+        let Some(i) = t.lanes.iter().position(|l| l.name == lane) else {
+            return Ok(false);
+        };
+        if t.decisions
+            .iter()
+            .any(|d| d.pending() && d.name == crate::base::BASE)
+        {
+            if cancel_pending(t, a, decision) {
+                self.save_ticket(t, now_ms)?;
+            }
+            return Ok(true);
+        }
+        let (clone, remote, _) = self.ticket_base_ref(t, p, &def);
+        if let Err(e) = self.git.fetch(&clone, &remote) {
+            log::info!(
+                "ticket {} lane {lane}: {remote} could not be fetched to read the base: {e:#}",
+                t.id
+            );
+            return Ok(false);
+        }
+        match self.read_base(t, p, i, &def, &clone) {
+            Verdict::Follow => {}
+            Verdict::Retarget { into } => self.record_retarget(t, &def, &into, now_ms)?,
+            Verdict::Ask(asked) => {
+                if cancel_pending(t, a, decision) {
+                    self.save_ticket(t, now_ms)?;
+                    self.unmark(t, ps, now_ms)?;
+                }
+                self.ask_base(t, ps, p, &a.stage, i, &def, &asked, now_ms)?;
+                return Ok(true);
+            }
+        }
+        let Some(left) = crate::base::recorded(t, &def).and_then(|b| b.leaving.clone()) else {
+            return Ok(false);
+        };
+        let start = self.ticket_base_ref(t, p, &def).2;
+        let worktree = t.lanes[i].worktree.clone();
+        if let Ok(onto_sha) = self.git.rev_parse(&clone, &start)
+            && self
+                .up_on(&worktree, &onto_sha, Some(&left))
+                .unwrap_or(false)
+        {
+            log::info!(
+                "ticket {} lane {lane}: already on {start} ({onto_sha}); the base's move is recorded",
+                t.id
+            );
+            t.lanes[i].base_sha = Some(onto_sha);
+            left_base(t, &def);
+            self.save_ticket(t, now_ms)?;
+            return Ok(false);
+        }
+        let name = crate::base::recorded(t, &def).map_or_else(String::new, |b| b.name.clone());
+        let why = format!("the base moved to {name}");
+        let refusal = match checks_before(p, t.stage) {
+            // Sent back to a stage that brings nothing up, the ticket
+            // would come here again unchanged, and again.
+            Some(checks) if !refresh_runs_at(p, checks) => {
+                format!("no refresh runs at {}", p.stages[checks].name)
+            }
+            Some(checks) => match self.back_to_checks(t, ps, p, checks, &why, now_ms)? {
+                Ok(()) => return Ok(true),
+                Err(reason) => format!(
+                    "it was not sent back through {}: {reason}",
+                    p.stages[checks].name
+                ),
+            },
+            None => "the pipeline has no pr-checks stage before this one to bring it up".to_owned(),
+        };
+        let conflict = format!(
+            "{why} and the branch still holds the old base's commits; {refusal}. Rebase it by hand with git rebase --onto {start} {left} and push it, then answer recheck."
+        );
+        self.ask_merge(t, ps, p, a, decision, Some(&conflict), now_ms)?;
+        Ok(true)
+    }
+
     /// The files a merge of the lane's tree at `head` with its base as the
     /// remote has it now conflicts in, read only where the refresh at
     /// stage `k` would bring the lane up and only once the base has moved
@@ -6165,7 +6865,7 @@ impl Runner {
         ) else {
             return Ok(Vec::new());
         };
-        let (clone, remote, onto) = self.lane_base_ref(p, &spec);
+        let (clone, remote, onto) = self.ticket_base_ref(t, p, &spec);
         self.git.fetch(&clone, &remote)?;
         let onto_sha = self.git.rev_parse(&clone, &onto)?;
         if record.base_sha.as_deref() == Some(onto_sha.as_str()) {
@@ -6230,7 +6930,8 @@ impl Runner {
             (None, MergeChecks::Read) => (None, true),
             (None, MergeChecks::Skip) => (None, false),
         };
-        let question = merge_question(a, conflict.as_deref(), after.as_ref());
+        let mut question = merge_question(a, conflict.as_deref(), after.as_ref());
+        question.push_str(&merges_into(t, p, &a.context));
         let key = Some((a.stage.clone(), a.n));
         for d in t.decisions.iter_mut().filter(|d| {
             d.pending()
@@ -7726,9 +8427,11 @@ impl Runner {
         let dir = self.attempt_dir(t, &a.stage, n, &a.context)?;
         let notes = dir.join("notes.md");
         let lane_record = lane.and_then(|l| t.lanes.iter().find(|x| x.name == l));
-        let base = lane_record
-            .and_then(|l| p.lane(&l.name))
-            .map_or_else(|| p.project.base.clone(), |l| p.lane_start(l));
+        let base = lane_record.and_then(|l| p.lane(&l.name)).map_or_else(
+            || p.project.base.clone(),
+            |l| crate::base::lane_start(t, p, l),
+        );
+        let rebase = rebase_clause(t, p, lane, &base);
         let mut vars = vars_for(t, p, lane);
         vars.set("notes", notes.display().to_string());
         let mut prompt = match guidance_prelude(&p.operators[&operator].guidance, &vars) {
@@ -7748,7 +8451,7 @@ impl Runner {
             Remedy::Rebase => {
                 let _ = write!(
                     prompt,
-                    "conflicts with {base}. In {}: fetch, rebase the branch onto {base}, resolve every conflict keeping the change's intent{plan}, run the checks, then push with --force-with-lease.",
+                    "conflicts with {base}. In {}: fetch, rebase the branch onto {base}{rebase}, resolve every conflict keeping the change's intent{plan}, run the checks, then push with --force-with-lease.",
                     cwd.display()
                 );
             }
@@ -10821,6 +11524,23 @@ fn pending_for(t: &Ticket, a: &Attempt, decision: &str) -> bool {
         .any(|d| d.pending() && d.stage == a.stage && d.name == decision && d.attempt == key)
 }
 
+/// What a merge question adds for a lane on a recorded base other than
+/// its pipeline's: the branch its pull request merges into, so it is not
+/// taken for the default branch. Empty for any other lane.
+fn merges_into(t: &Ticket, p: &Pipeline, context: &str) -> String {
+    let Some(lane) = p.lane(context) else {
+        return String::new();
+    };
+    match crate::base::recorded(t, lane) {
+        Some(b) if b.follows() && b.name != crate::base::pipeline_branch(p, Some(lane)) => format!(
+            " It merges into {}, this ticket's base, not {}.",
+            b.name,
+            crate::base::pipeline_branch(p, Some(lane))
+        ),
+        _ => String::new(),
+    }
+}
+
 /// The merge decision's question: the PR open at its head, `after`,
 /// how a wait on another lane's merge ended, and `conflict`, a conflict
 /// that was not sent back, when there are those.
@@ -11940,6 +12660,14 @@ pub(crate) fn guess_provider(remote: &str) -> &'static str {
     }
 }
 
+/// The provider a remote URL is on and its repository there; `None` for
+/// a remote whose pull requests Dispatch cannot read.
+pub(crate) fn provider_repo(url: &str) -> Option<(&'static str, String)> {
+    github_repo(url)
+        .map(|repo| ("github", repo))
+        .or_else(|| bitbucket_repo(url).map(|repo| ("bitbucket", repo)))
+}
+
 /// Whether `t` has a tree or a lane still to cut.
 fn trees_uncut(t: &Ticket, p: &Pipeline) -> bool {
     p.cuts_worktrees() && (t.tree.is_none() || t.lanes.len() < lanes_wanted(t, p))
@@ -11972,6 +12700,121 @@ fn in_files(files: &[String]) -> String {
     } else {
         format!(" in {}", files.join(", "))
     }
+}
+
+/// How a rebase onto `onto` is spelled for a lane on a recorded base:
+/// `git rebase --onto <onto> <base_sha>`, so the old base's commits are
+/// left behind; empty for any other lane, which rebases plainly.
+fn rebase_clause(t: &Ticket, p: &Pipeline, lane: Option<&str>, onto: &str) -> String {
+    let Some(l) = lane.and_then(|l| t.lanes.iter().find(|x| x.name == l)) else {
+        return String::new();
+    };
+    match (
+        p.lane(&l.name).and_then(|d| crate::base::recorded(t, d)),
+        &l.base_sha,
+    ) {
+        (Some(b), Some(sha)) if b.follows() => format!(
+            " with git rebase --onto {onto} {sha}, which replays only the ticket's own commits"
+        ),
+        _ => String::new(),
+    }
+}
+
+/// A `recheck` answer to the `base` question: the base is read again
+/// by the next refresh or merge watch poll, and the pull request by the
+/// next poll of the attempt it was asked about.
+fn base_recheck(t: &mut Ticket, attempt: Option<&(String, u32)>) {
+    for b in t.bases.values_mut() {
+        b.offer = None;
+    }
+    t.refreshed_stage = None;
+    recheck_pr(t, attempt);
+}
+
+/// The key the pending `base` question's `move` and `keep` are about:
+/// `ask_base` leaves an offer on that one alone.
+fn offered_key(t: &Ticket) -> Option<String> {
+    t.bases
+        .iter()
+        .find(|(_, b)| b.offer.is_some())
+        .map(|(k, _)| k.clone())
+}
+
+/// A `move` answer to the `base` question: the offered base moves
+/// there, leaving the lane's base commit behind at the next bring-up,
+/// which the cleared refresh mark runs.
+fn base_move(t: &mut Ticket, p: &Pipeline) {
+    t.refreshed_stage = None;
+    let Some(key) = offered_key(t) else {
+        return;
+    };
+    let leaving = t
+        .lanes
+        .iter()
+        .filter(|l| !l.removed)
+        .filter(|l| {
+            p.lane(&l.name)
+                .is_some_and(|d| crate::base::key_of(d) == key)
+        })
+        .find_map(|l| l.base_sha.clone());
+    if let Some(b) = t.bases.get_mut(&key)
+        && let Some(to) = b.offer.clone()
+    {
+        log::info!(
+            "ticket {} {key}: the base moves from {} to {to}",
+            t.id,
+            b.label()
+        );
+        move_base(b, &to, leaving);
+    }
+}
+
+/// A recorded base's agreed move is done once the lane's base commit
+/// has moved off the one it agreed to leave: `leaving` is cleared. True
+/// when it was.
+fn left_base(t: &mut Ticket, lane: &Lane) -> bool {
+    let sha = t
+        .lanes
+        .iter()
+        .find(|l| l.name == lane.name)
+        .and_then(|l| l.base_sha.clone());
+    let Some(base) = t.bases.get_mut(crate::base::key_of(lane)) else {
+        return false;
+    };
+    if base.leaving.is_some() && base.leaving != sha {
+        base.leaving = None;
+        return true;
+    }
+    false
+}
+
+/// A bring-up of a lane of the tree on a recorded `root` base, given to
+/// every lane of the tree: they share its branch, and a lane left on the
+/// old base would be asked about a move already agreed.
+fn spread_bring_up(t: &mut Ticket, p: &Pipeline, lane: &Lane, up: &Refreshed, onto_sha: &str) {
+    if lane.repo.is_some() {
+        return;
+    }
+    for l in &mut t.lanes {
+        if !l.removed && p.lane(&l.name).is_some_and(|x| x.repo.is_none()) {
+            l.base_sha = Some(onto_sha.to_owned());
+            l.refreshed = Some(up.clone());
+        }
+    }
+}
+
+/// A recorded base moved to `to` (a `move` answer, or a provider's
+/// retarget), leaving the lane's base commit `leaving` behind at the next
+/// bring-up. A base that changes branch is a plain branch from then on.
+fn move_base(base: &mut TicketBase, to: &str, leaving: Option<String>) {
+    if base.name != to {
+        base.kind = BaseKind::Branch;
+        base.pr = None;
+        base.kept = None;
+        to.clone_into(&mut base.name);
+    }
+    base.leaving = leaving;
+    base.offer = None;
 }
 
 /// Whether the stage-start refresh brings lanes up at stage `k`. A
@@ -13590,6 +14433,9 @@ pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
     let lanes = if chosen.is_empty() { &all } else { &chosen };
     vars.set("lanes", lanes.join(", "))
         .set("lanes.all", all.join(", "));
+    // The branch a pull request goes into: set in every context, so a
+    // prompt naming it never reaches an agent as written.
+    vars.set("base.branch", crate::base::pr_branch(t, p, lane));
     // Set everywhere, so a prompt naming it never reaches an agent
     // as written where no order applies.
     vars.set(
@@ -14167,6 +15013,19 @@ pub(crate) fn checks_env(
     env.push(("DISPATCH_CONTEXT".to_owned(), a.context.clone()));
     env.push(("DISPATCH_TREE".to_owned(), cwd.display().to_string()));
     env.push(("DISPATCH_HEAD".to_owned(), head.to_owned()));
+    // The commit the context sits on, as reviewers get it: the lane's,
+    // or for the tree that of a lane on the tree's branch.
+    let base = match lane {
+        Some(l) => t.lanes.iter().find(|x| x.name == l),
+        None => t
+            .lanes
+            .iter()
+            .find(|x| !x.removed && branch.is_some_and(|b| b == x.branch)),
+    }
+    .and_then(|l| l.base_sha.clone());
+    if let Some(base) = base {
+        env.push(("DISPATCH_BASE".to_owned(), base));
+    }
     env
 }
 
@@ -14619,6 +15478,7 @@ network = "deny"
             holds: Vec::new(),
             services: Vec::new(),
             transcripts: BTreeMap::new(),
+            bases: BTreeMap::new(),
             created_ms: 0,
             updated_ms: 0,
         };
@@ -14775,6 +15635,7 @@ gate = { kind = "human", decision = "inspect" }
             holds: Vec::new(),
             services: Vec::new(),
             transcripts: BTreeMap::new(),
+            bases: BTreeMap::new(),
             created_ms: 0,
             updated_ms: 0,
         }
@@ -15188,6 +16049,7 @@ gate = { kind = "human", decision = "each" }
             holds: vec![],
             services: vec![],
             transcripts: BTreeMap::new(),
+            bases: BTreeMap::new(),
             created_ms: 0,
             updated_ms: 0,
         }

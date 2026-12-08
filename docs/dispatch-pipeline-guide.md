@@ -130,7 +130,7 @@ name = "pr"
 operator = "implementer"
 context = "each"
 writes = ["notes"]
-prompt = "Push {branch} and open a pull request against main with gh. Write its number to {notes}."
+prompt = "Push {branch} and open a pull request against {base.branch} with gh (gh pr create --base {base.branch}). Write its number to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
@@ -451,7 +451,7 @@ name = "pr"
 operator = "implementer"
 context = "each"
 writes = ["notes"]
-prompt = "Push {branch} and open a pull request against main with gh. Write its number to {notes}."
+prompt = "Push {branch} and open a pull request against {base.branch} with gh (gh pr create --base {base.branch}). Write its number to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
@@ -600,7 +600,7 @@ name = "pr"
 operator = "implementer"
 context = "each"
 writes = ["notes"]
-prompt = "Push {branch} and open a pull request against the lane's base with a self-contained body. Write its id to {notes}."
+prompt = "Push {branch} and open a pull request against {base.branch} with a self-contained body. Write its id to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
@@ -937,7 +937,7 @@ name = "pr"
 operator = "implementer"
 context = "each"
 writes = ["notes"]
-prompt = "Push {branch} and open a pull request against the lane's base with a self-contained body. Write its id to {notes}."
+prompt = "Push {branch} and open a pull request against {base.branch} with a self-contained body. Write its id to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
@@ -1306,7 +1306,7 @@ name = "pr"
 operator = "implementer"
 context = "each"
 writes = ["notes"]
-prompt = "Push {branch} and open a pull request against the lane's base with a self-contained body. Write its id to {notes}."
+prompt = "Push {branch} and open a pull request against {base.branch} with a self-contained body. Write its id to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
@@ -1346,6 +1346,16 @@ API. Name it when the remote does not say, or to make the file say so
 outright. On a repository that runs no CI, `checks = "none"` on the
 `pr-checks` gate passes on a pull request at the head alone. Without
 it, every reading of "no checks" is a question.
+
+**`{base.branch}`** in the prompt that opens the pull request names the
+branch it goes into: the lane's base, or the branch a ticket was taken
+on with `dispatch take ... --base` (see "A ticket on another base" in
+`dispatch.md`). Write the prompt with it rather than `main`, so a ticket
+stacked on another branch is not opened against the default one; on
+GitHub, `gh pr create --base {base.branch}`. Dispatch reads the pull
+request back and asks when it goes elsewhere. A command gate gets
+`DISPATCH_BASE`, the commit the lane sits on, for a range such as
+`"$DISPATCH_BASE..HEAD"`.
 
 This step's changes to the main file are fragments, merged in step 8's
 whole file.
@@ -1716,7 +1726,7 @@ name = "pr"
 operator = "implementer"
 context = "each"
 writes = ["notes"]
-prompt = "Push {branch} and open a pull request against the lane's base with a self-contained body. {lane.merge_after} Write its id to {notes}."
+prompt = "Push {branch} and open a pull request against {base.branch} with a self-contained body. {lane.merge_after} Write its id to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
@@ -1915,7 +1925,7 @@ name = "pr"
 operator = "writer"
 context = "each"
 writes = ["notes"]
-prompt = "The document at the path in {inputs.write.notes} on branch {branch} passed review. Push the branch and open a pull request against main with gh. The body is the document's opening paragraph, then one line naming the path. No tool attribution anywhere. Write the PR number to {notes}."
+prompt = "The document at the path in {inputs.write.notes} on branch {branch} passed review. Push the branch and open a pull request against {base.branch} with gh (gh pr create --base {base.branch}). The body is the document's opening paragraph, then one line naming the path. No tool attribution anywhere. Write the PR number to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse origin/$(git rev-parse --abbrev-ref HEAD))\""] }   # nothing uncommitted, and the branch is pushed
 
 [[stages]]

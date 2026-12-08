@@ -263,11 +263,21 @@ impl Runner {
         now_ms: u64,
     ) -> Result<String> {
         let Some(i) = lane.and_then(|l| t.lanes.iter().position(|x| x.name == l)) else {
-            return self.git.merge_base(
-                cwd,
-                &format!("{}/{}", p.project.remote, p.project.base),
-                "HEAD",
-            );
+            // A tree on a recorded base sits where its repo-less lanes
+            // were cut or last brought up: the merge base with the
+            // recorded branch would count a merged base's commits again.
+            if t.bases.contains_key(crate::base::ROOT)
+                && let Some(sha) = t
+                    .lanes
+                    .iter()
+                    .filter(|l| !l.removed && p.lane(&l.name).is_some_and(|d| d.repo.is_none()))
+                    .find_map(|l| l.base_sha.clone())
+            {
+                return Ok(sha);
+            }
+            return self
+                .git
+                .merge_base(cwd, &crate::base::tree_start(t, p), "HEAD");
         };
         if let Some(sha) = &t.lanes[i].base_sha {
             return Ok(sha.clone());
@@ -275,7 +285,7 @@ impl Runner {
         let def = p.lane(&t.lanes[i].name);
         let upstream = def.map_or_else(
             || format!("{}/{}", p.project.remote, p.project.base),
-            |l| p.lane_start(l),
+            |l| crate::base::lane_start(t, p, l),
         );
         let sha = self.git.merge_base(cwd, &upstream, "HEAD")?;
         t.lanes[i].base_sha = Some(sha.clone());
