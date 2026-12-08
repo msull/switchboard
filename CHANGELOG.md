@@ -10,6 +10,29 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-07
+
+### Added
+
+- Switchboard says when programs under a tmux server left from an earlier run may have lost local network access, what restarting it costs, and warns of this before an update.
+- Settings can restart the tmux server: it lists what will end first, starts approved autostart services again, and resumes no agent.
+- The Local network dialog's "Restart tmux server…" opens the same confirmation when the server was left from an earlier run.
+- Standing agents can read an item back with its history, keep a long markdown detail on it, amend an open item, list closed items or search them, and export them, with secret values masked in everything they read.
+- A standing agent can wait on a Dispatch ticket on this machine (`switchboard-item wait <key> --on-ticket <ticket>`); Switchboard types one line into its session when the ticket asks a decision, parks or closes, and keeps the wait across sessions and restarts.
+- The items card takes a message to send with your answers, and every question has an "other" choice for answering in your own words; restart a standing agent so it learns both.
+
+### Changed
+
+- ask_supervisor says what became of a message (queued and why, typed, delivered, answered, dropped or withdrawn), the reply can be read later by id, a queued message can be withdrawn, and brief says whether the supervisor is running, idle or busy.
+- A `dispatch` command that writes a record now refuses when the running runner is a different version, and says how to restart the runner.
+- on the headset, a file link tapped in a card asks where to open it, as a web link does: the left pane, the right pane, or a window of its own. A link that names a line scrolls to it in a pane too.
+
+### Fixed
+
+- A supervisor's answer is no longer missed when Claude Code records the owner message as pasted text, which left the message delivered with no reply.
+- Dispatch no longer passes a pull request while a job is being rerun or a workflow run on its head is not green, reads the checks once more before the merge question, asks rather than starting a fixer for a cancelled or timed-out job, and lists the checks it read in `dispatch show`.
+- a host with a few hundred closed Dispatch tickets could no longer be reached from the headset or by an agent's `tickets` tool: its ticket list had grown past the port's 1 MiB reply cap ("the reply is over the port's body cap"). The list now carries only the decisions still open (a ticket read alone keeps them all) and leaves out the oldest closed tickets, saying how many, before it would pass the cap. The headset also stays connected to a host that refuses its ticket list and says so on the Tickets page.
+
 ## [0.20.0] - 2026-12-07
 
 ### Added

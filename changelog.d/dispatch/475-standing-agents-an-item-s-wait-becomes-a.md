@@ -1,1 +1,0 @@
-Added: A standing agent can wait on a Dispatch ticket on this machine (`switchboard-item wait <key> --on-ticket <ticket>`); Switchboard types one line into its session when the ticket asks a decision, parks or closes, and keeps the wait across sessions and restarts.
