@@ -200,13 +200,10 @@ fn command(args: &[&str]) -> Result<()> {
         ["park", ticket, "--reason", reason] => park(ticket, Some(reason)),
         ["resume", ticket] => resume(ticket, true),
         ["resume", ticket, "--no-rerun"] => resume(ticket, false),
-        ["close", ticket] => close(ticket, None, false),
-        ["close", ticket, "--reason", reason] => close(ticket, Some(reason), false),
-        ["close", ticket, "--drop-evidence"] => close(ticket, None, true),
-        ["close", ticket, "--reason", reason, "--drop-evidence"]
-        | ["close", ticket, "--drop-evidence", "--reason", reason] => {
-            close(ticket, Some(reason), true)
-        }
+        ["close", ticket, rest @ ..] => match close_flags(rest) {
+            Some(flags) => close(ticket, &flags),
+            None => usage(),
+        },
         ["evidence", ticket, stage @ ..] if stage.len() <= 1 => {
             evidence(ticket, stage.first().copied())
         }
@@ -692,12 +689,51 @@ fn restart(a: &dispatch::restart::RestartArgs, note: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// What `dispatch close <ticket>` was asked besides the ticket.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CloseFlags<'a> {
+    reason: Option<&'a str>,
+    drop_evidence: bool,
+    allow_untracked: bool,
+}
+
+/// `--reason <text>`, `--drop-evidence` and `--allow-untracked`, in any
+/// order; `None` for any other word or one given twice.
+fn close_flags<'a>(mut rest: &[&'a str]) -> Option<CloseFlags<'a>> {
+    let mut flags = CloseFlags::default();
+    while let [word, more @ ..] = rest {
+        rest = more;
+        match *word {
+            "--reason" if flags.reason.is_none() => {
+                let [text, more @ ..] = rest else {
+                    return None;
+                };
+                flags.reason = Some(*text);
+                rest = more;
+            }
+            "--drop-evidence" if !flags.drop_evidence => flags.drop_evidence = true,
+            "--allow-untracked" if !flags.allow_untracked => flags.allow_untracked = true,
+            _ => return None,
+        }
+    }
+    Some(flags)
+}
+
 /// Close a ticket through Switchboard, as the runner would: its
 /// processes are read back and its session unmarked, so this takes the
 /// real port, not `NoPort`.
-fn close(ticket: &str, reason: Option<&str>, drop_evidence: bool) -> Result<()> {
+fn close(ticket: &str, flags: &CloseFlags) -> Result<()> {
+    let CloseFlags {
+        reason,
+        drop_evidence,
+        allow_untracked,
+    } = *flags;
     let mut runner = runner()?;
-    let t = runner.close_by_hand(ticket, reason, drop_evidence, now_ms())?;
+    let t = if allow_untracked {
+        runner.close_allowing_untracked(ticket, reason, drop_evidence, now_ms())?
+    } else {
+        runner.close_by_hand(ticket, reason, drop_evidence, now_ms())?
+    };
     let mut standing = t.state.label();
     if matches!(t.state, TicketState::Closing { .. }) {
         standing.push_str(" (the runner finishes it on its next pass)");
@@ -720,6 +756,18 @@ fn close(ticket: &str, reason: Option<&str>, drop_evidence: bool) -> Result<()> 
     }
     if let Some(why) = &t.close.trees_kept {
         say!("  kept: {why}");
+    }
+    for dir in &t.close.untracked_kept {
+        say!(
+            "  untracked files copied to {} (kept until you delete it; --drop-evidence leaves it)",
+            dir.display()
+        );
+    }
+    if allow_untracked && matches!(t.state, TicketState::Closing { .. }) {
+        say!(
+            "  untracked files: copied under {} as the close finishes",
+            runner.data.ticket_dir(&t.id).join("untracked").display()
+        );
     }
     if drop_evidence {
         if t.close.drop_evidence && matches!(t.state, TicketState::Closing { .. }) {
@@ -1972,6 +2020,34 @@ impl dispatch::port::Port for NoPort {
 mod tests {
     use super::*;
     use dispatch::ticket::{Decision, DecisionKind};
+
+    #[test]
+    fn close_takes_its_flags_in_any_order_and_each_once() {
+        assert_eq!(close_flags(&[]), Some(CloseFlags::default()));
+        assert_eq!(
+            close_flags(&["--allow-untracked", "--reason", "done", "--drop-evidence"]),
+            Some(CloseFlags {
+                reason: Some("done"),
+                drop_evidence: true,
+                allow_untracked: true,
+            })
+        );
+        assert_eq!(
+            close_flags(&["--drop-evidence", "--allow-untracked"]),
+            Some(CloseFlags {
+                reason: None,
+                drop_evidence: true,
+                allow_untracked: true,
+            })
+        );
+        assert_eq!(close_flags(&["--reason"]), None);
+        assert_eq!(
+            close_flags(&["--allow-untracked", "--allow-untracked"]),
+            None
+        );
+        assert_eq!(close_flags(&["--reason", "a", "--reason", "b"]), None);
+        assert_eq!(close_flags(&["--force"]), None);
+    }
 
     fn ticket() -> Ticket {
         serde_json::from_value(serde_json::json!({

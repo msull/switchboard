@@ -264,6 +264,20 @@ struct Target {
     to: String,
 }
 
+/// How `target` is read for changes: the root as the ticket's tree with
+/// the lanes in `nested` (by key) read on their own and kept out of it,
+/// a lane on its own.
+fn read_as<'a>(
+    target: &'a Target,
+    nested: &[(String, PathBuf)],
+) -> (Option<&'a std::path::Path>, Vec<(String, PathBuf)>) {
+    if target.key == "root" {
+        (Some(target.dir.as_path()), nested.to_vec())
+    } else {
+        (None, vec![(target.key.clone(), target.dir.clone())])
+    }
+}
+
 impl Runner {
     /// Put a ticket at `stage` (its current one when `None`) under a
     /// fresh copy of the project's live pipeline. Checked before
@@ -752,10 +766,10 @@ impl Runner {
             .as_ref()
             .map(|i| i.reset.iter().map(|h| h.key.clone()).collect())
             .unwrap_or_default();
-        let nested: Vec<PathBuf> = targets
+        let nested: Vec<(String, PathBuf)> = targets
             .iter()
             .filter(|x| x.key != "root")
-            .map(|x| x.dir.clone())
+            .map(|x| (x.key.clone(), x.dir.clone()))
             .collect();
         let mut moves: Vec<(Target, String)> = Vec::new();
         for target in targets.into_iter().filter(|x| !done.contains(&x.key)) {
@@ -782,15 +796,13 @@ impl Runner {
             // A clean nested lane is untracked content in the ticket's
             // tree, so the tree is read with those lanes left out. An
             // unchosen one is never reset, so it is not read at all.
-            let (tree, lanes) = if target.key == "root" {
-                (Some(target.dir.as_path()), nested.clone())
-            } else {
-                (None, vec![target.dir.clone()])
-            };
-            let changed = crate::git::uncommitted_leaving(&*self.git, tree, &lanes, left_out)?;
+            let (tree, lanes) = read_as(&target, &nested);
+            let changed = crate::git::dirty(&*self.git, tree, &lanes, left_out)?;
             if !changed.is_empty() {
-                let named: Vec<String> = changed.iter().map(|c| c.display().to_string()).collect();
-                return Ok(Some(format!("changes in {}", named.join(", "))));
+                return Ok(Some(format!(
+                    "changes in {}",
+                    crate::git::listing(&changed, "root")
+                )));
             }
             moves.push((target, current));
         }
@@ -901,10 +913,10 @@ impl Runner {
             });
             in_range || rebaser
         });
-        let nested: Vec<PathBuf> = branches
+        let nested: Vec<(String, PathBuf)> = branches
             .iter()
             .filter(|(x, _)| x.key != "root")
-            .map(|(x, _)| x.dir.clone())
+            .map(|(x, _)| (x.key.clone(), x.dir.clone()))
             .collect();
         let left_out = unchosen_lanes(t, old);
         let mut out = Vec::new();
@@ -972,7 +984,7 @@ impl Runner {
         &self,
         target: &Target,
         base: &str,
-        nested: &[PathBuf],
+        nested: &[(String, PathBuf)],
         left_out: &[PathBuf],
         unrecorded: &str,
     ) -> Result<(), String> {
@@ -1005,18 +1017,13 @@ impl Runner {
         // A clean nested lane is untracked content in the ticket's
         // tree, so the tree is read with those lanes left out. An
         // unchosen one is never reset, so it is not read at all.
-        let (tree, lanes) = if target.key == "root" {
-            (Some(target.dir.as_path()), nested.to_vec())
-        } else {
-            (None, vec![target.dir.clone()])
-        };
-        let changed = crate::git::uncommitted_leaving(&*self.git, tree, &lanes, left_out)
-            .map_err(|e| format!("{e:#}"))?;
+        let (tree, lanes) = read_as(target, nested);
+        let changed =
+            crate::git::dirty(&*self.git, tree, &lanes, left_out).map_err(|e| format!("{e:#}"))?;
         if !changed.is_empty() {
-            let named: Vec<String> = changed.iter().map(|c| c.display().to_string()).collect();
             return Err(format!(
                 "{unrecorded} has uncommitted changes in {}; clean the tree, or restart at the current stage",
-                named.join(", ")
+                crate::git::listing(&changed, "root")
             ));
         }
         Ok(())

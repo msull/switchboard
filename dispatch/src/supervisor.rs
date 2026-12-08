@@ -658,6 +658,11 @@ pub fn permit(actor: &Actor, args: &[&str], data: &DataDir) -> Result<()> {
     if verb == "take" && args.contains(&"--body-file") {
         return Err(refused("take --body-file"));
     }
+    // Copying a tree's files out and removing it is the owner's call:
+    // `close` is otherwise judged by the ticket alone.
+    if verb == "close" && args.contains(&"--allow-untracked") {
+        return Err(refused("close --allow-untracked"));
+    }
     match rule(verb) {
         None | Some(Rule::Refused) => Err(refused(verb)),
         Some(Rule::Allowed) => Ok(()),
@@ -1318,6 +1323,27 @@ mod tests {
         );
         assert!(permit(&sup, &typed("pear", "--body"), &data).is_err());
         permit(&Actor::Owner, &typed("orchard", "--body-file"), &data).unwrap();
+    }
+
+    #[test]
+    fn only_the_owner_closes_over_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::new(dir.path());
+        let flagged = ["close", "t1", "--allow-untracked"];
+        for actor in [
+            Actor::Supervisor("orchard".into()),
+            Actor::Agent("builder".into()),
+        ] {
+            let e = permit(&actor, &flagged, &data).unwrap_err();
+            assert!(
+                e.to_string()
+                    .ends_with("may not run `dispatch close --allow-untracked`; the owner does"),
+                "{e}"
+            );
+            permit(&actor, &["close", "t1"], &data).unwrap();
+        }
+        permit(&Actor::Owner, &flagged, &data).unwrap();
+        permit(&Actor::Owner, &["close", "t1"], &data).unwrap();
     }
 
     #[test]

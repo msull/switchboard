@@ -2297,8 +2297,12 @@ impl Runner {
     /// untracked content there), then the ticket's tree, each flag saved
     /// as it is read back. A refusal does not hold the close, which
     /// would retry forever on a stray file: why goes in `trees_kept`,
-    /// and the tree stays with its work. A pipeline that works in place
-    /// removes nothing; that tree is the user's checkout.
+    /// and the tree stays with its work, its files named. A pipeline that
+    /// works in place removes nothing; that tree is the user's checkout.
+    ///
+    /// With `allow_untracked` on the record, a tree whose changes are all
+    /// untracked has them copied under the ticket's `untracked/<now_ms>`
+    /// first (`remove_one`), and the removal is still unforced.
     fn remove_trees(&mut self, t: &mut Ticket, now_ms: u64) -> Result<()> {
         let p = match self.pipeline_of(t) {
             Ok(p) => p,
@@ -2318,11 +2322,22 @@ impl Runner {
             self.save_ticket(t, now_ms)?;
         }
         let state = t.state.clone();
+        let aside = self
+            .data
+            .ticket_dir(&t.id)
+            .join("untracked")
+            .join(now_ms.to_string());
         let mut kept: Vec<String> = Vec::new();
         for lane in lanes {
             let clone = self.data.lane_repo_dir(&p.project.name, &lane.name);
-            let removed = self.unlocked(|git| git.worktree_remove(&clone, &lane.worktree))?;
-            self.reread_unchanged(t, &state)?;
+            let removed = self.remove_one(
+                t,
+                &state,
+                &clone,
+                (Some(&lane.name), &lane.worktree),
+                &aside.join("lanes").join(&lane.name),
+                now_ms,
+            )?;
             match removed {
                 Ok(()) => {
                     log::info!("ticket {} lane {} removed", t.id, lane.name);
@@ -2331,7 +2346,7 @@ impl Runner {
                     }
                     self.save_ticket(t, now_ms)?;
                 }
-                Err(e) => kept.push(format!("lane {}: {e:#}", lane.name)),
+                Err(why) => kept.push(format!("lane {}: {why}", lane.name)),
             }
         }
         // A lane still in the tree would refuse the tree's removal too.
@@ -2339,8 +2354,8 @@ impl Runner {
             && let Some(tree) = tree
         {
             let repo = self.data.repo_dir(&p.project.name);
-            let removed = self.unlocked(|git| git.worktree_remove(&repo, &tree))?;
-            self.reread_unchanged(t, &state)?;
+            let removed =
+                self.remove_one(t, &state, &repo, (None, &tree), &aside.join("tree"), now_ms)?;
             match removed {
                 Ok(()) => {
                     log::info!("ticket {} tree removed", t.id);
@@ -2350,7 +2365,7 @@ impl Runner {
                     }
                     self.save_ticket(t, now_ms)?;
                 }
-                Err(e) => kept.push(format!("{e:#}")),
+                Err(why) => kept.push(why),
             }
         }
         // The mark is written as found, and only here: a retry killed
@@ -2364,6 +2379,106 @@ impl Runner {
             self.save_ticket(t, now_ms)?;
         }
         Ok(())
+    }
+
+    /// One worktree, `dir` of `repo` (a lane's by name, or the ticket's
+    /// tree), removed with the writer lock let go and `t` read back
+    /// after. The inner `Err` is why it was kept, for `trees_kept`: git's
+    /// refusal and the tree's changes by status.
+    ///
+    /// With `allow_untracked` set and every change untracked, the files
+    /// are copied to `aside` first, its path saved on the record before
+    /// anything is written there, and deleted from the tree only once
+    /// every one copied. A failed copy takes the partial copy and its
+    /// record away again and leaves the tree as it was.
+    fn remove_one(
+        &mut self,
+        t: &mut Ticket,
+        state: &TicketState,
+        repo: &Path,
+        (lane, dir): (Option<&str>, &Path),
+        aside: &Path,
+        now_ms: u64,
+    ) -> Result<std::result::Result<(), String>> {
+        let named = [(lane.unwrap_or_default().to_owned(), dir.to_path_buf())];
+        let read = |git: &dyn Repo| match lane {
+            Some(_) => crate::git::dirty(git, None, &named, &[]),
+            None => crate::git::dirty(git, Some(dir), &[], &[]),
+        };
+        let listed = |trees: &[crate::git::DirtyTree]| -> String {
+            if trees.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", crate::git::listing(trees, "tree"))
+            }
+        };
+        let untracked: Vec<PathBuf> = if t.close.allow_untracked && dir.exists() {
+            let found = match read(&*self.git) {
+                Ok(found) => found,
+                Err(e) => return Ok(Err(format!("untracked files not copied: {e:#}"))),
+            };
+            let changes: Vec<&crate::git::Change> = found.iter().flat_map(|d| &d.changes).collect();
+            if !changes.is_empty() && changes.iter().all(|c| c.untracked()) {
+                changes.iter().map(|c| c.path.clone()).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if untracked.is_empty() {
+            let removed = self.unlocked(|git| git.worktree_remove(repo, dir))?;
+            self.reread_unchanged(t, state)?;
+            return Ok(removed.map_err(|e| {
+                let found = read(&*self.git).unwrap_or_default();
+                format!("{e:#}{}", listed(&found))
+            }));
+        }
+        // An earlier pass's copy is never written into or cleaned up as
+        // this one's partial copy.
+        if std::fs::symlink_metadata(aside).is_ok() {
+            return Ok(Err(format!(
+                "untracked files not copied: {} is already there{}",
+                aside.display(),
+                listed(&read(&*self.git).unwrap_or_default())
+            )));
+        }
+        t.close.untracked_kept.push(aside.to_path_buf());
+        self.save_ticket(t, now_ms)?;
+        let done = self.unlocked(|git| {
+            if let Err(e) = crate::git::copy_out(dir, aside, &untracked) {
+                return Err((false, format!("untracked files not copied: {e:#}")));
+            }
+            crate::git::remove_listed(dir, &untracked)
+                .and_then(|()| git.worktree_remove(repo, dir))
+                .map_err(|e| (true, format!("{e:#}")))
+        })?;
+        self.reread_unchanged(t, state)?;
+        let Err((copied, why)) = done else {
+            log::info!(
+                "ticket {}: {} untracked files copied to {}",
+                t.id,
+                untracked.len(),
+                aside.display()
+            );
+            return Ok(Ok(()));
+        };
+        let found = read(&*self.git).unwrap_or_default();
+        if copied {
+            return Ok(Err(format!(
+                "{why}{}; untracked files copied to {}",
+                listed(&found),
+                aside.display()
+            )));
+        }
+        if let Err(e) = std::fs::remove_dir_all(aside)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("ticket {}: {} not removed: {e}", t.id, aside.display());
+        }
+        t.close.untracked_kept.retain(|k| k != aside);
+        self.save_ticket(t, now_ms)?;
+        Ok(Err(format!("{why}{}", listed(&found))))
     }
 
     /// Every process of a closing ticket retired, then, once none is
@@ -2520,26 +2635,48 @@ impl Runner {
     /// own on its own terms, and the ticket's tree with those lanes left
     /// out.
     ///
+    /// With `allow_untracked`, changes that are all untracked pass:
+    /// `remove_trees` copies them aside. Otherwise the refusal lists
+    /// every tree's files with their status, and says when the flag
+    /// would have closed it, or that it covers untracked files only.
+    ///
     /// A ticket whose pipeline copy cannot be read passes: without it
     /// nothing is removed (`remove_trees` keeps the trees and says why),
     /// so nothing can be lost, and the close a parked ticket needs most
     /// is not refused.
-    fn preflight_trees(&self, t: &Ticket) -> Result<()> {
+    fn preflight_trees(&self, t: &Ticket, allow_untracked: bool) -> Result<()> {
         let Ok(p) = self.pipeline_of(t) else {
             return Ok(());
         };
         let (lanes, tree) = close_trees(t, &p);
-        let lanes: Vec<PathBuf> = lanes.iter().map(|&i| t.lanes[i].worktree.clone()).collect();
-        let found = crate::git::uncommitted(&*self.git, tree, &lanes)?;
-        if !found.is_empty() {
-            let named: Vec<String> = found.iter().map(|f| f.display().to_string()).collect();
-            bail!(
-                "ticket {} has changes in its trees: {}; commit or clean it, then close again",
-                t.id,
-                named.join(", ")
-            );
+        let lanes: Vec<(String, PathBuf)> = lanes
+            .iter()
+            .map(|&i| (t.lanes[i].name.clone(), t.lanes[i].worktree.clone()))
+            .collect();
+        let found = crate::git::dirty(&*self.git, tree, &lanes, &[])?;
+        if found.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let all_untracked = found
+            .iter()
+            .flat_map(|d| &d.changes)
+            .all(crate::git::Change::untracked);
+        if all_untracked && allow_untracked {
+            return Ok(());
+        }
+        let hint = match (all_untracked, allow_untracked) {
+            (true, _) => format!(
+                ", or the owner runs dispatch close {} --allow-untracked to copy them aside",
+                t.id
+            ),
+            (false, true) => " (--allow-untracked covers untracked files only)".to_owned(),
+            (false, false) => String::new(),
+        };
+        bail!(
+            "ticket {} has changes in its trees: {}; commit or clean it, then close again{hint}",
+            t.id,
+            crate::git::listing(&found, "tree")
+        )
     }
 
     /// Close a ticket by hand: its worktrees removed, its branch, its
@@ -2559,7 +2696,22 @@ impl Runner {
         drop_evidence: bool,
         now_ms: u64,
     ) -> Result<Ticket> {
-        self.close_checked(ticket, reason, true, drop_evidence, now_ms)
+        self.close_checked(ticket, reason, true, drop_evidence, false, now_ms)
+    }
+
+    /// `close_by_hand` that also closes over untracked files: when every
+    /// change in a tree is untracked, they are copied under the ticket's
+    /// `untracked/` directory and the tree is removed, still unforced.
+    /// The owner's alone (`dispatch close --allow-untracked`); a tracked
+    /// change still refuses.
+    pub fn close_allowing_untracked(
+        &mut self,
+        ticket: &str,
+        reason: Option<&str>,
+        drop_evidence: bool,
+        now_ms: u64,
+    ) -> Result<Ticket> {
+        self.close_checked(ticket, reason, true, drop_evidence, true, now_ms)
     }
 
     /// `close_by_hand` for a caller that must not wait on Switchboard:
@@ -2575,15 +2727,20 @@ impl Runner {
         drop_evidence: bool,
         now_ms: u64,
     ) -> Result<Ticket> {
-        self.close_checked(ticket, reason, false, drop_evidence, now_ms)
+        self.close_checked(ticket, reason, false, drop_evidence, false, now_ms)
     }
 
+    /// A retry on a closed ticket takes this call's `allow_untracked`,
+    /// `false` included, so the page's or an agent's plain close never
+    /// copies files out under an earlier call's flag; a ticket still
+    /// closing only ever gains it, as it does `drop`.
     fn close_checked(
         &mut self,
         ticket: &str,
         reason: Option<&str>,
         finish: bool,
         drop: bool,
+        allow_untracked: bool,
         now_ms: u64,
     ) -> Result<Ticket> {
         self.transaction(|r| {
@@ -2592,6 +2749,7 @@ impl Runner {
                 TicketState::Closed { .. } if drop => {
                     fix_closed_ms(&mut t);
                     drop_evidence(&mut t, "dropped at close", now_ms);
+                    t.close.allow_untracked = allow_untracked;
                     r.save_ticket(&mut t, now_ms)?;
                     if t.close.trees_kept.is_some() {
                         r.retry_removal(&mut t, now_ms)?;
@@ -2614,23 +2772,38 @@ impl Runner {
                     )
                 }
                 TicketState::Closed { .. } if t.close.trees_kept.is_some() => {
+                    if t.close.allow_untracked != allow_untracked {
+                        t.close.allow_untracked = allow_untracked;
+                        r.save_ticket(&mut t, now_ms)?;
+                    }
                     r.retry_removal(&mut t, now_ms)?;
                     return Ok(t);
                 }
                 TicketState::Closed { .. } => bail!("ticket {ticket} is already closed"),
                 // Saved for the finisher, which drops them as it closes.
+                // Trees already kept are forgotten with the flag, since
+                // the finisher removes only while none are recorded.
                 TicketState::Closing { .. } => {
-                    if drop && !t.close.drop_evidence {
-                        t.close.drop_evidence = true;
+                    let retries = allow_untracked && t.close.trees_kept.is_some();
+                    let gains = (drop && !t.close.drop_evidence)
+                        || (allow_untracked && !t.close.allow_untracked);
+                    if gains || retries {
+                        t.close.drop_evidence |= drop;
+                        t.close.allow_untracked |= allow_untracked;
+                        if retries {
+                            t.close.trees_kept = None;
+                        }
                         r.save_ticket(&mut t, now_ms)?;
                     }
                     return Ok(t);
                 }
                 TicketState::Active | TicketState::Parked { .. } => {}
             }
-            r.preflight_trees(&t)?;
-            // On the intent, so a restart mid-close still drops them.
+            r.preflight_trees(&t, allow_untracked)?;
+            // On the intent, so a restart mid-close still drops them, and
+            // still copies untracked files aside.
             t.close.drop_evidence = drop;
+            t.close.allow_untracked = allow_untracked;
             let mut ps = r.load_project(&t.project)?;
             r.write_close_intent(&mut t, &mut ps, reason.unwrap_or("closed by hand"), now_ms)?;
             if finish {
@@ -2697,7 +2870,9 @@ impl Runner {
     }
 
     /// The removal of a closed ticket's kept trees, tried again; the
-    /// state and reason stay. A refusal is kept again and reported.
+    /// state and reason stay. A refusal is kept again and reported, with
+    /// every copy of untracked files, since another tree's may have been
+    /// made before the one that refused.
     fn retry_removal(&mut self, t: &mut Ticket, now_ms: u64) -> Result<()> {
         let Some(_close) = self.data.claim_close(&t.id)? else {
             bail!(
@@ -2707,7 +2882,14 @@ impl Runner {
         };
         self.remove_trees(t, now_ms)?;
         if let Some(why) = &t.close.trees_kept {
-            bail!("ticket {}: trees kept: {why}", t.id);
+            let copied: String = t
+                .close
+                .untracked_kept
+                .iter()
+                .map(|dir| format!("; untracked files copied to {}", dir.display()))
+                .filter(|line| !why.contains(line.as_str()))
+                .collect();
+            bail!("ticket {}: trees kept: {why}{copied}", t.id);
         }
         Ok(())
     }

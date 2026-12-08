@@ -146,13 +146,15 @@ pub trait Repo: Send {
     /// moved by something other than git (a parent directory moved).
     fn worktree_repair(&mut self, repo: &Path, dir: &Path) -> Result<()>;
     /// `git worktree remove <dir>` in `repo`, never forced: git refuses a
-    /// tree with modified or untracked files, and so does this. Ignored
-    /// files go with the tree. A directory deleted by hand is removed
-    /// from the clone's records the same way, and one git no longer
-    /// lists as a worktree is success. Never `git worktree prune`: that
-    /// would also forget every other tree whose directory is missing
-    /// right now, such as one on a volume that is not mounted. The
-    /// branch stays.
+    /// tree with modified or untracked files, and so does this, whatever
+    /// the repository's `status.showUntrackedFiles` says (with `no`, git's
+    /// own check would delete untracked files). Ignored files, empty
+    /// directories and FIFOs, which status never lists, go with the tree.
+    /// A directory deleted by hand is removed from the clone's records
+    /// the same way, and one git no longer lists as a worktree is
+    /// success. Never `git worktree prune`: that would also forget every
+    /// other tree whose directory is missing right now, such as one on a
+    /// volume that is not mounted. The branch stays.
     fn worktree_remove(&mut self, repo: &Path, dir: &Path) -> Result<()>;
     /// A worktree of `repo` at `dir` with `HEAD` detached at `commit`:
     /// `git worktree add --detach` when `dir` is not one of `repo`'s
@@ -164,6 +166,8 @@ pub trait Repo: Send {
     /// on its own, as paths relative to `dir`. A nested repository is
     /// reported once at its own path. Read-only.
     fn changes(&self, dir: &Path) -> Result<Vec<PathBuf>>;
+    /// `changes` with each path's two-letter status code. Read-only.
+    fn status(&self, dir: &Path) -> Result<Vec<Change>>;
     /// The `origin` remote of the repository holding `dir`, if it has one.
     fn remote_url(&self, dir: &Path) -> Result<Option<String>>;
     /// What the branch at `dir` adds over `base`: the commits, one per
@@ -1295,8 +1299,15 @@ impl Repo for GitCli {
         // missing path's symlinks to match its record, so the deepest
         // part that exists is resolved here.
         let dir = resolved(dir);
+        // git's own check runs `status` with no `-u`, so a repository set
+        // to hide untracked files would have them deleted unasked.
         let out = git_in(repo)
-            .args(["worktree", "remove"])
+            .args([
+                "-c",
+                "status.showUntrackedFiles=normal",
+                "worktree",
+                "remove",
+            ])
             .arg(&dir)
             .output()
             .with_context(|| format!("git in {}", repo.display()))?;
@@ -1333,6 +1344,10 @@ impl Repo for GitCli {
     }
 
     fn changes(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        Ok(self.status(dir)?.into_iter().map(|c| c.path).collect())
+    }
+
+    fn status(&self, dir: &Path) -> Result<Vec<Change>> {
         // Not `output`: it trims, and a record's status column may
         // begin with a space.
         let mut cmd = git_in(dir);
@@ -1906,60 +1921,263 @@ fn resolved(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-/// The paths in `git status --porcelain=v1 -z` output: each record is
-/// `XY <path>`, and a rename or copy is followed by its original path,
-/// which is skipped. The `/` git puts after a nested repository goes.
-fn parse_status_z(bytes: &[u8]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
+/// The entries of `git status --porcelain=v1 -z` output: each record is
+/// `XY <path>`, and a rename or copy (`R` or `C` in either column) is
+/// followed by its original path, which is skipped. The `/` git puts
+/// after a nested repository goes. A path is the bytes git wrote, not a
+/// lossy decoding, so a name that is not UTF-8 still opens the file.
+fn parse_status_z(bytes: &[u8]) -> Vec<Change> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut found = Vec::new();
     let mut records = bytes.split(|b| *b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
-        let Some(path) = record.get(3..) else {
+        let (Some(&[x, y]), Some(mut path)) = (record.get(..2), record.get(3..)) else {
             continue;
         };
-        let text = String::from_utf8_lossy(path);
-        paths.push(PathBuf::from(text.trim_end_matches('/')));
-        if matches!(record.first(), Some(b'R' | b'C')) {
+        while let [rest @ .., b'/'] = path {
+            path = rest;
+        }
+        found.push(Change {
+            code: [x, y],
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+        });
+        if [x, y].iter().any(|c| matches!(c, b'R' | b'C')) {
             records.next();
         }
     }
-    paths
+    found
 }
 
-/// What stands in the way of removing a ticket's trees, as absolute
-/// paths: every change in each lane worktree in `lanes` (a lane with a
-/// repository of its own, nested in `tree`), and every change in `tree`
-/// that is not one of those lanes or inside one. The plain `is_clean`
-/// cannot answer this: a clean nested lane is untracked content in the
-/// outer tree. A tree whose directory is already gone is skipped; its
-/// removal only drops git's record of it.
-pub fn uncommitted(git: &dyn Repo, tree: Option<&Path>, lanes: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    uncommitted_leaving(git, tree, lanes, &[])
+/// One entry of `git status`: its two-letter code (`XY`, index then
+/// worktree) and its path relative to the tree it was read in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub code: [u8; 2],
+    pub path: PathBuf,
 }
 
-/// `uncommitted`, with the worktrees in `left_out` (lanes with a
-/// repository of their own, nested in `tree`) also kept out of the
-/// tree's read but never read themselves: what is in them is not asked
-/// about at all. A ranged restart leaves an unchosen lane this way, as
-/// it never resets one.
-pub fn uncommitted_leaving(
+/// The codes git gives a path with a merge conflict.
+const UNMERGED: [&[u8; 2]; 7] = [b"DD", b"AU", b"UD", b"UA", b"DU", b"AA", b"UU"];
+
+impl Change {
+    /// Whether git does not track the path at all (`??`).
+    #[must_use]
+    pub fn untracked(&self) -> bool {
+        &self.code == b"??"
+    }
+
+    /// The status in words, for a person: `untracked`, `unmerged`,
+    /// `staged`, `modified`, or `staged, modified` (staged, then
+    /// changed again).
+    #[must_use]
+    pub fn words(&self) -> &'static str {
+        if self.untracked() {
+            return "untracked";
+        }
+        if UNMERGED.contains(&&self.code) {
+            return "unmerged";
+        }
+        match (self.code[0] != b' ', self.code[1] != b' ') {
+            (true, true) => "staged, modified",
+            (true, false) => "staged",
+            _ => "modified",
+        }
+    }
+}
+
+/// What stands in one worktree, as `dirty` reads it: `lane` names a
+/// lane with a repository of its own, `None` is the ticket's tree.
+/// Paths in `changes` are relative to `dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyTree {
+    pub lane: Option<String>,
+    pub dir: PathBuf,
+    pub changes: Vec<Change>,
+}
+
+/// The most files `listing` names in one tree; the rest are counted.
+pub const LISTED: usize = 10;
+
+/// Each worktree in `lanes` (a lane with a repository of its own,
+/// nested in `tree`, by name) read on its own terms, then `tree` with
+/// those lanes and the ones in `left_out` kept out. A `left_out` lane
+/// is never read itself, so what is in it is not asked about at all: a
+/// ranged restart leaves an unchosen lane this way, as it never resets
+/// one. Only a tree with a change is returned; one whose directory is
+/// gone is skipped, since its removal only drops git's record of it.
+pub fn dirty(
     git: &dyn Repo,
     tree: Option<&Path>,
-    lanes: &[PathBuf],
+    lanes: &[(String, PathBuf)],
     left_out: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<DirtyTree>> {
     let mut found = Vec::new();
-    for lane in lanes {
+    for (name, lane) in lanes {
         if !lane.exists() {
             continue;
         }
-        found.extend(git.changes(lane)?.into_iter().map(|c| lane.join(c)));
+        let changes = git.status(lane)?;
+        if !changes.is_empty() {
+            found.push(DirtyTree {
+                lane: Some(name.clone()),
+                dir: lane.clone(),
+                changes,
+            });
+        }
     }
     if let Some(tree) = tree
         && tree.exists()
     {
-        found.extend(tree_changes(git, tree, &[lanes, left_out].concat())?);
+        let nested: Vec<&Path> = lanes
+            .iter()
+            .map(|(_, l)| l)
+            .chain(left_out)
+            .filter_map(|lane| lane.strip_prefix(tree).ok())
+            .collect();
+        let changes: Vec<Change> = git
+            .status(tree)?
+            .into_iter()
+            .filter(|c| !nested.iter().any(|lane| c.path.starts_with(lane)))
+            .collect();
+        if !changes.is_empty() {
+            found.push(DirtyTree {
+                lane: None,
+                dir: tree.to_path_buf(),
+                changes,
+            });
+        }
     }
     Ok(found)
+}
+
+/// `trees` for a person, on one line: `lane backend (/path): src/a.rs
+/// (modified), notes.txt (untracked), and 3 more; tree (/path): ...`,
+/// the ticket's tree called `label`. Tracked changes come first in each
+/// tree, so the cut at `LISTED` never hides what made a close refuse.
+/// A control character in a name prints as `?`.
+#[must_use]
+pub fn listing(trees: &[DirtyTree], label: &str) -> String {
+    let mut groups = Vec::new();
+    for t in trees {
+        let mut changes: Vec<&Change> = t.changes.iter().collect();
+        changes.sort_by_key(|c| c.untracked());
+        let mut named: Vec<String> = changes
+            .iter()
+            .take(LISTED)
+            .map(|c| format!("{} ({})", printable(&c.path), c.words()))
+            .collect();
+        if changes.len() > LISTED {
+            named.push(format!("and {} more", changes.len() - LISTED));
+        }
+        let head = t
+            .lane
+            .as_ref()
+            .map_or_else(|| label.to_owned(), |n| format!("lane {n}"));
+        groups.push(format!(
+            "{head} ({}): {}",
+            printable(&t.dir),
+            named.join(", ")
+        ));
+    }
+    groups.join("; ")
+}
+
+/// `path` as text that cannot break a line or a terminal.
+fn printable(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Each of `paths` (relative to `from`, as `status` lists them) copied
+/// to the same place under `to`, which must not exist yet. A symlink is
+/// made again as a link, whatever it points at; a directory (a nested
+/// repository is listed as one) is copied whole; a regular file with
+/// its permission bits. Anything else is an error, as is a destination
+/// already there, so an earlier copy is never written over. Directories
+/// made are closed to other users: an untracked file may be a secret.
+pub fn copy_out(from: &Path, to: &Path, paths: &[PathBuf]) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        private_dirs().recursive(true).create(parent)?;
+    }
+    private_dirs()
+        .create(to)
+        .with_context(|| format!("making {}", to.display()))?;
+    for path in paths {
+        let dest = to.join(path);
+        if let Some(parent) = dest.parent() {
+            private_dirs().recursive(true).create(parent)?;
+        }
+        copy_entry(&from.join(path), &dest)?;
+    }
+    Ok(())
+}
+
+fn private_dirs() -> std::fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b
+}
+
+fn copy_entry(from: &Path, to: &Path) -> Result<()> {
+    let meta =
+        std::fs::symlink_metadata(from).with_context(|| format!("reading {}", from.display()))?;
+    if std::fs::symlink_metadata(to).is_ok() {
+        bail!("{} is already there", to.display());
+    }
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        let target = std::fs::read_link(from)?;
+        std::os::unix::fs::symlink(&target, to)
+            .with_context(|| format!("linking {}", to.display()))?;
+    } else if kind.is_dir() {
+        private_dirs()
+            .create(to)
+            .with_context(|| format!("making {}", to.display()))?;
+        for entry in std::fs::read_dir(from)? {
+            let name = entry?.file_name();
+            copy_entry(&from.join(&name), &to.join(&name))?;
+        }
+    } else if kind.is_file() {
+        std::fs::copy(from, to)
+            .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    } else {
+        bail!("{} is not a file, a directory or a link", from.display());
+    }
+    Ok(())
+}
+
+/// Each of `paths` (relative to `from`) deleted: a directory with all
+/// it holds, anything else as an entry. One already gone is skipped.
+pub fn remove_listed(from: &Path, paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let full = from.join(path);
+        let gone = match std::fs::symlink_metadata(&full) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&full),
+            Ok(_) => std::fs::remove_file(&full),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e),
+        };
+        gone.with_context(|| format!("removing {}", full.display()))?;
+    }
+    Ok(())
+}
+
+/// `dirty`'s changes as absolute paths, for a caller that asks only
+/// whether and where, with no lane left out. The plain `is_clean` cannot
+/// answer this: a clean nested lane is untracked content in the outer
+/// tree.
+pub fn uncommitted(git: &dyn Repo, tree: Option<&Path>, lanes: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let named: Vec<(String, PathBuf)> = lanes.iter().map(|l| (String::new(), l.clone())).collect();
+    Ok(dirty(git, tree, &named, &[])?
+        .into_iter()
+        .flat_map(|t| {
+            let dir = t.dir;
+            t.changes.into_iter().map(move |c| dir.join(c.path))
+        })
+        .collect())
 }
 
 /// Whether `tree` is clean once the lane worktrees in `lanes` (lanes
@@ -2187,6 +2405,14 @@ pub struct FakeRepo {
     /// What `changes` reports for a directory, as a test wrote it; a
     /// directory in `dirty` reports `.` besides.
     pub changes: std::collections::BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// The status code of a path listed in `changes`, keyed by its
+    /// absolute path; one not here reads ` M`. A path coded `??` is
+    /// reported only while it is on disk, and `worktree_remove` refuses
+    /// a tree holding one, as git does.
+    pub status_codes: std::collections::BTreeMap<PathBuf, [u8; 2]>,
+    /// Directories `status` cannot read, as a worktree whose `.git` file
+    /// is gone.
+    pub fail_status: Vec<PathBuf>,
     /// Whether a directory with an entry in `changes` is also not
     /// clean, as `git status` would count it, so a nested lane listed
     /// there fails the plain check. Off, `is_clean` reads `dirty` alone.
@@ -2648,6 +2874,16 @@ impl Repo for FakeRepo {
         if self.dirty.iter().any(|d| d == dir) {
             bail!("{} not removed: it has changes", dir.display());
         }
+        let untracked = self.status_codes.iter().find(|(p, code)| {
+            *code == b"??" && p.starts_with(dir) && std::fs::symlink_metadata(p).is_ok()
+        });
+        if let Some((path, _)) = untracked {
+            bail!(
+                "{} not removed: {} is untracked",
+                dir.display(),
+                path.display()
+            );
+        }
         self.removed.push((repo.to_path_buf(), dir.to_path_buf()));
         if dir.exists() {
             std::fs::remove_dir_all(dir)?;
@@ -2676,9 +2912,29 @@ impl Repo for FakeRepo {
         Ok(())
     }
     fn changes(&self, dir: &Path) -> Result<Vec<PathBuf>> {
-        let mut found = self.changes.get(dir).cloned().unwrap_or_default();
+        Ok(self.status(dir)?.into_iter().map(|c| c.path).collect())
+    }
+    fn status(&self, dir: &Path) -> Result<Vec<Change>> {
+        if self.fail_status.iter().any(|d| d == dir) {
+            bail!("fatal: not a git repository: {}", dir.display());
+        }
+        let mut found = Vec::new();
+        for path in self.changes.get(dir).into_iter().flatten() {
+            let full = dir.join(path);
+            let code = self.status_codes.get(&full).copied().unwrap_or(*b" M");
+            if &code == b"??" && std::fs::symlink_metadata(&full).is_err() {
+                continue;
+            }
+            found.push(Change {
+                code,
+                path: path.clone(),
+            });
+        }
         if self.dirty.iter().any(|d| d == dir) {
-            found.push(PathBuf::from("."));
+            found.push(Change {
+                code: *b" M",
+                path: PathBuf::from("."),
+            });
         }
         Ok(found)
     }
@@ -3105,6 +3361,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn changes(&self, dir: &Path) -> Result<Vec<PathBuf>> {
         self.lock().unwrap().changes(dir)
+    }
+    fn status(&self, dir: &Path) -> Result<Vec<Change>> {
+        self.lock().unwrap().status(dir)
     }
     fn remote_url(&self, dir: &Path) -> Result<Option<String>> {
         self.lock().unwrap().remote_url(dir)
@@ -4172,6 +4431,145 @@ mod tests {
     }
 
     #[test]
+    fn status_reads_a_rename_in_either_column_and_says_each_code_in_words() {
+        let found = parse_status_z(b" R b.txt\0a.txt\0?? n.txt\0");
+        let paths: Vec<&Path> = found.iter().map(|c| c.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("b.txt"), Path::new("n.txt")]);
+        let word = |code: &[u8; 2]| {
+            Change {
+                code: *code,
+                path: PathBuf::new(),
+            }
+            .words()
+        };
+        assert_eq!(word(b"??"), "untracked");
+        assert_eq!(word(b"UU"), "unmerged");
+        assert_eq!(word(b"AA"), "unmerged");
+        assert_eq!(word(b"M "), "staged");
+        assert_eq!(word(b" M"), "modified");
+        assert_eq!(word(b"AM"), "staged, modified");
+        assert!(found[1].untracked());
+        assert!(!found[0].untracked());
+    }
+
+    #[test]
+    fn a_listing_groups_by_tree_puts_tracked_changes_first_and_counts_the_rest() {
+        let change = |code: &[u8; 2], path: &str| Change {
+            code: *code,
+            path: PathBuf::from(path),
+        };
+        let mut many: Vec<Change> = (0..12).map(|i| change(b"??", &format!("u{i}"))).collect();
+        many.push(change(b" M", "src/a.rs"));
+        let trees = [
+            DirtyTree {
+                lane: Some("backend".into()),
+                dir: PathBuf::from("/t/backend"),
+                changes: vec![change(b"??", "bad\nname"), change(b"M ", "lib.rs")],
+            },
+            DirtyTree {
+                lane: None,
+                dir: PathBuf::from("/t"),
+                changes: many,
+            },
+        ];
+        assert_eq!(
+            listing(&trees, "tree"),
+            "lane backend (/t/backend): lib.rs (staged), bad?name (untracked); \
+             tree (/t): src/a.rs (modified), u0 (untracked), u1 (untracked), u2 (untracked), \
+             u3 (untracked), u4 (untracked), u5 (untracked), u6 (untracked), u7 (untracked), \
+             u8 (untracked), and 3 more"
+        );
+    }
+
+    #[test]
+    fn the_real_removal_refuses_untracked_files_the_repository_hides() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = origin_and_clone(dir.path(), "p");
+        sh(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        let mut cli = GitCli::default();
+        let wt = dir.path().join("wt").join("t1");
+        cli.worktree_add(&repo, &wt, "dispatch/1-x", "origin/main")
+            .unwrap();
+        std::fs::write(wt.join("notes.txt"), "mine").unwrap();
+        let e = cli.worktree_remove(&repo, &wt).unwrap_err();
+        assert!(format!("{e:#}").contains("not removed"), "{e:#}");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("notes.txt")).unwrap(),
+            "mine"
+        );
+        let status = cli.status(&wt).unwrap();
+        assert_eq!(status.len(), 1);
+        assert!(status[0].untracked());
+    }
+
+    #[test]
+    fn untracked_files_copied_out_and_removed_let_the_unforced_removal_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = origin_and_clone(dir.path(), "p");
+        let mut cli = GitCli::default();
+        let wt = dir.path().join("wt").join("t1");
+        cli.worktree_add(&repo, &wt, "dispatch/1-x", "origin/main")
+            .unwrap();
+        std::fs::write(wt.join("a.txt"), "a").unwrap();
+        std::fs::create_dir_all(wt.join("d")).unwrap();
+        std::fs::write(wt.join("d").join("x.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("nowhere", wt.join("l")).unwrap();
+        let nested = wt.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        sh(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("n.txt"), "n").unwrap();
+        sh(&nested, &["add", "n.txt"]);
+        sh(&nested, &["commit", "-q", "-m", "n"]);
+        let status = cli.status(&wt).unwrap();
+        assert!(status.iter().all(Change::untracked), "{status:?}");
+        let mut paths: Vec<PathBuf> = status.into_iter().map(|c| c.path).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["a.txt", "d/x.txt", "l", "nested"].map(PathBuf::from)
+        );
+        let aside = dir.path().join("aside").join("1").join("tree");
+        copy_out(&wt, &aside, &paths).unwrap();
+        assert_eq!(std::fs::read_to_string(aside.join("a.txt")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(aside.join("d/x.txt")).unwrap(), "x");
+        assert_eq!(
+            std::fs::read_link(aside.join("l")).unwrap(),
+            Path::new("nowhere")
+        );
+        assert_eq!(
+            std::fs::read_to_string(aside.join("nested/n.txt")).unwrap(),
+            "n"
+        );
+        assert!(aside.join("nested/.git").is_dir());
+        // A second copy into the same place is refused, not merged.
+        assert!(copy_out(&wt, &aside, &paths).is_err());
+        remove_listed(&wt, &paths).unwrap();
+        cli.worktree_remove(&repo, &wt).unwrap();
+        assert!(!wt.exists());
+
+        // A tracked edit made after the copy still refuses the removal.
+        let wt = dir.path().join("wt").join("t2");
+        cli.worktree_add(&repo, &wt, "dispatch/2-x", "origin/main")
+            .unwrap();
+        std::fs::write(wt.join("kept.rs"), "1").unwrap();
+        sh(&wt, &["add", "kept.rs"]);
+        sh(&wt, &["commit", "-q", "-m", "kept"]);
+        std::fs::write(wt.join("notes.txt"), "mine").unwrap();
+        let paths: Vec<PathBuf> = cli
+            .status(&wt)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        let aside = dir.path().join("aside").join("2").join("tree");
+        copy_out(&wt, &aside, &paths).unwrap();
+        remove_listed(&wt, &paths).unwrap();
+        std::fs::write(wt.join("kept.rs"), "2").unwrap();
+        assert!(cli.worktree_remove(&repo, &wt).is_err());
+        assert_eq!(std::fs::read_to_string(wt.join("kept.rs")).unwrap(), "2");
+    }
+
+    #[test]
     fn the_real_git_removes_a_worktree_and_keeps_its_branch() {
         let dir = tempfile::tempdir().unwrap();
         let repo = origin_and_clone(dir.path(), "p");
@@ -4271,7 +4669,10 @@ mod tests {
             [PathBuf::from("b.txt"), PathBuf::from("with space.txt")]
         );
         assert_eq!(
-            parse_status_z(b" M lead.rs\0R  new.rs\0old.rs\0?? nested/\0"),
+            parse_status_z(b" M lead.rs\0R  new.rs\0old.rs\0?? nested/\0")
+                .into_iter()
+                .map(|c| c.path)
+                .collect::<Vec<_>>(),
             [
                 PathBuf::from("lead.rs"),
                 PathBuf::from("new.rs"),
@@ -4343,13 +4744,16 @@ mod tests {
             .insert(chosen.clone(), vec![PathBuf::from("todo.txt")]);
         fake.changes
             .insert(unchosen.clone(), vec![PathBuf::from("wip.txt")]);
-        let found = uncommitted_leaving(
+        let found: Vec<PathBuf> = dirty(
             &fake,
             Some(&tree),
-            std::slice::from_ref(&chosen),
+            &[("backend".to_owned(), chosen.clone())],
             std::slice::from_ref(&unchosen),
         )
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .flat_map(|t| t.changes.into_iter().map(move |c| t.dir.join(c.path)))
+        .collect();
         assert_eq!(found, [chosen.join("todo.txt"), tree.join("src/lib.rs")]);
         // Without the left-out list the unchosen lane is the tree's
         // untracked content, as the plain `uncommitted` reads it.
