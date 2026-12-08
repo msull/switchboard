@@ -1,1 +1,0 @@
-Added: Standing agents can read an item back with its history, keep a long markdown detail on it, amend an open item, list closed items or search them, and export them, with secret values masked in everything they read.

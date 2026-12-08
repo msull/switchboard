@@ -1,2 +1,0 @@
-Changed: ask_supervisor says what became of a message (queued and why, typed, delivered, answered, dropped or withdrawn), the reply can be read later by id, a queued message can be withdrawn, and brief says whether the supervisor is running, idle or busy.
-Fixed: A supervisor's answer is no longer missed when Claude Code records the owner message as pasted text, which left the message delivered with no reply.
