@@ -5816,6 +5816,16 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   parked, and drop it once it is brought back so it can park again. A
   gate already pending, or a ticket already ended, fires at the next
   poll.
+  **On a paired host** (`--host <name>`, a host paired in Settings >
+  Paired hosts, `core::paired_hosts`): the name resolves to one pairing,
+  case ignored, and the wait stores the host's `server_id`, so a rename
+  on either side keeps it. A broken pairing or an unknown name refuses,
+  naming the hosts there are. The arm needs a read of the ticket no
+  older than `READ_FRESH` (30 s) or a live follow already watching it;
+  without one it starts a read (`Effect::ReadHostTicket`) and refuses
+  with "run the same command again", and the rerun arms on what the read
+  found. The saved wait adds the ticket to the host's follow
+  (`Effect::FollowHosts`).
 - **Firing** (`ticket_waits::fires`) reads the `Status` the app already
   polls every 2 s, only a fresh one, never the stale one kept while the
   runner is away. `decision`: the first `pending` decision not told, in
@@ -5830,18 +5840,31 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   ticket gone, fires with `The wait was for <kind>, so do not do its
   next step` in place of `Then:`. Each agent's fires go in one save
   (`ItemsThen::TicketFired`), with a `note` in the item's history.
+  A paired host's ticket fires by the same rules on what its follow
+  reports: the adapter (`adapters::paired_hosts`) keeps a pinned
+  WebSocket on `/api/v1/events` per followed host and, on each ticket
+  event and every reconnect, reads the listing (whether that host's
+  runner answered) and each watched ticket. A ticket the host does not
+  have, while its runner answers, ends the wait as gone. Pings every
+  30 s; a link silent for 75 s is dead; reconnects back off from 1 s to
+  30 s. A 401 or another key at every address marks the pairing broken,
+  and its waits end; so does Remove.
 - **The line.** `Switchboard ticket event, not the owner: D5 ticket
   8a0dd2c1 asks decision d3 (approve-plan) at head 1a2b3c4d5e6f. This
   wait has fired and is no longer armed: arm it again or close D5. Then:
   <next>`; or `moved to stage <name>`, `finished: every stage is done`,
   `parked: <reason>`, `closed: <reason>`, `is not in the runner's
-  tickets; the wait ended`. It says it is not the owner because a typed
-  line is recorded as the owner's turn. It says the wait is spent
-  because, told so only by the base text, a haiku agent in
-  `ticket_event_live` did the next step and left D1 as it was, reading
-  its notes as saying the wait was still in place. Every piece from the
-  runner is one line with control characters removed and cut (200
-  characters for a reason). The head is the decision's attempt's
+  tickets; the wait ended`. A paired host's ticket reads `ticket
+  8a0dd2c1 on studio`; a removed or broken pairing ends its waits with
+  `the pairing with studio was removed; the wait ended`, and every kind
+  of wait, `decision` and `stage` included, ends with `The wait was for
+  <kind>, so do not do its next step` in place of `Then:`. It says it
+  is not the owner because a typed line is recorded as the owner's
+  turn. It says the wait is spent because, told so only by the base
+  text, a haiku agent in `ticket_event_live` did the next step and left
+  D1 as it was, reading its notes as saying the wait was still in
+  place. Every piece from the runner is one line with control
+  characters removed and cut (200 characters for a reason). The head is the decision's attempt's
   (`DecisionView.head`, filled by the runner from the attempt; many
   gates have none, and the line reads whole without it); the decision's
   question is left out.
@@ -5868,7 +5891,10 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   --waits`, marked not delivered, and the base text tells it to look.
 - **The card** shows an armed wait as `on ticket 8a0dd2c1 (decision)` in
   Waiting with a `runner not answering` chip while the last poll
-  failed, a free-text `--on` as `(a note; does not fire)`, and a fired
+  failed; on a paired host as `on ticket 8a0dd2c1 on studio (decision)`
+  with `host not answering` from a lost link until a ticket is read
+  again, or `its runner not answering` while that host's runner is, a
+  free-text `--on` as `(a note; does not fire)`, and a fired
   wait in Answered with its line and `waits to be typed`, `sent, not
   yet carried out` or `not delivered to Codex`. `list --waits` gives
   the same state per item, or `no armed waits`, rendered from the masked
@@ -5880,15 +5906,20 @@ turns takes an owed line. The agent re-arms nothing after a restart.
 - **Runner silent.** Armed waits stay armed. After 30 s with no status
   answered while a wait is armed, one app notice says the runner is not
   answering and waits cannot fire; once per outage, reset by the next
-  answer. Nothing is typed to the agent.
+  answer. Nothing is typed to the agent. Only waits on this Mac's
+  tickets count. A paired host silent for 10 minutes (`HOST_SILENCE`)
+  while a wait on it is armed gets one notice of its own, reset when a
+  ticket read lands: an `/info` answer alone does not end the outage.
 
 Known gaps:
 
-- **The paired-host acceptance line is not met.** A ticket on a paired
-  host is not watched; the record carries `host`, and a wait naming
-  another host is refused. An agent whose runner is on another Mac
-  reached over ssh keeps its own `dispatch wait` until a follow-up
-  decides how the app pairs.
+- Remove forgets the pairing here only; the device stays on the other
+  host's list until it is revoked there.
+- A host too old to read `/pair`'s `scope` grants its window's scope;
+  Settings says so for a pairing that got `control`, which this Mac
+  never uses beyond reading.
+- The other host's silent runner shows only a chip on the card; no
+  notice is raised for it.
 - Waits are per ticket; a project-wide wait is a follow-up.
 - The status is state, not history: stages passed while the app was
   shut read as the stage the ticket is on now, and a gate opened and

@@ -111,6 +111,10 @@ pub struct Services {
     pub dispatch: Option<Box<dyn DispatchPort>>,
     /// The hook helper's wake-up socket; `None` in tests.
     pub wake: Option<WakeSocket>,
+    /// `paired-hosts.json`: the hosts this Mac paired with.
+    pub paired_hosts: Box<dyn crate::ports::paired_hosts::HostStore>,
+    /// The connections to paired hosts, for ticket waits on them.
+    pub host_link: Box<dyn crate::ports::paired_hosts::HostLink>,
 }
 
 /// The environment sessions of `pid` get: global variables, the
@@ -851,6 +855,13 @@ impl SwitchboardApp {
                 self.run_store_effect(effect)
             }
             Effect::SaveIdentity(_) | Effect::SaveDevices(_) => self.run_remote_effect(effect),
+            Effect::LoadPairedHosts
+            | Effect::SavePairedHosts { .. }
+            | Effect::LookUpHost(_)
+            | Effect::PairHost(_)
+            | Effect::ForgetHostToken(_)
+            | Effect::ReadHostTicket { .. }
+            | Effect::FollowHosts(_) => self.run_host_effect(effect),
             Effect::CheckForUpdate | Effect::DownloadUpdate(_) | Effect::InstallUpdate(_) => {
                 self.run_update_effect(effect)
             }
@@ -1837,6 +1848,59 @@ impl SwitchboardApp {
         None
     }
 
+    /// The paired hosts' file and link. The link's calls return at once;
+    /// what they find comes back through `poll_host_link`.
+    fn run_host_effect(&mut self, effect: Effect) -> Option<AppAction> {
+        let s = &self.services;
+        match effect {
+            Effect::LoadPairedHosts => Some(AppAction::PairedHostsLoaded(s.paired_hosts.load())),
+            Effect::SavePairedHosts { hosts, then } => Some(AppAction::PairedHostsSaved {
+                result: s.paired_hosts.save(&hosts),
+                hosts,
+                then,
+            }),
+            Effect::LookUpHost(addresses) => {
+                s.host_link.lookup(addresses);
+                None
+            }
+            Effect::PairHost(request) => {
+                s.host_link.pair(request);
+                None
+            }
+            Effect::ForgetHostToken(token_id) => {
+                let account = crate::ports::paired_hosts::token_account(token_id);
+                failed(
+                    s.secrets.delete(&account),
+                    || "forget a paired host's token",
+                )
+            }
+            Effect::ReadHostTicket { host, ticket } => {
+                s.host_link.read(host, ticket);
+                None
+            }
+            Effect::FollowHosts(watches) => {
+                s.host_link.follow(watches);
+                None
+            }
+            _ => unreachable!("not a paired-host effect"),
+        }
+    }
+
+    /// What the paired-host link found since the last frame, each one an
+    /// action.
+    pub fn poll_host_link(&mut self) {
+        use crate::ports::paired_hosts::HostEvent;
+        for event in self.services.host_link.poll() {
+            self.dispatch(match event {
+                HostEvent::Found(result) => AppAction::HostFound(result),
+                HostEvent::Paired(result) => AppAction::HostPaired(result),
+                HostEvent::Report { server_id, report } => {
+                    AppAction::HostReported { server_id, report }
+                }
+            });
+        }
+    }
+
     /// The update's steps: the check and the download on threads of
     /// their own, answering through `update_results`; the install on
     /// the frame, since it only arranges the swap.
@@ -1959,6 +2023,7 @@ impl eframe::App for SwitchboardApp {
         self.drain_diffs();
         let host_answered = self.drain_host_work();
         self.drain_conversations();
+        self.poll_host_link();
         let answered: Vec<AppAction> = self.update_results.rx.try_iter().collect();
         for action in answered {
             self.dispatch(action);
@@ -5406,10 +5471,17 @@ impl SwitchboardApp {
         } else {
             name.as_str()
         };
+        // An optional narrower scope: an unknown word reads as `read`,
+        // and no field keeps the window's.
+        let asked = match field("scope").as_str() {
+            "" => None,
+            "control" => Some(Scope::Control),
+            _ => Some(Scope::Read),
+        };
         let token = remote::bearer_token();
-        let device = self
-            .core
-            .new_device(name, remote::token_sha256(&token), now.wall);
+        let device =
+            self.core
+                .new_device_asking(name, remote::token_sha256(&token), now.wall, asked);
         // A browser asks for its token as a cookie its script cannot
         // read; the body then leaves the token out, so the page never
         // holds it.
@@ -5848,10 +5920,12 @@ impl SwitchboardApp {
             return self.agent_items_masked(session, token, now).map_or_else(
                 wire::Reply::failed,
                 |(_, items)| {
-                    let (codex, runner_down) = parse_uuid("session", session)
-                        .map_or((false, false), |id| self.core.waits_context(RecordId(id)));
+                    let (codex, down) = parse_uuid("session", session)
+                        .map_or((false, Vec::new()), |id| {
+                            self.core.waits_context(RecordId(id))
+                        });
                     wire::Reply::Text {
-                        text: crate::core::ticket_waits::waits_text(&items, codex, runner_down),
+                        text: crate::core::ticket_waits::waits_text(&items, codex, &down),
                     }
                 },
             );

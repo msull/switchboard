@@ -14,6 +14,25 @@ pub struct VoiceDraft {
     pub key: String,
 }
 
+/// The two sides of the remote port: the devices this Mac serves, and
+/// the hosts it paired with.
+fn remote_items(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
+    if theme::ghost(ui, "Remote devices…")
+        .on_hover_text("Pair a device, choose what it may do, revoke it")
+        .clicked()
+    {
+        cx.state.remote_dialog = Some(super::remote::RemoteDraft::open(cx.core));
+        ui.close();
+    }
+    if theme::ghost(ui, "Paired hosts…")
+        .on_hover_text("Pair with another Mac so a standing agent can wait on its tickets")
+        .clicked()
+    {
+        cx.state.hosts_dialog = Some(super::hosts::HostsDraft::default());
+        ui.close();
+    }
+}
+
 /// The Settings menu: theme, editor command, environment.
 /// Compact draws only a glyph, for the narrow rail.
 pub fn settings_menu(
@@ -63,13 +82,7 @@ pub fn settings_menu(
                 cx.state.env_dialog = Some(super::env::EnvDraft::global(cx.core, cx.services));
                 ui.close();
             }
-            if theme::ghost(ui, "Remote devices…")
-                .on_hover_text("Pair a device, choose what it may do, revoke it")
-                .clicked()
-            {
-                cx.state.remote_dialog = Some(super::remote::RemoteDraft::open(cx.core));
-                ui.close();
-            }
+            remote_items(cx, ui);
             restart_host_item(cx, ui);
             // `switchboard-env`'s setup commands are accepted only while
             // this is open, so an agent cannot grant itself credentials.

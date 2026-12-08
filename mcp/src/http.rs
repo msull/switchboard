@@ -172,6 +172,53 @@ fn connect_reporting(
     result
 }
 
+/// A TLS connection over `config` to the first of `addresses` that
+/// answers, with `timeout` on every read and write and
+/// `CONNECT_TIMEOUT` on each connect; and the stored address that
+/// answered. Nothing is reported to the app: the app itself calls this
+/// for the hosts it paired with, and says the refusal in its own words.
+pub fn connect_config(
+    addresses: &[String],
+    config: &Arc<ClientConfig>,
+    timeout: Duration,
+) -> Result<(Tls, String), Failure> {
+    connect_with(addresses, config, timeout, &TcpStream::connect_timeout)
+}
+
+/// One request over `config`, as [`request`] makes it over the pin.
+pub fn request_config(
+    addresses: &[String],
+    config: &Arc<ClientConfig>,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<Reply, Failure> {
+    let (s, address) = connect_config(addresses, config, TIMEOUT)?;
+    request_on(s, address, method, path, bearer, body)
+}
+
+/// One request on a stream already connected to `address`: a caller
+/// that looked at the connection first (the certificate it showed)
+/// sends its request on the same one.
+pub fn request_on(
+    s: Tls,
+    address: String,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<Reply, Failure> {
+    // Once connected, any failure leaves the request's fate unknown.
+    exchange(s, address, method, path, bearer, body).map_err(|e| match e {
+        Failure::Io(e) => Failure::Unanswered(e),
+        other => other,
+    })
+}
+
+/// Every address is tried before a key other than the pinned one is
+/// the answer: an address that now reaches another machine must not
+/// hide a later one that still reaches the host.
 fn connect_with(
     addresses: &[String],
     config: &Arc<ClientConfig>,
@@ -179,6 +226,7 @@ fn connect_with(
     dial: Dial<'_>,
 ) -> Result<(Tls, String), Failure> {
     let mut last = Failure::Io("no address".into());
+    let mut other_key = false;
     for address in addresses {
         let addrs = match address.to_socket_addrs() {
             Ok(a) => dial_order(a.collect()),
@@ -201,12 +249,12 @@ fn connect_with(
             };
             match handshake(tcp, config, timeout) {
                 Ok(tls) => return Ok((tls, address.clone())),
-                Err(Failure::Pin) => return Err(Failure::Pin),
+                Err(Failure::Pin) => other_key = true,
                 Err(e) => last = e,
             }
         }
     }
-    Err(last)
+    Err(if other_key { Failure::Pin } else { last })
 }
 
 fn handshake(
@@ -236,11 +284,7 @@ pub fn request(
     body: Option<&serde_json::Value>,
 ) -> Result<Reply, Failure> {
     let (s, address) = connect(addresses, spki_sha256, TIMEOUT)?;
-    // Once connected, any failure leaves the request's fate unknown.
-    exchange(s, address, method, path, bearer, body).map_err(|e| match e {
-        Failure::Io(e) => Failure::Unanswered(e),
-        other => other,
-    })
+    request_on(s, address, method, path, bearer, body)
 }
 
 /// The request written on a connected stream and its reply read.
@@ -475,5 +519,24 @@ mod tests {
         .unwrap();
         assert_eq!(answered, server.to_string());
         assert_eq!(*told.borrow(), Vec::new());
+    }
+
+    #[test]
+    fn a_wrong_key_at_one_address_does_not_hide_the_right_one_at_the_next() {
+        let (stranger, _) = tls_server();
+        let (server, pin) = tls_server();
+        let config = pinned_client(&pin).unwrap();
+        let addresses = [stranger.to_string(), server.to_string()];
+        let (_, answered) = connect_config(&addresses, &config, TIMEOUT).unwrap();
+        assert_eq!(answered, server.to_string());
+
+        let (stranger, _) = tls_server();
+        let err = connect_config(
+            &[stranger.to_string(), "127.0.0.1:1".into()],
+            &config,
+            TIMEOUT,
+        )
+        .unwrap_err();
+        assert_eq!(err, Failure::Pin, "another key shown and none pinned");
     }
 }

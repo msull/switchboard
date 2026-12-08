@@ -11,6 +11,7 @@ pub mod events;
 pub mod host;
 pub mod items;
 pub mod opener;
+pub mod paired_hosts;
 pub mod project_config;
 pub mod remote;
 pub mod round_files;

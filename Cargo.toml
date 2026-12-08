@@ -62,6 +62,9 @@ serde_json = "1"
 sha2 = "0.11"
 similar = "3.2"
 switchboard-control = { path = "control" }
+# The pinned HTTPS client the app reads paired hosts with, so no third
+# copy of it is written.
+switchboard-mcp = { path = "mcp" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rlimit = "0.12.0"
 # No libudev, so Linux CI builds it; macOS lists ports through IOKit.
@@ -84,7 +87,6 @@ objc2-foundation = { version = "0.3", features = ["NSString"] }
 security-framework = "3"
 
 [dev-dependencies]
-switchboard-mcp = { path = "mcp" }
 egui_kittest = { version = "0.37", features = ["eframe"] }
 tempfile = "3"
 

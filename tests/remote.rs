@@ -539,6 +539,51 @@ fn pair(port: &mut Port, code: &str, scope: Scope, name: &str) -> String {
     reply["body"]["token"].as_str().unwrap().to_owned()
 }
 
+/// A pairing may ask for a scope: it gets the narrower of that and the
+/// window's, an unknown word reads as `read`, and no field keeps the
+/// window's. The agent mark stays as the window set it.
+#[test]
+fn a_pairing_asks_for_a_narrower_scope_and_never_gets_a_wider_one() {
+    let cases = [
+        (Scope::Control, None, "control"),
+        (Scope::Control, Some("read"), "read"),
+        (Scope::Control, Some("control"), "control"),
+        (Scope::Control, Some("admin"), "read"),
+        (Scope::Read, Some("control"), "read"),
+        (Scope::Read, None, "read"),
+    ];
+    for (window, asked, granted) in cases {
+        let mut port = port();
+        port.app.dispatch(AppAction::OpenPairing {
+            code: "ABCD2345".into(),
+            scope: window,
+            agent: true,
+        });
+        let spki = port
+            .remote
+            .state()
+            .identity
+            .as_ref()
+            .unwrap()
+            .spki_sha256
+            .clone();
+        let mut body =
+            serde_json::json!({ "code": "ABCD2345", "device_name": "desk", "spki_sha256": spki });
+        if let Some(asked) = asked {
+            body["scope"] = asked.into();
+        }
+        let (status, reply) = call(&mut port, "POST", "/api/v1/pair", None, &body.to_string());
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            reply["body"]["scope"], granted,
+            "{window:?} asked {asked:?}"
+        );
+        let device = port.remote.state().devices.last().cloned().unwrap();
+        assert_eq!(device.scope.word(), granted);
+        assert!(device.agent, "the window's mark stays");
+    }
+}
+
 #[test]
 fn info_is_served_to_anyone_and_every_other_read_is_refused_unpaired() {
     let mut port = port();
@@ -2778,6 +2823,7 @@ fn tickets_status() -> switchboard::ports::dispatch::Status {
                 decisions: vec![DecisionView {
                     multiple: true,
                     recommendation: Some("frontend".into()),
+                    head: Some("abcdef1234567890".into()),
                     ..decision("d1", "t1", "lanes", &["backend", "frontend"])
                 }],
                 lanes: vec![LaneView {
@@ -2881,6 +2927,11 @@ fn tickets_are_listed_with_their_standing_and_read_alone() {
     let (status, reply) = get(&mut port, "/api/v1/dispatch/tickets/t1", t);
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["body"]["body"], "Each entry in its own file.");
+    // The decision's head, for a paired Mac's ticket wait; a decision
+    // with none leaves the field out.
+    assert_eq!(reply["body"]["decisions"][0]["head"], "abcdef1234567890");
+    let (_, t2) = get(&mut port, "/api/v1/dispatch/tickets/t2", t);
+    assert!(t2["body"]["decisions"][0].get("head").is_none(), "{t2}");
     assert_eq!(reply["body"]["attempts"][0]["session"], "worker-session-id");
     assert_eq!(reply["body"]["lanes"][0]["branch"], "t1-frontend");
     let (status, reply) = get(&mut port, "/api/v1/dispatch/tickets/nope", t);

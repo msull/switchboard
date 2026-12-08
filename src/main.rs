@@ -12,6 +12,7 @@ use switchboard::adapters::dispatch::DispatchSocket;
 use switchboard::adapters::ghostty::MacOpener;
 use switchboard::adapters::git::GitChanges;
 use switchboard::adapters::hooks::{HookLog, WakeSocket, write_hook_settings};
+use switchboard::adapters::paired_hosts::PairedHostFiles;
 use switchboard::adapters::project_config::FileConfigReader;
 use switchboard::adapters::store::JsonStore;
 use switchboard::adapters::tmux::TmuxHost;
@@ -237,6 +238,7 @@ fn main() -> eframe::Result {
             let wake = wake_socket(&data_dir, &cc.egui_ctx);
             let controller = controller(&cc.egui_ctx);
             let operations = operations_log(&data_dir);
+            let secrets = secret_store();
             let services = Services {
                 store: Box::new(store),
                 host: std::sync::Arc::new(host),
@@ -246,7 +248,8 @@ fn main() -> eframe::Result {
                 ),
                 opener: Box::new(MacOpener::detect()),
                 transcripts: std::sync::Arc::new(ClaudeTranscripts),
-                secrets: secret_store(),
+                secrets: secrets.clone(),
+                host_link: Box::new(host_link(secrets, &cc.egui_ctx)),
                 project_config: Box::new(FileConfigReader::new()),
                 standing: Box::new(
                     switchboard::adapters::standing::StandingDirs::new(data_dir.clone())
@@ -270,6 +273,7 @@ fn main() -> eframe::Result {
                 )),
                 dispatch: Some(Box::new(DispatchSocket::detect())),
                 wake,
+                paired_hosts: Box::new(PairedHostFiles::new(data_dir.clone())),
             };
             let mut app = SwitchboardApp::with_services(services);
             app.ui_state.item_helper = item_helper;
@@ -290,6 +294,19 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(app))
         }),
+    )
+}
+
+/// The paired hosts' link: its pairings' tokens in `secrets`, and a
+/// repaint for each thing it reports.
+fn host_link(
+    secrets: std::sync::Arc<dyn switchboard::ports::secrets::SecretStore>,
+    ctx: &egui::Context,
+) -> switchboard::adapters::paired_hosts::HostThreads {
+    let ctx = ctx.clone();
+    switchboard::adapters::paired_hosts::HostThreads::new(
+        secrets,
+        std::sync::Arc::new(move || ctx.request_repaint()),
     )
 }
 

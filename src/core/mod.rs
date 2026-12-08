@@ -14,6 +14,7 @@ pub mod grid;
 pub mod items;
 pub mod lan;
 pub mod model;
+pub mod paired_hosts;
 pub mod reconcile;
 pub mod remote;
 pub mod revision;

@@ -69,8 +69,8 @@ impl Default for Listen {
     }
 }
 
-/// What a paired device may do. Set in the host's dialog, never over
-/// the port.
+/// What a paired device may do. Set in the host's dialog; a pairing
+/// request may ask for less than its window grants, never more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {

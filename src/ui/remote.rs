@@ -343,7 +343,7 @@ fn qr_texture(ctx: &Context, payload: &str) -> Option<egui::TextureHandle> {
 
 /// The first sixteen hex digits of a key hash in groups of four: what
 /// a person compares against the client's screen.
-fn short_hash(hex: &str) -> String {
+pub(super) fn short_hash(hex: &str) -> String {
     hex.chars()
         .take(16)
         .collect::<Vec<_>>()

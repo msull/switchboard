@@ -35,6 +35,10 @@ pub struct TicketDecision {
     pub needs_note: Vec<String>,
     /// Where a note with each option goes, or went with the answer.
     pub note_routes: Vec<TicketNoteRoute>,
+    /// The head of the attempt the decision is about, when it has one;
+    /// left out when none, so a reader of an older host sees the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// Where a note given with `answer` goes: the stages that read it, or
@@ -95,6 +99,7 @@ impl From<&DecisionView> for TicketDecision {
                     refusal: r.refusal.clone(),
                 })
                 .collect(),
+            head: d.head.clone(),
         }
     }
 }

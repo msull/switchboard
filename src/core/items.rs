@@ -155,8 +155,9 @@ impl TicketWhat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketWait {
     pub ticket: String,
-    /// The host the ticket runs on; `None` is this one, and the only
-    /// one served.
+    /// The host the ticket runs on: `None` is this one, else a paired
+    /// host's `server_id` as text, which a rename on that host never
+    /// changes. An older build skips such a wait.
     #[serde(default)]
     pub host: Option<String>,
     pub what: TicketWhat,
@@ -1418,7 +1419,11 @@ fn list_line(i: &wire::ItemView) -> String {
             let _ = write!(line, " on {}", one_line(event));
         }
         if let Some(t) = &w.ticket {
-            let _ = write!(line, " on ticket {} ({})", one_line(&t.ticket), t.what);
+            let _ = write!(line, " on ticket {}", one_line(&t.ticket));
+            if let Some(host) = &t.host {
+                let _ = write!(line, " on {}", one_line(host));
+            }
+            let _ = write!(line, " ({})", t.what);
             if t.fired.is_some() {
                 line.push_str(" FIRED");
             }
@@ -1585,9 +1590,14 @@ fn fields(item: &wire::ItemView) -> Vec<Field> {
             push("event", one_line(event), false);
         }
         if let Some(t) = &w.ticket {
+            let on = t
+                .host
+                .as_deref()
+                .map(|h| format!(" on {}", one_line(h)))
+                .unwrap_or_default();
             push(
                 "ticket",
-                format!("{} ({})", one_line(&t.ticket), t.what),
+                format!("{}{on} ({})", one_line(&t.ticket), t.what),
                 false,
             );
             if let Some(fired) = &t.fired {
@@ -1821,9 +1831,12 @@ pub struct BoardItem {
     pub answer: Option<String>,
     /// The armed ticket wait, as `ticket 8a0dd2c1 (decision)`.
     pub ticket: Option<String>,
-    /// The ticket wait is armed and Dispatch's runner did not answer
-    /// the last status poll.
+    /// The ticket wait is armed on this Mac and Dispatch's runner did
+    /// not answer the last status poll.
     pub runner_down: bool,
+    /// The ticket wait is armed on a paired host that cannot fire it
+    /// now: the host, or its runner, is not answering.
+    pub host_chip: Option<&'static str>,
     /// The line a ticket wait fired with.
     pub fired: Option<String>,
     /// Where that line stands: waits to be typed, sent, or not
@@ -1980,6 +1993,9 @@ impl AppCore {
             Ok(()) => {
                 self.ticket_saves_failing.remove(agent);
                 self.install_items(agent, store);
+                // A wait armed, fired or closed on another host changes
+                // what is followed.
+                self.follow_hosts(out);
                 match then {
                     ItemsThen::Nothing => {}
                     ItemsThen::Reply { op, text } => {
@@ -2388,6 +2404,7 @@ impl AppCore {
                 answer: item.answer.as_ref().map(|a| a.words.clone()),
                 ticket: None,
                 runner_down: false,
+                host_chip: None,
                 fired: None,
                 delivery: None,
                 other: (item.state == ItemState::NeedsAnswer
@@ -2397,7 +2414,7 @@ impl AppCore {
                 .then_some(OtherChoice { disabled: gate }),
                 changed: item.amended_since_seen(),
             };
-            let row = ticket_row(row, item, codex, runner_down);
+            let row = ticket_row(row, item, codex, runner_down, self);
             match (item.state, row.answer.is_some() || row.fired.is_some()) {
                 (_, true) => board.answered.push(row),
                 (ItemState::Waiting, false) => board.waiting.push(row),
@@ -2428,11 +2445,12 @@ impl AppCore {
     #[must_use]
     pub fn item_views(&self, agent: &str, now: SystemTime) -> Option<Vec<wire::ItemView>> {
         self.standing_named(agent)?;
-        Some(
-            self.standing_items(agent)
-                .map(|s| s.items.iter().map(|i| item_view(i, now)).collect())
-                .unwrap_or_default(),
-        )
+        let mut views: Vec<wire::ItemView> = self
+            .standing_items(agent)
+            .map(|s| s.items.iter().map(|i| item_view(i, now)).collect())
+            .unwrap_or_default();
+        self.name_wait_hosts(&mut views);
+        Some(views)
     }
 
     /// The record of the standing agent called `name` (any case), if it
@@ -2487,10 +2505,13 @@ impl AppCore {
         let Some(op) = self.quiet_op.clone() else {
             return;
         };
-        let armed = match self.arm_ticket_wait(id, store, &call) {
+        let armed = match self.arm_ticket_wait(id, store, &call, now) {
             Ok(armed) => armed,
-            Err(e) => {
+            Err((e, read)) => {
                 self.error(e);
+                if let Some((host, ticket)) = read {
+                    self.start_host_read(host, ticket, out);
+                }
                 return;
             }
         };
@@ -2533,7 +2554,9 @@ impl AppCore {
             .items
             .get(&agent)
             .ok_or_else(|| format!("{agent}'s items file could not be read"))?;
-        let views = store.items.iter().map(|i| item_view(i, now)).collect();
+        let mut views: Vec<wire::ItemView> =
+            store.items.iter().map(|i| item_view(i, now)).collect();
+        self.name_wait_hosts(&mut views);
         Ok((agent, views))
     }
 
@@ -2555,7 +2578,13 @@ impl AppCore {
 
 /// `row` with its item's ticket wait: armed, with the runner's
 /// standing, or fired, with where its line stands.
-fn ticket_row(mut row: BoardItem, item: &Item, codex: bool, runner_down: bool) -> BoardItem {
+fn ticket_row(
+    mut row: BoardItem,
+    item: &Item,
+    codex: bool,
+    runner_down: bool,
+    core: &AppCore,
+) -> BoardItem {
     let Some(t) = item.waits_on.as_ref().and_then(|w| w.ticket.as_ref()) else {
         return row;
     };
@@ -2563,10 +2592,21 @@ fn ticket_row(mut row: BoardItem, item: &Item, codex: bool, runner_down: bool) -
         return row;
     }
     match &t.fired {
-        None => {
-            row.ticket = Some(format!("ticket {} ({})", t.ticket, t.what.word()));
-            row.runner_down = runner_down;
-        }
+        None => match &t.host {
+            None => {
+                row.ticket = Some(format!("ticket {} ({})", t.ticket, t.what.word()));
+                row.runner_down = runner_down;
+            }
+            Some(host) => {
+                row.ticket = Some(format!(
+                    "ticket {} on {} ({})",
+                    t.ticket,
+                    core.wait_host_name(host),
+                    t.what.word()
+                ));
+                row.host_chip = core.wait_host_chip(host);
+            }
+        },
         Some(f) => {
             row.fired = Some(f.line.clone());
             row.delivery = Some(match (codex, f.sent) {

@@ -1465,13 +1465,17 @@ fn store_loaded_installs_workspaces_and_notices() {
         })),
         Clock::at(0),
     );
-    // Loading launches nothing; it only asks for each definition file.
+    // Loading launches nothing; it only asks for each definition file,
+    // and for the paired hosts.
     assert_eq!(
         effects,
-        vec![Effect::ReadProjectConfig {
-            project: w.project.id,
-            root: w.project.root.clone(),
-        }],
+        vec![
+            Effect::ReadProjectConfig {
+                project: w.project.id,
+                root: w.project.root.clone(),
+            },
+            Effect::LoadPairedHosts,
+        ],
         "{effects:?}"
     );
     assert_eq!(core.workspaces(), &[w]);
@@ -13935,7 +13939,7 @@ mod remote {
 
         open_pairing(&mut core, 1_000);
         lock(&mut core);
-        let made = core.new_device("iPad", "h".into(), Clock::at(1_400).wall);
+        let made = core.new_device_asking("iPad", "h".into(), Clock::at(1_400).wall, None);
         core.dispatch(AppAction::Paired(made), Clock::at(1_400));
         assert!(core.pairing().is_none());
 
@@ -14029,7 +14033,7 @@ mod remote {
             },
             Clock::at(1_000),
         );
-        let made = core.new_device("  iPad  ", "h2".into(), Clock::at(1_001).wall);
+        let made = core.new_device_asking("  iPad  ", "h2".into(), Clock::at(1_001).wall, None);
         assert_eq!(made.name, "iPad");
         assert_eq!(made.scope, Scope::Control, "the window's scope");
         assert_eq!(made.token_sha256, "h2");
@@ -14042,7 +14046,8 @@ mod remote {
             "{e:?}"
         );
         assert_eq!(
-            core.new_device("x", "h3".into(), Clock::at(0).wall).scope,
+            core.new_device_asking("x", "h3".into(), Clock::at(0).wall, None)
+                .scope,
             Scope::Read
         );
     }
@@ -14062,11 +14067,15 @@ mod remote {
                 Clock::at(1_000),
             );
             assert_eq!(core.pairing().unwrap().agent, agent);
-            let made = core.new_device("laptop", "h".into(), Clock::at(1_001).wall);
+            let made = core.new_device_asking("laptop", "h".into(), Clock::at(1_001).wall, None);
             assert_eq!(made.agent, agent);
         }
         core.dispatch(AppAction::ClosePairing, Clock::at(1_002));
-        assert!(!core.new_device("x", "h".into(), Clock::at(0).wall).agent);
+        assert!(
+            !core
+                .new_device_asking("x", "h".into(), Clock::at(0).wall, None)
+                .agent
+        );
     }
 
     #[test]
@@ -19416,7 +19425,7 @@ mod items {
                 .agent_items(id, TOKEN, Clock::at(5).wall)
                 .expect("the agent's items");
             let (codex, runner_down) = core.waits_context(id);
-            crate::core::ticket_waits::waits_text(&items, codex, runner_down)
+            crate::core::ticket_waits::waits_text(&items, codex, &runner_down)
         }
 
         const SPENT: &str = "This wait has fired and is no longer armed: arm it again or close";
@@ -19463,10 +19472,7 @@ mod items {
             assert!(reply.contains("runner is not answering"), "{reply}");
             poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 20);
             let reply = refused(&mut core, wait_on("D1", "t1", None, Some("studio")), 21);
-            assert!(
-                reply.contains("waiting on another host's ticket is not supported yet"),
-                "{reply}"
-            );
+            assert!(reply.contains("no other host can be named"), "{reply}");
             let reply = refused(&mut core, wait_on("D1", "t9", None, None), 22);
             assert!(reply.contains("no ticket t9"), "{reply}");
             let reply = refused(&mut core, wait_on("D1", "t1", Some("soon"), None), 23);
@@ -20180,6 +20186,731 @@ mod items {
         fn the_waits_list_says_when_there_are_none() {
             let (core, id) = core_with(agent(), true);
             assert_eq!(waits_list(&core, id), "no armed waits");
+        }
+
+        /// Waits on a ticket that runs on a paired host.
+        mod paired {
+            use super::*;
+            use crate::core::paired_hosts::{HOST_DOWN_CHIP, HOST_RUNNER_DOWN_CHIP, HostsThen};
+            use crate::ports::paired_hosts::{Broken, HostReport, HostTicket, PairedHost};
+            use crate::ports::remote::Scope;
+            use uuid::Uuid;
+
+            const STUDIO: Uuid = Uuid::from_u128(0x5);
+            const TOKEN_ID: Uuid = Uuid::from_u128(0x7);
+
+            fn studio() -> PairedHost {
+                PairedHost {
+                    server_id: STUDIO,
+                    name: "studio".into(),
+                    addresses: vec!["studio.local:43187".into()],
+                    scope: Scope::Read,
+                    paired: Clock::at(0).wall,
+                    token_id: TOKEN_ID,
+                    broken: None,
+                }
+            }
+
+            /// A standing agent with the question D1 and `studio` paired.
+            fn paired_core(hosts: Vec<PairedHost>) -> (AppCore, RecordId) {
+                let (mut core, id) = core_with(agent(), true);
+                core.dispatch(AppAction::PairedHostsLoaded(Ok(hosts)), Clock::at(2));
+                call_ok(&mut core, id, "q", question("Merge?"), 3);
+                (core, id)
+            }
+
+            fn report(core: &mut AppCore, report: HostReport, at: u64) -> Vec<Effect> {
+                let effects = core.dispatch(
+                    AppAction::HostReported {
+                        server_id: STUDIO,
+                        report,
+                    },
+                    Clock::at(at),
+                );
+                settle(core, effects, at)
+            }
+
+            fn read(
+                core: &mut AppCore,
+                view: Option<TicketView>,
+                connected: bool,
+                at: u64,
+            ) -> Vec<Effect> {
+                report(
+                    core,
+                    HostReport::Ticket {
+                        ticket: "t1".into(),
+                        read: HostTicket {
+                            connected,
+                            view: view.map(Box::new),
+                        },
+                    },
+                    at,
+                )
+            }
+
+            /// One arm on `studio`: the reply (or `refused: ...`) and
+            /// whether it asked for a read.
+            fn try_arm(
+                core: &mut AppCore,
+                id: RecordId,
+                what: Option<&str>,
+                at: u64,
+            ) -> (String, bool) {
+                let op = format!("arm-{at}");
+                let effects = control(core, id, &op, wait_on("D1", "t1", what, Some("Studio")), at);
+                let asked = effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::ReadHostTicket { ticket, .. } if ticket == "t1"));
+                if !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::SaveItems { .. }))
+                {
+                    let outcome = core.take_control_outcome(&op).expect("outcome");
+                    return (
+                        format!("refused: {}", outcome.error.unwrap_or_default()),
+                        asked,
+                    );
+                }
+                settle(core, effects, at);
+                let outcome = core.take_control_outcome(&op).expect("outcome");
+                (outcome.text.unwrap_or_default(), asked)
+            }
+
+            /// Armed on `studio`: refused once while it reads, then armed.
+            fn armed_remote(what: Option<&str>) -> (AppCore, RecordId) {
+                let (mut core, id) = paired_core(vec![studio()]);
+                let (reply, asked) = try_arm(&mut core, id, what, 10);
+                assert!(reply.contains("run the same command again"), "{reply}");
+                assert!(asked);
+                read(&mut core, Some(ticket("t1", "active", 0)), true, 12_000);
+                let (reply, _) = try_arm(&mut core, id, what, 13_000);
+                assert!(
+                    reply.starts_with("D1 waiting on ticket t1 on studio"),
+                    "{reply}"
+                );
+                (core, id)
+            }
+
+            #[test]
+            fn the_first_arm_reads_and_the_rerun_after_the_report_arms() {
+                let (mut core, id) = paired_core(vec![studio()]);
+                let (reply, asked) = try_arm(&mut core, id, None, 10);
+                assert!(
+                    reply.contains("reading ticket t1 on studio; no wait was armed yet"),
+                    "{reply}"
+                );
+                assert!(asked, "the refusal starts a read");
+                let (_, asked) = try_arm(&mut core, id, None, 20);
+                assert!(!asked, "one read at a time");
+                read(&mut core, Some(ticket("t1", "active", 1)), true, 5_000);
+                let (reply, _) = try_arm(&mut core, id, None, 6_000);
+                assert!(
+                    reply.starts_with("D1 waiting on ticket t1 on studio (decision)"),
+                    "{reply}"
+                );
+                let wait = wait_of(&core, "D1");
+                assert_eq!(wait.host.as_deref(), Some(STUDIO.to_string().as_str()));
+                assert_eq!(wait.stage, 1);
+                // Helper reads name the host, never its id.
+                let list = waits_list(&core, id);
+                assert!(
+                    list.contains("armed on ticket t1 on studio (decision)"),
+                    "{list}"
+                );
+                assert!(!list.contains(&STUDIO.to_string()), "{list}");
+                let row = &core
+                    .item_board("ops", Clock::at(6_000).wall, UNIX_EPOCH)
+                    .waiting[0];
+                assert_eq!(
+                    row.ticket.as_deref(),
+                    Some("ticket t1 on studio (decision)")
+                );
+                assert_eq!(row.host_chip, None);
+                assert!(!row.runner_down);
+            }
+
+            #[test]
+            fn each_kind_of_read_refuses_with_its_reason() {
+                let (mut core, id) = paired_core(vec![studio()]);
+                read(&mut core, Some(ticket("t1", "active", 0)), false, 1_000);
+                let (reply, asked) = try_arm(&mut core, id, None, 1_100);
+                assert!(
+                    reply.contains("studio's Dispatch runner is not answering"),
+                    "{reply}"
+                );
+                assert!(asked);
+                read(&mut core, None, true, 2_000);
+                let (reply, _) = try_arm(&mut core, id, None, 2_100);
+                assert!(reply.contains("studio has no ticket t1"), "{reply}");
+                report(
+                    &mut core,
+                    HostReport::Silent("connection refused".into()),
+                    3_000,
+                );
+                let (reply, _) = try_arm(&mut core, id, None, 3_100);
+                assert!(
+                    reply.contains("studio is not answering (connection refused)"),
+                    "{reply}"
+                );
+                report(
+                    &mut core,
+                    HostReport::Reached {
+                        name: "studio".into(),
+                        tickets: false,
+                    },
+                    4_000,
+                );
+                let (reply, asked) = try_arm(&mut core, id, None, 4_100);
+                assert!(reply.contains("too old to serve tickets"), "{reply}");
+                assert!(asked, "it may have been updated since");
+                report(
+                    &mut core,
+                    HostReport::Reached {
+                        name: "studio".into(),
+                        tickets: true,
+                    },
+                    5_000,
+                );
+                read(&mut core, Some(ticket("t1", "active", 0)), true, 5_100);
+                let (reply, _) = try_arm(&mut core, id, None, 5_200);
+                assert!(reply.starts_with("D1 waiting"), "{reply}");
+            }
+
+            #[test]
+            fn settings_says_connected_only_of_a_followed_host() {
+                let standing = |core: &AppCore| core.paired_host_standing(&studio());
+                let idle = "idle: no wait is armed on it";
+                let (mut core, _) = paired_core(vec![studio()]);
+                read(&mut core, None, true, 1_000);
+                assert_eq!(standing(&core), idle, "a one-shot read holds nothing");
+                report(&mut core, HostReport::Silent("no route".into()), 2_000);
+                assert_eq!(standing(&core), idle);
+
+                let s = store(&armed_remote(None).0);
+                let (mut core, _) = core_with(agent(), true);
+                core.dispatch(
+                    AppAction::ItemsLoaded {
+                        agent: "ops".into(),
+                        result: Ok(Some(s)),
+                    },
+                    Clock::at(3),
+                );
+                core.dispatch(
+                    AppAction::PairedHostsLoaded(Ok(vec![studio()])),
+                    Clock::at(4),
+                );
+                assert_eq!(standing(&core), "connecting");
+                report(
+                    &mut core,
+                    HostReport::Reached {
+                        name: "studio".into(),
+                        tickets: true,
+                    },
+                    5,
+                );
+                assert_eq!(standing(&core), "connected");
+                report(&mut core, HostReport::Silent("timed out".into()), 6);
+                assert_eq!(standing(&core), "not answering: timed out");
+            }
+
+            #[test]
+            fn a_silent_report_discards_a_good_read() {
+                let (mut core, id) = paired_core(vec![studio()]);
+                read(&mut core, Some(ticket("t1", "active", 0)), true, 1_000);
+                report(&mut core, HostReport::Silent("no route".into()), 1_500);
+                let (reply, _) = try_arm(&mut core, id, None, 2_000);
+                assert!(reply.starts_with("refused"), "{reply}");
+                assert!(reply.contains("not answering"), "{reply}");
+            }
+
+            #[test]
+            fn a_read_goes_stale_after_thirty_seconds_unless_a_live_follow_keeps_it() {
+                let (mut core, id) = paired_core(vec![studio()]);
+                read(&mut core, Some(ticket("t1", "active", 0)), true, 1_000);
+                let (reply, asked) = try_arm(&mut core, id, None, 32_000);
+                assert!(reply.contains("reading ticket t1"), "31 s old: {reply}");
+                assert!(asked);
+                // Armed through a fresh read, then followed live.
+                read(&mut core, Some(ticket("t1", "active", 0)), true, 33_000);
+                let (reply, _) = try_arm(&mut core, id, None, 34_000);
+                assert!(reply.starts_with("D1 waiting"), "{reply}");
+                tick(&mut core, 35_000);
+                report(
+                    &mut core,
+                    HostReport::Reached {
+                        name: "studio".into(),
+                        tickets: true,
+                    },
+                    36_000,
+                );
+                // Re-armed long after the last read: the live follow
+                // keeps it current.
+                let (reply, _) = try_arm(&mut core, id, Some("stage"), 200_000);
+                assert!(
+                    reply.starts_with("D1 waiting on ticket t1 on studio (stage)"),
+                    "{reply}"
+                );
+            }
+
+            #[test]
+            fn a_host_is_named_local_by_id_or_by_name_and_ambiguity_is_refused() {
+                let other = PairedHost {
+                    server_id: Uuid::from_u128(0x9),
+                    token_id: Uuid::from_u128(0xa),
+                    name: "STUDIO".into(),
+                    ..studio()
+                };
+                let (core, _) = paired_core(vec![studio()]);
+                assert_eq!(core.resolve_wait_host("local"), Ok(None));
+                assert_eq!(core.resolve_wait_host("STUDIO"), Ok(Some(studio())));
+                assert_eq!(
+                    core.resolve_wait_host(&STUDIO.to_string()),
+                    Ok(Some(studio()))
+                );
+                let e = core.resolve_wait_host("garage").unwrap_err();
+                assert!(e.contains("the paired hosts are studio"), "{e}");
+                let (core, _) = paired_core(vec![studio(), other.clone()]);
+                let e = core.resolve_wait_host("studio").unwrap_err();
+                assert!(e.contains("names more than one host"), "{e}");
+                assert!(e.contains(&other.server_id.to_string()), "{e}");
+                assert_eq!(
+                    core.resolve_wait_host(&other.server_id.to_string()),
+                    Ok(Some(other))
+                );
+                let broken = PairedHost {
+                    broken: Some(Broken::Refused),
+                    ..studio()
+                };
+                let (core, _) = paired_core(vec![broken]);
+                let e = core.resolve_wait_host("studio").unwrap_err();
+                assert!(e.contains("pairs it again"), "{e}");
+            }
+
+            #[test]
+            fn a_paired_host_with_this_macs_name_is_refused_as_ambiguous() {
+                let (mut core, _) = paired_core(vec![studio()]);
+                core.dispatch(
+                    AppAction::IdentityLoaded {
+                        identity: crate::ports::remote::Identity {
+                            schema_version: 1,
+                            server_id: Uuid::from_u128(0x99),
+                            server_name: "Studio".into(),
+                            certificate: String::new(),
+                            spki_sha256: String::new(),
+                            created: Clock::at(0).wall,
+                            listen: crate::ports::remote::Listen::default(),
+                        },
+                        devices: vec![],
+                        rotated: false,
+                    },
+                    Clock::at(3),
+                );
+                let e = core.resolve_wait_host("studio").unwrap_err();
+                assert!(e.contains("give --host one of local, "), "{e}");
+                let renamed = PairedHost {
+                    name: "garage".into(),
+                    ..studio()
+                };
+                core.dispatch(
+                    AppAction::PairedHostsLoaded(Ok(vec![renamed])),
+                    Clock::at(4),
+                );
+                assert_eq!(core.resolve_wait_host("studio"), Ok(None), "this Mac alone");
+            }
+
+            #[test]
+            fn a_decision_on_the_host_fires_with_the_host_in_the_line() {
+                let (mut core, _) = armed_remote(None);
+                let asking = TicketView {
+                    decisions: vec![pending("d1", "finalize", Some("abcdef1234567890"))],
+                    ..ticket("t1", "active", 0)
+                };
+                // Nothing fires while the host's runner is away.
+                read(&mut core, Some(asking.clone()), false, 20_000);
+                assert_eq!(fired_line(&core, "D1"), None);
+                read(&mut core, Some(asking), true, 21_000);
+                assert_eq!(
+                    fired_line(&core, "D1").as_deref(),
+                    Some(
+                        line(
+                            "D1",
+                            "ticket t1 on studio asks decision d1 (finalize) at head abcdef123456"
+                        )
+                        .as_str()
+                    )
+                );
+            }
+
+            #[test]
+            fn a_ticket_gone_from_a_connected_host_ends_the_wait() {
+                let (mut core, _) = armed_remote(None);
+                read(&mut core, None, true, 20_000);
+                assert_eq!(
+                    fired_line(&core, "D1").as_deref(),
+                    Some(
+                        line(
+                            "D1",
+                            "ticket t1 on studio is not in the runner's tickets; the wait ended"
+                        )
+                        .as_str()
+                    )
+                );
+            }
+
+            #[test]
+            fn a_mark_is_told_only_for_the_same_host() {
+                let (mut core, id) = armed_remote(None);
+                let asking = TicketView {
+                    decisions: vec![pending("d1", "finalize", None)],
+                    ..ticket("t1", "active", 0)
+                };
+                read(&mut core, Some(asking.clone()), true, 20_000);
+                assert!(fired_line(&core, "D1").is_some());
+                let (reply, _) = try_arm(&mut core, id, None, 21_000);
+                assert!(reply.starts_with("D1 waiting"), "{reply}");
+                assert_eq!(wait_of(&core, "D1").told, ["d1"]);
+                // The same id on this Mac is another ticket.
+                poll(&mut core, Some(vec![asking.clone()]), 22_000);
+                let reply = arm(&mut core, id, "D1", None, 22_100);
+                assert!(reply.starts_with("D1 waiting on ticket t1 ("), "{reply}");
+                let wait = wait_of(&core, "D1");
+                assert!(wait.told.is_empty(), "{:?}", wait.told);
+                poll(&mut core, Some(vec![asking]), 23_000);
+                assert!(
+                    wait_of(&core, "D1").fired.is_some(),
+                    "the local gate fires on the next poll"
+                );
+            }
+
+            #[test]
+            fn removal_and_a_broken_pairing_end_the_waits_with_no_next_step() {
+                let ended = |key: &str| {
+                    unmet(
+                        key,
+                        "ticket t1 on studio: the pairing with studio was removed; the wait ended",
+                        "decision",
+                    )
+                };
+                let (mut core, _) = armed_remote(None);
+                let effects =
+                    core.dispatch(AppAction::RemoveHostPairing(STUDIO), Clock::at(30_000));
+                let effects = settle(&mut core, effects, 30_000);
+                assert_eq!(
+                    fired_line(&core, "D1").as_deref(),
+                    Some(ended("D1").as_str())
+                );
+                let Some(Effect::SavePairedHosts { hosts, then }) = effects
+                    .iter()
+                    .find(|e| matches!(e, Effect::SavePairedHosts { .. }))
+                    .cloned()
+                else {
+                    panic!("{effects:?}")
+                };
+                assert!(hosts.is_empty());
+                assert_eq!(then, HostsThen::Forget { token_id: TOKEN_ID });
+                let after = core.dispatch(
+                    AppAction::PairedHostsSaved {
+                        hosts,
+                        result: Ok(()),
+                        then,
+                    },
+                    Clock::at(30_001),
+                );
+                assert!(
+                    after.contains(&Effect::ForgetHostToken(TOKEN_ID)),
+                    "{after:?}"
+                );
+
+                for why in [Broken::Refused, Broken::KeyChanged, Broken::TokenMissing] {
+                    let (mut core, _) = armed_remote(None);
+                    let effects = report(&mut core, HostReport::Broken(why), 30_000);
+                    assert_eq!(
+                        fired_line(&core, "D1").as_deref(),
+                        Some(ended("D1").as_str())
+                    );
+                    let saved = effects.iter().find_map(|e| match e {
+                        Effect::SavePairedHosts { hosts, .. } => Some(hosts.clone()),
+                        _ => None,
+                    });
+                    assert_eq!(
+                        saved.unwrap()[0].broken,
+                        Some(why),
+                        "the record stays, marked"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_tick_ends_waits_on_a_host_gone_from_the_file_but_not_on_an_unreadable_one() {
+                let (mut core, _) = armed_remote(None);
+                core.dispatch(AppAction::PairedHostsLoaded(Ok(vec![])), Clock::at(40_000));
+                let effects = tick(&mut core, 40_001);
+                settle(&mut core, effects, 40_001);
+                assert_eq!(
+                    fired_line(&core, "D1").as_deref(),
+                    Some(
+                        unmet(
+                            "D1",
+                            "ticket t1 on a host that is no longer paired; the wait ended",
+                            "decision"
+                        )
+                        .as_str()
+                    )
+                );
+
+                // An unreadable file: the core never loaded the pairings.
+                let (mut core, id) = core_with(agent(), true);
+                call_ok(&mut core, id, "q", question("Merge?"), 3);
+                let mut store = store(&core);
+                let item = store.items.iter_mut().find(|i| i.key == "D1").unwrap();
+                item.state = ItemState::Waiting;
+                item.waits_on = Some(crate::core::items::WaitsOn {
+                    due: None,
+                    event: None,
+                    next: NEXT.into(),
+                    authorized: false,
+                    ticket: Some(TicketWait {
+                        ticket: "t1".into(),
+                        host: Some(STUDIO.to_string()),
+                        what: TicketWhat::Decision,
+                        stage: 0,
+                        told: vec![],
+                        fired: None,
+                    }),
+                });
+                core.dispatch(
+                    AppAction::ItemsLoaded {
+                        agent: "ops".into(),
+                        result: Ok(Some(store)),
+                    },
+                    Clock::at(4),
+                );
+                core.dispatch(
+                    AppAction::PairedHostsLoaded(Err("malformed".into())),
+                    Clock::at(5),
+                );
+                let effects = tick(&mut core, 50_000);
+                assert!(
+                    !effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::SaveItems { .. } | Effect::FollowHosts(_))),
+                    "{effects:?}"
+                );
+                assert!(wait_of(&core, "D1").fired.is_none());
+            }
+
+            #[test]
+            fn a_silent_host_is_told_once_after_ten_minutes_and_raises_no_runner_notice() {
+                let said = |core: &AppCore| {
+                    core.notices()
+                        .iter()
+                        .filter(|n| n.text.contains("studio has not answered for 10 minutes"))
+                        .count()
+                };
+                let (mut core, id) = armed_remote(None);
+                report(&mut core, HostReport::Silent("timed out".into()), 20_000);
+                // The local runner is silent too: only a local wait is
+                // its business.
+                poll(&mut core, None, 21_000);
+                poll(&mut core, None, 100_000);
+                assert!(
+                    !core.notices().iter().any(|n| n.text == RUNNER_SILENT),
+                    "a remote wait raises no local notice"
+                );
+                // `/info` answering while every read fails is the same
+                // outage.
+                report(
+                    &mut core,
+                    HostReport::Reached {
+                        name: "studio".into(),
+                        tickets: true,
+                    },
+                    300_000,
+                );
+                assert_eq!(
+                    core.wait_host_chip(&STUDIO.to_string()),
+                    Some(HOST_DOWN_CHIP)
+                );
+                report(&mut core, HostReport::Silent("503: busy".into()), 300_001);
+                tick(&mut core, 619_000);
+                assert_eq!(said(&core), 0);
+                tick(&mut core, 620_000);
+                assert_eq!(said(&core), 1);
+                tick(&mut core, 900_000);
+                assert_eq!(said(&core), 1, "once per outage");
+                let row = &core
+                    .item_board("ops", Clock::at(900_000).wall, UNIX_EPOCH)
+                    .waiting[0];
+                assert_eq!(row.host_chip, Some(HOST_DOWN_CHIP));
+                let list = waits_list(&core, id);
+                assert!(list.contains("(studio is not answering)"), "{list}");
+                read(&mut core, Some(ticket("t1", "active", 0)), false, 901_000);
+                let row = &core
+                    .item_board("ops", Clock::at(901_000).wall, UNIX_EPOCH)
+                    .waiting[0];
+                assert_eq!(row.host_chip, Some(HOST_RUNNER_DOWN_CHIP));
+            }
+
+            #[test]
+            fn armed_waits_and_pairings_are_followed_and_the_last_close_empties_the_set() {
+                let (mut core, id) = armed_remote(None);
+                let effects = tick(&mut core, 14_000);
+                let follows: Vec<_> = effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        Effect::FollowHosts(w) => Some(w.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                // The arm's own save already handed the set over.
+                assert!(follows.is_empty(), "{follows:?}");
+                assert_eq!(core.host_follows().len(), 1);
+                assert_eq!(core.host_follows()[0].tickets, ["t1"]);
+                assert_eq!(core.host_follows()[0].host.server_id, STUDIO);
+                let effects = control(
+                    &mut core,
+                    id,
+                    "done",
+                    ItemCall::Done {
+                        key: "D1".into(),
+                        note: None,
+                    },
+                    15_000,
+                );
+                let effects = finish(&mut core, &effects, Ok(()));
+                assert!(
+                    effects.contains(&Effect::FollowHosts(vec![])),
+                    "{effects:?}"
+                );
+
+                // A start: items and pairings loaded, the tick follows.
+                let (mut core, _) = core_with(agent(), true);
+                let mut s = store(&armed_remote(None).0);
+                s.schema_version = crate::core::items::ITEMS_SCHEMA_VERSION;
+                core.dispatch(
+                    AppAction::ItemsLoaded {
+                        agent: "ops".into(),
+                        result: Ok(Some(s)),
+                    },
+                    Clock::at(3),
+                );
+                core.dispatch(
+                    AppAction::PairedHostsLoaded(Ok(vec![studio()])),
+                    Clock::at(4),
+                );
+                assert_eq!(core.host_follows().len(), 1, "the load follows at once");
+            }
+
+            #[test]
+            fn pairing_asks_for_read_refuses_this_mac_and_replaces_an_old_record() {
+                use crate::core::paired_hosts::PairFlow;
+                use crate::ports::paired_hosts::FoundHost;
+                let (mut core, _) = paired_core(vec![studio()]);
+                let e = core.dispatch(
+                    AppAction::LookUpHost {
+                        addresses: "studio.local".into(),
+                    },
+                    Clock::at(10),
+                );
+                assert_eq!(e, [Effect::LookUpHost(vec!["studio.local:43187".into()])]);
+                let found = FoundHost {
+                    addresses: vec!["studio.local:43187".into()],
+                    server_id: STUDIO,
+                    name: "studio".into(),
+                    spki_sha256: "ab".repeat(32),
+                    pairing_open: true,
+                    tickets: true,
+                };
+                core.dispatch(AppAction::HostFound(Ok(found.clone())), Clock::at(11));
+                assert_eq!(core.pair_flow(), &PairFlow::Found(found.clone()));
+                let e = core.dispatch(
+                    AppAction::PairHost {
+                        code: " abcd2345 ".into(),
+                    },
+                    Clock::at(12),
+                );
+                let [Effect::PairHost(request)] = e.as_slice() else {
+                    panic!("{e:?}")
+                };
+                assert_eq!(request.scope, Scope::Read);
+                assert_eq!(request.code, "abcd2345");
+                assert_eq!(request.spki_sha256, found.spki_sha256);
+                let fresh = PairedHost {
+                    token_id: Uuid::from_u128(0x77),
+                    ..studio()
+                };
+                let e = core.dispatch(AppAction::HostPaired(Ok(fresh.clone())), Clock::at(13));
+                let [Effect::SavePairedHosts { hosts, then }] = e.as_slice() else {
+                    panic!("{e:?}")
+                };
+                assert_eq!(
+                    hosts,
+                    std::slice::from_ref(&fresh),
+                    "the old record is replaced"
+                );
+                let e = core.dispatch(
+                    AppAction::PairedHostsSaved {
+                        hosts: hosts.clone(),
+                        result: Ok(()),
+                        then: then.clone(),
+                    },
+                    Clock::at(14),
+                );
+                assert!(e.contains(&Effect::ForgetHostToken(TOKEN_ID)), "{e:?}");
+                assert_eq!(core.pair_flow(), &PairFlow::Paired("studio".into()));
+
+                // This Mac's own id is refused.
+                core.dispatch(
+                    AppAction::LookUpHost {
+                        addresses: "127.0.0.1".into(),
+                    },
+                    Clock::at(20),
+                );
+                core.dispatch(
+                    AppAction::IdentityLoaded {
+                        identity: crate::ports::remote::Identity {
+                            schema_version: 1,
+                            server_id: STUDIO,
+                            server_name: "here".into(),
+                            certificate: String::new(),
+                            spki_sha256: String::new(),
+                            created: Clock::at(0).wall,
+                            listen: crate::ports::remote::Listen::default(),
+                        },
+                        devices: vec![],
+                        rotated: false,
+                    },
+                    Clock::at(21),
+                );
+                core.dispatch(AppAction::HostFound(Ok(found)), Clock::at(22));
+                assert_eq!(
+                    core.pair_flow(),
+                    &PairFlow::Failed("that address is this Mac".into())
+                );
+            }
+
+            #[test]
+            fn a_failed_save_of_a_new_pairing_forgets_its_token() {
+                use crate::core::paired_hosts::PairFlow;
+                let (mut core, _) = paired_core(vec![]);
+                let fresh = studio();
+                let e = core.dispatch(
+                    AppAction::PairedHostsSaved {
+                        hosts: vec![fresh.clone()],
+                        result: Err("disk full".into()),
+                        then: HostsThen::Paired {
+                            token_id: fresh.token_id,
+                            replaced: None,
+                            name: fresh.name,
+                        },
+                    },
+                    Clock::at(5),
+                );
+                assert_eq!(e, [Effect::ForgetHostToken(TOKEN_ID)]);
+                assert!(matches!(core.pair_flow(), PairFlow::Failed(w) if w.contains("disk full")));
+                assert_eq!(core.paired_hosts(), Some(&[][..]));
+            }
         }
     }
 }
