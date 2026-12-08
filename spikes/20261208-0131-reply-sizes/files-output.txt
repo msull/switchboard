@@ -1,0 +1,6 @@
+checks log (bytes): n=435 median=140457 p90=189147 max=355857 over 50,000=255 over 262,144=8
+facts.md: n=100 median=7256 p90=12804 max=21673 over 50,000=0 over 262,144=0
+image (bytes): n=16 median=155450 p90=163327 max=163858 over 50,000=16 over 262,144=0
+notes.md: n=325 median=4704 p90=20731 max=36837 over 50,000=0 over 262,144=0
+plan.md: n=238 median=14026 p90=25973 max=37537 over 50,000=0 over 262,144=0
+round feedback or response: n=439 median=2026 p90=4302 max=13735 over 50,000=0 over 262,144=0

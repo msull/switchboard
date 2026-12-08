@@ -65,6 +65,17 @@ impl RoundFiles for DiskRoundFiles {
         }
         Ok(())
     }
+
+    fn names(&self, dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -103,5 +114,14 @@ mod tests {
         assert!(!snap.join("response-1.md").exists());
         DiskRoundFiles.remove(&[plan.clone(), missing]).unwrap();
         assert!(!plan.exists());
+    }
+
+    #[test]
+    fn names_lists_the_files_of_a_directory_and_none_of_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plan.feedback-1.md"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(DiskRoundFiles.names(dir.path()), ["plan.feedback-1.md"]);
+        assert!(DiskRoundFiles.names(&dir.path().join("gone")).is_empty());
     }
 }

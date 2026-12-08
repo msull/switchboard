@@ -4710,6 +4710,7 @@ dependencies = [
 name = "switchboard-mcp"
 version = "0.1.0"
 dependencies = [
+ "dispatch-control",
  "rcgen",
  "rustls",
  "serde",

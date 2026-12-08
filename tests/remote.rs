@@ -120,6 +120,26 @@ fn port_working(
     dispatch: FakeDispatch,
     working: FakeWorking,
 ) -> Port {
+    port_full(
+        host,
+        secrets,
+        remote,
+        dispatch,
+        working,
+        Box::new(fakes::FakeRoundFiles),
+    )
+}
+
+/// A port whose round files are `round_files`: the disk, for a test
+/// that lists a plan review's rounds.
+fn port_full(
+    host: FakeHost,
+    secrets: FakeSecrets,
+    remote: FakeRemoteStore,
+    dispatch: FakeDispatch,
+    working: FakeWorking,
+    round_files: Box<dyn switchboard::ports::round_files::RoundFiles>,
+) -> Port {
     let advertiser = FakeAdvertiser::default();
     let transcripts = FakeTranscripts::default();
     let services = Services {
@@ -131,6 +151,7 @@ fn port_working(
         transcripts: Arc::new(transcripts.clone()),
         dispatch: Some(Box::new(dispatch)),
         working: Arc::new(working),
+        round_files,
         ..fakes::services()
     };
     let mut app = SwitchboardApp::with_services(services);
@@ -5177,6 +5198,11 @@ fn port_with_a_checks_log_of(len: usize) -> (Port, String) {
 /// The granted ticket with `checks` as its checks log and `body` as
 /// its body.
 fn port_with_ticket_text(checks: String, body: String) -> (Port, String) {
+    port_with_ticket_texts(checks, format!("probe saw {SET_VALUE}\n"), body)
+}
+
+/// [`port_with_ticket_text`] with `probe` as the evidence `probe.log`.
+fn port_with_ticket_texts(checks: String, probe: String, body: String) -> (Port, String) {
     use switchboard::ports::dispatch::EventView;
     let secrets = FakeSecrets::default();
     let mut port = port_built(
@@ -5188,7 +5214,7 @@ fn port_with_ticket_text(checks: String, body: String) -> (Port, String) {
             artifacts: [
                 (NOTES_PATH.into(), "Found it: one file each.\n".to_owned()),
                 (CHECKS_PATH.into(), checks),
-                (PROBE_PATH.into(), format!("probe saw {SET_VALUE}\n")),
+                (PROBE_PATH.into(), probe),
             ]
             .into_iter()
             .collect(),
@@ -5418,22 +5444,14 @@ fn a_tickets_file_under_the_file_cap_reaches_a_device_whole() {
     );
 }
 
+/// The checks log past the cap keeps its end, where a failed check
+/// is, and says the start was cut.
 #[test]
 fn a_tickets_file_past_the_file_cap_is_cut_and_says_so() {
-    let (status, reply) = checks_log_read(300 * 1024);
-    assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["body"]["text"].as_str().unwrap().len(), 256 * 1024);
-    assert_eq!(reply["body"]["truncated"], serde_json::json!(["text"]));
-}
-
-#[test]
-fn a_secret_across_the_file_cap_is_masked_before_the_cut() {
-    // Unmasked, the cut would keep `dk-"q7Zp`.
-    let before = 256 * 1024 - 8;
     let checks = format!(
-        "{}{SET_VALUE}{}",
-        "a".repeat(before),
-        "b".repeat(300 * 1024 - before - SET_VALUE.len())
+        "{}{}FAILED: one test\n",
+        "a".repeat(300 * 1024),
+        "b".repeat(64)
     );
     let (mut port, _) = port_with_ticket_text(checks, "Short.".into());
     let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
@@ -5446,9 +5464,61 @@ fn a_secret_across_the_file_cap_is_masked_before_the_cut() {
     assert_eq!(status, 200, "{reply}");
     let text = reply["body"]["text"].as_str().unwrap();
     assert_eq!(text.len(), 256 * 1024);
-    assert!(text.ends_with("<DEPLOY_"), "{}", &text[text.len() - 16..]);
-    assert!(!reply.to_string().contains("q7Zp"));
+    assert!(text.ends_with("FAILED: one test\n"));
     assert_eq!(reply["body"]["truncated"], serde_json::json!(["text"]));
+    assert_eq!(reply["body"]["cut"], "start");
+}
+
+/// Any other file past the cap keeps its head.
+#[test]
+fn a_file_other_than_the_checks_log_past_the_cap_keeps_its_head() {
+    let probe = format!("HEAD{}", "p".repeat(300 * 1024));
+    let (mut port, _) = port_with_ticket_texts("ok\n".into(), probe, "Short.".into());
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let key = file_key_named(&mut port, &token, "probe.log");
+    let (status, reply) = get(
+        &mut port,
+        &format!("/api/v1/dispatch/tickets/t1/files/{key}"),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let text = reply["body"]["text"].as_str().unwrap();
+    assert_eq!(text.len(), 256 * 1024);
+    assert!(text.starts_with("HEAD"));
+    assert_eq!(reply["body"]["truncated"], serde_json::json!(["text"]));
+    assert!(reply["body"]["cut"].is_null(), "{}", reply["body"]["cut"]);
+}
+
+#[test]
+fn a_secret_across_the_file_cap_is_masked_before_the_cut() {
+    // The checks log keeps its last 256 KiB; unmasked, that cut would
+    // start inside the value and keep `Zp"-9041`.
+    let total = 300 * 1024;
+    let start = total - 256 * 1024;
+    let at = start - 4;
+    let checks = format!(
+        "{}{SET_VALUE}{}",
+        "a".repeat(at),
+        "b".repeat(total - at - SET_VALUE.len())
+    );
+    let (mut port, _) = port_with_ticket_text(checks, "Short.".into());
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let key = file_key_named(&mut port, &token, "checks");
+    let (status, reply) = get(
+        &mut port,
+        &format!("/api/v1/dispatch/tickets/t1/files/{key}"),
+        Some(&token),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let text = reply["body"]["text"].as_str().unwrap();
+    assert_eq!(text.len(), 256 * 1024);
+    // Masked, the value is two bytes shorter, so the kept end starts
+    // two bytes into its marker.
+    assert!(text.starts_with("EPLOY_KEY>b"), "{}", &text[..16]);
+    assert!(!reply.to_string().contains("Zp"));
+    assert!(!reply.to_string().contains("9041"));
+    assert_eq!(reply["body"]["truncated"], serde_json::json!(["text"]));
+    assert_eq!(reply["body"]["cut"], "start");
 }
 
 #[test]
@@ -6563,4 +6633,233 @@ fn a_standing_agents_items_are_read_masked_and_versioned() {
     env(&mut port);
     let (status, reply) = get(&mut port, "/api/v1/standing/ops/items", t);
     assert_eq!((status, code(&reply)), (503, "policy"), "{reply}");
+}
+
+// --- every file an owner is asked about, through the port
+
+/// A ticket with a file of each gate under `dir`: the Dispatch fake
+/// holds every text, the screenshot is on disk, and so are the plan
+/// review's copy and its round files beside it, which the runner never
+/// records.
+#[allow(clippy::too_many_lines)] // one file of each gate
+fn port_with_every_gate(dir: &std::path::Path) -> (Port, Vec<(String, String)>) {
+    use switchboard::ports::dispatch::{
+        AttemptView, ChecksView, EvidenceView, ReviewRoundView, Status, TicketView,
+    };
+    let mut texts: Vec<(String, String)> = Vec::new();
+    let mut put = |rel: &str, text: &str| {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        texts.push((path.to_string_lossy().into_owned(), text.to_owned()));
+        path
+    };
+    let investigate = put("investigate/1/root/notes.md", "investigation notes\n");
+    let facts = put("facts/1/repo/facts.md", "facts notes\n");
+    let readme = put(
+        "facts/1/repo/evidence/spikes/s/README.md",
+        "Question: q\nAnswer: a\n",
+    );
+    let script = put("facts/1/repo/evidence/spikes/s/measure.py", "print(1)\n");
+    let plan = put("plan/1/repo/plan.md", "the plan\n");
+    let copy = put("review/1/repo/plan.md", "the plan\n");
+    put("review/1/repo/plan.feedback-1.md", "round one findings\n");
+    put("review/1/repo/plan.response-1.md", "round one response\n");
+    put("review/1/repo/plan.feedback-2.md", "round two findings\n");
+    let implement = put("implement/1/repo/notes.md", "implement notes\n");
+    let summary = put("code-review/1/repo/summary.md", "review summary\n");
+    let findings = put("code-review/1/repo/r1/findings.md", "round findings\n");
+    let checks = put("try/1/repo/checks.log", "+ cargo test\nok\n");
+    let ready = put("ready/1/repo/notes.md", "notes after a rebase\n");
+    let shot = dir.join("try/1/repo/evidence/shot.png");
+    std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    std::fs::write(&shot, SHOT_BYTES).unwrap();
+
+    let evidence = |path: &PathBuf, rel: &str| EvidenceView {
+        path: path.clone(),
+        rel: rel.into(),
+        bytes: 9,
+        modified_ms: 4,
+    };
+    let attempt = |stage: &str, kind: &str, artifacts: Vec<(&str, &PathBuf)>| AttemptView {
+        stage: stage.into(),
+        n: 1,
+        kind: kind.into(),
+        state: "complete".into(),
+        artifacts: artifacts
+            .into_iter()
+            .map(|(n, p)| (n.to_owned(), p.clone()))
+            .collect(),
+        ..AttemptView::default()
+    };
+    let status = Status {
+        tickets: vec![TicketView {
+            id: "t1".into(),
+            project: "Orchard".into(),
+            kind: "manual".into(),
+            title: "Every gate".into(),
+            state: "active".into(),
+            stages: ["investigate", "facts", "plan", "review", "implement"]
+                .map(str::to_owned)
+                .to_vec(),
+            attempts: vec![
+                attempt("investigate", "agent", vec![("notes", &investigate)]),
+                AttemptView {
+                    evidence: vec![
+                        evidence(&readme, "spikes/s/README.md"),
+                        evidence(&script, "spikes/s/measure.py"),
+                    ],
+                    ..attempt("facts", "agent", vec![("notes", &facts)])
+                },
+                attempt("plan", "agent", vec![("plan", &plan)]),
+                AttemptView {
+                    state: "running".into(),
+                    ..attempt("review", "workflow", vec![("plan", &copy)])
+                },
+                attempt("implement", "agent", vec![("notes", &implement)]),
+                AttemptView {
+                    rounds: vec![ReviewRoundView {
+                        n: 1,
+                        state: "findings".into(),
+                        feedback: Some(findings.clone()),
+                        ..ReviewRoundView::default()
+                    }],
+                    ..attempt("code-review", "review", vec![("summary", &summary)])
+                },
+                AttemptView {
+                    checks: Some(ChecksView {
+                        head: "abc".into(),
+                        exit: Some(1),
+                        log: checks.clone(),
+                        env: false,
+                    }),
+                    evidence: vec![evidence(&shot, "shot.png")],
+                    ..attempt("try", "agent", vec![])
+                },
+                attempt("ready", "agent", vec![("notes", &ready)]),
+            ],
+            updated_ms: 30,
+            ..TicketView::default()
+        }],
+        ..Status::default()
+    };
+    let dispatch = FakeDispatch {
+        status: Some(status.clone()),
+        artifacts: texts
+            .iter()
+            .map(|(p, t)| (PathBuf::from(p), t.clone()))
+            .collect(),
+        ..FakeDispatch::default()
+    };
+    let mut port = port_full(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        dispatch,
+        FakeWorking::default(),
+        Box::new(switchboard::adapters::round_files::DiskRoundFiles),
+    );
+    port.app.dispatch(AppAction::DispatchStatus(Some(status)));
+    (port, texts)
+}
+
+/// Every file the ticket lists, as `(attempt stage, name, kind, key,
+/// inline, image)`.
+fn listed_files(port: &mut Port, token: &str) -> Vec<(String, String, String, String, bool, bool)> {
+    let (status, reply) = get(port, "/api/v1/dispatch/tickets/t1", Some(token));
+    assert_eq!(status, 200, "{reply}");
+    reply["body"]["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|a| a["files"].as_array().unwrap().clone())
+        .map(|f| {
+            (
+                f["stage"].as_str().unwrap().to_owned(),
+                f["name"].as_str().unwrap().to_owned(),
+                f["kind"].as_str().unwrap().to_owned(),
+                f["key"].as_str().unwrap().to_owned(),
+                f["inline"].as_bool().unwrap(),
+                f["image"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn plan_review_round_files_are_listed_and_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut port, _) = port_with_every_gate(dir.path());
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let review: Vec<_> = listed_files(&mut port, &token)
+        .into_iter()
+        .filter(|f| f.0 == "review")
+        .collect();
+    let names: Vec<(&str, &str)> = review
+        .iter()
+        .map(|f| (f.1.as_str(), f.2.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("plan", "artifact"),
+            ("round 1 findings", "findings"),
+            ("round 1 response", "response"),
+            ("round 2 findings", "findings"),
+        ]
+    );
+    for (want, f) in [
+        ("round one findings\n", &review[1]),
+        ("round one response\n", &review[2]),
+        ("round two findings\n", &review[3]),
+    ] {
+        let (status, reply) = get(
+            &mut port,
+            &format!("/api/v1/dispatch/tickets/t1/files/{}", f.3),
+            Some(&token),
+        );
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["body"]["text"], want);
+    }
+    // A round written since is listed on the next read.
+    std::fs::write(
+        dir.path().join("review/1/repo/plan.response-2.md"),
+        "round two response\n",
+    )
+    .unwrap();
+    let listed = listed_files(&mut port, &token);
+    assert!(listed.iter().any(|f| f.1 == "round 2 response"));
+}
+
+/// Each gate's files read whole through the port.
+#[test]
+fn every_file_an_owner_is_asked_about_reads_through_the_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut port, texts) = port_with_every_gate(dir.path());
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let listed = listed_files(&mut port, &token);
+    let script = listed
+        .iter()
+        .find(|f| f.1 == "spikes/s/measure.py")
+        .unwrap();
+    assert!(script.4, "a spike's script is text");
+    let mut read = Vec::new();
+    for (stage, name, _, key, inline, image) in &listed {
+        assert!(*inline || *image, "{stage} {name} is not readable");
+        let (status, reply) = get(
+            &mut port,
+            &format!("/api/v1/dispatch/tickets/t1/files/{key}"),
+            Some(&token),
+        );
+        assert_eq!(status, 200, "{stage} {name}: {reply}");
+        if *image {
+            assert_eq!(reply["body"]["media"], "image/png");
+        } else {
+            read.push(reply["body"]["text"].as_str().unwrap().to_owned());
+        }
+    }
+    let mut want: Vec<String> = texts.into_iter().map(|(_, t)| t).collect();
+    want.sort();
+    read.sort();
+    assert_eq!(read, want, "every text, once");
 }

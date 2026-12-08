@@ -5141,6 +5141,57 @@ Known gaps in the receipts:
   every device, and none withdraws it; only a status request with no
   device, from an older app, reads it.
 
+Replies that fit a tool result (2026-12-08, #472): Claude Code saves a
+text result over 50,000 characters to a file, and the ticket list, a
+large ticket, a long checks log and every screenshot passed it (spike
+`20261208-0131-reply-sizes`). `switchboard-mcp` now fits each ticket
+reply to `REPLY_BUDGET` (40,000 characters as sent) in `mcp/src/shape.rs`,
+pure functions over the port's replies, so an older host still works
+and nothing the host has not masked is cut. `tickets` takes `state`
+(default `open`: every state but closed), `project` and `full`, sends a
+line a ticket, and leaves out closed tickets first, then open ones from
+the end, counted in `omitted`; a project's `waiting_on_me` is now the
+count of decisions waiting, its limit `waiting_on_me_limit` (the port's
+keys stay, as the headset decodes them). `ticket` is whole when it fits,
+else trimmed in order (settled decisions to their outcome, evidence of
+an attempt its stage has redone, the body to 4,000 characters, then a
+head, pending decisions and an attempt a line), and `attempt: "stage/n"`
+returns one attempt's records and files a page at a time with
+`files_from`, so every file key stays reachable. `ticket_events` takes
+`since` and `limit` (20 by default, at most 500), and `last` is the
+seq to pass back, never the port's own cursor of every ticket.
+`ticket_file` sends text as plain text in windows of 39,000 characters
+with a header line and `offset` (negative from the end), and an image as
+an MCP image block. `wait` on a ticket takes `for` (`decision`, `stage`,
+`done`, `any`) and `since`, and confirms each logged event against the
+record as Dispatch's own wait does, holding its cursor below an event
+whose write may still be landing. On the host, plan review round files
+are listed among their attempt's files (`RoundFiles::names`,
+`core::tickets::plan_rounds`), a checks log past 256 KiB keeps its end
+(`cut: "start"`), a spike's scripts are text, and the events reply
+drops its oldest events rather than being refused for size
+(`TicketEvents::fit`).
+
+Known gaps in the fitted replies:
+- An event the agent has already read can be withdrawn without notice;
+  the port does not serve `withdrawn`.
+- A restart is confirmed by the record's `updated_ms` alone, as the port
+  serves no `restarts`: another write in the same millisecond passes it.
+- With an `unavailable` event log, `wait for: decision` cannot place a
+  decision and ignores `since`: a loop passing `last` back gets the same
+  pending decision again at once.
+- A text file over 768 KiB and an image over 700 KiB stay refused.
+- A plan round file read while half written stays partial until the
+  ticket moves.
+- A single-ticket read over the port's 1 MiB is still refused before the
+  MCP can trim it; thousands of small evidence files could reach it.
+- Evidence of other types, and evidence over Dispatch's listing cap, is
+  not readable; the branch's diff is out of scope.
+- Characters per token is unmeasured; 40,000 characters is a margin, not
+  a measured fit to the 25,000-token limit.
+- That Claude Code shows an image block as a picture is from its
+  documentation, not yet checked by hand with a screenshot.
+
 ## Bonjour through mDNSResponder (2026-11-10)
 
 Built: the host's `_switchboard._tcp` record is registered with the

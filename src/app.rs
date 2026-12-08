@@ -2216,6 +2216,7 @@ impl SwitchboardApp {
                         _ => &[],
                     };
                     let label = format!("{} {}", key.kind(), key.id());
+                    let body = self.checks_tail(&key, body);
                     let _ = reply.try_send(self.bounded_reply(&label, body, longs));
                 }
             }
@@ -2272,6 +2273,26 @@ impl SwitchboardApp {
                 }
             }
         }
+    }
+
+    /// A checks log over [`FILE_CAP`], masked already, with its start
+    /// dropped rather than its end: a failed check is at the end. Marked
+    /// `truncated` and `cut: "start"`. Any other text is left for the
+    /// cut that keeps its head.
+    fn checks_tail(&self, key: &ContentKey, mut body: serde_json::Value) -> serde_json::Value {
+        let ContentKey::TicketText(Some(ticket), TicketPart::File(file)) = key else {
+            return body;
+        };
+        let checks = self
+            .core
+            .ticket_file(ticket, file, &[])
+            .is_some_and(|(f, _)| f.kind == "checks");
+        if checks && let Some(tail) = body["text"].as_str().and_then(|t| keep_end(t, FILE_CAP)) {
+            body["text"] = serde_json::json!(tail);
+            body["truncated"] = serde_json::json!(["text"]);
+            body["cut"] = serde_json::json!("start");
+        }
+        body
     }
 
     /// Whether what a key reads is still on the host: its session, or
@@ -2966,11 +2987,30 @@ impl SwitchboardApp {
         ticket: &str,
         reply: &mpsc::SyncSender<RemoteReply>,
     ) -> Served {
-        let Some(detail) = self.core.ticket_detail(ticket) else {
+        let rounds = self.plan_rounds(ticket);
+        let Some(detail) = self.core.ticket_detail(ticket, &rounds) else {
             return Served::Now(self.refuse(request, 404, "not_found", "no such ticket", true));
         };
         let value = serde_json::to_value(detail).unwrap_or_default();
         self.serve_ticket_text(request, Some(ticket), TicketPart::Detail, value, reply)
+    }
+
+    /// The plan review rounds of ticket `id` found on disk now, beside
+    /// every review's copy: the runner records none of them, and listing
+    /// on each read shows a round the moment its file is written, for
+    /// every lane and every earlier review.
+    fn plan_rounds(&self, id: &str) -> Vec<crate::core::tickets::PlanRound> {
+        self.core
+            .plan_review_subjects(id)
+            .into_iter()
+            .flat_map(|(stage, n, subject)| {
+                let names = subject
+                    .parent()
+                    .map(|dir| self.services.round_files.names(dir))
+                    .unwrap_or_default();
+                crate::core::tickets::plan_rounds(&stage, n, &subject, &names)
+            })
+            .collect()
     }
 
     /// A decide, a resume or a close on a ticket under `control` scope, checked
@@ -3947,10 +3987,18 @@ impl SwitchboardApp {
             (Body::Events { ticket, .. }, Ok(Reply::Events(_) | Reply::Failed { .. })) => Some((
                 Some(ticket.clone()),
                 TicketPart::Events,
-                serde_json::to_value(self.core.ticket_events(ticket)).unwrap_or_default(),
+                serde_json::to_value(self.fitted_events(ticket)).unwrap_or_default(),
             )),
             _ => None,
         }
+    }
+
+    /// A ticket's events within the list's budget, the oldest left out
+    /// and counted when the log is longer.
+    fn fitted_events(&self, ticket: &str) -> crate::core::tickets::TicketEvents {
+        let mut events = self.core.ticket_events(ticket);
+        events.fit(TICKET_LIST_BUDGET);
+        events
     }
 
     /// A ticket's events, from the Mac's cache while the ticket has not
@@ -3981,7 +4029,7 @@ impl SwitchboardApp {
                     true,
                 ));
             }
-            let value = serde_json::to_value(self.core.ticket_events(ticket)).unwrap_or_default();
+            let value = serde_json::to_value(self.fitted_events(ticket)).unwrap_or_default();
             return self.serve_ticket_text(request, Some(ticket), TicketPart::Events, value, reply);
         }
         self.ticket_replies.push(TicketReply {
@@ -4016,7 +4064,8 @@ impl SwitchboardApp {
             return Served::Now(self.refuse(request, 404, "not_found", "no such ticket", true));
         };
         let updated_ms = t.updated_ms;
-        let Some((file, path)) = self.core.ticket_file(ticket, key) else {
+        let rounds = self.plan_rounds(ticket);
+        let Some((file, path)) = self.core.ticket_file(ticket, key, &rounds) else {
             return Served::Now(self.refuse(request, 404, "not_found", "no such file", true));
         };
         if file.image {
@@ -6328,6 +6377,19 @@ fn body_ticket(body: &Body) -> Option<&str> {
         | Body::Artifact { ticket, .. } => Some(ticket),
         _ => None,
     }
+}
+
+/// The last `cap` bytes of `text` or fewer, starting on a character
+/// boundary; `None` when it is within the cap.
+fn keep_end(text: &str, cap: usize) -> Option<String> {
+    if text.len() <= cap {
+        return None;
+    }
+    let mut start = text.len() - cap;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(text[start..].to_owned())
 }
 
 /// Cut every string in `value` to its cap, a field named in `longs` to

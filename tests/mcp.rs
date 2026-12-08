@@ -554,7 +554,7 @@ fn wait_returns_on_a_session_or_a_ticket_and_times_out_and_shares_one_socket() {
             moved = true;
             let mut next = status();
             next.tickets[0].updated_ms = 9;
-            next.tickets[0].state = "parking".into();
+            next.tickets[0].state = "parked".into();
             r.app.dispatch(AppAction::DispatchStatus(Some(next)));
         }
     });
@@ -562,8 +562,12 @@ fn wait_returns_on_a_session_or_a_ticket_and_times_out_and_shares_one_socket() {
     assert!(!error, "{text}");
     let v = json_of(&text);
     assert_eq!(
-        (v["changed"].clone(), v["reason"].clone()),
-        (json!(true), json!("ticket"))
+        (
+            v["changed"].clone(),
+            v["reason"].clone(),
+            v["ended"].clone()
+        ),
+        (json!(true), json!("parked"), json!(true))
     );
     let (text, error) = r.tool("wait", json!({ "session": agent, "timeout": 1 }));
     assert!(!error, "{text}");
@@ -858,4 +862,157 @@ fn a_session_is_named_by_a_unique_prefix_and_an_unknown_one_is_refused() {
     let (text, error) = r.tool("session", json!({ "session": unknown }));
     assert!(error, "{text}");
     assert!(text.contains("no session on box"), "{text}");
+}
+
+/// A pending decision on `t1`, made at `made_ms`.
+fn pending(id: &str, made_ms: u64) -> switchboard::ports::dispatch::DecisionView {
+    switchboard::ports::dispatch::DecisionView {
+        id: id.into(),
+        ticket: "t1".into(),
+        stage: "investigate".into(),
+        name: "finalize".into(),
+        question: "Finalize the plan?".into(),
+        options: vec!["finalize".into(), "revise".into()],
+        state: "pending".into(),
+        made_ms,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn tickets_with_no_arguments_over_many_closed_tickets_fit_a_tool_result() {
+    let mut r = rig();
+    r.pair("box", Scope::Read);
+    let mut next = status();
+    for i in 0..100 {
+        next.tickets.push(TicketView {
+            id: format!("c{i}"),
+            project: "Orchard".into(),
+            kind: "github".into(),
+            number: Some(100 + i),
+            title: format!("closed ticket {i} {}", "w".repeat(120)),
+            body: "b".repeat(2_000),
+            state: "closed".into(),
+            stages: (0..6).map(|s| format!("stage-{s}")).collect(),
+            updated_ms: i,
+            ..TicketView::default()
+        });
+    }
+    r.app.dispatch(AppAction::DispatchStatus(Some(next)));
+    let (text, error) = r.tool("tickets", json!({}));
+    assert!(!error, "{text}");
+    assert!(text.chars().count() < 50_000, "{}", text.chars().count());
+    let v = json_of(&text);
+    assert_eq!(v["tickets"].as_array().unwrap().len(), 1, "open only");
+    assert!(
+        v["tickets"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("t1 | #7 | Orchard | active")
+    );
+    let (text, error) = r.tool("tickets", json!({ "state": "all" }));
+    assert!(!error, "{text}");
+    assert!(text.chars().count() < 50_000);
+    let (text, error) = r.tool("tickets", json!({ "state": "everything" }));
+    assert!(error, "{text}");
+}
+
+#[test]
+fn wait_for_a_decision_returns_a_pending_one_at_once_and_one_added_while_it_waits() {
+    let mut r = rig();
+    r.pair("box", Scope::Read);
+    let mut next = status();
+    next.tickets[0].body = "a body the wait leaves out".into();
+    next.tickets[0].decisions = vec![pending("d1", 3)];
+    next.tickets[0].updated_ms = 6;
+    r.app.dispatch(AppAction::DispatchStatus(Some(next)));
+    let (text, error) = r.tool(
+        "wait",
+        json!({ "ticket": "t1", "for": "decision", "timeout": 5 }),
+    );
+    assert!(!error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(
+        (v["changed"].clone(), v["reason"].clone()),
+        (json!(true), json!("decision"))
+    );
+    assert_eq!(v["decision"]["id"], "d1");
+    assert!(!text.contains("a body the wait leaves out"), "{text}");
+
+    // None pending: the wait returns the one made while it waits.
+    r.app.dispatch(AppAction::DispatchStatus(Some(status())));
+    let id = r.send(
+        "tools/call",
+        json!({ "name": "wait", "arguments": { "ticket": "t1", "for": "decision", "timeout": 20 } }),
+    );
+    let started = Instant::now();
+    let mut made = false;
+    let reply = r.reply_with(id, |r| {
+        if !made && started.elapsed() > Duration::from_millis(800) {
+            made = true;
+            let mut next = status();
+            next.tickets[0].decisions = vec![pending("d2", 8)];
+            next.tickets[0].updated_ms = 9;
+            r.app.dispatch(AppAction::DispatchStatus(Some(next)));
+        }
+    });
+    let (text, error) = result_of(&reply);
+    assert!(!error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(v["decision"]["id"], "d2");
+    assert_eq!(v["decision"]["question"], "Finalize the plan?");
+    assert_eq!(v["decision"]["options"], json!(["finalize", "revise"]));
+
+    let (text, error) = r.tool(
+        "wait",
+        json!({ "session": "0123abcd-0000-0000-0000-000000000000", "for": "decision" }),
+    );
+    assert!(error, "{text}");
+}
+
+#[test]
+fn ticket_file_returns_an_image_as_a_picture() {
+    use switchboard::ports::dispatch::{AttemptView, EvidenceView};
+    let mut r = rig();
+    r.pair("box", Scope::Read);
+    let dir = tempfile::tempdir().unwrap();
+    let shot = dir.path().join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\nnot really a picture").unwrap();
+    let mut next = status();
+    next.tickets[0].attempts = vec![AttemptView {
+        stage: "investigate".into(),
+        n: 1,
+        kind: "agent".into(),
+        state: "complete".into(),
+        evidence: vec![EvidenceView {
+            path: shot.clone(),
+            rel: "shot.png".into(),
+            bytes: 28,
+            modified_ms: 4,
+        }],
+        ..AttemptView::default()
+    }];
+    r.app.dispatch(AppAction::DispatchStatus(Some(next)));
+    let (text, error) = r.tool("ticket", json!({ "ticket": "t1" }));
+    assert!(!error, "{text}");
+    let key = json_of(&text)["attempts"][0]["files"][0]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let v = r.request(
+        "tools/call",
+        json!({ "name": "ticket_file", "arguments": { "ticket": "t1", "key": key } }),
+    );
+    let content = &v["result"]["content"];
+    assert_eq!(content[0]["type"], "image", "{v}");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert!(
+        content[0]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGg")
+    );
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(content[1]["text"], format!("file {key}: image/png"));
+    assert!(v["result"].get("structuredContent").is_none());
 }

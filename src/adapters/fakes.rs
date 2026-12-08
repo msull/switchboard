@@ -1161,6 +1161,9 @@ impl crate::ports::round_files::RoundFiles for FakeRoundFiles {
     fn remove(&self, _files: &[PathBuf]) -> Result<(), String> {
         Ok(())
     }
+    fn names(&self, _dir: &Path) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// No declared output is ever found.
