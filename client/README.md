@@ -184,9 +184,16 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   border) and the others slide to show where it lands; boards are
   listed in the main window in place of the hosts' working sets and
   kept in the presentation state, so a board closed and opened again,
-  or the app relaunched, shows the same tiles in the same order; the
+  or the app relaunched, shows the same tiles in the same order; a
+  board's carousel (`BoardCarousel`, `CarouselPage`, chosen in the
+  board's bar and kept with it): one tile at full size, a session as
+  the card its own window shows with its side panes, the edges of the
+  tiles before and after it in view, a strip of every tile above with
+  the one shown marked, turned by a tap in the strip or on a
+  neighbour or by a sideways swipe on the card
+  (`BoardLayout.page`, `pull`); the
   side panes of a card window of its own (`CardPanes.swift`, never on
-  a board tile): ornaments on its left and right edges that move with
+  a board's grid tile): ornaments on its left and right edges that move with
   it, opened from two buttons in its header, turned in toward the
   viewer, scaled with the window's height, and kept per session in the
   presentation state (which are open, what each side holds, and the

@@ -1,0 +1,1 @@
+Added: on the headset, a board can be shown as a carousel: one session at full size as the card its own window shows, side panes included, with the neighbours' edges in view and a strip of every tile above it. A tap in the strip or on a neighbour, or a sideways swipe on the card, moves along the board.

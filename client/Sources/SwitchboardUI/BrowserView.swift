@@ -738,8 +738,35 @@ public final class BrowserModel {
         }
     }
 
+    /// Take a tile off the board. The carousel, when it showed that
+    /// one, turns to the tile after it, or the one before the last.
     public func removeTile(_ tile: UUID, from board: UUID) {
-        edit(board) { $0.tiles.removeAll { $0.id == tile } }
+        edit(board) { $0.remove(tile) }
+    }
+
+    /// Show the board as a carousel, or as the grid.
+    public func setCarousel(_ carousel: Bool, on board: UUID) {
+        edit(board) { $0.carousel = carousel }
+    }
+
+    /// Turn the board's carousel to a tile on it.
+    public func showTile(_ tile: UUID, on board: UUID) {
+        edit(board) { b in
+            guard b.tiles.contains(where: { $0.id == tile }) else { return }
+            b.shown = tile
+        }
+    }
+
+    /// What a board calls one of its items.
+    public func title(of item: BoardItem) -> String {
+        switch item {
+        case .session(let ref):
+            return store.sessions.first { $0.ref == ref }?.session.name ?? ref.recordID
+        case .file(let ref):
+            return ref.path.split(separator: "/").last.map(String.init) ?? ref.path
+        case .web(let url):
+            return WebAddress.label(url)
+        }
     }
 
     /// Move a tile to slot `index` of the order.

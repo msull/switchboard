@@ -31,11 +31,16 @@ public struct CardWindowView: View {
     /// registry and the launch log are left alone, and the header
     /// drops the buttons the board carries.
     public let embedded: Bool
+    /// Whether the card has its side panes: a window of its own does, a
+    /// board's grid tile does not, and the card a board's carousel
+    /// shows does while it is the one shown.
+    public let panes: Bool
 
-    public init(model: BrowserModel, request: CardWindowRequest, embedded: Bool = false) {
+    public init(model: BrowserModel, request: CardWindowRequest, embedded: Bool = false, panes: Bool? = nil) {
         self.model = model
         self.request = request
         self.embedded = embedded
+        self.panes = panes ?? !embedded
     }
 
     private var item: UnifiedSession? {
@@ -99,8 +104,8 @@ public struct CardWindowView: View {
         }
         .onAppear {
             mode = model.mode(for: request.id)
+            if panes { paneSettings = model.panes(for: request.ref) }
             guard !embedded else { return }
-            paneSettings = model.panes(for: request.ref)
             LaunchLog.note("card \(request.id) appeared")
             model.windowAppeared(request)
         }
@@ -113,6 +118,11 @@ public struct CardWindowView: View {
             if !embedded { LaunchLog.note("card \(request.id) phase \(phase)") }
         }
         .onChange(of: mode) { _, new in model.setMode(new, for: request.id) }
+        // A carousel's card gains its panes as it is turned to, with
+        // whatever the session's own window last left them as.
+        .onChange(of: panes) { _, now in
+            if now { paneSettings = model.panes(for: request.ref) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         .onChange(of: paneSettings.filesOpen) { savePanes() }
         .onChange(of: paneSettings.slotOpen) { savePanes() }
@@ -179,12 +189,9 @@ public struct CardWindowView: View {
     }
 
     private func savePanes() {
-        guard !embedded else { return }
+        guard panes else { return }
         model.setPanes(paneSettings, for: request.ref)
     }
-
-    /// Side panes go with a card window of its own, never a board tile.
-    private var panes: Bool { !embedded }
 
     private func paneButton(_ symbol: String, open: Binding<Bool>, label: String, help: String) -> some View {
         Button {
@@ -215,7 +222,7 @@ public struct CardWindowView: View {
             if let item {
                 SourceLabel(name: item.serverName, stale: item.stale, size: .small)
             }
-            if embedded {
+            if !panes {
                 EmptyView()
             } else {
             // The rest, used less, behind one button so the row stays

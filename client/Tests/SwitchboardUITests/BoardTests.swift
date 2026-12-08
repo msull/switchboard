@@ -57,6 +57,43 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(none.boards, [Board]())
     }
 
+    func testACarouselTurnsOnASwipeFarOrFastEnoughAndStopsAtTheEnds() {
+        // Carried a quarter of the page, or thrown to coast half of it.
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: -260, predicted: -260, width: 1000), 2)
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: 260, predicted: 260, width: 1000), 0)
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: -80, predicted: -700, width: 1000), 2)
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: -80, predicted: -120, width: 1000), 1, "a nudge stays put")
+        XCTAssertEqual(BoardLayout.page(after: 2, count: 3, translation: -900, predicted: -900, width: 1000), 2, "nothing after the last")
+        XCTAssertEqual(BoardLayout.page(after: 0, count: 3, translation: 900, predicted: 900, width: 1000), 0, "nothing before the first")
+        XCTAssertEqual(BoardLayout.page(after: 0, count: 0, translation: -900, predicted: -900, width: 1000), 0)
+        // The pages follow the hand, and only a third of it past an end.
+        XCTAssertEqual(BoardLayout.pull(-90, current: 1, count: 3), -90)
+        XCTAssertEqual(BoardLayout.pull(90, current: 0, count: 3), 30)
+        XCTAssertEqual(BoardLayout.pull(-90, current: 2, count: 3), -30)
+        XCTAssertEqual(BoardLayout.pull(-90, current: 0, count: 3), -90)
+    }
+
+    func testACarouselKeepsItsPlaceAndMovesToANeighbourWhenItsTileIsTakenOff() throws {
+        let tiles = ["r1", "r2", "r3"].map { BoardTile(item: .session(SessionRef(serverID: a, recordID: $0))) }
+        var board = Board(name: "Work", tiles: tiles, carousel: true, shown: tiles[1].id)
+        XCTAssertEqual(board.shownIndex, 1)
+        let back = try JSONDecoder().decode(Board.self, from: JSONEncoder().encode(board))
+        XCTAssertEqual(back, board)
+        XCTAssertTrue(back.carousel)
+        board.remove(tiles[0].id)
+        XCTAssertEqual(board.shown, tiles[1].id, "another tile's removal leaves the one shown")
+        board.remove(tiles[1].id)
+        XCTAssertEqual(board.shown, tiles[2].id, "the one after takes its place")
+        board.remove(tiles[2].id)
+        XCTAssertNil(board.shown)
+        XCTAssertEqual(board.shownIndex, 0)
+        // A board saved before the carousel is a grid, at its first tile.
+        let early = #"{"id":"22222222-2222-2222-2222-222222222222","name":"Old","created":0,"tiles":[],"columns":2}"#
+        let old = try JSONDecoder().decode(Board.self, from: Data(early.utf8))
+        XCTAssertFalse(old.carousel)
+        XCTAssertNil(old.shown)
+    }
+
     func testTheAddMenusChoicesIgnoreWhatAPullChangesOnACard() {
         let one = UnifiedSession(
             ref: SessionRef(serverID: a, recordID: "r1"),
