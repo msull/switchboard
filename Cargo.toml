@@ -70,7 +70,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.14"
 getrandom = "0.4"
 base64 = "0.23"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 tungstenite = "0.30"
 rustix = { version = "1.1.5", features = ["fs", "process", "system"] }
 semver = "1"
