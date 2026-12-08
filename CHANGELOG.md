@@ -10,6 +10,23 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-07
+
+### Added
+
+- The Items card opens an item's detail and history in place, lists closed items, and marks an open item amended since you last opened it.
+- `dispatch close --allow-untracked` closes a ticket whose only changes are untracked files, copying them under the ticket's directory first; close and restart refusals now list files by tree with their status.
+- dispatch take --base starts a ticket from a branch, an open pull request or a commit, per lane; its diffs, questions and pull request are read against that base, and Dispatch asks before following a force push or a merged base.
+- A standing agent can wait on a ticket that runs on another Mac (switchboard-item wait --on-ticket with --host), after you pair that Mac in Settings under Paired hosts.
+
+### Changed
+
+- Agents reading Dispatch through switchboard-mcp get replies that fit: open tickets one line each, events since a sequence, waits for a decision, stage or finish, long files in parts, screenshots as pictures, and plan review round files (also listed on the headset).
+
+### Fixed
+
+- Removing a ticket's tree no longer deletes untracked files when git is set to `status.showUntrackedFiles=no`.
+
 ## [0.21.0] - 2026-12-07
 
 ### Added
