@@ -717,6 +717,12 @@ pub enum AppAction {
         own: Vec<(String, String)>,
         message: Option<String>,
     },
+    /// The owner opened the item `key` on `agent`'s card: an amend they
+    /// had not seen is marked seen, saved like any items write.
+    ItemSeen {
+        agent: String,
+        key: String,
+    },
     Tick,
     /// One command from the control port, run quietly under its
     /// operation id; the outcome is taken with `take_control_outcome`.
@@ -1624,7 +1630,8 @@ impl AppCore {
             AppAction::ItemsLoaded { .. }
             | AppAction::ItemsSaved { .. }
             | AppAction::ItemAnswer { .. }
-            | AppAction::ItemsSend { .. } => self.items_action(action, now, &mut out),
+            | AppAction::ItemsSend { .. }
+            | AppAction::ItemSeen { .. } => self.items_action(action, now, &mut out),
             AppAction::Tick => self.tick(now, &mut out),
             AppAction::SetEnvSetup { open } => {
                 self.env_setup_until = open.then_some(now.mono + ENV_SETUP_WINDOW);

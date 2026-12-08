@@ -130,7 +130,9 @@ lower-case name, with a `.bak` of the last save: what waits on the owner
 or on a time, an event or a Dispatch ticket (with the line a ticket
 wait fired with and when it was typed), each with its history and an optional long
 detail of up to 16,000 characters, written only through
-`switchboard-item`'s calls, a tap on the board and a ticket wait firing; done and dropped
+`switchboard-item`'s calls, a tap on the board, a ticket wait firing and
+the owner opening an amended item on the card, which records how much of
+its history they have seen; done and dropped
 items stay in it; removing the agent keeps it, and an agent
 made again under the name finds it). Sessions run
 on a private tmux server (`tmux -L switchboard`), never on your default
@@ -429,7 +431,12 @@ Dev aids, all environment variables:
   `switchboard-item open` would save it), `add-items-to-working-set
   <agent> [set]`, `item-other <agent> <key> <text>` ("other" chosen on
   an items card row with its text filled in), `item-message <agent>
-  <text>` (the items card's message box, `\n` for a line break)).
+  <text>` (the items card's message box, `\n` for a line break),
+  `item-detail <agent> <key> <text>` (the agent amends the item's
+  detail, `\n` for a line break), `item-done <agent> <key> [note]` (the
+  agent closes it), `item-unfold <agent> <key>` (the row's detail and
+  history open on the card, nothing marked seen), `item-closed <agent>`
+  (the card's closed list shown)).
 - `SWITCHBOARD_CONTROLLER=<device>`: the nunchuk's serial port (default: the
   `/dev/cu.usbmodem*` whose USB product name is Feather or MagTag, waited
   for if absent; no other board is ever opened, since a port that never answers
@@ -459,7 +466,7 @@ src/core/
   reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs; the tmux server restart, what it ends (`restart_cost`, which the local network dialog's counts read too) and its refusal
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
   standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`)
-  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time, an event or a ticket), a Send of several answers, answers in the owner's own words (`tap_own`, `typed_own`) and a message, recorded in one save before it is typed, held until the agent is between turns and joined with a later Send (`HeldSend`), and refused whole when one part cannot go (`item_send`, `item_send_blocked`, `item_tap_gate`, `item_agent_gate`, `typed_batch`, `SEND_MAX`), the board's groups and "other" choice (`item_board`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
+  items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time, an event or a ticket), a Send of several answers, answers in the owner's own words (`tap_own`, `typed_own`) and a message, recorded in one save before it is typed, held until the agent is between turns and joined with a later Send (`HeldSend`), and refused whole when one part cannot go (`item_send`, `item_send_blocked`, `item_tap_gate`, `item_agent_gate`, `typed_batch`, `SEND_MAX`), the board's groups and "other" choice (`item_board`), the closed list (`closed_items`), the card's history lines (`card_history`), the amended mark and its seen count (`amended_since_seen`, `ItemSeen`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set, Z's radial menu, the session C holds open
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
@@ -545,7 +552,7 @@ src/ui/
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header, embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
-  items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
+  items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
   working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs

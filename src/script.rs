@@ -115,6 +115,10 @@ const EXTRA_LINES: &[&str] = &[
     "item-open",
     "item-other",
     "item-message",
+    "item-detail",
+    "item-done",
+    "item-unfold",
+    "item-closed",
     "add-items-to-working-set",
 ];
 
@@ -614,8 +618,7 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
             )?;
         }
         ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
-        ["item-open", rest @ ..] => item_open(app, rest)?,
-        ["item-other" | "item-message", ..] => item_draft(app, w)?,
+        [word, ..] if word.starts_with("item-") => item_step(app, w)?,
         // A standing agent's items card, onto the named set or the first.
         ["add-items-to-working-set", agent, set @ ..] => {
             let name = crate::core::items::agent_key(agent);
@@ -646,6 +649,17 @@ fn show_file(app: &mut SwitchboardApp, n: &str, path: &str, line: &[&str]) -> Re
         line,
     });
     Ok(())
+}
+
+/// The items lines, kept out of `working_set_step` for length.
+fn item_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    match w {
+        ["item-open", rest @ ..] => item_open(app, rest),
+        ["item-detail" | "item-done", ..] => item_change(app, w),
+        ["item-unfold" | "item-closed", ..] => item_fold(app, w),
+        ["item-other" | "item-message", ..] => item_draft(app, w),
+        _ => Err("unknown item line".into()),
+    }
 }
 
 /// An items card's drafts, as if typed: `item-other <agent> <key>
@@ -692,11 +706,6 @@ fn item_open(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         })
         .collect();
     let agent = crate::core::items::agent_key(agent);
-    let store = app
-        .core()
-        .standing_items(&agent)
-        .cloned()
-        .ok_or_else(|| format!("no items read for {agent}"))?;
     let call = ItemCall::Open {
         parent: None,
         title: title.to_owned(),
@@ -706,6 +715,21 @@ fn item_open(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         links: Vec::new(),
         detail: String::new(),
     };
+    item_apply(app, agent, call)
+}
+
+/// One call applied to `agent`'s items as `switchboard-item` would
+/// make it, saved through the items port and installed.
+fn item_apply(
+    app: &mut SwitchboardApp,
+    agent: String,
+    call: switchboard_control::ItemCall,
+) -> Result<(), String> {
+    let store = app
+        .core()
+        .standing_items(&agent)
+        .cloned()
+        .ok_or_else(|| format!("no items read for {agent}"))?;
     let (store, _key) = crate::core::items::apply(&store, call, std::time::SystemTime::now())?;
     let result = app.services().items.save(&agent, &store);
     app.dispatch(AppAction::ItemsSaved {
@@ -714,6 +738,58 @@ fn item_open(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         result,
         then: crate::core::items::ItemsThen::Nothing,
     });
+    Ok(())
+}
+
+/// The agent's own changes: `item-detail <agent> <key> <text>` amends
+/// the detail (`\n` for a line break); `item-done <agent> <key> [note]`
+/// closes the item.
+fn item_change(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    use switchboard_control::ItemCall;
+    let (agent, call) = match w {
+        ["item-detail", agent, key, text @ ..] => (
+            agent,
+            ItemCall::Amend {
+                key: (*key).to_owned(),
+                title: None,
+                body: None,
+                detail: Some(text.join(" ").replace("\\n", "\n")),
+                options: Vec::new(),
+                recommend: None,
+            },
+        ),
+        ["item-done", agent, key, note @ ..] => (
+            agent,
+            ItemCall::Done {
+                key: (*key).to_owned(),
+                note: (!note.is_empty()).then(|| note.join(" ")),
+            },
+        ),
+        _ => {
+            return Err("item-detail <agent> <key> <text> | item-done <agent> <key> [note]".into());
+        }
+    };
+    item_apply(app, crate::core::items::agent_key(agent), call)
+}
+
+/// The card's folds, as if clicked, marking nothing seen:
+/// `item-unfold <agent> <key>` opens a row's detail and history;
+/// `item-closed <agent>` shows the closed list.
+fn item_fold(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    use crate::core::items::{agent_key, normal_key};
+    match w {
+        ["item-unfold", agent, key] => {
+            app.ui_state
+                .item_unfolded
+                .insert((agent_key(agent), normal_key(key)));
+        }
+        ["item-closed", agent] => {
+            app.ui_state
+                .item_closed
+                .insert(agent_key(agent), crate::ui::items::CLOSED_PAGE);
+        }
+        _ => return Err("item-unfold <agent> <key> | item-closed <agent>".into()),
+    }
     Ok(())
 }
 

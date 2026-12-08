@@ -5712,7 +5712,6 @@ Known gaps:
   without a permission prompt. Whether a multi-line quoted `--body`
   raises a permission prompt is unsettled, so the base text sends
   anything multi-line to `--detail-file`, which works either way.
-- The board does not draw the detail.
 
 ## Restarting the tmux server (2026-12-07)
 
@@ -5920,6 +5919,66 @@ Known gaps:
   as contradicted by it; the test now launches with
   `--strict-mcp-config` and was not run again. One run per wording
   measures no rate.
+
+## Items detail and history on the card (2026-12-07)
+
+Built (#468, spike `20261208-0129-detail-frame-cost`): the Items card
+opens an item's detail and history in place, lists closed items, and
+marks an open item the agent amended since the owner last opened it.
+
+- **The record.** `ITEMS_SCHEMA_VERSION` 4. `Item` gains `seen_history`
+  (default 0, so no migrate step): how many history lines there were
+  when the owner last opened the item on the card. A count rather than
+  a time, because history only appends, so it needs no clock and cannot
+  tie with an amend made in the same instant. It is on the record so a
+  restart does not mark every amended item again. An item amended
+  before this build is marked until it is opened once. Which folds are
+  open is not recorded.
+- **The mark.** `Item::amended_since_seen` is true for an open item with
+  a `changed` line past `seen_history` that starts `amended: `; a wait
+  and a close write `changed` lines too and do not count. Only the agent
+  amends, so the owner's own taps never raise it. `BoardItem::changed`
+  carries it to the card.
+- **Seen.** The click that opens a marked row dispatches
+  `AppAction::ItemSeen`, never drawing, so a failed save is not retried
+  every frame. The core saves a copy with `seen_history` moved to the
+  end through the existing `Effect::SaveItems`, installed only on
+  `ItemsSaved`: a failed save raises the usual notice and leaves the
+  mark, and a read-only instance drops the save. An amend that lands
+  while the row is open shows the mark until it is shut and opened
+  again.
+- **The fold.** Every row, answered and fired ones too, has `Show
+  detail` on its title line, after the key and title, with the amended
+  mark beside it (wrapped to a line of its own when it does not fit), so
+  a shut row is no taller than one without a fold. Open, it draws the
+  detail through the markdown viewer, a line when the cap cut it, and
+  the history oldest first, each line named as `show` and `export` name
+  it (`items::card_history`). Folds start shut and nothing opens them
+  all: the spike measured 0.1 ms a frame with sixty 16,000-character
+  details shut, 0.6 ms with one open, and 50 ms with all open. Only open
+  rows read their detail and history from the store. The detail is read
+  by reference; the history is not: every frame, each open fold copies
+  its lines into the wire view and formats them again, and an amend line
+  holds the whole old body. That cost is not measured. No parse cache is
+  added.
+- **Closed items.** `Show closed (N)` under `Done today`
+  (`ItemBoard::closed`) lists `AppCore::closed_items`, newest close
+  first, 50 at a time with `Show more`: key, title, `done` or `dropped`
+  with the time, the body and the same fold. No options, no input, no
+  mark.
+- Text is drawn unmasked, as the title and body already were.
+
+Known gaps:
+
+- No headset window and no web page draws the card, its detail or its
+  history; the wire's pins leave the card out. The route and the content
+  key already serve both.
+- An earlier detail's text is not kept, so an amend line says only that
+  the detail was added, removed or changed and its old length.
+- A click on a link in a detail hands the link, `file://` included, to
+  the default browser, as answer cards do; what a custom scheme
+  launches is not established.
+- The closed list was not measured in the running app.
 
 ## Open questions
 
