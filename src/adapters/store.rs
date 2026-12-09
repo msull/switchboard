@@ -624,6 +624,7 @@ mod tests {
             dismissed: Vec::new(),
             running_only: false,
             card_scale: WorkingSet::default_card_scale(),
+            active_document: None,
         });
         store.save_views(&views).unwrap();
         assert_eq!(store.load_all().unwrap().views, views);
@@ -675,6 +676,7 @@ mod tests {
             dismissed: Vec::new(),
             running_only: false,
             card_scale: WorkingSet::default_card_scale(),
+            active_document: None,
         }
     }
 
@@ -713,6 +715,39 @@ mod tests {
         let old = store.load_all().unwrap().views;
         assert_eq!(old.sets[0].rule, None);
         assert!(old.sets[0].dismissed.is_empty());
+    }
+
+    #[test]
+    fn an_active_document_round_trips_and_a_v9_set_reads_without_one() {
+        use crate::core::{ActiveDocument, GridRect, PinTarget, PinnedItem, ProjectId};
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        let mut views = Views::default();
+        let mut set = set_in(SpaceId::DEFAULT);
+        set.items.push(PinnedItem {
+            target: PinTarget::ActiveDocument,
+            rect: GridRect {
+                x: 10,
+                y: 0,
+                w: 10,
+                h: 10,
+            },
+        });
+        set.active_document = Some(ActiveDocument {
+            project: ProjectId::new(),
+            path: "/work/own/plan.md".into(),
+        });
+        views.sets.push(set);
+        store.save_views(&views).unwrap();
+        assert_eq!(store.load_all().unwrap().views, views);
+        std::fs::write(
+            dir.path().join("views.json"),
+            r#"{"schema_version": 9, "sets": [{"name": "Old", "items": []}]}"#,
+        )
+        .unwrap();
+        let old = store.load_all().unwrap().views;
+        assert_eq!(old.sets[0].active_document, None);
+        assert_eq!(old.schema_version, VIEWS_SCHEMA_VERSION);
     }
 
     #[test]

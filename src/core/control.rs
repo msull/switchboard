@@ -530,6 +530,7 @@ impl AppCore {
                     dismissed: Vec::new(),
                     running_only: false,
                     card_scale: WorkingSet::default_card_scale(),
+                    active_document: None,
                 };
                 let id = set.id;
                 self.update_views(out, |v| v.sets.push(set));
@@ -1113,14 +1114,20 @@ impl AppCore {
     }
 }
 
-/// A set's items cards, which the wire does not carry: `pin_view` leaves
-/// them out of `pins` for clients that cannot decode them, so a client
-/// set sync would drop them unless they are re-added from the stored set.
+/// A set's items and active document cards, which the wire does not
+/// carry: `pin_view` leaves them out of `pins` for clients that cannot
+/// decode them, so a client set sync would drop them unless they are
+/// re-added from the stored set.
 fn set_items_cards(set: Option<&WorkingSet>) -> Vec<PinnedItem> {
     set.map(|s| {
         s.items
             .iter()
-            .filter(|i| matches!(i.target, PinTarget::StandingItems(_)))
+            .filter(|i| {
+                matches!(
+                    i.target,
+                    PinTarget::StandingItems(_) | PinTarget::ActiveDocument
+                )
+            })
             .cloned()
             .collect()
     })
@@ -1161,8 +1168,9 @@ fn found_record(kind: wire::RecordKind, id: uuid::Uuid) -> wire::Found {
     }
 }
 
-/// A card as the wire carries it; `None` for an items card, which an
-/// installed client could not decode, so it is left out of `pins`.
+/// A card as the wire carries it; `None` for an items or active document
+/// card, which an installed client could not decode (it throws on an
+/// unknown case and loses the whole set), so it is left out of `pins`.
 fn pin_view(item: &PinnedItem) -> Option<wire::Pin> {
     Some(wire::Pin {
         target: match &item.target {
@@ -1173,7 +1181,7 @@ fn pin_view(item: &PinnedItem) -> Option<wire::Pin> {
                 project: project.0.to_string(),
                 path: path.clone(),
             },
-            PinTarget::StandingItems(_) => return None,
+            PinTarget::StandingItems(_) | PinTarget::ActiveDocument => return None,
         },
         rect: rect_view(item.rect),
     })

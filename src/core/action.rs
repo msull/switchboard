@@ -177,6 +177,18 @@ pub enum AppAction {
         path: PathBuf,
         line: Option<u32>,
     },
+    /// A file path link clicked on a card of working set `set`; `from`
+    /// is the card the text was on (a session's or a standing agent's
+    /// items). With an active document card on the set the file loads
+    /// into it; without one it opens in the document view as the
+    /// session view's link does. The path is absolute and was found on
+    /// disk by the UI; a dotenv file is refused.
+    OpenFileLink {
+        set: SetId,
+        from: PinTarget,
+        path: PathBuf,
+        line: Option<u32>,
+    },
     ShowWorkingSet(SetId),
     /// Put a session or file on a working set, in the first free spot
     /// of a grid `columns` wide (what the window fits right now).
@@ -1643,6 +1655,7 @@ impl AppCore {
             | AppAction::UnpinDocument(..)
             | AppAction::ShowDocument(..)
             | AppAction::ShowFileRef { .. }
+            | AppAction::OpenFileLink { .. }
             | AppAction::ShowFileAt { .. }
             | AppAction::OpenDocument(_)
             | AppAction::RevealDocument(_)
@@ -2102,9 +2115,12 @@ impl AppCore {
 
     /// `target`'s card, placed on `set` in the first free spot, if it
     /// exists and is not there already. A rule set takes no pins: its
-    /// cards are the rule's.
+    /// cards are the rule's. An active document card goes only on a set
+    /// the user made: a set the control port made is redrawn by its
+    /// `set.sync`, which would not know the card.
     fn place_new(&self, set: &mut WorkingSet, target: PinTarget, columns: u32) {
         if set.rule.is_some()
+            || (target == PinTarget::ActiveDocument && set.op.is_some())
             || !self.target_in(&target, set.space)
             || set.items.iter().any(|i| i.target == target)
         {
@@ -2112,7 +2128,7 @@ impl AppCore {
         }
         let kind = match &target {
             PinTarget::Session(id) => self.session(*id).map(|s| s.kind),
-            PinTarget::File(..) => None,
+            PinTarget::File(..) | PinTarget::ActiveDocument => None,
             // Only a standing agent's own card offers its items.
             PinTarget::StandingItems(name) => {
                 if self.standing_named(name).is_none() {
@@ -2410,6 +2426,9 @@ impl AppCore {
                     None => return true,
                 }
             }
+            // The card belongs to its set, not to a project: a followed
+            // file whose project is gone shows a hint, and the card stays.
+            PinTarget::ActiveDocument => return true,
         };
         project
             .and_then(|p| self.project_space(p))
@@ -2619,6 +2638,59 @@ impl AppCore {
         self.show_file_under(path, line, own, now, out);
     }
 
+    /// A file link clicked on a card of `set`: into the set's active
+    /// document card when it has one, else the document view as
+    /// [`Self::show_file_ref`] opens it. The owner is the project whose
+    /// root holds the file most closely, else the project of the card
+    /// the link was on; with neither, nothing.
+    fn open_file_link(
+        &mut self,
+        set: SetId,
+        from: &PinTarget,
+        path: PathBuf,
+        line: Option<u32>,
+        now: Clock,
+        out: &mut Out,
+    ) {
+        if super::file_refs::is_dotenv(&path) {
+            return;
+        }
+        let own = match from {
+            PinTarget::Session(record) => self.session(*record).map(|s| s.project),
+            PinTarget::StandingItems(name) => self
+                .standing_record_named(name)
+                .and_then(|id| self.session(id))
+                .map(|s| s.project),
+            PinTarget::File(..) | PinTarget::ActiveDocument => return,
+        };
+        let Some(project) = self.project_holding(&path).or(own) else {
+            return;
+        };
+        let has_card = self.working_set(set).is_some_and(|s| {
+            s.items
+                .iter()
+                .any(|i| i.target == PinTarget::ActiveDocument)
+        });
+        if has_card {
+            // The card shows the file from its top: the line a link
+            // names is kept only by the document view.
+            self.update_set(out, set, |s| {
+                s.active_document = Some(super::model::ActiveDocument { project, path });
+            });
+        } else {
+            self.show_file_under(path, line, project, now, out);
+        }
+    }
+
+    /// The project whose root holds `path` most closely.
+    fn project_holding(&self, path: &Path) -> Option<ProjectId> {
+        self.workspaces
+            .iter()
+            .filter(|w| path.starts_with(&w.project.root))
+            .max_by_key(|w| w.project.root.components().count())
+            .map(|w| w.project.id)
+    }
+
     /// Show a file at a line, as the ticket page's diff asks: under the
     /// project whose root holds it most closely, else the one whose
     /// record id is `project`, else the active one. With no project at
@@ -2656,12 +2728,7 @@ impl AppCore {
         if self.quiet_op.is_some() {
             return;
         }
-        let pid = self
-            .workspaces
-            .iter()
-            .filter(|w| path.starts_with(&w.project.root))
-            .max_by_key(|w| w.project.root.components().count())
-            .map_or(fallback, |w| w.project.id);
+        let pid = self.project_holding(&path).unwrap_or(fallback);
         self.show(View::Document(pid, path.clone()), now, out);
         self.line_requests += 1;
         self.document_line = line.map(|l| (path, l, self.line_requests));
@@ -3252,7 +3319,9 @@ impl AppCore {
                     .iter()
                     .filter_map(|i| match &i.target {
                         PinTarget::Session(id) => Some(*id),
-                        PinTarget::File(..) | PinTarget::StandingItems(_) => None,
+                        PinTarget::File(..)
+                        | PinTarget::StandingItems(_)
+                        | PinTarget::ActiveDocument => None,
                     })
                     .collect()
             })
@@ -3552,6 +3621,12 @@ impl AppCore {
             AppAction::ShowFileRef { record, path, line } => {
                 self.show_file_ref(record, path, line, now, out);
             }
+            AppAction::OpenFileLink {
+                set,
+                from,
+                path,
+                line,
+            } => self.open_file_link(set, &from, path, line, now, out),
             AppAction::ShowFileAt {
                 path,
                 line,

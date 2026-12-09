@@ -93,9 +93,9 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                         ));
                         return;
                     }
-                    group(cx, ui, agent, "Needs you", &board.needs_you);
-                    group(cx, ui, agent, "Answered", &board.answered);
-                    group(cx, ui, agent, "Waiting", &board.waiting);
+                    group(cx, ui, set, agent, "Needs you", &board.needs_you);
+                    group(cx, ui, set, agent, "Answered", &board.answered);
+                    group(cx, ui, set, agent, "Waiting", &board.waiting);
                     if board.held {
                         ui.add_space(4.0);
                         ui.label(
@@ -109,7 +109,7 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                     ui.add_space(8.0);
                     theme::kicker(ui, &format!("Done today {}", board.done_today), p.n600);
                     if board.closed > 0 {
-                        closed_list(cx, ui, agent, board.closed);
+                        closed_list(cx, ui, set, agent, board.closed);
                     }
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -232,7 +232,14 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&s
 }
 
 /// One group's heading with its count, then its rows; nothing when empty.
-fn group(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, name: &str, rows: &[BoardItem]) {
+fn group(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    agent: &str,
+    name: &str,
+    rows: &[BoardItem],
+) {
     if rows.is_empty() {
         return;
     }
@@ -240,7 +247,7 @@ fn group(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, name: &str, rows: &[Boa
     ui.add_space(8.0);
     theme::kicker(ui, &format!("{name} {}", rows.len()), p.n600);
     for row in rows {
-        item_row(cx, ui, agent, row);
+        item_row(cx, ui, set, agent, row);
     }
 }
 
@@ -274,7 +281,7 @@ fn other_button(
 
 /// The closed items under "Done today": a toggle with the count, then,
 /// shown, the newest [`CLOSED_PAGE`] at a time, read-only.
-fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, total: usize) {
+fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, total: usize) {
     let shown = cx.state.item_closed.get(agent).copied();
     let label = match shown {
         Some(_) => "Hide closed".to_owned(),
@@ -307,10 +314,10 @@ fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, total: usize) {
         };
         ui.label(theme::meta_text(ui, closed));
         if !item.body.is_empty() {
-            ui.label(theme::meta_text(ui, &item.body));
+            item_body(cx, ui, set, agent, &item.body);
         }
         if open {
-            unfolded(cx, ui, agent, item);
+            unfolded(cx, ui, set, agent, item);
         }
     }
     if shown < total && theme::ghost(ui, "Show more").clicked() {
@@ -341,7 +348,7 @@ fn fold_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, key: &str) -> (bo
 /// An open fold: the detail, what the cap left out of it, and the
 /// history, oldest first. Salted by agent and key, because the markdown
 /// viewer's own ids would collide between two open rows.
-fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, item: &Item) {
+fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, item: &Item) {
     let p = theme::palette(ui);
     ui.push_id(("item-fold", agent, &item.key), |ui| {
         egui::Frame::new()
@@ -351,7 +358,8 @@ fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, item: &Item) {
             })
             .show(ui, |ui| {
                 if !item.detail.is_empty() {
-                    super::markdown::show(ui, &mut cx.state.markdown, &item.detail);
+                    let from = PinTarget::StandingItems(agent.to_owned());
+                    super::card_links::card_prose(cx, ui, set, &from, &item.detail);
                 }
                 if item.detail_left_out > 0 {
                     ui.label(
@@ -418,10 +426,10 @@ fn title_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) -
 
 /// An open row's unfolded detail and history. Every group has it,
 /// answered and fired rows too.
-fn row_fold(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
+fn row_fold(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, row: &BoardItem) {
     let core = cx.core;
     if let Some(item) = core.standing_items(agent).and_then(|s| s.item(&row.key)) {
-        unfolded(cx, ui, agent, item);
+        unfolded(cx, ui, set, agent, item);
     }
 }
 
@@ -443,15 +451,28 @@ fn silent_chips(ui: &mut Ui, row: &BoardItem) {
     }
 }
 
-fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) {
+/// An item's body: plain, or, when it names a file, as Markdown with the
+/// file a link (`OpenFileLink` for `set`). The `has_links` probe is only
+/// for the linkless body, which keeps `meta_text` styling that
+/// `card_prose`'s plain-Markdown fallback would lose.
+fn item_body(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, body: &str) {
+    let from = PinTarget::StandingItems(agent.to_owned());
+    if super::card_links::has_links(cx, &from, body) {
+        super::card_links::card_prose(cx, ui, set, &from, body);
+    } else {
+        ui.label(theme::meta_text(ui, body));
+    }
+}
+
+fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, row: &BoardItem) {
     let p = theme::palette(ui);
     ui.add_space(4.0);
     let open = title_line(cx, ui, agent, row);
     if !row.body.is_empty() {
-        ui.label(theme::meta_text(ui, &row.body));
+        item_body(cx, ui, set, agent, &row.body);
     }
     if open {
-        row_fold(cx, ui, agent, row);
+        row_fold(cx, ui, set, agent, row);
     }
     if let Some(words) = &row.answer {
         ui.label(

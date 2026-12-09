@@ -663,7 +663,7 @@ pub fn open_pinned(root: &Path, relative: &Path) -> Result<PinnedFile, FileError
         return Err(FileError::BadPath);
     };
     let leaf_name = leaf.to_string_lossy();
-    if leaf_name == ".env" || leaf_name.starts_with(".env.") {
+    if crate::core::file_refs::is_dotenv(std::path::Path::new(leaf_name.as_ref())) {
         return Err(FileError::Dotenv);
     }
     let io = |e: rustix::io::Errno| FileError::Io(e.to_string());

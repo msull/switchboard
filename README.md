@@ -100,9 +100,11 @@ windows of their own and where each window sits, where the main
 window sits, the zoom of each display, the workflow round cap and the
 user's workflow definitions, and the environment sets: each set's
 variables, which of them are secret, and its AWS method),
-`views.json` (schema v8: the workspaces, and the working sets: each
-one's name, workspace, which sessions and files are on it, and where
-each card sits on its grid, with a `.bak`; a set made in the global
+`views.json` (schema v10: the workspaces, and the working sets: each
+one's name, workspace, which sessions, files, items cards and active
+document card are on it, the file that active document card follows
+(kept while the card is off), and where each card sits on its grid,
+with a `.bak`; a set made in the global
 workspace, "Everywhere", is in no real workspace and may hold cards
 from all of them; a rule set stores its rule, such as "active in the
 last 24 hours", with its filters (whether it hides Dispatch's
@@ -417,7 +419,9 @@ Dev aids, all environment variables:
   `rename-working-set`, `delete-working-set`, `new-recent-set`,
   `set-hours`, `running-only`, `card-scale`, `dismiss-from-set`, `show-unattended`,
   `show-kind`, `add-to-working-set`,
-  `add-file-to-working-set`, `arrange`, `show-message`, `clone-session`,
+  `add-file-to-working-set`, `add-document-to-working-set [set]` (the
+  set's active document card, onto the named set or the first),
+  `arrange`, `show-message`, `clone-session`,
   `discard-to`, `undo-discard`, `review-plan`, `show-review`,
   `show-dispatch`, `dispatch-runner-start`, `dispatch-runner-stop`, `dispatch-runner-restart`,
   `show-ticket`, `close-ticket`, `ticket-tab` (`<id>` and one of
@@ -560,7 +564,8 @@ src/ui/
   session.rs             session view: header, embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
   items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
-  working_set.rs         a working set: the user's grid of session and file cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
+  working_set.rs         a working set: the user's grid of session, file and active document cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls
+  card_links.rs          file path links on a working set's cards (a session's rendered answer, an items card's bodies and detail): the cards' own link cache by card and text, dotenv files never linked, a click sent as `OpenFileLink`
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs
 web/                     the remote port's web page, no build step and no dependency: `index.html`, `app.css`, `app.js` (pair from the invite URL's fragment into a cookie, list sessions live by default and waiting first, narrowed by state, kind, project and a name search and sorted four ways, the choices kept in `localStorage`, a Claude Code session's conversation by turn with earlier turns on request, a command's or service's runs with the chosen run's output and its files by name, or any other session's screen, a reply under `control`, polling hastened by the events socket; its routes in one table the host test reads), and `app.test.js` (its pure parts under `node --test`, run by `adapters::web`'s tests: without node they fail on CI and print `SKIPPED:` elsewhere)

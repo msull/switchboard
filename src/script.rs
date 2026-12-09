@@ -100,6 +100,7 @@ const EXTRA_LINES: &[&str] = &[
     "delete-working-set",
     "add-to-working-set",
     "add-file-to-working-set",
+    "add-document-to-working-set",
     "arrange",
     "show-message",
     "clone-session",
@@ -620,14 +621,28 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
         }
         ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
         [word, ..] if word.starts_with("item-") => item_step(app, w)?,
-        // A standing agent's items card, onto the named set or the first.
-        ["add-items-to-working-set", agent, set @ ..] => {
-            let name = crate::core::items::agent_key(agent);
-            add_to_set(app, set.first().copied(), PinTarget::StandingItems(name))?;
-        }
+        [
+            "add-items-to-working-set" | "add-document-to-working-set",
+            ..,
+        ] => card_step(app, w)?,
         _ => return Err(format!("unknown line: {}", w.join(" "))),
     }
     Ok(())
+}
+
+/// A card that is not a session's or a file's, onto the named set or
+/// the first: a standing agent's items, or the set's active document.
+fn card_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    match w {
+        ["add-items-to-working-set", agent, set @ ..] => {
+            let name = crate::core::items::agent_key(agent);
+            add_to_set(app, set.first().copied(), PinTarget::StandingItems(name))
+        }
+        ["add-document-to-working-set", set @ ..] => {
+            add_to_set(app, set.first().copied(), PinTarget::ActiveDocument)
+        }
+        _ => Err(format!("unknown line: {}", w.join(" "))),
+    }
 }
 
 /// `show-file <session> <path> [line]`: open a file as if the session's

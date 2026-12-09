@@ -4710,6 +4710,7 @@ fn working_set_loads_and_is_pruned_and_the_view_is_restored() {
         dismissed: Vec::new(),
         running_only: false,
         card_scale: crate::core::WorkingSet::default_card_scale(),
+        active_document: None,
     });
     let load = |last_view: SavedView| {
         let mut core = AppCore::new();
@@ -21789,5 +21790,392 @@ mod host_restart {
         let cost = core.restart_cost(Clock::at(103_000).wall);
         assert_eq!(cost.live.total(), 0);
         assert!(cost.mid_turn.is_empty() && cost.waiting.is_empty());
+    }
+}
+
+mod active_document {
+    use super::*;
+    use crate::core::control::ControlAction;
+    use crate::core::{ActiveDocument, PinnedItem, WorkingSet};
+
+    struct Fixture {
+        core: AppCore,
+        own: ProjectId,
+        nested: ProjectId,
+        standing: ProjectId,
+        session: RecordId,
+        ops: RecordId,
+        set: SetId,
+    }
+
+    /// A project at `/work/own` with an agent, a project nested in it,
+    /// and the standing agents' project with `ops` in
+    /// `/data/standing/ops`; one empty hand set.
+    fn fixture() -> Fixture {
+        let mut own = project("own");
+        own.root = PathBuf::from("/work/own");
+        let mut nested = project("nested");
+        nested.root = PathBuf::from("/work/own/vendor/nested");
+        let mut standing = project("Standing agents");
+        standing.root = PathBuf::from("/data/standing");
+        let (o, n, s) = (own.id, nested.id, standing.id);
+        let mut ws = Workspace::new(own);
+        ws.sessions.push(record(o, agent(), 0));
+        let session = ws.sessions[0].id;
+        let mut sw = Workspace::new(standing);
+        let mut r = record(s, agent(), 0);
+        r.cwd = PathBuf::from("/data/standing/ops");
+        r.standing = Some(crate::core::Standing::default());
+        let ops = r.id;
+        sw.sessions.push(r);
+        let (mut core, _) = loaded(vec![ws, Workspace::new(nested), sw], vec![]);
+        let set = new_set(&mut core, 2);
+        Fixture {
+            core,
+            own: o,
+            nested: n,
+            standing: s,
+            session,
+            ops,
+            set,
+        }
+    }
+
+    fn add(core: &mut AppCore, set: SetId, target: PinTarget, at: u64) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::AddToWorkingSet {
+                set,
+                target,
+                columns: 24,
+            },
+            Clock::at(at),
+        )
+    }
+
+    fn link(set: SetId, from: PinTarget, path: &str, at: u64) -> (AppAction, Clock) {
+        (
+            AppAction::OpenFileLink {
+                set,
+                from,
+                path: PathBuf::from(path),
+                line: Some(7),
+            },
+            Clock::at(at),
+        )
+    }
+
+    fn followed(core: &AppCore, set: SetId) -> Option<ActiveDocument> {
+        core.working_set(set).unwrap().active_document.clone()
+    }
+
+    fn has_card(core: &AppCore, set: SetId) -> bool {
+        core.working_set(set)
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.target == PinTarget::ActiveDocument)
+    }
+
+    fn views_saved(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::SaveViews(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_hand_set_takes_one_card_and_a_rule_or_control_set_takes_none() {
+        let mut f = fixture();
+        let e = add(&mut f.core, f.set, PinTarget::ActiveDocument, 3);
+        assert_eq!(views_saved(&e), 1);
+        let items = &f.core.working_set(f.set).unwrap().items;
+        assert_eq!(
+            items[0].rect,
+            GridRect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10
+            }
+        );
+        // A second add is nothing.
+        let e = add(&mut f.core, f.set, PinTarget::ActiveDocument, 4);
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(f.core.working_set(f.set).unwrap().items.len(), 1);
+        // An unknown set changes nothing.
+        let e = add(&mut f.core, SetId::new(), PinTarget::ActiveDocument, 5);
+        assert!(e.is_empty(), "{e:?}");
+
+        // A rule set and a set the control port made refuse it; the
+        // control set still takes a session and a file as before.
+        let mut views = Views {
+            sets: f.core.working_sets().to_vec(),
+            ..Views::default()
+        };
+        let rule = WorkingSet {
+            rule: Some(SetRule::recent(24)),
+            ..WorkingSet::named("Recent")
+        };
+        let made = WorkingSet {
+            op: Some("op-1".into()),
+            ..WorkingSet::named("Dispatch")
+        };
+        let (rule_id, made_id) = (rule.id, made.id);
+        views.sets.push(rule);
+        views.sets.push(made);
+        f.core.seed_views(views);
+        add(&mut f.core, rule_id, PinTarget::ActiveDocument, 6);
+        add(&mut f.core, made_id, PinTarget::ActiveDocument, 7);
+        assert!(!has_card(&f.core, rule_id));
+        assert!(!has_card(&f.core, made_id));
+        add(&mut f.core, made_id, PinTarget::Session(f.session), 8);
+        add(
+            &mut f.core,
+            made_id,
+            PinTarget::File(f.own, "README.md".into()),
+            9,
+        );
+        assert_eq!(f.core.working_set(made_id).unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn a_link_loads_into_the_card_under_the_deepest_root_or_the_cards_project() {
+        let mut f = fixture();
+        add(&mut f.core, f.set, PinTarget::ActiveDocument, 3);
+        let before = f.core.view();
+        let from = PinTarget::Session(f.session);
+
+        let (a, t) = link(f.set, from.clone(), "/work/own/docs/plan.md", 4);
+        let e = f.core.dispatch(a, t);
+        assert_eq!(views_saved(&e), 1);
+        assert_eq!(
+            followed(&f.core, f.set),
+            Some(ActiveDocument {
+                project: f.own,
+                path: "/work/own/docs/plan.md".into()
+            })
+        );
+        // The view does not move.
+        assert_eq!(f.core.view(), before);
+
+        // Nested in the session's project: the deeper root.
+        let (a, t) = link(f.set, from.clone(), "/work/own/vendor/nested/lib.rs", 5);
+        f.core.dispatch(a, t);
+        assert_eq!(followed(&f.core, f.set).unwrap().project, f.nested);
+
+        // Under no project at all: the session's own.
+        let home = tempfile::tempdir().unwrap();
+        let notes = home.path().join("notes.md");
+        std::fs::write(&notes, "# notes").unwrap();
+        let (a, t) = link(f.set, from.clone(), notes.to_str().unwrap(), 6);
+        f.core.dispatch(a, t);
+        assert_eq!(
+            followed(&f.core, f.set),
+            Some(ActiveDocument {
+                project: f.own,
+                path: notes
+            })
+        );
+
+        // An items card's link under no project: the standing project.
+        let (a, t) = link(
+            f.set,
+            PinTarget::StandingItems("ops".into()),
+            "/data/standing/ops/notes.md",
+            7,
+        );
+        f.core.dispatch(a, t);
+        assert_eq!(followed(&f.core, f.set).unwrap().project, f.standing);
+        let (a, t) = link(
+            f.set,
+            PinTarget::StandingItems("ops".into()),
+            "/elsewhere/x.md",
+            8,
+        );
+        f.core.dispatch(a, t);
+        assert_eq!(followed(&f.core, f.set).unwrap().project, f.standing);
+        assert_eq!(f.core.view(), before);
+    }
+
+    #[test]
+    fn without_a_card_a_link_opens_the_document_view() {
+        let mut f = fixture();
+        // A session's link: as `ShowFileRef` opens it, at its line.
+        let (a, t) = link(
+            f.set,
+            PinTarget::Session(f.session),
+            "/work/own/src/main.rs",
+            3,
+        );
+        f.core.dispatch(a, t);
+        let main = PathBuf::from("/work/own/src/main.rs");
+        assert_eq!(f.core.view(), View::Document(f.own, main.clone()));
+        assert_eq!(f.core.document_line(), Some((main.as_path(), 7, 1)));
+        assert_eq!(followed(&f.core, f.set), None);
+
+        // An items link from a live agent: under the project holding it.
+        let ops = PinTarget::StandingItems("ops".into());
+        let (a, t) = link(f.set, ops.clone(), "/work/own/vendor/nested/a.md", 4);
+        f.core.dispatch(a, t);
+        assert_eq!(
+            f.core.view(),
+            View::Document(f.nested, "/work/own/vendor/nested/a.md".into())
+        );
+        let (a, t) = link(f.set, ops.clone(), "/elsewhere/b.md", 5);
+        f.core.dispatch(a, t);
+        assert_eq!(
+            f.core.view(),
+            View::Document(f.standing, "/elsewhere/b.md".into())
+        );
+
+        // The agent trashed between the draw and the click: a path under
+        // a project root still opens there, one outside every root does
+        // nothing.
+        f.core
+            .dispatch(AppAction::RemoveSession(f.ops), Clock::at(6));
+        assert_eq!(f.core.standing_record_named("ops"), None);
+        let (a, t) = link(f.set, ops.clone(), "/work/own/c.md", 7);
+        f.core.dispatch(a, t);
+        assert_eq!(
+            f.core.view(),
+            View::Document(f.own, "/work/own/c.md".into())
+        );
+        let before = f.core.view();
+        let (a, t) = link(f.set, ops, "/elsewhere/d.md", 8);
+        let e = f.core.dispatch(a, t);
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(f.core.view(), before);
+    }
+
+    #[test]
+    fn a_dotenv_link_and_a_link_from_another_card_are_refused() {
+        let mut f = fixture();
+        let from = PinTarget::Session(f.session);
+        for with_card in [false, true] {
+            if with_card {
+                add(&mut f.core, f.set, PinTarget::ActiveDocument, 3);
+            }
+            let before = f.core.view();
+            for path in ["/work/own/.env", "/work/own/.env.local"] {
+                let (a, t) = link(f.set, from.clone(), path, 4);
+                let e = f.core.dispatch(a, t);
+                assert!(e.is_empty(), "{path}: {e:?}");
+                assert_eq!(f.core.view(), before);
+                assert_eq!(followed(&f.core, f.set), None);
+            }
+        }
+        for from in [
+            PinTarget::ActiveDocument,
+            PinTarget::File(f.own, "a.md".into()),
+        ] {
+            let (a, t) = link(f.set, from, "/work/own/a.md", 5);
+            let e = f.core.dispatch(a, t);
+            assert!(e.is_empty(), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn dotenv_names() {
+        use crate::core::file_refs::is_dotenv;
+        use std::path::Path;
+        assert!(is_dotenv(Path::new(".env")));
+        assert!(is_dotenv(Path::new("/a/b/.env")));
+        assert!(is_dotenv(Path::new("/a/.env.production")));
+        assert!(!is_dotenv(Path::new("/a/.envrc")));
+        assert!(!is_dotenv(Path::new("/a/env")));
+        assert!(!is_dotenv(Path::new("/a/.env/notes.md")));
+        assert!(!is_dotenv(Path::new("/a/x.env")));
+    }
+
+    #[test]
+    fn taking_the_card_off_keeps_its_file() {
+        let mut f = fixture();
+        add(&mut f.core, f.set, PinTarget::ActiveDocument, 3);
+        let from = PinTarget::Session(f.session);
+        let (a, t) = link(f.set, from.clone(), "/work/own/a.md", 4);
+        f.core.dispatch(a, t);
+        let kept = followed(&f.core, f.set);
+        assert!(kept.is_some());
+        f.core.dispatch(
+            AppAction::RemoveFromWorkingSet {
+                set: f.set,
+                target: PinTarget::ActiveDocument,
+            },
+            Clock::at(5),
+        );
+        assert!(!has_card(&f.core, f.set));
+        assert_eq!(followed(&f.core, f.set), kept);
+        // With the card off a link opens the view and leaves the file.
+        let (a, t) = link(f.set, from, "/work/own/b.md", 6);
+        f.core.dispatch(a, t);
+        assert_eq!(
+            f.core.view(),
+            View::Document(f.own, "/work/own/b.md".into())
+        );
+        assert_eq!(followed(&f.core, f.set), kept);
+        // Back on, it shows the same file.
+        add(&mut f.core, f.set, PinTarget::ActiveDocument, 7);
+        assert!(has_card(&f.core, f.set));
+        assert_eq!(followed(&f.core, f.set), kept);
+    }
+
+    #[test]
+    fn the_card_outlives_its_project_stays_off_the_wire_and_survives_a_sync() {
+        let mut f = fixture();
+        add(&mut f.core, f.set, PinTarget::ActiveDocument, 3);
+        add(&mut f.core, f.set, PinTarget::Session(f.session), 4);
+        let (a, t) = link(
+            f.set,
+            PinTarget::Session(f.session),
+            "/work/own/vendor/nested/a.md",
+            5,
+        );
+        f.core.dispatch(a, t);
+        // Off the wire: only the session's card is listed.
+        let space = f.core.working_set(f.set).unwrap().space;
+        let name = f.core.working_set(f.set).unwrap().name.clone();
+        let views = f.core.set_views(space);
+        let view = views.iter().find(|v| v.name == name).unwrap();
+        assert_eq!(view.items.len(), 1);
+        // A client's sync of what it sees keeps the card.
+        let session_card = f
+            .core
+            .working_set(f.set)
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.target == PinTarget::Session(f.session))
+            .cloned()
+            .unwrap();
+        f.core.dispatch(
+            AppAction::Control {
+                op: "sync".into(),
+                action: ControlAction::SyncSet {
+                    set: f.set,
+                    items: vec![PinnedItem {
+                        rect: GridRect {
+                            x: 0,
+                            y: 20,
+                            ..session_card.rect
+                        },
+                        ..session_card
+                    }],
+                },
+            },
+            Clock::at(6),
+        );
+        assert_eq!(f.core.take_control_outcome("sync").unwrap().error, None);
+        assert!(has_card(&f.core, f.set));
+        // The followed file's project goes; the card and its record stay.
+        let kept = followed(&f.core, f.set);
+        assert!(
+            f.core
+                .target_in(&PinTarget::ActiveDocument, SpaceId::DEFAULT)
+        );
+        f.core
+            .dispatch(AppAction::RemoveProject(f.nested), Clock::at(7));
+        assert!(f.core.workspace(f.nested).is_none());
+        assert!(has_card(&f.core, f.set));
+        assert_eq!(followed(&f.core, f.set), kept);
     }
 }
