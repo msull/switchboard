@@ -26,8 +26,23 @@ use super::paired_hosts::Refusal;
 use crate::ports::dispatch::{DONE_REASON, TicketView};
 
 /// How every event line starts: what typed it, and that the owner did
-/// not, since a typed line is recorded as the owner's turn.
+/// not. The owner did not type it, so the hook reports a prompt that
+/// starts this way as injected and the agent's turn on it is a wake,
+/// whose silent reply is hidden like a notification's.
 pub const EVENT_PREFIX: &str = "Switchboard ticket event, not the owner";
+
+/// Whether a prompt is an event line: after leading whitespace, it
+/// starts with `EVENT_PREFIX` and its colon. The transcript reads such a
+/// line as a System row on the turn before and as a wake; the hook binary
+/// applies the same rule with its own copy of the prefix, which
+/// `the_ticket_prefix_matches_the_core` in `src/bin/switchboard-hook.rs`
+/// pins to `EVENT_PREFIX`.
+#[must_use]
+pub fn is_event_line(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix(EVENT_PREFIX)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
 
 /// What every event line says of the wait that fired, before the key:
 /// it fires once, so the agent arms it again or closes the item.
@@ -564,7 +579,9 @@ impl AppCore {
 
     /// The line is on disk as sent: type it. It is not the owner's, so
     /// a question the agent has open for them stands, and the pane reads
-    /// as busy until Claude Code reports the prompt.
+    /// as busy until Claude Code reports the prompt. The hook reports it
+    /// as injected, which the relayed and typed marks never see, so the
+    /// line is noted in `ticket_lines` for its echo to clear them.
     pub(super) fn type_ticket_line(
         &mut self,
         id: RecordId,
@@ -574,6 +591,8 @@ impl AppCore {
     ) {
         self.mark_relayed(id);
         self.mark_typed(id, now.wall, true);
+        self.ticket_lines.retain(|(r, _)| *r != id);
+        self.ticket_lines.push((id, now.wall));
         self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
     }
 

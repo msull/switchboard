@@ -51,7 +51,7 @@ pub fn base_instructions(agent: AgentKind, item_helper: Option<&Path>) -> String
     // could never be hidden there and would only show as the bare token.
     let silent = if agent == AgentKind::ClaudeCode {
         format!(
-            "\nWhen a turn was opened by something other than a person's message (a background task's or monitor's notification, a scheduled wake, a subagent's report) and there is nothing the owner needs to know, reply with exactly {SILENT_REPLY} and nothing else. Never reply that way to a person's message, or when something changed, failed or needs a decision. Switchboard hides such a reply, so put nothing the owner needs earlier in that turn.\n"
+            "\nWhen a turn was opened by something other than a person's message (a background task's or monitor's notification, a scheduled wake, a subagent's report) and there is nothing the owner needs to know, reply with exactly {SILENT_REPLY} and nothing else. Never reply that way to a person's message, or when something changed, failed or needs a decision. Switchboard hides such a reply, so put nothing the owner needs earlier in that turn. A ticket event's line, starting \"{EVENT_PREFIX}\", is such a turn: do its Then step and arm the wait again or close the item first, then reply with {SILENT_REPLY} alone; never reply that way when the event needs the owner (a decision, a failure, a park).\n"
         )
     } else {
         String::new()

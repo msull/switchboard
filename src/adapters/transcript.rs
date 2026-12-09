@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::core::ResumeHandle;
 use crate::core::standing::is_silent_reply;
+use crate::core::ticket_waits::is_event_line;
 use crate::ports::transcript::{
     Activity, ActivityKind, Conversation, DETAIL_CAP, ToolDetail, TranscriptReader,
     TranscriptVersion, Turn, Usage,
@@ -255,7 +256,8 @@ fn write_private(dst: &Path, text: &str) -> std::io::Result<()> {
 
 /// Prompts that start with one of these tags are notifications or
 /// slash-command echoes, not something the user typed: they attach to
-/// the current turn as activity instead of opening a new one.
+/// the current turn as activity instead of opening a new one. A ticket
+/// event's line (`is_event_line`) is read the same way.
 const SYSTEMISH: [&str; 6] = [
     "<task-notification",
     "<system-reminder",
@@ -384,8 +386,11 @@ fn fold_record(
     }
     let opens_turn = is_human_prompt(r) && !systemish(&content);
     let meta = r.get("isMeta").and_then(Value::as_bool) == Some(true);
-    let wake = str_field(r, "turnOrigin").is_some_and(|o| WAKE_ORIGINS.contains(&o))
-        && (meta || systemish(&content));
+    // A ticket event's line is typed, so its origin reads as a person's;
+    // its text says Switchboard typed it.
+    let wake = (str_field(r, "turnOrigin").is_some_and(|o| WAKE_ORIGINS.contains(&o))
+        && (meta || systemish(&content)))
+        || is_event_line(&content);
     if !opens_turn
         && wake
         && let (Some(cur), Some(row)) = (conv.turns.last(), final_rows.last())
@@ -805,7 +810,7 @@ fn is_human_prompt(r: &Value) -> bool {
 
 fn systemish(text: &str) -> bool {
     let t = text.trim_start();
-    SYSTEMISH.iter().any(|tag| t.starts_with(tag))
+    SYSTEMISH.iter().any(|tag| t.starts_with(tag)) || is_event_line(t)
 }
 
 /// One-line description of a `tool_use` block, per tool.
@@ -1383,6 +1388,15 @@ mod tests {
                 "origin":{"kind":"peer","handback":true},"promptSource":"system","turnOrigin":"peer"})
         }
 
+        /// A ticket event's line: typed by Switchboard, so its origin
+        /// reads as a person's.
+        fn ticket(s: u32) -> Value {
+            typed(
+                "Switchboard ticket event, not the owner: d1 merged. Then: close the item.",
+                s,
+            )
+        }
+
         fn reply(text: &str, s: u32) -> Value {
             json!({"type":"assistant","timestamp":ts(s),
                 "message":{"model":"m","content":[{"type":"text","text":text}]}})
@@ -1605,6 +1619,87 @@ mod tests {
             assert_eq!(c.turns[1].n, 2);
             assert_eq!(c.turns[1].final_text, SILENT_REPLY);
             assert_eq!(c, p);
+        }
+
+        #[test]
+        fn a_ticket_line_is_a_system_row_and_a_wake() {
+            let records = [
+                typed("watch d1", 0),
+                reply("Watching.", 5),
+                ticket(60),
+                reply(SILENT_REPLY, 65),
+                typed("what next", 120),
+                reply("Nothing.", 125),
+            ];
+            let p = plain(&records);
+            assert_eq!(p.turns.len(), 2);
+            assert_eq!(p.turns[1].n, 2);
+            assert_eq!(p.turns[1].user, "what next");
+            let rows: Vec<_> = p.turns[0].activity.iter().map(|a| a.kind).collect();
+            assert_eq!(rows, [ActivityKind::Text, ActivityKind::System]);
+            assert_eq!(p.turns[0].final_text, SILENT_REPLY);
+
+            let c = folded(&records);
+            assert_eq!(c.turns.len(), 2);
+            let t = &c.turns[0];
+            assert_eq!(t.final_text, "Watching.");
+            assert_eq!(t.end, at(5));
+            assert!(t.activity.is_empty(), "{:?}", t.activity);
+            assert_eq!(t.silent.as_ref().map(|r| r.count), Some(1));
+            assert_eq!(c.turns[1].final_text, "Nothing.");
+
+            // A person queued into it sees the token.
+            let c = folded(&[
+                typed("watch d1", 0),
+                reply("Watching.", 5),
+                ticket(60),
+                queued("prompt", "human"),
+                reply(SILENT_REPLY, 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, SILENT_REPLY);
+            assert_eq!(c.turns[0].silent, None);
+        }
+
+        #[test]
+        fn an_event_line_is_the_prefix_and_its_colon_at_the_start() {
+            assert!(is_event_line(
+                "Switchboard ticket event, not the owner: d1 merged"
+            ));
+            assert!(is_event_line(
+                "\n  Switchboard ticket event, not the owner: x"
+            ));
+            assert!(!is_event_line("switchboard ticket event, not the owner: x"));
+            assert!(!is_event_line("Switchboard ticket event, not the owner x"));
+            assert!(!is_event_line(
+                "see Switchboard ticket event, not the owner: x"
+            ));
+        }
+
+        #[test]
+        fn fork_cuts_where_the_conversation_numbers_turns_past_a_ticket_line() {
+            let text = text(&[
+                typed("watch d1", 0),
+                reply("Watching.", 5),
+                ticket(60),
+                reply(SILENT_REPLY, 65),
+                typed("what next", 120),
+                reply("Nothing.", 125),
+            ]);
+            let whole = parse(&text);
+            assert_eq!(whole.turns.len(), 2);
+            for n in 1..=whole.turns.len() {
+                let kept = parse(&fork(&text, Some(n), "old", "new").unwrap());
+                assert_eq!(kept.turns, whole.turns[..n - 1]);
+            }
+            // The cut at turn 2 keeps the line inside turn 1.
+            let kept = parse(&fork(&text, Some(2), "old", "new").unwrap());
+            assert!(
+                kept.turns[0]
+                    .activity
+                    .iter()
+                    .any(|a| a.kind == ActivityKind::System)
+            );
+            assert!(fork(&text, Some(3), "old", "new").is_none());
         }
 
         #[test]

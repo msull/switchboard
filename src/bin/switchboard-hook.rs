@@ -409,13 +409,25 @@ fn parse_value(json: &str, i: &mut usize, depth: usize) -> Option<Json> {
     }
 }
 
-/// A turn Claude Code started on its own: a background task's
-/// notification, a harness reminder or a subagent's hand-back, which
-/// arrive as prompts but are not the owner typing (see
-/// `spikes/17-prompt-origin` and `spikes/20-stop-pending`). The hand-back
-/// tag is matched without its `>` because it carries `from="…"`.
+/// How a ticket event's line starts: `core::ticket_waits::EVENT_PREFIX`
+/// and its colon, spelled out because this binary is std-only.
+const TICKET_EVENT_PREFIX: &str = "Switchboard ticket event, not the owner:";
+
+/// A turn the owner did not start: a background task's notification, a
+/// harness reminder or a subagent's hand-back, which Claude Code
+/// delivers as prompts (see `spikes/17-prompt-origin` and
+/// `spikes/20-stop-pending`), or a ticket event's line, which
+/// Switchboard types but the owner did not write. The hand-back tag is
+/// matched without its `>` because it carries `from="…"`. The hook input
+/// says nothing of where a prompt came from, so the text is the only
+/// signal, and a pasted copy of a tag counts too.
 fn is_injected(prompt: &str) -> bool {
-    const TAGS: [&str; 3] = ["<task-notification>", "<system-reminder>", "<agent-message"];
+    const TAGS: [&str; 4] = [
+        "<task-notification>",
+        "<system-reminder>",
+        "<agent-message",
+        TICKET_EVENT_PREFIX,
+    ];
     let prompt = prompt.trim_start();
     TAGS.iter().any(|tag| prompt.starts_with(tag))
 }
@@ -676,6 +688,18 @@ mod tests {
             build_line("UserPromptSubmit", &[], None, false).contains("\"injected\":false"),
             "a payload without a prompt reads as typed"
         );
+        let ticket = line("Switchboard ticket event, not the owner: d1 merged secret-sauce");
+        assert!(ticket.contains("\"injected\":true"));
+        assert!(!ticket.contains("secret-sauce"));
+        assert!(line(" Switchboard ticket event, not the owner: x").contains("\"injected\":true"));
+        assert!(
+            line("Switchboard ticket event, not the owner x").contains("\"injected\":false"),
+            "the prefix without its colon"
+        );
+        assert!(
+            line("see: Switchboard ticket event, not the owner: x").contains("\"injected\":false"),
+            "a mention inside the text"
+        );
         let other = build_line(
             "Stop",
             &[("prompt".to_string(), "<system-reminder>".into())],
@@ -683,6 +707,12 @@ mod tests {
             false,
         );
         assert!(!other.contains("injected"));
+    }
+
+    #[test]
+    fn the_ticket_prefix_matches_the_core() {
+        use switchboard::core::ticket_waits::EVENT_PREFIX;
+        assert_eq!(TICKET_EVENT_PREFIX, format!("{EVENT_PREFIX}:"));
     }
 
     #[cfg(unix)]

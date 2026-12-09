@@ -1,0 +1,1 @@
+Fixed: A standing agent's NO_UPDATE reply to a ticket-event line is hidden like any other wake's, and the line shows as a System row in the turn before instead of a new turn (old conversations renumber); a running agent learns the new base-text sentence at its next Restart.

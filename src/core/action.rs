@@ -1229,6 +1229,13 @@ pub const ENV_SETUP_WINDOW: Duration = Duration::from_mins(5);
 /// `session.prompt`, unless a submitted prompt clears it first: a
 /// draft the owner left longer than this is pasted over.
 pub const TYPED_HOLD: Duration = Duration::from_mins(1);
+
+/// Whether something stamped at `at` is still inside `TYPED_HOLD` at
+/// `now`. A clock that went backwards reads as just stamped.
+#[must_use]
+pub(crate) fn within_typed_hold(now: SystemTime, at: SystemTime) -> bool {
+    now.duration_since(at).map_or(true, |d| d < TYPED_HOLD)
+}
 /// How long the control port's `host.restart` stays allowed once the
 /// owner opens it. `HOST_RESTART_LOCKED` says this length in words.
 pub const HOST_RESTART_WINDOW: Duration = Duration::from_mins(5);
@@ -1450,6 +1457,12 @@ pub struct AppCore {
     /// it was the prompt: the input box may hold text until `TYPED_HOLD`
     /// passes or a prompt is submitted. Transient; a restart loses it.
     pub(super) typed: Vec<(RecordId, SystemTime, bool)>,
+    /// Records a ticket event's line was typed into, by wall clock, whose
+    /// prompt has not been reported yet. The hook reports the line as
+    /// injected, so its echo clears the marks `type_ticket_line` set; an
+    /// entry older than `TYPED_HOLD` is ignored, so a line whose echo
+    /// never came cannot take a later send's marks. Transient.
+    pub(super) ticket_lines: Vec<(RecordId, SystemTime)>,
     /// The latest hash seen of each standing agent's instructions file,
     /// set by the directory poll and by a save. Transient: the first poll
     /// after a start fills it again.
@@ -2838,6 +2851,7 @@ impl AppCore {
         self.answer_typed.retain(|r| !gone(*r));
         self.spawned_at.retain(|(r, _)| !gone(*r));
         self.typed.retain(|(r, ..)| !gone(*r));
+        self.ticket_lines.retain(|(r, _)| !gone(*r));
         self.standing_hashes.retain(|(r, _)| !gone(*r));
         self.turns.retain(|(r, _)| !gone(*r));
         if self.codex_pending.is_some_and(gone) {
