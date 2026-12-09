@@ -4956,7 +4956,24 @@ the card reads working during the wake and idle after.
   inside a typed turn never makes it a wake. A `Stop` is silent only
   from a wake, with `last_assistant_message` trimmed equal to the token.
   With no state after a restart, only a record saved idle can wake.
-  The absence of a typed prompt never makes a turn eligible.
+  The absence of a typed prompt never makes a turn eligible. A ticket
+  event's line (`core::ticket_waits::is_event_line`: after leading
+  whitespace it starts with `Switchboard ticket event, not the owner:`)
+  is typed by Switchboard, but the hook reports a prompt that starts
+  that way as injected, so the turn it opens is a wake under the same
+  rules, the restart rule included; `TurnState` is not persisted. The
+  hook input says nothing of where a prompt came from, so a pasted copy
+  of the prefix counts too, as a pasted `<system-reminder>` does.
+  `session.send` and Machinery sends stay a person's turn. The echo
+  clears the line's own marks: `type_ticket_line` notes the record in
+  `AppCore::ticket_lines`, and a `PromptInjected` within `TYPED_HOLD`
+  drops it, the `relayed` mark and a prompt-kind `typed` mark (never the
+  owner's keys), so a board answer can go at the next `Stop`. A
+  notification that reaches the hook before the line's echo takes those
+  marks one event early: the hook reports only a verdict, so the two
+  cannot be told apart. An injected line never stamps `last_prompt_at`;
+  only a workflow round's prompt check reads it, and a line Switchboard
+  typed is not the prompt that check looks for.
 - **The record** (schema v20) adds `Standing::silent`, the run since the
   last shown reply (count and last time), and `Standing::replied_at`,
   the last `Stop` that was not silent. A shown reply, a typed prompt,
@@ -4966,14 +4983,18 @@ the card reads working during the wake and idle after.
   standing record by the session view and the content worker) reads each
   `user` record's `turnOrigin` before the `isMeta` rejection. A wake
   record (`task_notification`, `scheduled` or `peer`, and `isMeta` or a
-  systemish prompt) opens a segment on the turn before it; a human
-  `queued_command` attachment marks the segment joined. At the next
-  boundary a segment that nobody joined and that ended in the token puts
-  back the turn's answer and end time, drops the token and the wake's
-  System row, keeps its tools and notes, and adds one to `Turn::silent`.
-  A turn opens for exactly the records plain `read` opens one for, so
-  turn numbers and `fork`'s prompt count agree. The duplicate removal now
-  drops the row the answer came from rather than the last text row.
+  systemish prompt, or a ticket event's line whatever its origin, since
+  a typed line is `turnOrigin:"human"`) opens a segment on the turn
+  before it; a human `queued_command` attachment marks the segment
+  joined. At the next boundary a segment that nobody joined and that
+  ended in the token puts back the turn's answer and end time, drops the
+  token and the wake's System row, keeps its tools and notes, and adds
+  one to `Turn::silent`. A turn opens for exactly the records plain
+  `read` opens one for, so turn numbers and `fork`'s prompt count agree.
+  A ticket event's line is systemish in both: a System row on the turn
+  before, never a turn of its own, so older conversations that hold one
+  renumber. The duplicate removal now drops the row the answer came from
+  rather than the last text row.
 - **Lists**: `AppCore::listed_at` is `replied_at` while a wake runs or a
   run is set, unless the card waits on the owner. The wire's
   `SessionView` carries it as `listed_ms`, with the run as `silent`; the
@@ -5859,12 +5880,14 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   `the pairing with studio was removed; the wait ended`, and every kind
   of wait, `decision` and `stage` included, ends with `The wait was for
   <kind>, so do not do its next step` in place of `Then:`. It says it
-  is not the owner because a typed line is recorded as the owner's
-  turn. It says the wait is spent because, told so only by the base
-  text, a haiku agent in `ticket_event_live` did the next step and left
-  D1 as it was, reading its notes as saying the wait was still in
-  place. Every piece from the runner is one line with control
-  characters removed and cut (200 characters for a reason). The head is the decision's attempt's
+  is not the owner because the owner did not type it; the hook reports
+  a prompt that starts with the prefix as injected, so the agent's turn
+  on it is a wake (see "Silent turns"). It says the wait is spent
+  because, told so only by the base text, a haiku agent in
+  `ticket_event_live` did the next step and left D1 as it was, reading
+  its notes as saying the wait was still in place. Every piece from the
+  runner is one line with control characters removed and cut (200
+  characters for a reason). The head is the decision's attempt's
   (`DecisionView.head`, filled by the runner from the attempt; many
   gates have none, and the line reads whole without it); the decision's
   question is left out.
@@ -5938,7 +5961,9 @@ Known gaps:
   is typed to the agent.
 - Codex gets nothing typed.
 - A running agent learns the new form at its next Restart, which
-  rewrites the base text.
+  rewrites the base text. The base text's silent paragraph names the
+  ticket line as a wake: do its Then step and arm again or close first,
+  then reply `NO_UPDATE` alone, never when the event needs the owner.
 - `ticket_event_live` ran twice with haiku (2026-12-07), in a throwaway
   pane on a private socket with a stub helper. With the first wording
   the agent read the line as an event and not the owner's word and did

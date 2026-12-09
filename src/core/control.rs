@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use switchboard_control as wire;
 
 use super::action::{
-    AppAction, HOST_RESTART_LOCKED, HOST_RESTARTING, Out, RULE_COLUMNS, TYPED_HOLD,
+    AppAction, HOST_RESTART_LOCKED, HOST_RESTARTING, Out, RULE_COLUMNS, within_typed_hold,
 };
 use super::env::{SecretScope, valid_set_name, valid_var_name};
 use super::{
@@ -851,10 +851,10 @@ impl AppCore {
         if self.at_trust_prompt(id) {
             return Err("at a prompt (trust)".to_owned());
         }
-        // A clock that went backwards reads as just typed.
-        let typing = self.typed.iter().find(|(r, at, _)| {
-            *r == id && now.duration_since(*at).map_or(true, |d| d < TYPED_HOLD)
-        });
+        let typing = self
+            .typed
+            .iter()
+            .find(|(r, at, _)| *r == id && within_typed_hold(now, *at));
         if let Some((.., prompt)) = typing {
             return Err(if *prompt {
                 "a prompt is being submitted"

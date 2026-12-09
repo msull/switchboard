@@ -17965,6 +17965,12 @@ mod items {
         let codex = base_instructions(AgentKind::Codex, Some(&helper));
         assert!(!codex.contains("other: "), "{codex}");
         assert!(!codex.contains("Owner message"), "{codex}");
+        let silent_line = format!(
+            "A ticket event's line, starting \"{}\", is such a turn",
+            crate::core::ticket_waits::EVENT_PREFIX
+        );
+        assert!(claude.contains(&silent_line), "{claude}");
+        assert!(!codex.contains(&silent_line), "{codex}");
     }
 
     #[test]
@@ -19296,6 +19302,7 @@ mod items {
     mod ticket_waits {
         use super::*;
         use crate::core::items::{TicketWait, TicketWhat};
+        use crate::core::standing::SILENT_REPLY;
         use crate::core::ticket_waits::{EVENT_PREFIX, RUNNER_SILENT};
         use crate::ports::dispatch::{DONE_REASON, DecisionView, Status, TicketView};
 
@@ -19452,6 +19459,40 @@ mod items {
 
         fn submitted(core: &mut AppCore, id: RecordId, at: u64) {
             core.dispatch(hook(id, EventKind::PromptSubmitted, at), Clock::at(at));
+        }
+
+        /// A line's echo as the hook reports it: injected.
+        fn injected(core: &mut AppCore, id: RecordId, at: u64) {
+            core.dispatch(hook(id, EventKind::PromptInjected, at), Clock::at(at));
+        }
+
+        fn stop_with(core: &mut AppCore, id: RecordId, text: &str, at: u64) -> Vec<Effect> {
+            let kind = EventKind::Stopped {
+                last_message: Some(text.into()),
+                pending: None,
+            };
+            let effects = core.dispatch(hook(id, kind, at), Clock::at(at));
+            settle(core, effects, at)
+        }
+
+        fn standing_of(core: &AppCore, id: RecordId) -> crate::core::Standing {
+            core.session(id)
+                .and_then(|s| s.standing.clone())
+                .expect("standing")
+        }
+
+        fn silent_count(core: &AppCore, id: RecordId) -> u32 {
+            standing_of(core, id).silent.map_or(0, |r| r.count)
+        }
+
+        /// `armed` with its line fired mid-turn and typed at a stop at
+        /// 10 s.
+        fn line_typed(what: Option<&str>) -> (AppCore, RecordId) {
+            let (mut core, id) = armed(agent(), what);
+            let gate = asking("active", vec![pending("d1", "approve-plan", None)]);
+            poll(&mut core, Some(vec![gate]), 9_000);
+            assert_eq!(typed(&stop(&mut core, id, 10_000)).len(), 1);
+            (core, id)
         }
 
         fn listed(core: &mut AppCore, id: RecordId, at: u64) -> Vec<Effect> {
@@ -19927,7 +19968,7 @@ mod items {
             // Neither a host list before the prompt is read nor the next
             // turn's end types it again.
             assert!(typed(&listed(&mut core, id, 22_000)).is_empty());
-            submitted(&mut core, id, 25_000);
+            injected(&mut core, id, 25_000);
             assert!(typed(&stop(&mut core, id, 30_000)).is_empty());
             assert!(typed(&listed(&mut core, id, 31_000)).is_empty());
         }
@@ -19986,7 +20027,7 @@ mod items {
             );
             let first = typed(&stop(&mut core, id, 10_000));
             assert_eq!(first, [line("D2", "ticket t1 parked: a")]);
-            submitted(&mut core, id, 11_000);
+            injected(&mut core, id, 11_000);
             let second = typed(&stop(&mut core, id, 12_000));
             assert_eq!(second, [line("D1", "ticket t2 parked: b")]);
         }
@@ -20044,6 +20085,141 @@ mod items {
             assert!(typed(&effects).is_empty(), "{effects:?}");
             submitted(&mut core, id, 11_000);
             assert!(core.session(id).unwrap().asking.is_some());
+        }
+
+        #[test]
+        fn a_silent_reply_to_a_line_is_hidden_like_any_wake() {
+            let (mut core, id) = line_typed(None);
+            let replied = standing_of(&core, id).replied_at;
+            let (notices, waiting) = (core.notices().len(), core.waiting_count());
+            injected(&mut core, id, 11_000);
+            stop_with(&mut core, id, SILENT_REPLY, 13_000);
+            assert_eq!(silent_count(&core, id), 1);
+            assert_eq!(standing_of(&core, id).replied_at, replied);
+            let record = core.session(id).unwrap();
+            assert_eq!(
+                (record.asking.as_ref(), record.waiting_on.as_ref()),
+                (None, None)
+            );
+            assert_eq!(core.notices().len(), notices);
+            assert_eq!(core.waiting_count(), waiting);
+
+            // A reply that says more is shown.
+            let (mut core, id) = line_typed(None);
+            injected(&mut core, id, 11_000);
+            stop_with(&mut core, id, "D1 needs you: d1 asks a decision.", 13_000);
+            assert_eq!(silent_count(&core, id), 0);
+            assert_eq!(
+                standing_of(&core, id).replied_at,
+                Some(Clock::at(13_000).wall)
+            );
+
+            // A person typing into the wake makes it theirs.
+            let (mut core, id) = line_typed(None);
+            injected(&mut core, id, 11_000);
+            submitted(&mut core, id, 12_000);
+            stop_with(&mut core, id, SILENT_REPLY, 13_000);
+            assert_eq!(silent_count(&core, id), 0);
+        }
+
+        #[test]
+        fn the_lines_echo_frees_the_pane_for_a_board_answer_at_the_next_stop() {
+            let (mut core, id) = core_with(agent(), true);
+            call_ok(&mut core, id, "q1", question("Merge?"), 3);
+            call_ok(&mut core, id, "q2", question("Ship?"), 4);
+            poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 5);
+            arm(&mut core, id, "D2", None, 6);
+            let gate = asking("active", vec![pending("d1", "approve-plan", None)]);
+            poll(&mut core, Some(vec![gate]), 9_000);
+            let first = typed(&stop(&mut core, id, 10_000));
+            assert_eq!(
+                first,
+                [line("D2", "ticket t1 asks decision d1 (approve-plan)")]
+            );
+            let effects = send(&mut core, &[("D1", "merge")], 10_200);
+            assert!(typed(&settle(&mut core, effects, 10_200)).is_empty());
+            injected(&mut core, id, 11_000);
+            assert!(core.ticket_lines.is_empty());
+            assert!(core.typed.is_empty(), "{:?}", core.typed);
+            // Seconds after the line, not a minute.
+            assert_eq!(typed(&stop(&mut core, id, 12_000)), ["d1 merge"]);
+        }
+
+        #[test]
+        fn the_lines_echo_leaves_the_owners_next_prompt_to_answer_an_ask() {
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
+            let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
+            assert_eq!(core.relayed, vec![id]);
+            injected(&mut core, id, 11_000);
+            assert!(core.relayed.is_empty());
+            assert!(core.session(id).unwrap().asking.is_some());
+            stop(&mut core, id, 12_000);
+            submitted(&mut core, id, 13_000);
+            assert!(core.session(id).unwrap().asking.is_none());
+        }
+
+        #[test]
+        fn a_notification_takes_no_mark_that_is_not_the_lines() {
+            // A `session.send`'s marks with no line typed.
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
+            core.mark_relayed(id);
+            core.mark_typed(id, Clock::at(10_000).wall, true);
+            injected(&mut core, id, 11_000);
+            assert_eq!(core.relayed, vec![id]);
+            assert_eq!(core.typed.len(), 1);
+
+            // The owner's keys after the line stay through its echo.
+            let (mut core, id) = line_typed(None);
+            core.dispatch(AppAction::InputTyped { id }, Clock::at(10_200));
+            injected(&mut core, id, 11_000);
+            assert!(core.ticket_lines.is_empty());
+            assert!(
+                matches!(core.typed.as_slice(), [(r, _, false)] if *r == id),
+                "{:?}",
+                core.typed
+            );
+        }
+
+        #[test]
+        fn a_line_whose_echo_never_came_takes_no_later_mark() {
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
+            let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
+            assert_eq!(core.ticket_lines.len(), 1);
+            // A `session.send` more than a minute later, and a
+            // notification before its prompt.
+            core.mark_relayed(id);
+            core.mark_typed(id, Clock::at(75_000).wall, true);
+            injected(&mut core, id, 76_000);
+            assert!(core.ticket_lines.is_empty(), "an expired entry is dropped");
+            assert_eq!(core.relayed, vec![id]);
+            assert!(
+                matches!(core.typed.as_slice(), [(r, _, true)] if *r == id),
+                "{:?}",
+                core.typed
+            );
+        }
+
+        #[test]
+        fn a_line_echoed_as_typed_is_a_persons_turn_as_before() {
+            let (mut core, id) = armed(agent(), None);
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
+            let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
+            submitted(&mut core, id, 11_000);
+            assert!(core.ticket_lines.is_empty());
+            assert!(core.relayed.is_empty());
+            assert!(core.typed.is_empty());
+            assert!(core.session(id).unwrap().asking.is_some());
+            stop_with(&mut core, id, SILENT_REPLY, 13_000);
+            assert_eq!(silent_count(&core, id), 0);
         }
 
         #[test]

@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
-use crate::core::action::{AppCore, Clock, Out};
+use crate::core::action::{AppCore, Clock, Out, within_typed_hold};
 use crate::core::model::{Activity, RecordId, ResumeHandle, SessionRecord};
 use crate::ports::events::{EventKind, SessionEvent};
 
@@ -32,6 +32,17 @@ impl AppCore {
         {
             self.relayed.push(id);
         }
+    }
+
+    /// Drop `id`'s ticket-line entry and say whether it was live: typed
+    /// within `TYPED_HOLD` of `now`.
+    fn take_ticket_line(&mut self, id: RecordId, now: SystemTime) -> bool {
+        let live = self
+            .ticket_lines
+            .iter()
+            .any(|(r, at)| *r == id && within_typed_hold(now, *at));
+        self.ticket_lines.retain(|(r, _)| *r != id);
+        live
     }
 
     /// The new Claude Code session id an event carries for a pane that
@@ -178,6 +189,14 @@ impl AppCore {
         // reminder the helper could not tell apart, and a tool's
         // `session.send` is marked when it is sent.
         let typed = event.kind == EventKind::PromptSubmitted;
+        let injected = event.kind == EventKind::PromptInjected;
+        // A ticket event's line arrives as injected, so its echo clears
+        // the marks it set itself; never the owner's keys.
+        let ticket_line = (typed || injected) && self.take_ticket_line(id, now.wall);
+        if ticket_line && injected {
+            self.relayed.retain(|r| *r != id);
+            self.typed.retain(|(r, _, prompt)| !(*r == id && *prompt));
+        }
         let relayed = typed && self.relayed.contains(&id);
         // A submitted prompt took whatever the input box held.
         if typed {
