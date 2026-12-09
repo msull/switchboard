@@ -3,7 +3,7 @@
 //! grid of fixed units; the number of columns comes from the window,
 //! and a card past the right edge is reached by scrolling.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::{Pos2, RichText, Sense, Ui, UiBuilder, vec2};
 
@@ -338,11 +338,14 @@ fn card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, ruled: bool, item: &Pinne
                 SessionKind::Command | SessionKind::Service => {
                     super::runs::set_card(cx, ui, record, rule_set);
                 }
-                SessionKind::Agent(_) | SessionKind::Shell => set_card(cx, ui, record, rule_set),
+                SessionKind::Agent(_) | SessionKind::Shell => {
+                    set_card(cx, ui, set, record, rule_set);
+                }
             }
         }
         PinTarget::File(pid, rel) => file_card(cx, ui, set, *pid, rel),
         PinTarget::StandingItems(name) => super::items::items_card(cx, ui, set, name),
+        PinTarget::ActiveDocument => active_document_card(cx, ui, set),
     }
 }
 
@@ -493,8 +496,15 @@ fn set_card_top(
 /// has "View" in the actions row, which opens it in the message dialog
 /// (rendered or raw, for reading a long one or copying). A plain
 /// answer (an agent still working, or a shell) shows more on hover and
-/// opens unformatted on click.
-fn set_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, rule_set: Option<SetId>) {
+/// opens unformatted on click. A file the rendered answer names is a
+/// link, sent for `set` (`OpenFileLink`).
+fn set_card(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    record: &SessionRecord,
+    rule_set: Option<SetId>,
+) {
     let p = theme::palette(ui);
     let SetCardText {
         kicker,
@@ -570,10 +580,10 @@ fn set_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, rule_set:
                 set_card_answer(
                     cx,
                     ui,
+                    set,
                     record,
                     answer.as_deref(),
                     rendered,
-                    agent,
                     body_height,
                 );
             }
@@ -604,17 +614,19 @@ fn set_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, rule_set:
 
 /// The answer in the card's body: an agent's final response rendered
 /// as Markdown that scrolls, an agent's activity line as an excerpt,
-/// and a shell's tail in monospace.
+/// and a shell's tail in monospace. Only the rendered answer links the
+/// files it names: the plain answer's whole region opens the raw dialog.
 fn set_card_answer(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
+    set: SetId,
     record: &SessionRecord,
     answer: Option<&str>,
     rendered: bool,
-    agent: bool,
     body_height: f32,
 ) {
     let p = theme::palette(ui);
+    let agent = matches!(record.kind, SessionKind::Agent(_));
     match answer {
         Some(answer) if rendered => {
             egui::ScrollArea::vertical()
@@ -624,7 +636,8 @@ fn set_card_answer(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     super::document::markdown_style(ui);
-                    super::markdown::show(ui, &mut cx.state.markdown, answer);
+                    let from = PinTarget::Session(record.id);
+                    super::card_links::card_prose(cx, ui, set, &from, answer);
                 });
         }
         Some(answer) if agent => {
@@ -897,13 +910,135 @@ fn file_card(
     pid: crate::core::ProjectId,
     rel: &Path,
 ) {
-    let p = theme::palette(ui);
     let Some(project) = cx.core.workspace(pid).map(|w| &w.project) else {
         return;
     };
-    let path = project.root.join(rel);
     let target = PinTarget::File(pid, rel.to_path_buf());
-    let project_name = project.name.clone();
+    let path = project.root.join(rel);
+    file_pane(
+        cx,
+        ui,
+        set,
+        FilePane {
+            card: &target,
+            kicker: format!("File · {}", project.name),
+            show: AppAction::ShowDocument(pid, path.clone()),
+            path,
+            menu: Some(target.clone()),
+            open_button: false,
+        },
+    );
+}
+
+/// The set's active document card: the file a link on another card of
+/// the set last named, drawn as a file card is, with an Open button for
+/// the full document view. Empty, or with its project gone, it says how
+/// a file gets here.
+fn active_document_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
+    let followed = cx
+        .core
+        .working_set(set)
+        .and_then(|s| s.active_document.as_ref())
+        // A hand-edited `views.json` could name one; a link never does.
+        .filter(|d| !crate::core::file_refs::is_dotenv(&d.path))
+        .and_then(|d| {
+            let project = &cx.core.workspace(d.project)?.project;
+            Some((
+                d.project,
+                project.name.clone(),
+                project.root.clone(),
+                d.path.clone(),
+            ))
+        });
+    let target = PinTarget::ActiveDocument;
+    let Some((pid, name, root, path)) = followed else {
+        active_document_empty(cx, ui, set, &target);
+        return;
+    };
+    // The working-set menu pins the file itself, which needs it under
+    // its project's root.
+    let menu = path
+        .strip_prefix(&root)
+        .ok()
+        .map(|rel| PinTarget::File(pid, rel.to_path_buf()));
+    file_pane(
+        cx,
+        ui,
+        set,
+        FilePane {
+            card: &target,
+            kicker: format!("Document · {name}"),
+            show: AppAction::ShowDocument(pid, path.clone()),
+            path,
+            menu,
+            open_button: true,
+        },
+    );
+}
+
+/// What an active document card says before a link has named a file.
+const ACTIVE_DOCUMENT_HINT: &str = "Click a file path on another card to read it here.";
+
+/// The active document card with no file to show: the hint and Take off.
+fn active_document_empty(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, target: &PinTarget) {
+    let p = theme::palette(ui);
+    theme::surface(ui)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            theme::kicker(ui, "Document", p.n600);
+            ui.label(RichText::new(ACTIVE_DOCUMENT_HINT).color(p.n700));
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    super::action_spacing(ui);
+                    take_off_button(cx, ui, set, target);
+                });
+            });
+        });
+}
+
+/// "Take off" in a card's actions row.
+fn take_off_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, target: &PinTarget) {
+    if theme::ghost_muted(ui, "Take off")
+        .on_hover_text("Take it off the working set")
+        .clicked()
+    {
+        cx.dispatch(AppAction::RemoveFromWorkingSet {
+            set,
+            target: target.clone(),
+        });
+    }
+}
+
+/// What a card showing one file draws around the file.
+struct FilePane<'a> {
+    /// The card's own target: what Take off removes and the held stick
+    /// scrolls.
+    card: &'a PinTarget,
+    kicker: String,
+    /// The file, absolute.
+    path: PathBuf,
+    /// What a click on the title (and Open) does.
+    show: AppAction,
+    /// What the title's working-set menu offers to pin; `None`, no menu.
+    menu: Option<PinTarget>,
+    /// An "Open" button for `show` in the actions row.
+    open_button: bool,
+}
+
+/// A file inside a card: kicker, Raw/Rendered and Wrap/Sideways, the
+/// file's name, the file scrolling, and Open in app and Take off.
+fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) {
+    let p = theme::palette(ui);
+    let FilePane {
+        card,
+        kicker,
+        path,
+        show,
+        menu,
+        open_button,
+    } = pane;
     let mut open = false;
     let mut mode = cx.state.file_modes.get(&path).copied().unwrap_or_default();
     let text_file = {
@@ -924,7 +1059,7 @@ fn file_card(
             ui.set_min_size(ui.available_size());
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
             ui.horizontal(|ui| {
-                theme::kicker(ui, &format!("File · {project_name}"), p.n600);
+                theme::kicker(ui, &kicker, p.n600);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().button_padding = vec2(0.0, 2.0);
@@ -958,41 +1093,42 @@ fn file_card(
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             open = title.clicked();
-            title.context_menu(|ui| {
-                if set_menu(cx, ui, &target) {
-                    ui.close();
-                }
-            });
+            if let Some(menu) = &menu {
+                title.context_menu(|ui| {
+                    if set_menu(cx, ui, menu) {
+                        ui.close();
+                    }
+                });
+            }
             let body_height = (ui.available_height() - 34.0).max(20.0);
             let body_rect =
                 egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), body_height));
             let mut body = ui.new_child(UiBuilder::new().max_rect(body_rect));
             body.set_clip_rect(body_rect.intersect(ui.clip_rect()));
             let renders = super::renders_dir(&cx.services.store.data_dir());
-            let nudge = stick_scroll(cx, ui, &target);
+            let nudge = stick_scroll(cx, ui, card);
             file_body(cx.state, &mut body, &path, mode, &renders, nudge);
             ui.advance_cursor_after_rect(body_rect);
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     super::action_spacing(ui);
+                    if open_button
+                        && theme::ghost(ui, "Open")
+                            .on_hover_text("Read it in the full document view")
+                            .clicked()
+                    {
+                        open = true;
+                    }
                     if theme::ghost(ui, "Open in app").clicked() {
                         cx.dispatch(AppAction::OpenDocument(path.clone()));
                     }
-                    if theme::ghost_muted(ui, "Take off")
-                        .on_hover_text("Take it off the working set")
-                        .clicked()
-                    {
-                        cx.dispatch(AppAction::RemoveFromWorkingSet {
-                            set,
-                            target: target.clone(),
-                        });
-                    }
+                    take_off_button(cx, ui, set, card);
                 });
             });
         });
-    cx.state.file_modes.insert(path.clone(), mode);
+    cx.state.file_modes.insert(path, mode);
     if open {
-        cx.dispatch(AppAction::ShowDocument(pid, path));
+        cx.dispatch(show);
     }
 }
 
@@ -1206,6 +1342,17 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str, fixed: bool
                     columns: cx.state.working_set_columns,
                 });
             }
+            if offers_document_card(cx.core, set)
+                && theme::ghost(ui, "Add document card")
+                    .on_hover_text("A card that shows the file a path on another card names")
+                    .clicked()
+            {
+                cx.dispatch(AppAction::AddToWorkingSet {
+                    set,
+                    target: PinTarget::ActiveDocument,
+                    columns: cx.state.working_set_columns,
+                });
+            }
             let editing = cx
                 .state
                 .set_rename
@@ -1225,6 +1372,20 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str, fixed: bool
             });
         });
     });
+}
+
+/// Whether the header offers an active document card: on a set the user
+/// made by hand that has none yet. A rule set and a set the control
+/// port made never take one (the core refuses them too).
+fn offers_document_card(core: &AppCore, set: SetId) -> bool {
+    core.working_set(set).is_some_and(|s| {
+        s.rule.is_none()
+            && s.op.is_none()
+            && !s
+                .items
+                .iter()
+                .any(|i| i.target == PinTarget::ActiveDocument)
+    })
 }
 
 /// How many cards a set shows, or why it shows none.

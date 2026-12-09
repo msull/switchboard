@@ -637,9 +637,12 @@ pub struct WindowFrame {
 /// (`show_unattended` and `hidden`); a v7 set reads hiding Dispatch's
 /// unattended sessions with every kind shown. v9 added a standing
 /// agent's items card (`PinTarget::StandingItems`); a v8 file reads
-/// unchanged, and the bump keeps an older build, which cannot read the
-/// card, from rewriting a file that holds one.
-pub const VIEWS_SCHEMA_VERSION: u32 = 9;
+/// unchanged. v10 added the active document card
+/// (`PinTarget::ActiveDocument`) and the file it follows
+/// (`WorkingSet.active_document`); a v9 file reads with no active
+/// document. Each of those two bumps keeps an older build, which cannot
+/// read the new card, from rewriting a file that holds one.
+pub const VIEWS_SCHEMA_VERSION: u32 = 10;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -784,6 +787,22 @@ pub struct WorkingSet {
     /// The core keeps it in `RULE_SCALE`. Meaningless without a rule.
     #[serde(default = "WorkingSet::default_card_scale")]
     pub card_scale: u32,
+    /// The file the set's active document card shows. Kept while the
+    /// card is off the set, so putting it back shows the same file; only
+    /// read while the set holds a `PinTarget::ActiveDocument` card.
+    #[serde(default)]
+    pub active_document: Option<ActiveDocument>,
+}
+
+/// The file an active document card follows: the last one a link on
+/// another card of its set named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveDocument {
+    /// The project the file is shown under: the one whose root holds it
+    /// most closely, else the project of the card the link was on.
+    pub project: ProjectId,
+    /// Absolute, as it was found on disk.
+    pub path: PathBuf,
 }
 
 impl Default for WorkingSet {
@@ -798,6 +817,7 @@ impl Default for WorkingSet {
             dismissed: Vec::new(),
             running_only: false,
             card_scale: Self::default_card_scale(),
+            active_document: None,
         }
     }
 }
@@ -822,6 +842,7 @@ impl WorkingSet {
             dismissed: Vec::new(),
             running_only: false,
             card_scale: Self::default_card_scale(),
+            active_document: None,
         }
     }
 }
@@ -977,6 +998,10 @@ pub enum PinTarget {
     /// A standing agent's items, by the agent's name: a name, not a
     /// record, so a remade agent's card finds its items again.
     StandingItems(String),
+    /// The set's active document card: the file a link on another card
+    /// of the set last named (`WorkingSet::active_document`). A unit, so
+    /// a set holds one at most.
+    ActiveDocument,
 }
 
 /// A rectangle in grid units: the working set's grid, not pixels.

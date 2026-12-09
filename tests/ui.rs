@@ -9668,3 +9668,236 @@ fn a_ready_update_warns_that_running_sessions_may_lose_the_local_network() {
         "Sessions keep running through the update, but may lose local network access until the tmux server is restarted, which ends 1 running session.",
     );
 }
+
+/// The labels of every link on screen.
+fn link_labels(harness: &Harness<'static, SwitchboardApp>) -> Vec<String> {
+    harness
+        .query_all_by_role(Role::Link)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect()
+}
+
+fn click_link(harness: &mut Harness<'static, SwitchboardApp>, label: &str) {
+    harness
+        .query_all_by_role(Role::Link)
+        .find(|n| n.accesskit_node().label().as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("no link {label}"))
+        .click();
+    harness.run_steps(2);
+}
+
+/// A Claude session working in a temp directory that holds
+/// `notes/plan.md` and `config/.env`, alone on a hand set, its answer
+/// naming both.
+fn answer_naming_files() -> (
+    Harness<'static, SwitchboardApp>,
+    tempfile::TempDir,
+    RecordId,
+    switchboard::core::SetId,
+) {
+    let (mut harness, ids) = harness();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("notes/plan.md"), "# The plan\n\nShip it.").unwrap();
+    std::fs::write(dir.path().join("config/.env"), "TOKEN=x").unwrap();
+    let id = seed_claude_at(&mut harness, &ids, Some(dir.path().to_path_buf()));
+    let mut conversation = two_turns();
+    conversation.turns[1].final_text = "See `notes/plan.md` and `config/.env`.".into();
+    harness.state_mut().conversations.seed(id, conversation);
+    harness.state_mut().core_mut_for_seeding().dispatch(
+        AppAction::NewWorkingSet {
+            name: None,
+            clone_of: None,
+            with: Some(PinTarget::Session(id)),
+            columns: 30,
+        },
+        switchboard::core::Clock::at(1),
+    );
+    let set = first_set(&harness);
+    harness.set_size(egui::vec2(1400.0, 900.0));
+    showing(&mut harness, View::WorkingSet(set));
+    harness.state_mut().dispatched.clear();
+    (harness, dir, id, set)
+}
+
+#[test]
+fn a_file_in_a_session_cards_answer_is_a_link_and_a_dotenv_file_is_not() {
+    let (mut harness, dir, id, set) = answer_naming_files();
+    assert_eq!(link_labels(&harness), vec!["notes/plan.md".to_owned()]);
+    // While arranging, the card is disabled and the link takes no click.
+    click(&mut harness, "Arrange");
+    click_link(&mut harness, "notes/plan.md");
+    assert!(
+        !actions(&harness)
+            .iter()
+            .any(|a| matches!(a, AppAction::OpenFileLink { .. })),
+        "{:?}",
+        actions(&harness)
+    );
+    click(&mut harness, "Done");
+    harness.state_mut().dispatched.clear();
+    click_link(&mut harness, "notes/plan.md");
+    let path = dir.path().join("notes/plan.md");
+    assert!(
+        actions(&harness).contains(&AppAction::OpenFileLink {
+            set,
+            from: PinTarget::Session(id),
+            path: path.clone(),
+            line: None,
+        }),
+        "{:?}",
+        actions(&harness)
+    );
+    // With no document card on the set it opens the document view.
+    assert!(matches!(
+        harness.state().core().view(),
+        View::Document(_, p) if p == path
+    ));
+}
+
+#[test]
+fn a_document_card_is_added_from_the_header_and_follows_a_link() {
+    let (mut harness, dir, id, set) = answer_naming_files();
+    click(&mut harness, "Add document card");
+    assert!(actions(&harness).contains(&AppAction::AddToWorkingSet {
+        set,
+        target: PinTarget::ActiveDocument,
+        columns: harness.state().ui_state.working_set_columns,
+    }));
+    // One per set: the button goes once the card is on.
+    assert!(harness.query_by_label("Add document card").is_none());
+    harness.get_by_label("Click a file path on another card to read it here.");
+
+    click_link(&mut harness, "notes/plan.md");
+    let path = dir.path().join("notes/plan.md");
+    assert!(actions(&harness).contains(&AppAction::OpenFileLink {
+        set,
+        from: PinTarget::Session(id),
+        path: path.clone(),
+        line: None,
+    }));
+    // The set stays on screen and the card shows the file.
+    assert_eq!(harness.state().core().view(), View::WorkingSet(set));
+    harness.run_steps(2);
+    harness.get_by_label("plan.md");
+    harness.get_by_label_contains("Ship it.");
+
+    // Open goes to the full document view. The session card has an
+    // Open of its own; the document card is right of it.
+    harness.state_mut().dispatched.clear();
+    harness
+        .query_all_by_label("Open")
+        .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .unwrap()
+        .click();
+    harness.run_steps(2);
+    assert!(
+        actions(&harness)
+            .iter()
+            .any(|a| matches!(a, AppAction::ShowDocument(_, p) if *p == path)),
+        "{:?}",
+        actions(&harness)
+    );
+    showing(&mut harness, View::WorkingSet(set));
+
+    // A deleted file keeps its card and says it cannot be read.
+    // The card rereads its file on the preview's half-second check.
+    std::fs::remove_file(&path).unwrap();
+    frames_until(&mut harness, "the missing file's note", |h| {
+        h.query_by_label_contains("Cannot read this file").is_some()
+    });
+    assert!(
+        harness.state().core().working_sets()[0]
+            .items
+            .iter()
+            .any(|i| i.target == PinTarget::ActiveDocument)
+    );
+}
+
+/// A standing agent `ops` whose project root is a temp directory, with
+/// `plan.md` at the root and `todo.md` only in the agent's own
+/// directory; one open item whose body names the first and whose detail
+/// names the second; its items card alone on a set.
+fn items_naming_files() -> (
+    Harness<'static, SwitchboardApp>,
+    tempfile::TempDir,
+    switchboard::core::SetId,
+) {
+    use switchboard::core::items::{ItemStore, apply};
+    use switchboard_control::ItemCall;
+    let (mut harness, _) = harness_sized(fakes::services(), egui::vec2(1400.0, 1100.0));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("ops")).unwrap();
+    std::fs::write(dir.path().join("plan.md"), "# Plan").unwrap();
+    std::fs::write(dir.path().join("ops/todo.md"), "# Todo").unwrap();
+    let mut p = project("Standing agents", at(100));
+    p.root = dir.path().to_path_buf();
+    let mut r = record(p.id, "ops", SessionKind::Agent(AgentKind::ClaudeCode), 0);
+    r.cwd = dir.path().join("ops");
+    r.standing = Some(switchboard::core::Standing::default());
+    let mut ws = Workspace::new(p);
+    ws.sessions = vec![r];
+    harness
+        .state_mut()
+        .core_mut_for_seeding()
+        .seed(vec![ws], Vec::new());
+    let call = ItemCall::Open {
+        parent: None,
+        title: "Read the plan".into(),
+        body: "It is in plan.md now.".into(),
+        options: vec![],
+        todo: true,
+        links: vec![],
+        detail: "The steps are in `todo.md`.".into(),
+    };
+    let store = apply(&ItemStore::default(), call, SystemTime::now())
+        .expect("a valid call")
+        .0;
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(store)),
+    });
+    harness.state_mut().dispatch(AppAction::NewWorkingSet {
+        name: Some("Desk".into()),
+        clone_of: None,
+        with: Some(PinTarget::StandingItems("ops".into())),
+        columns: 24,
+    });
+    let set = harness.state().core().working_sets()[0].id;
+    showing(&mut harness, View::WorkingSet(set));
+    harness.state_mut().dispatched.clear();
+    (harness, dir, set)
+}
+
+#[test]
+fn a_file_in_an_items_body_or_detail_is_a_link_resolved_under_the_root_then_the_agents_directory() {
+    let (mut harness, dir, set) = items_naming_files();
+    let from = PinTarget::StandingItems("ops".into());
+    assert_eq!(link_labels(&harness), vec!["plan.md".to_owned()]);
+    click_link(&mut harness, "plan.md");
+    assert!(
+        actions(&harness).contains(&AppAction::OpenFileLink {
+            set,
+            from: from.clone(),
+            path: dir.path().join("plan.md"),
+            line: None,
+        }),
+        "{:?}",
+        actions(&harness)
+    );
+    showing(&mut harness, View::WorkingSet(set));
+    click(&mut harness, "Show detail");
+    harness.state_mut().dispatched.clear();
+    click_link(&mut harness, "todo.md");
+    assert!(
+        actions(&harness).contains(&AppAction::OpenFileLink {
+            set,
+            from,
+            path: dir.path().join("ops/todo.md"),
+            line: None,
+        }),
+        "{:?}",
+        actions(&harness)
+    );
+}

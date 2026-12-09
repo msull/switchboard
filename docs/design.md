@@ -880,6 +880,10 @@ scrolling: Markdown rendered with a Raw toggle, raw and plain text with
 a Wrap/Sideways toggle, plus Open in app and Take off. Previews for
 file cards are loaded per path and reloaded when the file changes.
 
+A hand set can also hold one active document card (2026-12-09), which
+shows the file a path link on a session's answer or a standing agent's
+items last named: see "Active document card".
+
 ## Clone session status (2026-09-15)
 
 Right-clicking one of the user's own prompts in a Claude Code session's
@@ -3251,6 +3255,55 @@ cached per record and text hash in
 A re-read of the transcript keeps the entries of texts still there, so
 only new messages are scanned. A file created after its message was
 first drawn links only after a relaunch.
+
+## Active document card (2026-12-09)
+
+A hand set can hold one active document card, which shows the file a
+link on another card of the set last named. It is added from the set's
+header ("Add document card", shown while the set has none) or with the
+`add-document-to-working-set [set]` script line. Its target is the unit
+`PinTarget::ActiveDocument`, so a set holds it once; a rule set and a
+set the control port made (the Dispatch set, which `set.sync` redraws)
+refuse it. What it follows is stored on the set,
+`WorkingSet.active_document` (`views.json` v10): the owner project and
+the absolute path. Taking the card off leaves the field, so putting it
+back shows the same file; while the card is off, nothing reads it.
+
+Links on cards: a session card's rendered final answer, and an items
+card's item bodies and folded-open detail, link the files they name by
+the rule of "File links in the conversation". A session's relative path
+is tried under its project root, then its working directory; an items
+card's under the standing agents' project root, then the agent's own
+directory, and only while the agent has a live record. A dotenv file
+(`.env`, `.env.*`, `file_refs::is_dotenv`) is never linked there, and
+the core refuses one. The plain activity line, a shell's tail, the
+prompt, the item titles and the reason line do not link. The cards keep
+their own cache, `UiState.card_links`, by card and text hash, started
+over past 400 texts; the session view's `file_links` is pruned against
+one conversation and is not shared.
+
+A click sends `OpenFileLink { set, from, path, line }`. The owner is the
+project whose root holds the path most closely, else the project of the
+card the link was on (a session's, or the live standing record's); with
+neither, nothing happens. With an active document card on the set, the
+file loads into it (a `SaveViews`) and the set stays on screen;
+without one, it opens in the full document view as the session view's
+link does, at its line. The card draws the file as a file card does:
+Raw/Rendered, Wrap/Sideways, Open in app, Take off, and the title's
+working-set menu while the file is under its project's root; its title
+and an Open button show it in the full document view. Empty, or with
+its project gone, it says "Click a file path on another card to read it
+here."; a deleted file shows "Cannot read this file" and the card stays.
+
+Known gaps: the web page and the headset get no card (`pin_view`
+leaves it off the wire, as the items card, since an installed client
+fails the whole set on an unknown case); there is no document window
+on the Mac; the line a link names is lost on the card, which shows the
+file from its top; a dotenv path named in the session view's prose
+still opens there; while arranging, the cards are disabled and a link
+takes no click; and the card adds one more half-second stat of the kind
+every file card's preview already makes, not measured on a card-heavy
+set.
 
 ## A file's diff on the Changes tab (2026-10-08)
 

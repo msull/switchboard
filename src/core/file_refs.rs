@@ -77,6 +77,16 @@ pub fn prose_texts(c: &Conversation) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether `path` names a dotenv file (`.env` or `.env.<anything>`),
+/// which a link never opens: it holds secrets. The remote file path
+/// refuses by the same rule.
+#[must_use]
+pub fn is_dotenv(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ".env" || n.starts_with(".env."))
+}
+
 /// The cache key of a message text.
 #[must_use]
 pub fn text_key(text: &str) -> u64 {

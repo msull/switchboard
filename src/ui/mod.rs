@@ -10,6 +10,7 @@
 //! `&mut SwitchboardApp`, and the two never overlap.
 
 mod board;
+mod card_links;
 mod cards;
 pub mod config;
 pub mod dialogs;
@@ -88,6 +89,10 @@ pub struct UiState {
     /// Agent messages with the file paths they name made links, by
     /// record and message text; pruned when the conversation is re-read.
     pub file_links: crate::core::file_refs::Cache,
+    /// Working-set card texts with the file paths they name made links,
+    /// by card and text; kept apart from `file_links`, which is pruned
+    /// against one conversation.
+    pub card_links: card_links::Cache,
     /// Open every turn's activity list instead of just the summary line.
     pub expand_activity: bool,
     /// The last `expand_activity` value pushed into the collapsing
@@ -354,6 +359,7 @@ impl Default for UiState {
             run_env: None,
             markdown: egui_commonmark::CommonMarkCache::default(),
             file_links: crate::core::file_refs::Cache::new(),
+            card_links: card_links::Cache::new(),
             document_scrolled: None,
             add_project: None,
             new_session: None,
