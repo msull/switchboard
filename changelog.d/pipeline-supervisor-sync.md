@@ -1,1 +1,0 @@
-Changed: The Switchboard pipeline's supervisor answers the try gate on the owner's word, takes a message from the shepherd session as the owner's word and no other sender's, and runs each dispatch command plain from the binary's full path.
