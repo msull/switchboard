@@ -192,6 +192,7 @@ Each host is authoritative for its own resources. The client aggregates views wi
 | POST | `/api/v1/sessions/{id}/send` | `session.send` | control |
 | POST | `/api/v1/sessions/{id}/resume` | `session.resume` | control |
 | POST | `/api/v1/sessions/{id}/trust` | `session.trust` | control |
+| POST | `/api/v1/sessions/{id}/restart` | new (2026-12-10): `standing.restart`, a fresh session for a standing agent that is not running, the body's `op` the key as for a resume; any other session, and a standing agent that is running, is refused `failed` (capability `standing_restart`) | control |
 | GET | `/api/v1/sessions/{id}/draft` | `session.draft` | read |
 | POST | `/api/v1/sessions/{id}/draft` | `session.draft` | control |
 | POST | `/api/v1/sessions/{id}/dictation` | `session.dictation` | control |

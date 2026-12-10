@@ -3,6 +3,8 @@ import Foundation
 /// The commands a device with the `control` scope may send (§4.5).
 public enum CommandVerb: String, Sendable {
     case send, resume, trust
+    /// A fresh session for a standing agent that is not running.
+    case restart
 }
 
 /// What a device opens in a project (`POST projects/{id}/sessions`):

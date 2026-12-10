@@ -71,6 +71,8 @@ public final class BrowserModel {
     /// The one microphone, whichever window's button started it, so any
     /// window showing a session can stop what it hears.
     public let dictation = Dictation()
+    /// The way from a game controller's scroll stick to a view of text.
+    public let stick = StickScroll()
     /// The session the microphone feeds, and the window that started it,
     /// whose closing stops it.
     public private(set) var dictating: SessionRef?
@@ -407,6 +409,26 @@ public final class BrowserModel {
         await dictation.start()
     }
 
+    /// The session a held talk button is feeding.
+    private var talking: SessionRef?
+
+    /// A talk button held down on `ref`, or let go (`nil`): the
+    /// microphone feeds the session while it is held. Starting takes a
+    /// moment, so a button let go before the microphone was on still
+    /// ends the run.
+    public func pushToTalk(_ ref: SessionRef?, from starter: UUID) async {
+        guard let ref else {
+            if let was = talking {
+                talking = nil
+                stopDictation(was)
+            }
+            return
+        }
+        talking = ref
+        if !isDictating(ref) { await toggleDictation(ref, from: starter) }
+        if talking != ref { stopDictation(ref) }
+    }
+
     /// Ends `ref`'s run; another session's goes on.
     public func stopDictation(_ ref: SessionRef) {
         if dictating == ref { dictation.stop() }
@@ -456,6 +478,17 @@ public final class BrowserModel {
 
     public func resume(_ ref: SessionRef) async -> CommandOutcome {
         let outcome = await manager.resume(ref)
+        await pull()
+        return outcome
+    }
+
+    /// Start a standing agent that is not running in a fresh session.
+    /// A host from before it had the command says so in its own words.
+    public func restart(_ ref: SessionRef) async -> CommandOutcome {
+        var outcome = await manager.restart(ref)
+        if case .refused(let why) = outcome, why.contains("no such endpoint") {
+            outcome = .refused("This host needs a newer Switchboard to restart an agent from here.")
+        }
         await pull()
         return outcome
     }
@@ -511,6 +544,11 @@ public final class BrowserModel {
     /// One file's diff against a base the files list named.
     public func readDiff(_ ref: SessionRef, base: String, path: String) async throws -> FileDiffBody {
         try await manager.readDiff(ref, base: base, path: path)
+    }
+
+    /// The items of the standing agent `agent` on `host`.
+    public func readStandingItems(on host: ServerID, _ agent: String) async throws -> StandingItemsBody {
+        try await manager.readStandingItems(on: host, agent)
     }
 
     /// The files of every project on `host` whose path matches `query`.
@@ -590,6 +628,19 @@ public final class BrowserModel {
     public func setPanes(_ panes: PaneSettings, for session: SessionRef) {
         presentation.setPanes(panes, for: session)
         save()
+    }
+
+    /// How many times a session's panes were changed from outside its
+    /// card, which the card watches to read them again.
+    public private(set) var paneNudges: [SessionRef: Int] = [:]
+
+    /// Open or close one of a session's side panes from outside its
+    /// card, as a game controller does.
+    public func togglePane(leading: Bool, for session: SessionRef) {
+        var settings = panes(for: session)
+        if leading { settings.filesOpen.toggle() } else { settings.slotOpen.toggle() }
+        setPanes(settings, for: session)
+        paneNudges[session, default: 0] += 1
     }
 
     /// Where a card window stands in its conversation, if it has been
@@ -738,8 +789,35 @@ public final class BrowserModel {
         }
     }
 
+    /// Take a tile off the board. The carousel, when it showed that
+    /// one, turns to the tile after it, or the one before the last.
     public func removeTile(_ tile: UUID, from board: UUID) {
-        edit(board) { $0.tiles.removeAll { $0.id == tile } }
+        edit(board) { $0.remove(tile) }
+    }
+
+    /// Show the board as a carousel, or as the grid.
+    public func setCarousel(_ carousel: Bool, on board: UUID) {
+        edit(board) { $0.carousel = carousel }
+    }
+
+    /// Turn the board's carousel to a tile on it.
+    public func showTile(_ tile: UUID, on board: UUID) {
+        edit(board) { b in
+            guard b.tiles.contains(where: { $0.id == tile }) else { return }
+            b.shown = tile
+        }
+    }
+
+    /// What a board calls one of its items.
+    public func title(of item: BoardItem) -> String {
+        switch item {
+        case .session(let ref):
+            return store.sessions.first { $0.ref == ref }?.session.name ?? ref.recordID
+        case .file(let ref):
+            return ref.path.split(separator: "/").last.map(String.init) ?? ref.path
+        case .web(let url):
+            return WebAddress.label(url)
+        }
     }
 
     /// Move a tile to slot `index` of the order.

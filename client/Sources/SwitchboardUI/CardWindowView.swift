@@ -31,11 +31,16 @@ public struct CardWindowView: View {
     /// registry and the launch log are left alone, and the header
     /// drops the buttons the board carries.
     public let embedded: Bool
+    /// Whether the card has its side panes: a window of its own does, a
+    /// board's grid tile does not, and the card a board's carousel
+    /// shows does while it is the one shown.
+    public let panes: Bool
 
-    public init(model: BrowserModel, request: CardWindowRequest, embedded: Bool = false) {
+    public init(model: BrowserModel, request: CardWindowRequest, embedded: Bool = false, panes: Bool? = nil) {
         self.model = model
         self.request = request
         self.embedded = embedded
+        self.panes = panes ?? !embedded
     }
 
     private var item: UnifiedSession? {
@@ -99,8 +104,8 @@ public struct CardWindowView: View {
         }
         .onAppear {
             mode = model.mode(for: request.id)
+            if panes { paneSettings = model.panes(for: request.ref) }
             guard !embedded else { return }
-            paneSettings = model.panes(for: request.ref)
             LaunchLog.note("card \(request.id) appeared")
             model.windowAppeared(request)
         }
@@ -113,6 +118,14 @@ public struct CardWindowView: View {
             if !embedded { LaunchLog.note("card \(request.id) phase \(phase)") }
         }
         .onChange(of: mode) { _, new in model.setMode(new, for: request.id) }
+        // A carousel's card gains its panes as it is turned to, with
+        // whatever the session's own window last left them as.
+        .onChange(of: panes) { _, now in
+            if now { paneSettings = model.panes(for: request.ref) }
+        }
+        .onChange(of: model.paneNudges[request.ref]) {
+            if panes { paneSettings = model.panes(for: request.ref) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         .onChange(of: paneSettings.filesOpen) { savePanes() }
         .onChange(of: paneSettings.slotOpen) { savePanes() }
@@ -135,12 +148,16 @@ public struct CardWindowView: View {
     /// it, scaled with the window and by the user's size for the side.
     private func slotPane(_ item: UnifiedSession, content: Binding<SidePane?>, factor: Double) -> some View {
         let files = item.session.kind == .claude
-        // A session with no files list has the chooser where the list would be.
-        let drawn = SidePaneLayout.drawn(content.wrappedValue == .files && !files ? nil : content.wrappedValue)
+        let agent = ItemBoard.agent(cwd: item.session.cwd)
+        // A session with no files list, or no items, has the chooser
+        // where they would be.
+        let empty = (content.wrappedValue == .files && !files) || (content.wrappedValue == .items && agent == nil)
+        let drawn = SidePaneLayout.drawn(empty ? nil : content.wrappedValue)
         let size = SidePaneLayout.size(
             width: drawn.width, height: drawn.height, windowHeight: windowHeight, factor: factor)
         return SideSlotPane(
-            model: model, owner: item.ref, project: item.session.project, files: files, content: content,
+            model: model, owner: item.ref, project: item.session.project, files: files, agent: agent,
+            content: content,
             hideUnchanged: $paneSettings.hideUnchanged
         )
         .frame(width: size.width, height: size.height)
@@ -179,12 +196,9 @@ public struct CardWindowView: View {
     }
 
     private func savePanes() {
-        guard !embedded else { return }
+        guard panes else { return }
         model.setPanes(paneSettings, for: request.ref)
     }
-
-    /// Side panes go with a card window of its own, never a board tile.
-    private var panes: Bool { !embedded }
 
     private func paneButton(_ symbol: String, open: Binding<Bool>, label: String, help: String) -> some View {
         Button {
@@ -215,7 +229,7 @@ public struct CardWindowView: View {
             if let item {
                 SourceLabel(name: item.serverName, stale: item.stale, size: .small)
             }
-            if embedded {
+            if !panes {
                 EmptyView()
             } else {
             // The rest, used less, behind one button so the row stays
@@ -318,7 +332,8 @@ public struct CardWindowView: View {
         case .screen:
             ScreenView(model: model, ref: item.ref, scale: screenScale)
         case .lastResponse:
-            LastResponseView(model: model, ref: item.ref).environment(\.textScale, screenScale)
+            LastResponseView(model: model, ref: item.ref, window: request.id)
+                .environment(\.textScale, screenScale)
         case .conversation:
             ConversationView(model: model, ref: item.ref, window: request.id)
                 .environment(\.textScale, screenScale)
@@ -392,6 +407,7 @@ struct ControlBar: View {
     @State private var busy = false
     @State private var note: String?
     @State private var confirmResume = false
+    @State private var confirmRestart = false
     @Environment(\.openWindow) private var openWindow
     /// This window, to the microphone.
     @State private var window = UUID()
@@ -416,7 +432,7 @@ struct ControlBar: View {
                 Text("This device reads only. Raise its scope on the host.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                if session.trustQuestion || (session.liveness != .running && session.resumeID != nil) {
+                if session.trustQuestion || (session.liveness != .running && (session.resumeID != nil || restartable)) {
                 HStack(spacing: 8) {
                     if session.trustQuestion {
                         Button("Trust this folder") { run { await model.trust(ref) } }
@@ -433,6 +449,20 @@ struct ControlBar: View {
                                 "Resume spends a turn", isPresented: $confirmResume, titleVisibility: .visible
                             ) {
                                 Button("Resume") { run { await model.resume(ref) } }
+                            }
+                    }
+                    // A standing agent starts over rather than
+                    // resuming: its memory is its files.
+                    if session.liveness != .running, restartable {
+                        Button("Restart…") { confirmRestart = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!canControl)
+                            .confirmationDialog(
+                                "Restart starts the agent in a fresh session and spends a turn",
+                                isPresented: $confirmRestart, titleVisibility: .visible
+                            ) {
+                                Button("Restart") { run { await model.restart(ref) } }
                             }
                     }
                 }
@@ -476,6 +506,11 @@ struct ControlBar: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                    // A run started away from the button, by a held
+                    // controller trigger, keeps what was typed too.
+                    .onChange(of: listening) { _, on in
+                        if on, dictation.heard.isEmpty { typedBeforeDictation = field.text }
+                    }
                     .onChange(of: dictation.heard) { _, heard in
                         guard !hosted, model.dictating == ref else { return }
                         field.set(Dictation.joined(typedBeforeDictation, heard))
@@ -537,6 +572,9 @@ struct ControlBar: View {
             busy = false
         }
     }
+
+    /// The session is a standing agent, which a host starts afresh.
+    private var restartable: Bool { ItemBoard.agent(cwd: session.cwd) != nil }
 
     private func send() {
         model.stopDictation(ref)
@@ -686,7 +724,12 @@ struct AgentText: View {
 struct LastResponseView: View {
     @Bindable var model: BrowserModel
     let ref: SessionRef
+    /// The window, which a controller's scroll stick names.
+    let window: UUID
     @Environment(\.textScale) private var scale
+    /// Where the scroll stick last put the view, and where it stands.
+    @State private var position = ScrollPosition()
+    @State private var box = ScrollBox()
 
     var body: some View {
         Group {
@@ -708,7 +751,22 @@ struct LastResponseView: View {
                                 Color.clear.frame(height: 1).id("end")
                             }
                         }
+                        .scrollPosition($position)
+                        .onScrollGeometryChange(for: [CGFloat].self) {
+                            [$0.contentOffset.y, $0.contentSize.height - $0.containerSize.height]
+                        } action: { _, now in
+                            box.y = now[0]
+                            box.end = now[1]
+                        }
                         .onChange(of: last) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                        .onAppear {
+                            model.stick.register(window) { event in
+                                if case .move(let points, _) = event {
+                                    position.scrollTo(y: box.moved(by: points))
+                                }
+                            }
+                        }
+                        .onDisappear { model.stick.unregister(window) }
                     }
                 }
             } else {
@@ -756,6 +814,11 @@ struct ConversationView: View {
     @State private var top: Int?
     /// The end marker is on screen, as the scroll view reports it.
     @State private var atEnd = true
+    /// Where a controller's scroll stick last put the view, and where
+    /// the view stands. The position is only ever told a point: one
+    /// bound to a row would be applied again as the content grows.
+    @State private var position = ScrollPosition()
+    @State private var box = ScrollBox()
 
     /// The ids in the scroll target layout that are not turns.
     private static let earlierID = 0
@@ -807,6 +870,13 @@ struct ConversationView: View {
                                 .onScrollVisibilityChange(threshold: 0.02) { visible in atEnd = visible }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollPosition($position)
+                    .onScrollGeometryChange(for: [CGFloat].self) {
+                        [$0.contentOffset.y, $0.contentSize.height - $0.containerSize.height]
+                    } action: { _, now in
+                        box.y = now[0]
+                        box.end = now[1]
                     }
                     .onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.01) { ids in
                         top = ids.filter { $0 != Self.earlierID }.min()
@@ -877,7 +947,33 @@ struct ConversationView: View {
                             .padding(.bottom, 6)
                         }
                     }
-                    .onAppear { restore(conversation, proxy) }
+                    .onAppear {
+                        restore(conversation, proxy)
+                        // The stick scrolls, and held all the way over
+                        // releases the view from the end as the button at
+                        // the edge does; pressed in, it follows the end
+                        // again.
+                        model.stick.register(window) { event in
+                            switch event {
+                            case .move(let points, let full):
+                                // Only a stick held all the way over
+                                // leaves the end: one that rests a
+                                // little off centre must not.
+                                if following {
+                                    guard full else { return }
+                                    note("release by stick")
+                                    place?.following = false
+                                }
+                                position.scrollTo(y: box.moved(by: points))
+                            case .pressed:
+                                guard !following else { return }
+                                note("follow by stick")
+                                place?.following = true
+                                withAnimation { proxy.scrollTo(Self.endID, anchor: .bottom) }
+                            }
+                        }
+                    }
+                    .onDisappear { model.stick.unregister(window) }
                     .onChange(of: conversation.resumeID) { _, _ in restore(conversation, proxy) }
                     .onChange(of: top) { _, new in
                         if let new { place?.turn = new }

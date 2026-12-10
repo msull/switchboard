@@ -160,7 +160,10 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   break takes the spaces beside it, and text from outside (the host's
   echo, dictation) keeps a caret that was at the end at the end; "Trust
   this folder" when the host says the question is up, and Resume for a
-  session that is not running, behind "Resume spends a turn"; a read
+  session that is not running, behind "Resume spends a turn", and
+  Restart for a standing agent that is not running, which starts it
+  in a fresh session (`POST sessions/{id}/restart`, a host with the
+  `standing_restart` capability); a read
   device sees why the bar is off instead; the files the agent names
   in its prose, as the host found them under the project root and
   sent with each turn (`LinkView`), made links in the answer, the
@@ -181,12 +184,39 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   board holds sessions and files from any host in a grid of equal
   tiles, two, three or four across, at most two rows in view and more
   by scrolling; a tile dragged by its bar lifts (larger, a shadow, a
-  border) and the others slide to show where it lands; boards are
+  border) while the others stay where they are, and a mark in the gap
+  shows where it will go: before the tile under the finger from that
+  tile's left half, after it from its right (`BoardLayout.drop`,
+  `landing`); boards are
   listed in the main window in place of the hosts' working sets and
   kept in the presentation state, so a board closed and opened again,
-  or the app relaunched, shows the same tiles in the same order; the
+  or the app relaunched, shows the same tiles in the same order; a
+  board's carousel (`BoardCarousel`, `CarouselPage`, chosen in the
+  board's bar and kept with it; the window is asked to take a card's
+  tall shape as the carousel is chosen and the grid's wide one back,
+  `WindowSize.swift`): one tile at full size, a session as
+  the card its own window shows with its side panes, the edges of the
+  tiles before and after it in view, a strip of every tile above with
+  the one shown marked, turned by a tap in the strip or on a
+  neighbour or by a sideways swipe on the card
+  (`BoardLayout.page`, `pull`) or by a paired game controller
+  (`Gamepad.swift`: the system's GameController framework, read by
+  the board last opened or turned; the D-pad turns the board, LB and
+  RB open and close the side panes, Y goes to the next session
+  waiting on the owner, X takes a word off the prompt and B starts a paragraph in it, either
+  trigger held is the microphone for the session shown,
+  `BrowserModel.pushToTalk`, and either stick scrolls the
+  conversation or the last response through `StickScroll`, at a
+  speed from `StickCurve`, leaving the conversation's end only when
+  held all the way over and going back to it when pressed in); a standing
+  agent's items in a side pane of its card (`ItemsPane.swift`,
+  `Items.swift`: `GET standing/{name}/items` read every four seconds
+  and grouped by `ItemBoard` as the Mac's card groups them; an option
+  tapped is chosen, and Send types the chosen answers into the
+  agent's session as the one line the owner would type; the agent is
+  known by its directory, `ItemBoard.agent(cwd:)`); the
   side panes of a card window of its own (`CardPanes.swift`, never on
-  a board tile): ornaments on its left and right edges that move with
+  a board's grid tile): ornaments on its left and right edges that move with
   it, opened from two buttons in its header, turned in toward the
   viewer, scaled with the window's height, and kept per session in the
   presentation state (which are open, what each side holds, and the

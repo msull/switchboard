@@ -594,6 +594,12 @@ public actor ConnectionManager {
         await connections[ref.serverID]?.command(ref.recordID, .send, text: text) ?? .unanswered("no host")
     }
 
+    /// Start a standing agent that is not running in a fresh session;
+    /// spends a turn, so the window confirms first.
+    public func restart(_ ref: SessionRef) async -> CommandOutcome {
+        await connections[ref.serverID]?.command(ref.recordID, .restart) ?? .unanswered("no host")
+    }
+
     /// Resume a not-running agent; spends a turn, so the window confirms first.
     public func resume(_ ref: SessionRef) async -> CommandOutcome {
         await connections[ref.serverID]?.command(ref.recordID, .resume) ?? .unanswered("no host")
@@ -637,6 +643,12 @@ public actor ConnectionManager {
     public func readDiff(_ ref: SessionRef, base: String, path: String) async throws -> FileDiffBody {
         guard let connection = connections[ref.serverID] else { throw RemoteError.transport("no host") }
         return try await connection.readDiff(ref.recordID, base: base, path: path)
+    }
+
+    /// The items of the standing agent `agent` on `host`.
+    public func readStandingItems(on host: ServerID, _ agent: String) async throws -> StandingItemsBody {
+        guard let connection = connections[host] else { throw RemoteError.transport("no host") }
+        return try await connection.readStandingItems(agent)
     }
 
     /// The files of every project on `host` whose path matches `query`.

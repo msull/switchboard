@@ -43,6 +43,17 @@
 		<key>NSAllowsArbitraryLoadsInWebContent</key>
 		<true/>
 	</dict>
+	<!-- A paired game controller turns a board's carousel: the app
+	     reads it itself, as an extended gamepad. -->
+	<key>GCSupportsControllerUserInteraction</key>
+	<true/>
+	<key>GCSupportedGameControllers</key>
+	<array>
+		<dict>
+			<key>ProfileName</key>
+			<string>ExtendedGamepad</string>
+		</dict>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Switchboard finds the Macs running Switchboard on your network and talks to the ones you pair with.</string>
 </dict>

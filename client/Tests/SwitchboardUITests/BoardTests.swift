@@ -31,6 +31,22 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(BoardLayout.slot(at: CGPoint(x: 230, y: 80), count: 6, columns: 3, tile: tile, spacing: 10), 5)
         XCTAssertEqual(BoardLayout.slot(at: CGPoint(x: -40, y: -40), count: 6, columns: 3, tile: tile, spacing: 10), 0)
         XCTAssertEqual(BoardLayout.slot(at: CGPoint(x: 900, y: 900), count: 4, columns: 3, tile: tile, spacing: 10), 3, "never past the last tile")
+        // Put down beside the tile under the finger: before it from its
+        // left half, after it from its right.
+        let left = BoardLayout.drop(at: CGPoint(x: 120, y: 20), count: 6, columns: 3, tile: tile, spacing: 10)
+        XCTAssertEqual(left.slot, 1)
+        XCTAssertFalse(left.after)
+        let right = BoardLayout.drop(at: CGPoint(x: 190, y: 20), count: 6, columns: 3, tile: tile, spacing: 10)
+        XCTAssertEqual(right.slot, 1)
+        XCTAssertTrue(right.after)
+        XCTAssertEqual(BoardLayout.landing(from: 0, slot: 2, after: false), 1)
+        XCTAssertEqual(BoardLayout.landing(from: 0, slot: 2, after: true), 2)
+        XCTAssertEqual(BoardLayout.landing(from: 4, slot: 2, after: false), 2)
+        XCTAssertEqual(BoardLayout.landing(from: 4, slot: 2, after: true), 3)
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 2, after: false), 2, "beside itself is where it is")
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 2, after: true), 2)
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 1, after: true), 2, "after the one before it is where it is")
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 3, after: false), 2)
         XCTAssertEqual(BoardLayout.reordered(["a", "b", "c", "d"], from: 0, to: 2), ["b", "c", "a", "d"])
         XCTAssertEqual(BoardLayout.reordered(["a", "b", "c", "d"], from: 3, to: 1), ["a", "d", "b", "c"])
         XCTAssertEqual(BoardLayout.reordered(["a", "b"], from: 1, to: 1), ["a", "b"])
@@ -55,6 +71,61 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(old.boards.first?.tiles.first?.item, .session(ref))
         let none = try JSONDecoder().decode(PresentationState.self, from: Data(#"{"browse":"list"}"#.utf8))
         XCTAssertEqual(none.boards, [Board]())
+    }
+
+    func testACarouselTurnsOnASwipeFarOrFastEnoughAndStopsAtTheEnds() {
+        // Carried a quarter of the page, or thrown to coast half of it.
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: -260, predicted: -260, width: 1000), 2)
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: 260, predicted: 260, width: 1000), 0)
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: -80, predicted: -700, width: 1000), 2)
+        XCTAssertEqual(BoardLayout.page(after: 1, count: 3, translation: -80, predicted: -120, width: 1000), 1, "a nudge stays put")
+        XCTAssertEqual(BoardLayout.page(after: 2, count: 3, translation: -900, predicted: -900, width: 1000), 2, "nothing after the last")
+        XCTAssertEqual(BoardLayout.page(after: 0, count: 3, translation: 900, predicted: 900, width: 1000), 0, "nothing before the first")
+        XCTAssertEqual(BoardLayout.page(after: 0, count: 0, translation: -900, predicted: -900, width: 1000), 0)
+        // The next one waiting, round the board, never the one shown.
+        XCTAssertEqual(BoardLayout.nextWaiting(after: 0, waiting: [true, false, true]), 2)
+        XCTAssertEqual(BoardLayout.nextWaiting(after: 2, waiting: [true, false, true]), 0)
+        XCTAssertNil(BoardLayout.nextWaiting(after: 0, waiting: [true, false, false]))
+        XCTAssertNil(BoardLayout.nextWaiting(after: 0, waiting: []))
+        // The scroll stick: at rest inside the dead zone, up the text
+        // for a tilt up, faster than in proportion as it tilts further.
+        XCTAssertEqual(StickCurve.speed(0.1), 0)
+        XCTAssertEqual(StickCurve.speed(-0.1), 0)
+        XCTAssertEqual(StickCurve.speed(1), -StickCurve.fastest)
+        XCTAssertEqual(StickCurve.speed(-1), StickCurve.fastest)
+        XCTAssertLessThan(StickCurve.speed(-0.575), StickCurve.fastest / 2)
+        XCTAssertGreaterThan(StickCurve.speed(-0.575), 0)
+        let box = ScrollBox()
+        box.end = 300
+        XCTAssertEqual(box.moved(by: 120), 120)
+        XCTAssertEqual(box.moved(by: 500), 300, "never past the end")
+        XCTAssertEqual(box.moved(by: -900), 0, "nor before the start")
+        // The pages follow the hand, and only a third of it past an end.
+        XCTAssertEqual(BoardLayout.pull(-90, current: 1, count: 3), -90)
+        XCTAssertEqual(BoardLayout.pull(90, current: 0, count: 3), 30)
+        XCTAssertEqual(BoardLayout.pull(-90, current: 2, count: 3), -30)
+        XCTAssertEqual(BoardLayout.pull(-90, current: 0, count: 3), -90)
+    }
+
+    func testACarouselKeepsItsPlaceAndMovesToANeighbourWhenItsTileIsTakenOff() throws {
+        let tiles = ["r1", "r2", "r3"].map { BoardTile(item: .session(SessionRef(serverID: a, recordID: $0))) }
+        var board = Board(name: "Work", tiles: tiles, carousel: true, shown: tiles[1].id)
+        XCTAssertEqual(board.shownIndex, 1)
+        let back = try JSONDecoder().decode(Board.self, from: JSONEncoder().encode(board))
+        XCTAssertEqual(back, board)
+        XCTAssertTrue(back.carousel)
+        board.remove(tiles[0].id)
+        XCTAssertEqual(board.shown, tiles[1].id, "another tile's removal leaves the one shown")
+        board.remove(tiles[1].id)
+        XCTAssertEqual(board.shown, tiles[2].id, "the one after takes its place")
+        board.remove(tiles[2].id)
+        XCTAssertNil(board.shown)
+        XCTAssertEqual(board.shownIndex, 0)
+        // A board saved before the carousel is a grid, at its first tile.
+        let early = #"{"id":"22222222-2222-2222-2222-222222222222","name":"Old","created":0,"tiles":[],"columns":2}"#
+        let old = try JSONDecoder().decode(Board.self, from: Data(early.utf8))
+        XCTAssertFalse(old.carousel)
+        XCTAssertNil(old.shown)
     }
 
     func testTheAddMenusChoicesIgnoreWhatAPullChangesOnACard() {

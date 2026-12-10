@@ -16,20 +16,37 @@ public struct Board: Codable, Equatable, Sendable, Identifiable {
     public var created: Date
     /// Tiles across; the rows follow from the count.
     public var columns: Int
+    /// Shown as a carousel, one tile at full size with the others in a
+    /// strip, rather than as the grid.
+    public var carousel: Bool
+    /// The tile the carousel shows; the first when it names none that
+    /// is still on the board.
+    public var shown: UUID?
 
-    public init(id: UUID = UUID(), name: String, tiles: [BoardTile] = [], created: Date = Date(), columns: Int = 3) {
+    public init(
+        id: UUID = UUID(), name: String, tiles: [BoardTile] = [], created: Date = Date(), columns: Int = 3,
+        carousel: Bool = false, shown: UUID? = nil
+    ) {
         self.id = id
         self.name = name
         self.tiles = tiles
         self.created = created
         self.columns = columns
+        self.carousel = carousel
+        self.shown = shown
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, tiles, created, columns
+        case id, name, tiles, created, columns, carousel, shown
     }
 
-    /// A board saved before the grid had a `columns` field.
+    /// Where the carousel stands in the order.
+    public var shownIndex: Int {
+        tiles.firstIndex { $0.id == shown } ?? 0
+    }
+
+    /// A board saved before the grid had a `columns` field, or before
+    /// there was a carousel.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -37,6 +54,18 @@ public struct Board: Codable, Equatable, Sendable, Identifiable {
         tiles = try c.decodeIfPresent([BoardTile].self, forKey: .tiles) ?? []
         created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
         columns = try c.decodeIfPresent(Int.self, forKey: .columns) ?? 3
+        carousel = try c.decodeIfPresent(Bool.self, forKey: .carousel) ?? false
+        shown = try c.decodeIfPresent(UUID.self, forKey: .shown)
+    }
+
+    /// Take a tile off. A carousel that showed it turns to the tile
+    /// after it, or to the new last one.
+    public mutating func remove(_ tile: UUID) {
+        guard let at = tiles.firstIndex(where: { $0.id == tile }) else { return }
+        tiles.remove(at: at)
+        if shown == tile {
+            shown = tiles.isEmpty ? nil : tiles[min(at, tiles.count - 1)].id
+        }
     }
 
     /// The column counts a board may have.
@@ -102,6 +131,25 @@ public enum BoardLayout {
         return min(max(index, 0), count - 1)
     }
 
+    /// Where a tile held over `point` would be put down: beside the
+    /// tile under it, before that one when the point is on its left
+    /// half and after it on its right.
+    public static func drop(
+        at point: CGPoint, count: Int, columns: Int, tile: CGSize, spacing: CGFloat
+    ) -> (slot: Int, after: Bool) {
+        let slot = Self.slot(at: point, count: count, columns: columns, tile: tile, spacing: spacing)
+        let origin = Self.origin(of: slot, columns: columns, tile: tile, spacing: spacing)
+        return (slot, point.x > origin.x + tile.width / 2)
+    }
+
+    /// The place in the order a tile taken from `from` ends at when it
+    /// is put down before or after the tile in `slot`; `from` itself
+    /// when that is where it already is.
+    public static func landing(from: Int, slot: Int, after: Bool) -> Int {
+        let gap = slot + (after ? 1 : 0)
+        return gap > from ? gap - 1 : gap
+    }
+
     /// `tiles` with the one at `from` moved to `to`.
     public static func reordered<T>(_ tiles: [T], from: Int, to: Int) -> [T] {
         guard tiles.indices.contains(from), tiles.indices.contains(to), from != to else { return tiles }
@@ -109,6 +157,39 @@ public enum BoardLayout {
         let moved = out.remove(at: from)
         out.insert(moved, at: to)
         return out
+    }
+
+    /// How far the carousel's pages follow a swipe of `translation`:
+    /// all the way, or a third of it where there is no page that way,
+    /// so the end of the board is felt.
+    public static func pull(_ translation: CGFloat, current: Int, count: Int) -> CGFloat {
+        let past = (translation > 0 && current <= 0) || (translation < 0 && current >= count - 1)
+        return past ? translation / 3 : translation
+    }
+
+    /// The first tile after `current` that is waiting on the owner,
+    /// going round the board once; `nil` when none other is.
+    public static func nextWaiting(after current: Int, waiting: [Bool]) -> Int? {
+        guard !waiting.isEmpty else { return nil }
+        return (1..<waiting.count)
+            .map { (current + $0) % waiting.count }
+            .first { waiting[$0] }
+    }
+
+    /// The page a swipe from `current` ends on: the next one when the
+    /// page was carried a quarter of its `width`, or thrown so it
+    /// would coast half of it, and the same one otherwise.
+    public static func page(
+        after current: Int, count: Int, translation: CGFloat, predicted: CGFloat, width: CGFloat
+    ) -> Int {
+        guard count > 0, width > 0 else { return 0 }
+        var step = 0
+        if translation < -width / 4 || predicted < -width / 2 {
+            step = 1
+        } else if translation > width / 4 || predicted > width / 2 {
+            step = -1
+        }
+        return min(max(current + step, 0), count - 1)
     }
 }
 
@@ -134,18 +215,32 @@ public struct BoardView: View {
     @State private var newName = ""
     @State private var addingPage = false
     @State private var newPage = ""
-    /// The tile being dragged, where its bar was taken, and how far it
-    /// has moved; the others slide to show where it will land.
+    /// The tile being dragged, where its bar was taken, how far it has
+    /// moved, and the tile it would be put down beside. Nothing else
+    /// moves until it is let go: a mark in the gap shows where it goes.
     @State private var drag: Drag?
 
     struct Drag: Equatable {
         let tile: UUID
         let from: Int
         var translation: CGSize
-        var to: Int
+        var slot: Int
+        var after: Bool
+
+        /// Where in the order it would land.
+        var to: Int { BoardLayout.landing(from: from, slot: slot, after: after) }
     }
 
     static let spacing: CGFloat = 12
+    /// The board window's size as a grid, which it opens at.
+    static let gridSize = CGSize(width: 1500, height: 900)
+    /// Its size as a carousel: a card window's 580 by 900 for the card
+    /// shown, plus the neighbours' edges at the sides and the board's
+    /// bar and strip above.
+    static let carouselSize = CGSize(
+        width: 580 + 2 * (BoardCarousel.peek + BoardCarousel.spacing) + 24, height: 900 + 100)
+    /// How wide the mark in the gap a dragged tile will go into is.
+    static let mark: CGFloat = 6
     /// The grid's coordinate space, which a drag reports its place in.
     static let space = "board"
 
@@ -159,18 +254,32 @@ public struct BoardView: View {
     public var body: some View {
         VStack(spacing: 8) {
             header
+            if let board, board.carousel {
+                BoardCarousel(model: model, board: board)
+            } else {
             GeometryReader { geometry in
                 let tiles = board?.tiles ?? []
                 let columns = board?.columns ?? 3
                 let tile = BoardLayout.tileSize(count: tiles.count, columns: columns, in: geometry.size, spacing: Self.spacing)
                 let rows = BoardLayout.rows(count: tiles.count, columns: columns)
-                let shown = order(tiles)
                 let grid = ZStack(alignment: .topLeading) {
                     Color.clear.frame(
                         width: geometry.size.width,
                         height: CGFloat(rows) * tile.height + CGFloat(rows - 1) * Self.spacing)
+                    if let drag, drag.to != drag.from {
+                        let origin = BoardLayout.origin(of: drag.slot, columns: columns, tile: tile, spacing: Self.spacing)
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: Self.mark, height: tile.height)
+                            .offset(
+                                x: origin.x + (drag.after ? tile.width + Self.spacing / 2 : -Self.spacing / 2)
+                                    - Self.mark / 2,
+                                y: origin.y)
+                            .zIndex(2)
+                            .allowsHitTesting(false)
+                    }
                     ForEach(tiles) { item in
-                        let index = shown.firstIndex { $0.id == item.id } ?? 0
+                        let index = tiles.firstIndex { $0.id == item.id } ?? 0
                         let origin = BoardLayout.origin(of: index, columns: columns, tile: tile, spacing: Self.spacing)
                         let lifted = drag?.tile == item.id
                         TileView(model: model, board: request.board, tile: item, lifted: lifted) { gesture in
@@ -196,8 +305,14 @@ public struct BoardView: View {
                     grid
                 }
             }
+            }
         }
         .padding(12)
+        // The window takes the view's shape as the view is chosen: wide
+        // for the grid, and for the carousel a card's own, taller than
+        // wide, with room for the neighbours' edges. It is asked for
+        // only when the view changes, so a size set by hand stays.
+        .windowSize(board?.carousel == true ? Self.carouselSize : Self.gridSize)
         .navigationTitle(board?.name ?? "Board")
         .onAppear { model.boardAppeared(request.board) }
         .onDisappear { model.boardClosed(request.board) }
@@ -227,23 +342,19 @@ public struct BoardView: View {
         model.addTile(.web(url), to: request.board)
     }
 
-    /// The tiles in the order they are shown: the saved order, with the
-    /// dragged one moved to where it would land.
-    private func order(_ tiles: [BoardTile]) -> [BoardTile] {
-        guard let drag else { return tiles }
-        return BoardLayout.reordered(tiles, from: drag.from, to: drag.to)
-    }
-
     private func dragged(_ item: BoardTile, _ gesture: DragGesture.Value, tiles: [BoardTile], columns: Int, tile: CGSize) {
         guard let from = tiles.firstIndex(where: { $0.id == item.id }) else { return }
-        // The slot under the finger is where the tile lands.
-        let to = BoardLayout.slot(
+        // It lands beside the tile under the finger, on the side of
+        // that tile the finger is on.
+        let drop = BoardLayout.drop(
             at: gesture.location, count: tiles.count, columns: columns, tile: tile, spacing: Self.spacing)
         if drag?.tile != item.id {
-            drag = Drag(tile: item.id, from: from, translation: gesture.translation, to: to)
+            drag = Drag(
+                tile: item.id, from: from, translation: gesture.translation, slot: drop.slot, after: drop.after)
         } else {
             drag?.translation = gesture.translation
-            if drag?.to != to { withAnimation(.snappy) { drag?.to = to } }
+            drag?.slot = drop.slot
+            drag?.after = drop.after
         }
     }
 
@@ -259,14 +370,24 @@ public struct BoardView: View {
         HStack {
             Text(board?.name ?? "Board").font(.title2.bold())
             Spacer()
-            Picker("Columns", selection: columns) {
-                ForEach(Board.columnChoices, id: \.self) { n in
-                    Text("\(n)").tag(n)
-                }
+            Picker("View", selection: carousel) {
+                Label("Grid", systemImage: "square.grid.2x2").tag(false)
+                Label("Carousel", systemImage: "rectangle.portrait.on.rectangle.portrait").tag(true)
             }
             .pickerStyle(.segmented)
-            .frame(width: 150)
-            .help("Tiles across")
+            .labelStyle(.iconOnly)
+            .frame(width: 110)
+            .help("Every tile in a grid, or one at full size with the others in a strip")
+            if board?.carousel != true {
+                Picker("Columns", selection: columns) {
+                    ForEach(Board.columnChoices, id: \.self) { n in
+                        Text("\(n)").tag(n)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+                .help("Tiles across")
+            }
             AddSessionMenu(model: model, board: request.board).equatable()
             Button {
                 newPage = ""
@@ -296,6 +417,277 @@ public struct BoardView: View {
         Binding(
             get: { board?.columns ?? 3 },
             set: { model.setColumns($0, on: request.board) })
+    }
+
+    private var carousel: Binding<Bool> {
+        Binding(
+            get: { board?.carousel ?? false },
+            set: { model.setCarousel($0, on: request.board) })
+    }
+}
+
+// MARK: The carousel
+
+/// A board as a carousel: one tile at full size, a session as the card
+/// its own window shows, side panes and all, with the edges of the
+/// tiles before and after it in view. A strip above names every tile
+/// and marks the one shown; a tap there, a tap on a neighbour's edge
+/// or a swipe across the card moves along the board.
+struct BoardCarousel: View {
+    @Bindable var model: BrowserModel
+    let board: Board
+    @Environment(\.openWindow) private var openWindow
+    /// How far the pages have followed the swipe in hand.
+    @State private var pull: CGFloat = 0
+    /// Whether the drag in hand is a swipe along the board: decided as
+    /// it starts, so a scroll down the card that drifts sideways never
+    /// turns the page.
+    @State private var swiping: Bool?
+    @GestureState private var held = false
+    /// This view's claim on a game controller.
+    @State private var claim = UUID()
+
+    /// How much of a neighbour shows at each side.
+    static let peek: CGFloat = 64
+    static let spacing: CGFloat = 16
+
+    var body: some View {
+        VStack(spacing: 8) {
+            strip
+            if board.tiles.isEmpty {
+                ContentUnavailableView(
+                    "Nothing pinned", systemImage: "pin",
+                    description: Text("Add a session or a page from the board's bar."))
+            } else {
+                GeometryReader { geometry in
+                    pages(in: geometry.size)
+                }
+            }
+        }
+        .takesGamepad()
+        .onAppear { takeGamepad() }
+        .onDisappear {
+            Gamepad.shared.release(claim)
+            model.dictationWindowClosed(claim)
+        }
+    }
+
+    /// The controller goes to the board last opened or last turned by
+    /// hand. The claim reads the board afresh at each press: the one
+    /// this view was drawn with would be the board as it then stood.
+    private func takeGamepad() {
+        let id = board.id
+        Gamepad.shared.claim(claim) { [model, claim] action in
+            // Letting go ends the talk whatever the board shows by then.
+            if action == .talk(false) {
+                Task { await model.pushToTalk(nil, from: claim) }
+                return
+            }
+            guard let board = model.boards.first(where: { $0.id == id }), !board.tiles.isEmpty else { return }
+            let current = board.shownIndex
+            var target: Int?
+            switch action {
+            // The stick goes to the text of the tile shown, which is
+            // registered under the tile's id.
+            case .scroll(let points, let full):
+                model.stick.send(.move(points, full: full), to: board.tiles[current].id)
+            case .followEnd:
+                model.stick.send(.pressed, to: board.tiles[current].id)
+            case .previous: target = current - 1
+            case .next: target = current + 1
+            case .nextWaiting:
+                target = BoardLayout.nextWaiting(after: current, waiting: board.tiles.map { tile in
+                    guard case .session(let ref) = tile.item else { return false }
+                    return model.store.sessions.first { $0.ref == ref }?.session.waiting ?? false
+                })
+            case .leftPane, .rightPane:
+                if case .session(let ref) = board.tiles[current].item {
+                    model.togglePane(leading: action == .leftPane, for: ref)
+                }
+            case .talk, .deleteWord, .paragraph:
+                // Only a session with a prompt to talk into, on a host
+                // this device may send to.
+                if case .session(let ref) = board.tiles[current].item,
+                    model.store.sessions.first(where: { $0.ref == ref })?.session.kind == .claude,
+                    model.scope(for: ref) == .control
+                {
+                    // The keys the keys panel has, on the same field.
+                    if action == .deleteWord {
+                        model.press(.deleteWord, on: ref)
+                    } else if action == .paragraph {
+                        model.press(.paragraph, on: ref)
+                    } else {
+                        Task { await model.pushToTalk(ref, from: claim) }
+                    }
+                }
+            }
+            if let target, board.tiles.indices.contains(target) {
+                withAnimation(.snappy) { model.showTile(board.tiles[target].id, on: id) }
+            }
+        }
+    }
+
+    private func pages(in size: CGSize) -> some View {
+        let current = board.shownIndex
+        let width = max(0, size.width - 2 * (Self.peek + Self.spacing))
+        return ZStack(alignment: .topLeading) {
+            ForEach(Array(board.tiles.enumerated()), id: \.element.id) { index, tile in
+                // Only the page shown and the one each side are live.
+                if abs(index - current) <= 1 {
+                    CarouselPage(model: model, tile: tile, current: index == current) {
+                        show(index)
+                    }
+                    .frame(width: width, height: size.height)
+                    .scaleEffect(index == current ? 1 : 0.94)
+                    .opacity(index == current ? 1 : 0.5)
+                    .offset(x: Self.peek + Self.spacing + CGFloat(index - current) * (width + Self.spacing) + pull)
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .clipped()
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .updating($held) { _, held, _ in held = true }
+                .onChanged { value in
+                    if swiping == nil {
+                        swiping = abs(value.translation.width) > abs(value.translation.height) * 1.5
+                    }
+                    guard swiping == true else { return }
+                    pull = BoardLayout.pull(value.translation.width, current: current, count: board.tiles.count)
+                }
+                .onEnded { value in
+                    guard swiping == true else { return }
+                    show(BoardLayout.page(
+                        after: current, count: board.tiles.count, translation: value.translation.width,
+                        predicted: value.predictedEndTranslation.width, width: width))
+                })
+        // A drag the system took away never ends, so the pages are
+        // let go here.
+        .onChange(of: held) { _, held in
+            guard !held else { return }
+            swiping = nil
+            if pull != 0 { withAnimation(.snappy) { pull = 0 } }
+        }
+    }
+
+    private func show(_ index: Int) {
+        guard board.tiles.indices.contains(index) else { return }
+        takeGamepad()
+        withAnimation(.snappy) {
+            pull = 0
+            model.showTile(board.tiles[index].id, on: board.id)
+        }
+    }
+
+    private var strip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(board.tiles.enumerated()), id: \.element.id) { index, tile in
+                        chip(tile, index: index)
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            .onChange(of: board.shownIndex) { _, index in
+                guard board.tiles.indices.contains(index) else { return }
+                withAnimation(.snappy) { proxy.scrollTo(board.tiles[index].id, anchor: .center) }
+            }
+        }
+    }
+
+    private func chip(_ tile: BoardTile, index: Int) -> some View {
+        let shown = index == board.shownIndex
+        return Button {
+            show(index)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol(of: tile.item)).font(.caption)
+                Text(model.title(of: tile.item)).font(.callout).lineLimit(1)
+                if waiting(tile.item) {
+                    Circle().fill(.orange).frame(width: 8, height: 8)
+                        .accessibilityLabel("Waiting on you")
+                }
+            }
+            .frame(maxWidth: 220)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint(shown ? .accentColor : nil)
+        .id(tile.id)
+        .contextMenu {
+            Button {
+                open(tile.item)
+            } label: {
+                Label("Open as a window", systemImage: "arrow.up.forward.square")
+            }
+            Button(role: .destructive) {
+                model.removeTile(tile.id, from: board.id)
+            } label: {
+                Label("Take off the board", systemImage: "xmark")
+            }
+        }
+    }
+
+    private func symbol(of item: BoardItem) -> String {
+        switch item {
+        case .session: return "bubble.left"
+        case .file: return "doc.text"
+        case .web: return "globe"
+        }
+    }
+
+    private func waiting(_ item: BoardItem) -> Bool {
+        guard case .session(let ref) = item else { return false }
+        return model.store.sessions.first { $0.ref == ref }?.session.waiting ?? false
+    }
+
+    private func open(_ item: BoardItem) {
+        switch item {
+        case .session(let ref): openWindow(value: model.windowRequest(for: ref))
+        case .file(let ref): openWindow(value: model.fileWindowRequest(for: ref, line: nil))
+        case .web(let url): openWindow(value: WebWindowRequest(url: url))
+        }
+    }
+}
+
+/// One page of the carousel. The one shown is live and, for a session,
+/// carries the card's side panes; a neighbour is only looked at, and a
+/// tap on it turns to it.
+struct CarouselPage: View {
+    @Bindable var model: BrowserModel
+    let tile: BoardTile
+    let current: Bool
+    let chosen: () -> Void
+
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .allowsHitTesting(current)
+            .overlay {
+                if !current {
+                    Color.clear
+                        .contentShape(RoundedRectangle(cornerRadius: 14))
+                        .onTapGesture(perform: chosen)
+                        .accessibilityLabel("Show \(model.title(of: tile.item))")
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch tile.item {
+        case .session(let ref):
+            CardWindowView(
+                model: model, request: CardWindowRequest(id: tile.id, ref: ref), embedded: true, panes: current)
+        case .file(let ref):
+            FileWindowView(model: model, request: FileWindowRequest(id: tile.id, ref: ref), embedded: true)
+        case .web(let url):
+            WebPaneView(model: model, url: url).padding(6)
+        }
     }
 }
 
@@ -363,16 +755,7 @@ struct TileView: View {
                 .onEnded { _ in ended() })
     }
 
-    private var title: String {
-        switch tile.item {
-        case .session(let ref):
-            return model.store.sessions.first { $0.ref == ref }?.session.name ?? ref.recordID
-        case .file(let ref):
-            return ref.path.split(separator: "/").last.map(String.init) ?? ref.path
-        case .web(let url):
-            return WebAddress.label(url)
-        }
-    }
+    private var title: String { model.title(of: tile.item) }
 
     @ViewBuilder
     private var content: some View {
