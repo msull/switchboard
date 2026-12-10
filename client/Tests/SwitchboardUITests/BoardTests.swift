@@ -31,6 +31,22 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(BoardLayout.slot(at: CGPoint(x: 230, y: 80), count: 6, columns: 3, tile: tile, spacing: 10), 5)
         XCTAssertEqual(BoardLayout.slot(at: CGPoint(x: -40, y: -40), count: 6, columns: 3, tile: tile, spacing: 10), 0)
         XCTAssertEqual(BoardLayout.slot(at: CGPoint(x: 900, y: 900), count: 4, columns: 3, tile: tile, spacing: 10), 3, "never past the last tile")
+        // Put down beside the tile under the finger: before it from its
+        // left half, after it from its right.
+        let left = BoardLayout.drop(at: CGPoint(x: 120, y: 20), count: 6, columns: 3, tile: tile, spacing: 10)
+        XCTAssertEqual(left.slot, 1)
+        XCTAssertFalse(left.after)
+        let right = BoardLayout.drop(at: CGPoint(x: 190, y: 20), count: 6, columns: 3, tile: tile, spacing: 10)
+        XCTAssertEqual(right.slot, 1)
+        XCTAssertTrue(right.after)
+        XCTAssertEqual(BoardLayout.landing(from: 0, slot: 2, after: false), 1)
+        XCTAssertEqual(BoardLayout.landing(from: 0, slot: 2, after: true), 2)
+        XCTAssertEqual(BoardLayout.landing(from: 4, slot: 2, after: false), 2)
+        XCTAssertEqual(BoardLayout.landing(from: 4, slot: 2, after: true), 3)
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 2, after: false), 2, "beside itself is where it is")
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 2, after: true), 2)
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 1, after: true), 2, "after the one before it is where it is")
+        XCTAssertEqual(BoardLayout.landing(from: 2, slot: 3, after: false), 2)
         XCTAssertEqual(BoardLayout.reordered(["a", "b", "c", "d"], from: 0, to: 2), ["b", "c", "a", "d"])
         XCTAssertEqual(BoardLayout.reordered(["a", "b", "c", "d"], from: 3, to: 1), ["a", "d", "b", "c"])
         XCTAssertEqual(BoardLayout.reordered(["a", "b"], from: 1, to: 1), ["a", "b"])
@@ -71,6 +87,19 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(BoardLayout.nextWaiting(after: 2, waiting: [true, false, true]), 0)
         XCTAssertNil(BoardLayout.nextWaiting(after: 0, waiting: [true, false, false]))
         XCTAssertNil(BoardLayout.nextWaiting(after: 0, waiting: []))
+        // The scroll stick: at rest inside the dead zone, up the text
+        // for a tilt up, faster than in proportion as it tilts further.
+        XCTAssertEqual(StickCurve.speed(0.1), 0)
+        XCTAssertEqual(StickCurve.speed(-0.1), 0)
+        XCTAssertEqual(StickCurve.speed(1), -StickCurve.fastest)
+        XCTAssertEqual(StickCurve.speed(-1), StickCurve.fastest)
+        XCTAssertLessThan(StickCurve.speed(-0.575), StickCurve.fastest / 2)
+        XCTAssertGreaterThan(StickCurve.speed(-0.575), 0)
+        let box = ScrollBox()
+        box.end = 300
+        XCTAssertEqual(box.moved(by: 120), 120)
+        XCTAssertEqual(box.moved(by: 500), 300, "never past the end")
+        XCTAssertEqual(box.moved(by: -900), 0, "nor before the start")
         // The pages follow the hand, and only a third of it past an end.
         XCTAssertEqual(BoardLayout.pull(-90, current: 1, count: 3), -90)
         XCTAssertEqual(BoardLayout.pull(90, current: 0, count: 3), 30)

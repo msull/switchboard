@@ -181,7 +181,10 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   board holds sessions and files from any host in a grid of equal
   tiles, two, three or four across, at most two rows in view and more
   by scrolling; a tile dragged by its bar lifts (larger, a shadow, a
-  border) and the others slide to show where it lands; boards are
+  border) while the others stay where they are, and a mark in the gap
+  shows where it will go: before the tile under the finger from that
+  tile's left half, after it from its right (`BoardLayout.drop`,
+  `landing`); boards are
   listed in the main window in place of the hosts' working sets and
   kept in the presentation state, so a board closed and opened again,
   or the app relaunched, shows the same tiles in the same order; a
@@ -195,8 +198,12 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   (`Gamepad.swift`: the system's GameController framework, read by
   the board last opened or turned; the D-pad turns the board, LB and
   RB open and close the side panes, Y goes to the next session
-  waiting on the owner, and the left trigger held is the microphone
-  for the session shown, `BrowserModel.pushToTalk`); a standing
+  waiting on the owner, X takes a word off the prompt, either
+  trigger held is the microphone for the session shown,
+  `BrowserModel.pushToTalk`, and either stick scrolls the
+  conversation or the last response through `StickScroll`, at a
+  speed from `StickCurve`, leaving the conversation's end only when
+  held all the way over and going back to it when pressed in); a standing
   agent's items in a side pane of its card (`ItemsPane.swift`,
   `Items.swift`: `GET standing/{name}/items` read every four seconds
   and grouped by `ItemBoard` as the Mac's card groups them; an option

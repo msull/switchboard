@@ -332,7 +332,8 @@ public struct CardWindowView: View {
         case .screen:
             ScreenView(model: model, ref: item.ref, scale: screenScale)
         case .lastResponse:
-            LastResponseView(model: model, ref: item.ref).environment(\.textScale, screenScale)
+            LastResponseView(model: model, ref: item.ref, window: request.id)
+                .environment(\.textScale, screenScale)
         case .conversation:
             ConversationView(model: model, ref: item.ref, window: request.id)
                 .environment(\.textScale, screenScale)
@@ -705,7 +706,12 @@ struct AgentText: View {
 struct LastResponseView: View {
     @Bindable var model: BrowserModel
     let ref: SessionRef
+    /// The window, which a controller's scroll stick names.
+    let window: UUID
     @Environment(\.textScale) private var scale
+    /// Where the scroll stick last put the view, and where it stands.
+    @State private var position = ScrollPosition()
+    @State private var box = ScrollBox()
 
     var body: some View {
         Group {
@@ -727,7 +733,22 @@ struct LastResponseView: View {
                                 Color.clear.frame(height: 1).id("end")
                             }
                         }
+                        .scrollPosition($position)
+                        .onScrollGeometryChange(for: [CGFloat].self) {
+                            [$0.contentOffset.y, $0.contentSize.height - $0.containerSize.height]
+                        } action: { _, now in
+                            box.y = now[0]
+                            box.end = now[1]
+                        }
                         .onChange(of: last) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                        .onAppear {
+                            model.stick.register(window) { event in
+                                if case .move(let points, _) = event {
+                                    position.scrollTo(y: box.moved(by: points))
+                                }
+                            }
+                        }
+                        .onDisappear { model.stick.unregister(window) }
                     }
                 }
             } else {
@@ -775,6 +796,11 @@ struct ConversationView: View {
     @State private var top: Int?
     /// The end marker is on screen, as the scroll view reports it.
     @State private var atEnd = true
+    /// Where a controller's scroll stick last put the view, and where
+    /// the view stands. The position is only ever told a point: one
+    /// bound to a row would be applied again as the content grows.
+    @State private var position = ScrollPosition()
+    @State private var box = ScrollBox()
 
     /// The ids in the scroll target layout that are not turns.
     private static let earlierID = 0
@@ -826,6 +852,13 @@ struct ConversationView: View {
                                 .onScrollVisibilityChange(threshold: 0.02) { visible in atEnd = visible }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollPosition($position)
+                    .onScrollGeometryChange(for: [CGFloat].self) {
+                        [$0.contentOffset.y, $0.contentSize.height - $0.containerSize.height]
+                    } action: { _, now in
+                        box.y = now[0]
+                        box.end = now[1]
                     }
                     .onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.01) { ids in
                         top = ids.filter { $0 != Self.earlierID }.min()
@@ -896,7 +929,33 @@ struct ConversationView: View {
                             .padding(.bottom, 6)
                         }
                     }
-                    .onAppear { restore(conversation, proxy) }
+                    .onAppear {
+                        restore(conversation, proxy)
+                        // The stick scrolls, and held all the way over
+                        // releases the view from the end as the button at
+                        // the edge does; pressed in, it follows the end
+                        // again.
+                        model.stick.register(window) { event in
+                            switch event {
+                            case .move(let points, let full):
+                                // Only a stick held all the way over
+                                // leaves the end: one that rests a
+                                // little off centre must not.
+                                if following {
+                                    guard full else { return }
+                                    note("release by stick")
+                                    place?.following = false
+                                }
+                                position.scrollTo(y: box.moved(by: points))
+                            case .pressed:
+                                guard !following else { return }
+                                note("follow by stick")
+                                place?.following = true
+                                withAnimation { proxy.scrollTo(Self.endID, anchor: .bottom) }
+                            }
+                        }
+                    }
+                    .onDisappear { model.stick.unregister(window) }
                     .onChange(of: conversation.resumeID) { _, _ in restore(conversation, proxy) }
                     .onChange(of: top) { _, new in
                         if let new { place?.turn = new }

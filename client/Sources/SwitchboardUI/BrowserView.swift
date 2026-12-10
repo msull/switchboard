@@ -71,6 +71,8 @@ public final class BrowserModel {
     /// The one microphone, whichever window's button started it, so any
     /// window showing a session can stop what it hears.
     public let dictation = Dictation()
+    /// The way from a game controller's scroll stick to a view of text.
+    public let stick = StickScroll()
     /// The session the microphone feeds, and the window that started it,
     /// whose closing stops it.
     public private(set) var dictating: SessionRef?

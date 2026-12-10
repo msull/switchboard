@@ -131,6 +131,25 @@ public enum BoardLayout {
         return min(max(index, 0), count - 1)
     }
 
+    /// Where a tile held over `point` would be put down: beside the
+    /// tile under it, before that one when the point is on its left
+    /// half and after it on its right.
+    public static func drop(
+        at point: CGPoint, count: Int, columns: Int, tile: CGSize, spacing: CGFloat
+    ) -> (slot: Int, after: Bool) {
+        let slot = Self.slot(at: point, count: count, columns: columns, tile: tile, spacing: spacing)
+        let origin = Self.origin(of: slot, columns: columns, tile: tile, spacing: spacing)
+        return (slot, point.x > origin.x + tile.width / 2)
+    }
+
+    /// The place in the order a tile taken from `from` ends at when it
+    /// is put down before or after the tile in `slot`; `from` itself
+    /// when that is where it already is.
+    public static func landing(from: Int, slot: Int, after: Bool) -> Int {
+        let gap = slot + (after ? 1 : 0)
+        return gap > from ? gap - 1 : gap
+    }
+
     /// `tiles` with the one at `from` moved to `to`.
     public static func reordered<T>(_ tiles: [T], from: Int, to: Int) -> [T] {
         guard tiles.indices.contains(from), tiles.indices.contains(to), from != to else { return tiles }
@@ -196,18 +215,25 @@ public struct BoardView: View {
     @State private var newName = ""
     @State private var addingPage = false
     @State private var newPage = ""
-    /// The tile being dragged, where its bar was taken, and how far it
-    /// has moved; the others slide to show where it will land.
+    /// The tile being dragged, where its bar was taken, how far it has
+    /// moved, and the tile it would be put down beside. Nothing else
+    /// moves until it is let go: a mark in the gap shows where it goes.
     @State private var drag: Drag?
 
     struct Drag: Equatable {
         let tile: UUID
         let from: Int
         var translation: CGSize
-        var to: Int
+        var slot: Int
+        var after: Bool
+
+        /// Where in the order it would land.
+        var to: Int { BoardLayout.landing(from: from, slot: slot, after: after) }
     }
 
     static let spacing: CGFloat = 12
+    /// How wide the mark in the gap a dragged tile will go into is.
+    static let mark: CGFloat = 6
     /// The grid's coordinate space, which a drag reports its place in.
     static let space = "board"
 
@@ -229,13 +255,24 @@ public struct BoardView: View {
                 let columns = board?.columns ?? 3
                 let tile = BoardLayout.tileSize(count: tiles.count, columns: columns, in: geometry.size, spacing: Self.spacing)
                 let rows = BoardLayout.rows(count: tiles.count, columns: columns)
-                let shown = order(tiles)
                 let grid = ZStack(alignment: .topLeading) {
                     Color.clear.frame(
                         width: geometry.size.width,
                         height: CGFloat(rows) * tile.height + CGFloat(rows - 1) * Self.spacing)
+                    if let drag, drag.to != drag.from {
+                        let origin = BoardLayout.origin(of: drag.slot, columns: columns, tile: tile, spacing: Self.spacing)
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: Self.mark, height: tile.height)
+                            .offset(
+                                x: origin.x + (drag.after ? tile.width + Self.spacing / 2 : -Self.spacing / 2)
+                                    - Self.mark / 2,
+                                y: origin.y)
+                            .zIndex(2)
+                            .allowsHitTesting(false)
+                    }
                     ForEach(tiles) { item in
-                        let index = shown.firstIndex { $0.id == item.id } ?? 0
+                        let index = tiles.firstIndex { $0.id == item.id } ?? 0
                         let origin = BoardLayout.origin(of: index, columns: columns, tile: tile, spacing: Self.spacing)
                         let lifted = drag?.tile == item.id
                         TileView(model: model, board: request.board, tile: item, lifted: lifted) { gesture in
@@ -293,23 +330,19 @@ public struct BoardView: View {
         model.addTile(.web(url), to: request.board)
     }
 
-    /// The tiles in the order they are shown: the saved order, with the
-    /// dragged one moved to where it would land.
-    private func order(_ tiles: [BoardTile]) -> [BoardTile] {
-        guard let drag else { return tiles }
-        return BoardLayout.reordered(tiles, from: drag.from, to: drag.to)
-    }
-
     private func dragged(_ item: BoardTile, _ gesture: DragGesture.Value, tiles: [BoardTile], columns: Int, tile: CGSize) {
         guard let from = tiles.firstIndex(where: { $0.id == item.id }) else { return }
-        // The slot under the finger is where the tile lands.
-        let to = BoardLayout.slot(
+        // It lands beside the tile under the finger, on the side of
+        // that tile the finger is on.
+        let drop = BoardLayout.drop(
             at: gesture.location, count: tiles.count, columns: columns, tile: tile, spacing: Self.spacing)
         if drag?.tile != item.id {
-            drag = Drag(tile: item.id, from: from, translation: gesture.translation, to: to)
+            drag = Drag(
+                tile: item.id, from: from, translation: gesture.translation, slot: drop.slot, after: drop.after)
         } else {
             drag?.translation = gesture.translation
-            if drag?.to != to { withAnimation(.snappy) { drag?.to = to } }
+            drag?.slot = drop.slot
+            drag?.after = drop.after
         }
     }
 
@@ -442,6 +475,12 @@ struct BoardCarousel: View {
             let current = board.shownIndex
             var target: Int?
             switch action {
+            // The stick goes to the text of the tile shown, which is
+            // registered under the tile's id.
+            case .scroll(let points, let full):
+                model.stick.send(.move(points, full: full), to: board.tiles[current].id)
+            case .followEnd:
+                model.stick.send(.pressed, to: board.tiles[current].id)
             case .previous: target = current - 1
             case .next: target = current + 1
             case .nextWaiting:
@@ -453,14 +492,19 @@ struct BoardCarousel: View {
                 if case .session(let ref) = board.tiles[current].item {
                     model.togglePane(leading: action == .leftPane, for: ref)
                 }
-            case .talk:
+            case .talk, .deleteWord:
                 // Only a session with a prompt to talk into, on a host
                 // this device may send to.
                 if case .session(let ref) = board.tiles[current].item,
                     model.store.sessions.first(where: { $0.ref == ref })?.session.kind == .claude,
                     model.scope(for: ref) == .control
                 {
-                    Task { await model.pushToTalk(ref, from: claim) }
+                    if action == .deleteWord {
+                        // The key the keys panel has, on the same field.
+                        model.press(.deleteWord, on: ref)
+                    } else {
+                        Task { await model.pushToTalk(ref, from: claim) }
+                    }
                 }
             }
             if let target, board.tiles.indices.contains(target) {
