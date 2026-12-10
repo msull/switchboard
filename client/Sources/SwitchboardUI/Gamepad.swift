@@ -17,6 +17,9 @@ public enum GamepadAction: Equatable, Sendable {
     /// Take the word before the caret out of the prompt of the session
     /// shown.
     case deleteWord
+    /// Start a new paragraph in that prompt, as the keys panel's
+    /// paragraph key does.
+    case paragraph
     /// The scroll stick is held off centre: move the text of the
     /// session shown by this many points, down its content when
     /// positive. Sent at every frame while the stick is held; `full`
@@ -167,7 +170,7 @@ public final class Gamepad {
     }
 
     /// The buttons' meanings: the pad turns the board, the bumpers open
-    /// and close the side panes, Y goes to what is waiting, X takes a word off the prompt, and a
+    /// and close the side panes, Y goes to what is waiting, X takes a word off the prompt, B starts a paragraph in it, and a
     /// trigger is held to talk, and either stick scrolls the text
     /// of the session shown, pressed in to go back to its end. Nothing
     /// else is read.
@@ -187,6 +190,7 @@ public final class Gamepad {
         on(pad.rightShoulder, .rightPane)
         on(pad.buttonY, .nextWaiting)
         on(pad.buttonX, .deleteWord)
+        on(pad.buttonB, .paragraph)
         // Either trigger is the talk button: held while either is down.
         for trigger in [pad.leftTrigger, pad.rightTrigger] {
             trigger.pressedChangedHandler = { [weak self, weak pad] _, _, _ in

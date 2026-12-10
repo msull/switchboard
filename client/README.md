@@ -189,7 +189,9 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   kept in the presentation state, so a board closed and opened again,
   or the app relaunched, shows the same tiles in the same order; a
   board's carousel (`BoardCarousel`, `CarouselPage`, chosen in the
-  board's bar and kept with it): one tile at full size, a session as
+  board's bar and kept with it; the window is asked to take a card's
+  tall shape as the carousel is chosen and the grid's wide one back,
+  `WindowSize.swift`): one tile at full size, a session as
   the card its own window shows with its side panes, the edges of the
   tiles before and after it in view, a strip of every tile above with
   the one shown marked, turned by a tap in the strip or on a
@@ -198,7 +200,7 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   (`Gamepad.swift`: the system's GameController framework, read by
   the board last opened or turned; the D-pad turns the board, LB and
   RB open and close the side panes, Y goes to the next session
-  waiting on the owner, X takes a word off the prompt, either
+  waiting on the owner, X takes a word off the prompt and B starts a paragraph in it, either
   trigger held is the microphone for the session shown,
   `BrowserModel.pushToTalk`, and either stick scrolls the
   conversation or the last response through `StickScroll`, at a

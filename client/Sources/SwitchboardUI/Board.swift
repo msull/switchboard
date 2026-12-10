@@ -232,6 +232,13 @@ public struct BoardView: View {
     }
 
     static let spacing: CGFloat = 12
+    /// The board window's size as a grid, which it opens at.
+    static let gridSize = CGSize(width: 1500, height: 900)
+    /// Its size as a carousel: a card window's 580 by 900 for the card
+    /// shown, plus the neighbours' edges at the sides and the board's
+    /// bar and strip above.
+    static let carouselSize = CGSize(
+        width: 580 + 2 * (BoardCarousel.peek + BoardCarousel.spacing) + 24, height: 900 + 100)
     /// How wide the mark in the gap a dragged tile will go into is.
     static let mark: CGFloat = 6
     /// The grid's coordinate space, which a drag reports its place in.
@@ -301,6 +308,11 @@ public struct BoardView: View {
             }
         }
         .padding(12)
+        // The window takes the view's shape as the view is chosen: wide
+        // for the grid, and for the carousel a card's own, taller than
+        // wide, with room for the neighbours' edges. It is asked for
+        // only when the view changes, so a size set by hand stays.
+        .windowSize(board?.carousel == true ? Self.carouselSize : Self.gridSize)
         .navigationTitle(board?.name ?? "Board")
         .onAppear { model.boardAppeared(request.board) }
         .onDisappear { model.boardClosed(request.board) }
@@ -492,16 +504,18 @@ struct BoardCarousel: View {
                 if case .session(let ref) = board.tiles[current].item {
                     model.togglePane(leading: action == .leftPane, for: ref)
                 }
-            case .talk, .deleteWord:
+            case .talk, .deleteWord, .paragraph:
                 // Only a session with a prompt to talk into, on a host
                 // this device may send to.
                 if case .session(let ref) = board.tiles[current].item,
                     model.store.sessions.first(where: { $0.ref == ref })?.session.kind == .claude,
                     model.scope(for: ref) == .control
                 {
+                    // The keys the keys panel has, on the same field.
                     if action == .deleteWord {
-                        // The key the keys panel has, on the same field.
                         model.press(.deleteWord, on: ref)
+                    } else if action == .paragraph {
+                        model.press(.paragraph, on: ref)
                     } else {
                         Task { await model.pushToTalk(ref, from: claim) }
                     }
