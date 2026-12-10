@@ -1,0 +1,1 @@
+Changed: on the headset, a Markdown file in a side pane, a board tile or a file window is drawn as a document, with headings, lists, task boxes, code blocks, quotes and tables, where it showed the source with only bold and links read. A button in its bar shows the source by line.

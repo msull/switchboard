@@ -64,6 +64,8 @@ public struct FileWindowView: View {
     let request: FileWindowRequest
     @State private var waited = false
     @State private var marked: Int?
+    /// A Markdown file shown as its source, by line, rather than drawn.
+    @State private var source = false
     /// In a board tile rather than a window of its own.
     public let embedded: Bool
 
@@ -86,6 +88,19 @@ public struct FileWindowView: View {
                 Spacer()
                 if let file {
                     Text(detail(file)).font(.caption).foregroundStyle(.secondary)
+                }
+                if markdown {
+                    Button {
+                        source.toggle()
+                    } label: {
+                        Image(systemName: source ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.mini)
+                    .accessibilityLabel(source ? "Show it drawn" : "Show the source")
+                    .help(source ? "The file drawn as a document" : "The file's Markdown source, by line")
                 }
                 if !embedded {
                     PinToBoardMenu(model: model, item: .file(ref), name: name)
@@ -129,12 +144,9 @@ public struct FileWindowView: View {
         if file.text.isEmpty {
             Text("Empty.").foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else if markdown {
-            ScrollView {
-                AgentText(text: file.text)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .textSelection(.enabled)
-            }
+        } else if markdown, !source {
+            MarkdownDocumentView(
+                text: file.text, line: model.lineRequests[ref]?.line, asked: model.lineRequests[ref]?.n ?? 0)
         } else {
             ScrollViewReader { proxy in
                 // Up and down only: a lazy stack that also scrolls sideways
