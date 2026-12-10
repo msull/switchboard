@@ -10,6 +10,20 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-09
+
+### Added
+
+- A working set can hold an active document card: a file path in a session card's answer or a standing agent's items loads into it, or opens in the document view when the set has none.
+
+### Changed
+
+- The Switchboard pipeline's supervisor answers the try gate on the owner's word, takes a message from the shepherd session as the owner's word and no other sender's, and runs each dispatch command plain from the binary's full path.
+
+### Fixed
+
+- A standing agent's NO_UPDATE reply to a ticket-event line is hidden like any other wake's, and the line shows as a System row in the turn before instead of a new turn (old conversations renumber); a running agent learns the new base-text sentence at its next Restart.
+
 ## [0.22.0] - 2026-12-07
 
 ### Added
