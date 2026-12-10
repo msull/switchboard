@@ -1204,6 +1204,17 @@ public actor ServerConnection {
         }
     }
 
+    /// A standing agent's items.
+    public func readStandingItems(_ agent: String) async throws -> StandingItemsBody {
+        guard let api else { throw RemoteError.transport("not connected") }
+        do {
+            return try await api.standingItems(agent).body
+        } catch RemoteError.refused(let status, let code, let message) {
+            if status == 401 { handle(.refused(status: status, code: code, message: message)) }
+            throw RemoteError.refused(status: status, code: code, message: message)
+        }
+    }
+
     /// One file's diff against a base the files list named.
     public func findFiles(_ query: String) async throws -> FindBody {
         guard let api else { throw RemoteError.transport("not connected") }

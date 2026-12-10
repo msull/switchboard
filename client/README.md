@@ -191,7 +191,18 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   tiles before and after it in view, a strip of every tile above with
   the one shown marked, turned by a tap in the strip or on a
   neighbour or by a sideways swipe on the card
-  (`BoardLayout.page`, `pull`); the
+  (`BoardLayout.page`, `pull`) or by a paired game controller
+  (`Gamepad.swift`: the system's GameController framework, read by
+  the board last opened or turned; the D-pad turns the board, LB and
+  RB open and close the side panes, Y goes to the next session
+  waiting on the owner, and the left trigger held is the microphone
+  for the session shown, `BrowserModel.pushToTalk`); a standing
+  agent's items in a side pane of its card (`ItemsPane.swift`,
+  `Items.swift`: `GET standing/{name}/items` read every four seconds
+  and grouped by `ItemBoard` as the Mac's card groups them; an option
+  tapped is chosen, and Send types the chosen answers into the
+  agent's session as the one line the owner would type; the agent is
+  known by its directory, `ItemBoard.agent(cwd:)`); the
   side panes of a card window of its own (`CardPanes.swift`, never on
   a board's grid tile): ornaments on its left and right edges that move with
   it, opened from two buttons in its header, turned in toward the

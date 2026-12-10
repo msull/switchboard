@@ -639,6 +639,12 @@ public actor ConnectionManager {
         return try await connection.readDiff(ref.recordID, base: base, path: path)
     }
 
+    /// The items of the standing agent `agent` on `host`.
+    public func readStandingItems(on host: ServerID, _ agent: String) async throws -> StandingItemsBody {
+        guard let connection = connections[host] else { throw RemoteError.transport("no host") }
+        return try await connection.readStandingItems(agent)
+    }
+
     /// The files of every project on `host` whose path matches `query`.
     public func findFiles(on host: ServerID, _ query: String) async throws -> FindBody {
         guard let connection = connections[host] else { throw RemoteError.transport("no host") }

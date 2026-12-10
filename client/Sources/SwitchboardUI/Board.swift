@@ -148,6 +148,15 @@ public enum BoardLayout {
         return past ? translation / 3 : translation
     }
 
+    /// The first tile after `current` that is waiting on the owner,
+    /// going round the board once; `nil` when none other is.
+    public static func nextWaiting(after current: Int, waiting: [Bool]) -> Int? {
+        guard !waiting.isEmpty else { return nil }
+        return (1..<waiting.count)
+            .map { (current + $0) % waiting.count }
+            .first { waiting[$0] }
+    }
+
     /// The page a swipe from `current` ends on: the next one when the
     /// page was carried a quarter of its `width`, or thrown so it
     /// would coast half of it, and the same one otherwise.
@@ -390,6 +399,8 @@ struct BoardCarousel: View {
     /// turns the page.
     @State private var swiping: Bool?
     @GestureState private var held = false
+    /// This view's claim on a game controller.
+    @State private var claim = UUID()
 
     /// How much of a neighbour shows at each side.
     static let peek: CGFloat = 64
@@ -406,6 +417,54 @@ struct BoardCarousel: View {
                 GeometryReader { geometry in
                     pages(in: geometry.size)
                 }
+            }
+        }
+        .takesGamepad()
+        .onAppear { takeGamepad() }
+        .onDisappear {
+            Gamepad.shared.release(claim)
+            model.dictationWindowClosed(claim)
+        }
+    }
+
+    /// The controller goes to the board last opened or last turned by
+    /// hand. The claim reads the board afresh at each press: the one
+    /// this view was drawn with would be the board as it then stood.
+    private func takeGamepad() {
+        let id = board.id
+        Gamepad.shared.claim(claim) { [model, claim] action in
+            // Letting go ends the talk whatever the board shows by then.
+            if action == .talk(false) {
+                Task { await model.pushToTalk(nil, from: claim) }
+                return
+            }
+            guard let board = model.boards.first(where: { $0.id == id }), !board.tiles.isEmpty else { return }
+            let current = board.shownIndex
+            var target: Int?
+            switch action {
+            case .previous: target = current - 1
+            case .next: target = current + 1
+            case .nextWaiting:
+                target = BoardLayout.nextWaiting(after: current, waiting: board.tiles.map { tile in
+                    guard case .session(let ref) = tile.item else { return false }
+                    return model.store.sessions.first { $0.ref == ref }?.session.waiting ?? false
+                })
+            case .leftPane, .rightPane:
+                if case .session(let ref) = board.tiles[current].item {
+                    model.togglePane(leading: action == .leftPane, for: ref)
+                }
+            case .talk:
+                // Only a session with a prompt to talk into, on a host
+                // this device may send to.
+                if case .session(let ref) = board.tiles[current].item,
+                    model.store.sessions.first(where: { $0.ref == ref })?.session.kind == .claude,
+                    model.scope(for: ref) == .control
+                {
+                    Task { await model.pushToTalk(ref, from: claim) }
+                }
+            }
+            if let target, board.tiles.indices.contains(target) {
+                withAnimation(.snappy) { model.showTile(board.tiles[target].id, on: id) }
             }
         }
     }
@@ -456,6 +515,7 @@ struct BoardCarousel: View {
 
     private func show(_ index: Int) {
         guard board.tiles.indices.contains(index) else { return }
+        takeGamepad()
         withAnimation(.snappy) {
             pull = 0
             model.showTile(board.tiles[index].id, on: board.id)

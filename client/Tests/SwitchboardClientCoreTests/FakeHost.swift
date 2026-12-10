@@ -62,6 +62,8 @@ final class FakeHost: HostAPI, @unchecked Sendable {
     var ticketFiles: [String: TicketFileBody] = [:]
     /// Each session's edited files, by record id.
     var edited: [String: EditedFilesBody] = [:]
+    /// Each standing agent's items, by its name.
+    var standing: [String: StandingItemsBody] = [:]
     /// Each diff, by `base/path`.
     var diffs: [String: FileDiffBody] = [:]
     /// What a search answers, by its query.
@@ -456,6 +458,16 @@ final class FakeHost: HostAPI, @unchecked Sendable {
         return try answer("edited_files:\(id)") { held }
     }
 
+    func standingItems(_ agent: String) async throws -> Envelope<StandingItemsBody> {
+        lock.lock()
+        let held = standing[agent]
+        lock.unlock()
+        guard let held else {
+            throw RemoteError.refused(status: 404, code: "not_found", message: "no such standing agent")
+        }
+        return try answer("standing_items:\(agent)") { held }
+    }
+
     func findFiles(_ query: String) async throws -> Envelope<FindBody> {
         lock.lock()
         let held = found[query] ?? FindBody(hits: [])
@@ -719,6 +731,9 @@ struct Route: HostAPI {
     }
     func editedFiles(_ id: String) async throws -> Envelope<EditedFilesBody> {
         try await network.route(address, pin).editedFiles(id)
+    }
+    func standingItems(_ agent: String) async throws -> Envelope<StandingItemsBody> {
+        try await network.route(address, pin).standingItems(agent)
     }
     func diff(_ id: String, base: String, path: String) async throws -> Envelope<FileDiffBody> {
         try await network.route(address, pin).diff(id, base: base, path: path)

@@ -123,6 +123,8 @@ public protocol HostAPI: Sendable {
     func closeTicket(_ ticket: String) async throws -> Envelope<TicketResumedBody>
     func ticketFile(_ ticket: String, key: String) async throws -> Envelope<TicketFileBody>
     func editedFiles(_ id: String) async throws -> Envelope<EditedFilesBody>
+    /// A standing agent's items, by the agent's name.
+    func standingItems(_ agent: String) async throws -> Envelope<StandingItemsBody>
     func diff(_ id: String, base: String, path: String) async throws -> Envelope<FileDiffBody>
     /// The files of every project on the host whose path matches `query`.
     func findFiles(_ query: String) async throws -> Envelope<FindBody>
@@ -313,6 +315,11 @@ public final class HostClient: HostAPI, @unchecked Sendable {
 
     public func editedFiles(_ id: String) async throws -> Envelope<EditedFilesBody> {
         try await get("sessions/\(id)/files", query: nil)
+    }
+
+    public func standingItems(_ agent: String) async throws -> Envelope<StandingItemsBody> {
+        let name = agent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? agent
+        return try await get("standing/\(name)/items", query: nil)
     }
 
     public func diff(_ id: String, base: String, path: String) async throws -> Envelope<FileDiffBody> {

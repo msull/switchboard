@@ -12,6 +12,8 @@ public enum SidePane: Hashable, Codable, Sendable {
     case files
     /// A web page, at the address it was last on.
     case web(URL)
+    /// The items of the standing agent the card's own session is.
+    case items
 }
 
 /// How long the files pane waits between reads while it is open. The
@@ -210,6 +212,9 @@ struct SideSlotPane: View {
     let project: String
     /// The session has edited files to list (a Claude session does).
     let files: Bool
+    /// The standing agent the session is, by the name its items are
+    /// kept under; `nil` for any other session.
+    var agent: String?
     @Binding var content: SidePane?
     @Binding var hideUnchanged: Bool
     /// The embedded card's or file's own id, so its mode and watch
@@ -218,7 +223,11 @@ struct SideSlotPane: View {
 
     /// What is shown: a session with no files list has the chooser where
     /// that list would be.
-    private var shown: SidePane? { content == .files && !files ? nil : content }
+    private var shown: SidePane? {
+        if content == .files && !files { return nil }
+        if content == .items && agent == nil { return nil }
+        return content
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -242,8 +251,12 @@ struct SideSlotPane: View {
                 } close: {
                     content = nil
                 }
+            case .items:
+                if let agent {
+                    ItemsPane(model: model, owner: owner, agent: agent) { content = nil }
+                }
             case nil:
-                SlotChooser(model: model, owner: owner, project: project, files: files) { chosen in
+                SlotChooser(model: model, owner: owner, project: project, files: files, items: agent != nil) { chosen in
                     inner = UUID()
                     if case .document(let ref) = chosen { model.noteOpened(ref) }
                     if case .web(let url) = chosen { model.notePage(url) }
@@ -251,8 +264,8 @@ struct SideSlotPane: View {
                 }
             }
         }
-        // The files list pads itself.
-        .padding(shown == nil ? 16 : shown == .files ? 0 : 8)
+        // The files list and the items pad themselves.
+        .padding(shown == nil ? 16 : shown == .files || shown == .items ? 0 : 8)
         // A link dragged here from Safari or another app becomes the
         // pane's page.
         .dropDestination(for: URL.self) { urls, _ in
@@ -358,6 +371,8 @@ private struct SlotChooser: View {
     let project: String
     /// The edited-files list is offered.
     let files: Bool
+    /// The standing agent's items are offered.
+    var items = false
     let choose: (SidePane) -> Void
     @State private var written: [EditedFile] = []
     @State private var query = ""
@@ -409,6 +424,15 @@ private struct SlotChooser: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
+                    if items && SlotChoices.matches(query, "items decisions") {
+                        Button {
+                            choose(.items)
+                        } label: {
+                            Label("Items, with the decisions waiting on you", systemImage: "checklist")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     if files && SlotChoices.matches(query, "edited files") {
                         Button {
                             choose(.files)
@@ -783,6 +807,7 @@ enum SidePaneLayout {
     static func drawn(_ pane: SidePane?) -> CGSize {
         switch pane {
         case .files: return CGSize(width: 360, height: 640)
+        case .items: return CGSize(width: 460, height: 780)
         case nil: return CGSize(width: 380, height: 620)
         case .document, .session, .web: return CGSize(width: 540, height: 860)
         }

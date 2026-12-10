@@ -66,6 +66,11 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(BoardLayout.page(after: 2, count: 3, translation: -900, predicted: -900, width: 1000), 2, "nothing after the last")
         XCTAssertEqual(BoardLayout.page(after: 0, count: 3, translation: 900, predicted: 900, width: 1000), 0, "nothing before the first")
         XCTAssertEqual(BoardLayout.page(after: 0, count: 0, translation: -900, predicted: -900, width: 1000), 0)
+        // The next one waiting, round the board, never the one shown.
+        XCTAssertEqual(BoardLayout.nextWaiting(after: 0, waiting: [true, false, true]), 2)
+        XCTAssertEqual(BoardLayout.nextWaiting(after: 2, waiting: [true, false, true]), 0)
+        XCTAssertNil(BoardLayout.nextWaiting(after: 0, waiting: [true, false, false]))
+        XCTAssertNil(BoardLayout.nextWaiting(after: 0, waiting: []))
         // The pages follow the hand, and only a third of it past an end.
         XCTAssertEqual(BoardLayout.pull(-90, current: 1, count: 3), -90)
         XCTAssertEqual(BoardLayout.pull(90, current: 0, count: 3), 30)

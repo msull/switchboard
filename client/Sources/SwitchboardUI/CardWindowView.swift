@@ -123,6 +123,9 @@ public struct CardWindowView: View {
         .onChange(of: panes) { _, now in
             if now { paneSettings = model.panes(for: request.ref) }
         }
+        .onChange(of: model.paneNudges[request.ref]) {
+            if panes { paneSettings = model.panes(for: request.ref) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         .onChange(of: paneSettings.filesOpen) { savePanes() }
         .onChange(of: paneSettings.slotOpen) { savePanes() }
@@ -145,12 +148,16 @@ public struct CardWindowView: View {
     /// it, scaled with the window and by the user's size for the side.
     private func slotPane(_ item: UnifiedSession, content: Binding<SidePane?>, factor: Double) -> some View {
         let files = item.session.kind == .claude
-        // A session with no files list has the chooser where the list would be.
-        let drawn = SidePaneLayout.drawn(content.wrappedValue == .files && !files ? nil : content.wrappedValue)
+        let agent = ItemBoard.agent(cwd: item.session.cwd)
+        // A session with no files list, or no items, has the chooser
+        // where they would be.
+        let empty = (content.wrappedValue == .files && !files) || (content.wrappedValue == .items && agent == nil)
+        let drawn = SidePaneLayout.drawn(empty ? nil : content.wrappedValue)
         let size = SidePaneLayout.size(
             width: drawn.width, height: drawn.height, windowHeight: windowHeight, factor: factor)
         return SideSlotPane(
-            model: model, owner: item.ref, project: item.session.project, files: files, content: content,
+            model: model, owner: item.ref, project: item.session.project, files: files, agent: agent,
+            content: content,
             hideUnchanged: $paneSettings.hideUnchanged
         )
         .frame(width: size.width, height: size.height)
@@ -483,6 +490,11 @@ struct ControlBar: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                    // A run started away from the button, by a held
+                    // controller trigger, keeps what was typed too.
+                    .onChange(of: listening) { _, on in
+                        if on, dictation.heard.isEmpty { typedBeforeDictation = field.text }
+                    }
                     .onChange(of: dictation.heard) { _, heard in
                         guard !hosted, model.dictating == ref else { return }
                         field.set(Dictation.joined(typedBeforeDictation, heard))

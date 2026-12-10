@@ -407,6 +407,26 @@ public final class BrowserModel {
         await dictation.start()
     }
 
+    /// The session a held talk button is feeding.
+    private var talking: SessionRef?
+
+    /// A talk button held down on `ref`, or let go (`nil`): the
+    /// microphone feeds the session while it is held. Starting takes a
+    /// moment, so a button let go before the microphone was on still
+    /// ends the run.
+    public func pushToTalk(_ ref: SessionRef?, from starter: UUID) async {
+        guard let ref else {
+            if let was = talking {
+                talking = nil
+                stopDictation(was)
+            }
+            return
+        }
+        talking = ref
+        if !isDictating(ref) { await toggleDictation(ref, from: starter) }
+        if talking != ref { stopDictation(ref) }
+    }
+
     /// Ends `ref`'s run; another session's goes on.
     public func stopDictation(_ ref: SessionRef) {
         if dictating == ref { dictation.stop() }
@@ -513,6 +533,11 @@ public final class BrowserModel {
         try await manager.readDiff(ref, base: base, path: path)
     }
 
+    /// The items of the standing agent `agent` on `host`.
+    public func readStandingItems(on host: ServerID, _ agent: String) async throws -> StandingItemsBody {
+        try await manager.readStandingItems(on: host, agent)
+    }
+
     /// The files of every project on `host` whose path matches `query`.
     public func findFiles(on host: ServerID, _ query: String) async throws -> FindBody {
         try await manager.findFiles(on: host, query)
@@ -590,6 +615,19 @@ public final class BrowserModel {
     public func setPanes(_ panes: PaneSettings, for session: SessionRef) {
         presentation.setPanes(panes, for: session)
         save()
+    }
+
+    /// How many times a session's panes were changed from outside its
+    /// card, which the card watches to read them again.
+    public private(set) var paneNudges: [SessionRef: Int] = [:]
+
+    /// Open or close one of a session's side panes from outside its
+    /// card, as a game controller does.
+    public func togglePane(leading: Bool, for session: SessionRef) {
+        var settings = panes(for: session)
+        if leading { settings.filesOpen.toggle() } else { settings.slotOpen.toggle() }
+        setPanes(settings, for: session)
+        paneNudges[session, default: 0] += 1
     }
 
     /// Where a card window stands in its conversation, if it has been
