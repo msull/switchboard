@@ -4780,7 +4780,14 @@ impl SwitchboardApp {
             ("GET", ["sessions", session, "runs"]) => {
                 return Served::Now(self.remote_runs(request, session));
             }
-            ("POST", ["sessions", session, verb @ ("send" | "resume" | "trust")]) => {
+            (
+                "POST",
+                [
+                    "sessions",
+                    session,
+                    verb @ ("send" | "resume" | "trust" | "restart"),
+                ],
+            ) => {
                 return Served::Now(self.remote_command(request, &device, session, verb));
             }
             ("POST", ["projects", project, "sessions"]) => {
@@ -4990,6 +4997,28 @@ impl SwitchboardApp {
                 }
             }
             "resume" => wire::Body::SessionResume { session },
+            "restart" => {
+                // A restart ends whatever session the agent is in, so a
+                // device gets it only for a standing agent that is not
+                // running: one that stopped and has nothing to resume.
+                // A repeat of an op already answered is that answer
+                // again, though its restart left the agent running.
+                let repeat = self.replied(&op).is_some() || self.requested(&op);
+                let id = parse_uuid("session", &session).ok().map(RecordId);
+                let record = id.and_then(|id| self.core.session(id));
+                let refusal = match record {
+                    None => Some("no such session"),
+                    Some(r) if r.standing.is_none() => Some("not a standing agent"),
+                    Some(_) if id.is_some_and(|id| self.core.is_running(id)) => {
+                        Some("the agent is running; a device restarts only one that is not")
+                    }
+                    Some(_) => None,
+                };
+                if let Some(reason) = refusal.filter(|_| !repeat) {
+                    return self.refuse(request, 400, "failed", reason, true);
+                }
+                wire::Body::StandingRestart { session }
+            }
             _ => wire::Body::SessionTrust { session },
         };
         let reply = self.serve_from(&wire::Request::new(op, body), Origin::Owner);
@@ -5380,7 +5409,7 @@ impl SwitchboardApp {
             "server_id": identity.server_id,
             "server_name": identity.server_name,
             "protocol": REMOTE_PROTOCOL,
-            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt"],
+            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt", "standing_restart"],
             "spki_sha256": identity.spki_sha256,
             "version": self.core.version(),
             "limits": {

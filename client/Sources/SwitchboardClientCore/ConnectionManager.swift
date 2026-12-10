@@ -594,6 +594,12 @@ public actor ConnectionManager {
         await connections[ref.serverID]?.command(ref.recordID, .send, text: text) ?? .unanswered("no host")
     }
 
+    /// Start a standing agent that is not running in a fresh session;
+    /// spends a turn, so the window confirms first.
+    public func restart(_ ref: SessionRef) async -> CommandOutcome {
+        await connections[ref.serverID]?.command(ref.recordID, .restart) ?? .unanswered("no host")
+    }
+
     /// Resume a not-running agent; spends a turn, so the window confirms first.
     public func resume(_ ref: SessionRef) async -> CommandOutcome {
         await connections[ref.serverID]?.command(ref.recordID, .resume) ?? .unanswered("no host")

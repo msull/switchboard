@@ -482,6 +482,17 @@ public final class BrowserModel {
         return outcome
     }
 
+    /// Start a standing agent that is not running in a fresh session.
+    /// A host from before it had the command says so in its own words.
+    public func restart(_ ref: SessionRef) async -> CommandOutcome {
+        var outcome = await manager.restart(ref)
+        if case .refused(let why) = outcome, why.contains("no such endpoint") {
+            outcome = .refused("This host needs a newer Switchboard to restart an agent from here.")
+        }
+        await pull()
+        return outcome
+    }
+
     public func trust(_ ref: SessionRef) async -> CommandOutcome {
         let outcome = await manager.trust(ref)
         await pull()

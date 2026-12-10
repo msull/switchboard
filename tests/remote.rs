@@ -1669,6 +1669,62 @@ fn the_control_scope_sends_with_the_op_as_the_key_and_a_read_device_is_refused()
     assert_eq!((status, code(&reply)), (403, "scope"), "{reply}");
 }
 
+/// A device restarts a standing agent that stopped, once per op, and
+/// nothing else: not an ordinary session, and not an agent that is
+/// running, whose session a restart would end.
+#[test]
+fn a_control_device_restarts_a_stopped_standing_agent_and_nothing_else() {
+    let mut port = port();
+    let (_, project, standing) = seed(&mut port, "");
+    let ordinary = add_session(&mut port, &project, "plain", SessionKind::Claude);
+    let id = RecordId(uuid::Uuid::parse_str(&standing).expect("id"));
+    let mut workspaces = port.app.core().workspaces().to_vec();
+    for s in workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+        if s.id == id {
+            s.standing = Some(switchboard::core::Standing::default());
+        }
+    }
+    port.app.core_mut_for_seeding().seed(workspaces, Vec::new());
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    let restart = format!("/api/v1/sessions/{standing}/restart");
+
+    let (status, reply) = call(&mut port, "POST", &restart, t, r#"{"op":"st0"}"#);
+    assert_eq!((status, code(&reply)), (403, "scope"), "{reply}");
+    let device = port.app.core().devices()[0].id;
+    port.app.dispatch(AppAction::SetDeviceScope {
+        device,
+        scope: Scope::Control,
+    });
+
+    let spawned = port.host.state().spawned.len();
+    let (status, reply) = call(&mut port, "POST", &restart, t, r#"{"op":"st1"}"#);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(port.host.state().spawned.len(), spawned + 1, "launched");
+    let (status, _) = call(&mut port, "POST", &restart, t, r#"{"op":"st1"}"#);
+    assert_eq!(status, 200);
+    assert_eq!(port.host.state().spawned.len(), spawned + 1, "once an op");
+
+    // Running now: a second restart would end the session it is in.
+    running(&mut port, &standing, "\u{276f} ");
+    let (status, reply) = call(&mut port, "POST", &restart, t, r#"{"op":"st2"}"#);
+    assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    assert_eq!(port.host.state().spawned.len(), spawned + 1);
+
+    let other = format!("/api/v1/sessions/{ordinary}/restart");
+    let (status, reply) = call(&mut port, "POST", &other, t, r#"{"op":"st3"}"#);
+    assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/sessions/00000000-0000-0000-0000-000000000000/restart",
+        t,
+        r#"{"op":"st4"}"#,
+    );
+    assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    assert_eq!(port.host.state().spawned.len(), spawned + 1);
+}
+
 /// Puts a standing ask on `id` as `session.ask` would; the test holds
 /// no launch token to call it with.
 fn seed_ask(port: &mut Port, id: RecordId) {

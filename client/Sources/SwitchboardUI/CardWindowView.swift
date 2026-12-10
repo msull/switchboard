@@ -407,6 +407,7 @@ struct ControlBar: View {
     @State private var busy = false
     @State private var note: String?
     @State private var confirmResume = false
+    @State private var confirmRestart = false
     @Environment(\.openWindow) private var openWindow
     /// This window, to the microphone.
     @State private var window = UUID()
@@ -431,7 +432,7 @@ struct ControlBar: View {
                 Text("This device reads only. Raise its scope on the host.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                if session.trustQuestion || (session.liveness != .running && session.resumeID != nil) {
+                if session.trustQuestion || (session.liveness != .running && (session.resumeID != nil || restartable)) {
                 HStack(spacing: 8) {
                     if session.trustQuestion {
                         Button("Trust this folder") { run { await model.trust(ref) } }
@@ -448,6 +449,20 @@ struct ControlBar: View {
                                 "Resume spends a turn", isPresented: $confirmResume, titleVisibility: .visible
                             ) {
                                 Button("Resume") { run { await model.resume(ref) } }
+                            }
+                    }
+                    // A standing agent starts over rather than
+                    // resuming: its memory is its files.
+                    if session.liveness != .running, restartable {
+                        Button("Restart…") { confirmRestart = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!canControl)
+                            .confirmationDialog(
+                                "Restart starts the agent in a fresh session and spends a turn",
+                                isPresented: $confirmRestart, titleVisibility: .visible
+                            ) {
+                                Button("Restart") { run { await model.restart(ref) } }
                             }
                     }
                 }
@@ -557,6 +572,9 @@ struct ControlBar: View {
             busy = false
         }
     }
+
+    /// The session is a standing agent, which a host starts afresh.
+    private var restartable: Bool { ItemBoard.agent(cwd: session.cwd) != nil }
 
     private func send() {
         model.stopDictation(ref)

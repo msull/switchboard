@@ -160,7 +160,10 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   break takes the spaces beside it, and text from outside (the host's
   echo, dictation) keeps a caret that was at the end at the end; "Trust
   this folder" when the host says the question is up, and Resume for a
-  session that is not running, behind "Resume spends a turn"; a read
+  session that is not running, behind "Resume spends a turn", and
+  Restart for a standing agent that is not running, which starts it
+  in a fresh session (`POST sessions/{id}/restart`, a host with the
+  `standing_restart` capability); a read
   device sees why the bar is off instead; the files the agent names
   in its prose, as the host found them under the project root and
   sent with each turn (`LinkView`), made links in the answer, the

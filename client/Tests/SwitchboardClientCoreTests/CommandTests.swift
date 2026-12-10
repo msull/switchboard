@@ -50,6 +50,9 @@ final class CommandTests: XCTestCase {
         let trusted = await manager.trust(ref)
         XCTAssertEqual(trusted, .accepted)
         XCTAssertEqual(fake.calls.filter { $0 == "resume:r1" || $0 == "trust:r1" }.count, 2)
+        let restarted = await manager.restart(ref)
+        XCTAssertEqual(restarted, .accepted)
+        XCTAssertTrue(fake.calls.contains("restart:r1"))
     }
 
     func testNoAnswerIsFollowedByTheOpsStatusNotAResend() async throws {
