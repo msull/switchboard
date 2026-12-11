@@ -171,8 +171,11 @@ scripts/sim.sh run               # the visionOS app on the simulator (below)
   URL per link, which the card's `openURL` handler takes), and a tap
   asks whether the file goes in a side pane or opens in a file window
   (`FileWindowView`, one per
-  request, brought forward when the file is already open: Markdown as
-  the agent's prose, anything else by numbered line with the line the
+  request, brought forward when the file is already open: Markdown drawn as
+  a document, `MarkdownDocument.swift` cutting it into headings,
+  paragraphs, list items, fenced code, quotes, rules and tables with
+  the line each starts on, and a button for its source; anything
+  else by numbered line with the line the
   link named scrolled to and marked, watched while open so an edit on
   the Mac shows); the pin boards (`Board.swift`: `Board` with its
   `columns`, `BoardTile`, `BoardLayout` for the grid and the reorder,
