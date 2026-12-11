@@ -358,6 +358,9 @@ pub struct UiState {
     pub zoom_under_pointer: Option<u32>,
     /// The theme last pushed into egui; pushed again only when it changes.
     pub applied_theme: Option<ThemeMode>,
+    /// Whether the main window has been told to make its `NSWindow`
+    /// opaque; sent once, on the first frame.
+    pub opaque_sent: bool,
     /// The Prompt Box editors of agent sessions and the voice runtime.
     pub prompt_boxes: prompt_box::PromptBoxes,
     /// The Prompt Box settings being edited in the settings menu.
@@ -459,6 +462,7 @@ impl Default for UiState {
             primed: HashMap::new(),
             terminals: HashMap::new(),
             applied_theme: None,
+            opaque_sent: false,
             prompt_boxes: prompt_box::PromptBoxes::default(),
             voice_draft: None,
             next_terminal_id: 0,
@@ -533,6 +537,13 @@ fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
             ThemeMode::Dark => egui::ThemePreference::Dark,
         });
         cx.state.applied_theme = Some(theme);
+    }
+    if !cx.state.opaque_sent {
+        // Why the root stays transparent and is made opaque here: see
+        // `native_options` in `main.rs`.
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Transparent(false));
+        cx.state.opaque_sent = true;
     }
     zoom::main_window(cx, ui.ctx());
     let view = cx.core.view();

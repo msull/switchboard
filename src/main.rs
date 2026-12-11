@@ -152,9 +152,12 @@ fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>
 }
 
 /// The window's options: egui's wgpu setup with the device limits
-/// above, and transparency, decided once here for every viewport (the
-/// caption overlay of the embedded Prompt Box needs it; the window's
-/// own panels paint opaque backgrounds regardless).
+/// above, and transparency. eframe picks every viewport's surface alpha
+/// mode once from the root's flag, and the caption and preview overlays
+/// of the embedded Prompt Box need a transparent surface, so the flag
+/// stays on. The main window itself is made opaque again on its first
+/// frame (`ViewportCommand::Transparent(false)` in `ui::draw_frame`),
+/// since newer macOS draws a clear window's title bar see-through.
 fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: viewport.with_transparent(true),
