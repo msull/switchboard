@@ -489,7 +489,8 @@ carousel:
   card, V listens into it.
 - Working set carousel: previous card H or Left (nothing focused) and
   Cmd+[ (anywhere, a text field or terminal focused too); next card L
-  or Right and Cmd+]; left pane Cmd+Shift+H; right pane Cmd+Shift+L;
+  or Right and Cmd+]; left pane Cmd+Shift+H; right pane Cmd+Shift+L
+  (also the two toggles at the ends of the strip);
   next session waiting Y and Cmd+Shift+Y; I or Enter the shown card's
   message box, O and V as on the grid. J, K, Up and Down do nothing.
   Moving between cards re-attaches the shown session's terminal, as
@@ -605,7 +606,7 @@ src/ui/
   switchboard.rs         every session across projects, waiting first
   items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
   working_set.rs         a working set: the user's grid of session, file and active document cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls; the Grid | Carousel switch
-  carousel.rs            a working set as a carousel: the strip of cards (the shown one lit, a waiting session marked), the shown card at full size (a session's page), a side pane each way in a region of its own (a document, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the draggable bars, the folded-pane note
+  carousel.rs            a working set as a carousel: the strip of cards (the shown one lit, a waiting session marked) with a toggle for each pane at the strip's ends, the shown card at full size (a session's page), a side pane each way in a region of its own (a document, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the draggable bars, the folded-pane note
   card_links.rs          file path links on a working set's cards (a session's rendered answer, an items card's bodies and detail): the cards' own link cache by card and text, dotenv files never linked, a click sent as `OpenFileLink`
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs

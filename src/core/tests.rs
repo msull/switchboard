@@ -22615,6 +22615,50 @@ mod carousel {
         }
     }
 
+    #[test]
+    fn a_reopen_is_refused_only_when_the_kept_content_is_drawn_beside() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        let fill = |core: &mut AppCore, slot, c| {
+            core.dispatch(
+                AppAction::SetPaneContent {
+                    set,
+                    card: card.clone(),
+                    slot,
+                    content: Some(c),
+                },
+                Clock::at(30),
+            );
+        };
+        let toggle = |core: &mut AppCore, slot| {
+            core.dispatch(AppAction::TogglePane { set, slot }, Clock::at(31))
+        };
+        // A plain closed pane opens.
+        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        // The left pane keeps a session the open right pane now shows.
+        fill(&mut core, PaneSlot::Left, PaneContent::Session(ids[1]));
+        toggle(&mut core, PaneSlot::Left);
+        fill(&mut core, PaneSlot::Right, PaneContent::Session(ids[1]));
+        assert!(core.pane_reopen_refused(set, PaneSlot::Left));
+        // The query agrees with the action: nothing is saved.
+        assert!(!saved(&toggle(&mut core, PaneSlot::Left)));
+        // Once the right pane closes, the left reopens; open, it is never
+        // refused.
+        toggle(&mut core, PaneSlot::Right);
+        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        toggle(&mut core, PaneSlot::Left);
+        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        // A kept document may be shown twice.
+        let doc = document(&core, "/work/p/a.md");
+        fill(&mut core, PaneSlot::Left, doc.clone());
+        toggle(&mut core, PaneSlot::Left);
+        fill(&mut core, PaneSlot::Right, doc);
+        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        // No shown card, nothing to refuse.
+        let empty = new_set(&mut core, 40);
+        assert!(!core.pane_reopen_refused(empty, PaneSlot::Left));
+    }
+
     fn link(core: &mut AppCore, set: SetId, from: PinTarget, path: &str) -> Vec<Effect> {
         core.dispatch(
             AppAction::OpenFileLink {

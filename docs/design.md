@@ -912,7 +912,11 @@ pane folds, its content kept, only when the card and the open panes do
 not fit at their least widths, the right first; otherwise the wider
 pane gives way to the card. The keys are in the README's Keys list;
 the chords (Cmd+[, Cmd+], Cmd+Shift+H, L, Y) work with a text field
-or terminal focused.
+or terminal focused. Each pane also has a toggle at its end of the
+strip that sends the same `TogglePane`, lit while the pane is open and
+disabled while it is folded or while reopening it is refused
+(`pane_reopen_refused`); its hover text names the chord from
+`CAROUSEL_KEYS`.
 
 Known gaps: no game controller beyond the stick's steps; no web page
 pane (the Mac has no web view); the remote port and the headset do not

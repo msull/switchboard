@@ -10240,6 +10240,152 @@ fn a_narrow_carousel_folds_a_pane_and_keeps_it() {
     harness.get_by_label("Resize right pane");
 }
 
+/// A pane's toggle on the strip: whether it is drawn selected (the
+/// pane open; egui reports a selected button as toggled) and whether it
+/// is disabled.
+fn pane_toggle(harness: &Harness<'static, SwitchboardApp>, name: &str) -> (bool, bool) {
+    let node = harness.get_by_role_and_label(Role::Button, name);
+    let node = node.accesskit_node();
+    (
+        node.toggled() == Some(egui::accesskit::Toggled::True),
+        node.is_disabled(),
+    )
+}
+
+#[test]
+fn a_pane_toggle_is_selected_while_its_pane_is_open() {
+    let (mut harness, ids) = harness();
+    let (set, _, codex) = carousel_of_two(&mut harness, &ids);
+    harness.run_steps(2);
+    assert_eq!(pane_toggle(&harness, "Left pane"), (false, false));
+    pane_with(
+        &mut harness,
+        set,
+        switchboard::core::PaneSlot::Left,
+        switchboard::core::PaneContent::Session(codex),
+    );
+    assert_eq!(pane_toggle(&harness, "Left pane"), (true, false));
+    assert_eq!(pane_toggle(&harness, "Right pane"), (false, false));
+}
+
+#[test]
+fn a_pane_toggle_opens_and_closes_its_pane() {
+    use switchboard::core::PaneSlot;
+    let (mut harness, ids) = harness();
+    let (set, _, _) = carousel_of_two(&mut harness, &ids);
+    harness.run_steps(2);
+    let open = |harness: &Harness<'static, SwitchboardApp>, slot: PaneSlot| {
+        let ws = harness.state().core().working_set(set).unwrap().clone();
+        ws.panes_of(&PinTarget::Session(ws_card(harness, set)))
+            .is_some_and(|p| p.slot(slot).open)
+    };
+    for (name, slot) in [
+        ("Left pane", PaneSlot::Left),
+        ("Right pane", PaneSlot::Right),
+    ] {
+        assert!(!open(&harness, slot));
+        harness.get_by_role_and_label(Role::Button, name).click();
+        harness.run_steps(2);
+        assert!(actions(&harness).contains(&AppAction::TogglePane { set, slot }));
+        assert!(open(&harness, slot), "{name}");
+        assert_eq!(pane_toggle(&harness, name), (true, false));
+        harness.state_mut().dispatched.clear();
+    }
+    harness
+        .get_by_role_and_label(Role::Button, "Left pane")
+        .click();
+    harness.run_steps(2);
+    assert!(!open(&harness, PaneSlot::Left));
+}
+
+#[test]
+fn a_folded_pane_toggle_is_selected_and_disabled() {
+    use switchboard::core::PaneSlot;
+    let (mut harness, ids) = harness();
+    let (set, _, codex) = carousel_of_two(&mut harness, &ids);
+    pane_with(
+        &mut harness,
+        set,
+        PaneSlot::Right,
+        switchboard::core::PaneContent::Session(codex),
+    );
+    harness.state_mut().dispatch(AppAction::TogglePane {
+        set,
+        slot: PaneSlot::Left,
+    });
+    harness.set_size(egui::vec2(900.0, 800.0));
+    harness.run_steps(3);
+    harness.get_by_label("The right pane is folded: widen the window to see it.");
+    assert_eq!(pane_toggle(&harness, "Right pane"), (true, true));
+    assert_eq!(pane_toggle(&harness, "Left pane"), (true, false));
+    let before = harness.state().core().working_set(set).unwrap().clone();
+    harness.state_mut().dispatched.clear();
+    harness
+        .get_by_role_and_label(Role::Button, "Right pane")
+        .click();
+    harness.run_steps(2);
+    assert!(actions(&harness).is_empty(), "{:?}", actions(&harness));
+    assert_eq!(*harness.state().core().working_set(set).unwrap(), before);
+}
+
+#[test]
+fn a_refused_pane_toggle_is_disabled() {
+    use switchboard::core::{PaneContent, PaneSlot};
+    let (mut harness, ids) = harness();
+    let (set, _, codex) = carousel_of_two(&mut harness, &ids);
+    // The left pane keeps the codex session, closed; the right shows it.
+    pane_with(
+        &mut harness,
+        set,
+        PaneSlot::Left,
+        PaneContent::Session(codex),
+    );
+    harness.state_mut().dispatch(AppAction::TogglePane {
+        set,
+        slot: PaneSlot::Left,
+    });
+    pane_with(
+        &mut harness,
+        set,
+        PaneSlot::Right,
+        PaneContent::Session(codex),
+    );
+    assert_eq!(pane_toggle(&harness, "Left pane"), (false, true));
+    harness.state_mut().dispatched.clear();
+    harness
+        .get_by_role_and_label(Role::Button, "Left pane")
+        .click();
+    harness.run_steps(2);
+    assert!(actions(&harness).is_empty(), "{:?}", actions(&harness));
+}
+
+#[test]
+fn an_empty_carousel_has_no_pane_toggles() {
+    let (mut harness, _) = harness();
+    let core = harness.state_mut().core_mut_for_seeding();
+    core.dispatch(
+        AppAction::NewWorkingSet {
+            name: None,
+            clone_of: None,
+            with: None,
+            columns: 30,
+        },
+        switchboard::core::Clock::at(1),
+    );
+    let set = core.working_sets()[0].id;
+    core.dispatch(
+        AppAction::SetSetLayout {
+            set,
+            layout: switchboard::core::SetLayout::Carousel,
+        },
+        switchboard::core::Clock::at(2),
+    );
+    showing(&mut harness, View::WorkingSet(set));
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Left pane").is_none());
+    assert!(harness.query_by_label("Right pane").is_none());
+}
+
 fn ws_card(harness: &Harness<'static, SwitchboardApp>, set: switchboard::core::SetId) -> RecordId {
     match harness.state().core().active_card(set) {
         Some(PinTarget::Session(id)) => id,

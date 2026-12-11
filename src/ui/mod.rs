@@ -993,6 +993,34 @@ pub const CAROUSEL_KEYS: [CarouselBinding; 5] = [
     },
 ];
 
+/// The chord of carousel key `key` as a hover text names it, such as
+/// `Cmd+Shift+H`, read from `CAROUSEL_KEYS` so a hint cannot name a
+/// chord the table no longer has. Every `CarouselKey` has a binding; a
+/// missing one is a bug and trips a debug assertion.
+#[must_use]
+pub fn chord_label(key: CarouselKey) -> String {
+    let Some(binding) = CAROUSEL_KEYS.iter().find(|b| b.key == key) else {
+        debug_assert!(false, "no CAROUSEL_KEYS binding for {key:?}");
+        return String::new();
+    };
+    let m = binding.chord_modifiers;
+    let mut parts = Vec::new();
+    if m.command || m.mac_cmd {
+        parts.push("Cmd");
+    }
+    if m.ctrl {
+        parts.push("Ctrl");
+    }
+    if m.alt {
+        parts.push("Option");
+    }
+    if m.shift {
+        parts.push("Shift");
+    }
+    parts.push(binding.chord_key.symbol_or_name());
+    parts.join("+")
+}
+
 fn is_carousel(core: &crate::core::AppCore, set: SetId) -> bool {
     core.working_set(set)
         .is_some_and(|s| s.layout == crate::core::SetLayout::Carousel)
@@ -1183,3 +1211,15 @@ fn renders_dir(data_dir: &std::path::Path) -> PathBuf {
 /// Inner padding of every filled block (turn blocks, preview pane,
 /// docked message panel), so boundaries line up across views.
 pub const PAD: f32 = 14.0;
+
+#[cfg(test)]
+mod tests {
+    use super::{CarouselKey, chord_label};
+
+    #[test]
+    fn a_chord_label_follows_the_carousel_table() {
+        assert_eq!(chord_label(CarouselKey::ToggleLeft), "Cmd+Shift+H");
+        assert_eq!(chord_label(CarouselKey::ToggleRight), "Cmd+Shift+L");
+        assert_eq!(chord_label(CarouselKey::Previous), "Cmd+[");
+    }
+}

@@ -440,6 +440,18 @@ impl AppCore {
         });
     }
 
+    /// Whether `TogglePane` on `set`'s pane `slot` would be refused: the
+    /// pane is closed and what it kept is already drawn by the shown card
+    /// or the other open pane. False with no shown card.
+    #[must_use]
+    pub fn pane_reopen_refused(&self, set: SetId, slot: PaneSlot) -> bool {
+        let Some(card) = self.active_card(set) else {
+            return false;
+        };
+        self.working_set(set)
+            .is_some_and(|ws| reopen_clashes(ws, &card, slot))
+    }
+
     /// The width the carousel was last drawn at, in points; zero before
     /// one was, where `link_into_pane` reads no measurement as "fits".
     #[must_use]
