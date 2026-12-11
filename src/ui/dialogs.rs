@@ -295,21 +295,28 @@ pub fn move_to_space_menu(
         return;
     }
     let p = theme::palette(ui);
-    egui::containers::menu::MenuButton::new(
-        egui::RichText::new("Move to")
-            .text_style(theme::meta())
-            .color(p.n600),
-    )
-    .ui(ui, |ui| {
+    let text = egui::RichText::new("Move to")
+        .text_style(theme::meta())
+        .color(p.n600);
+    let items = |ui: &mut Ui| {
         ui.label(theme::meta_text(ui, "Another workspace").color(p.n600));
         for (id, name) in &others {
             if ui.button(name).clicked() {
                 cx.dispatch(action(*id));
             }
         }
-    })
-    .0
-    .on_hover_text("Move this to another workspace");
+    };
+    // Inside a menu (a working set's More) it opens as a submenu.
+    let response = if egui::containers::menu::is_in_menu(ui) {
+        egui::containers::menu::SubMenuButton::new(text)
+            .ui(ui, items)
+            .0
+    } else {
+        egui::containers::menu::MenuButton::new(text)
+            .ui(ui, items)
+            .0
+    };
+    response.on_hover_text("Move this to another workspace");
 }
 
 /// Confirm dropping a working set. Its cards are only references, so

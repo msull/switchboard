@@ -575,7 +575,7 @@ src/script.rs            SWITCHBOARD_SCRIPT dev aid
 src/sync.rs              `lock_recover`: takes a mutex poisoned by another thread's panic back, logs the site once and clears the poison
 src/ui/
   mod.rs                 UiState, draw loop (collect actions, then dispatch; the first frame makes the main window opaque so its title bar is not see-through), keyboard, side panel tabs
-  prompt_box.rs          the Prompt Box editor per agent session, one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
+  prompt_box.rs          the Prompt Box editor per agent session (the message panel, opening at the height for three lines of prompt), one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
   theme.rs               the look: color tokens per theme, Source Serif 4, type scale, shared widgets (dot, kicker, buttons)
   rail.rs                left project rail (brand, All sessions, Dispatch with its pending decisions, projects with dots, Go to, Settings); a session's neighbours beside it; its list scrolls between a fixed head and Go to / Settings
   switcher.rs            Settings menu and the toasts (notice, host error, the local network notice)
@@ -587,7 +587,7 @@ src/ui/
   run.rs                 Run tab of the side panel: commands and services, definitions, approval, last run
   runs.rs                a command or service as runs: the kicker (exit, duration, when), the card body with output or an artifact, the page with run history
   notes.rs               Notes tab of the side panel: the session's notes, edited in place
-  runbar.rs              one button per command and service, under the board strip and the session header
+  runbar.rs              one button per command and service, under the board strip, and listed in the session header's More menu
   document.rs            read-only preview: Markdown, text, images, a PDF's first page; full view and the side pane's body
   markdown.rs            Markdown: prose through egui_commonmark, tables laid out here with content-sized columns
   palette.rs             quick-switcher (Cmd+K) over projects and sessions
@@ -602,11 +602,11 @@ src/ui/
   diff.rs                a changed file's diff on the ticket page: highlighted hunks beside a line-number gutter, changed rows tinted, folds, a new-side number opens the file; the same hunks bare for a carousel's edited-files pane (`plain`)
   ticket.rs              one ticket's page: header, pending decisions pinned, tabs for timeline, issue, plan with its review rounds, notes, code review, branch changes read on a thread with a file's diff under its row, and usage (tokens by model, then each attempt's sessions with their time, read from the runner once per change of the ticket); the owner's feedback on a pending finalize pinned above the plan
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
-  session.rs             session view: header, embedded terminal or conversation + message box
+  session.rs             session view: header (title, actions with Stop agent, toggles, More with the directory, id and commands; one row when wide), embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
   items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
   working_set.rs         a working set: the user's grid of session, file and active document cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls; the Grid | Carousel switch
-  carousel.rs            a working set as a carousel: the strip of cards (the shown one lit, a waiting session marked) with a toggle for each pane at the strip's ends, the shown card at full size (a session's page), a side pane each way in a region of its own (a document, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the draggable bars, the folded-pane note
+  carousel.rs            a working set as a carousel: one top row (a toggle for each pane at its ends, name, Grid | Carousel, count, the strip of cards with the shown one lit and a waiting session marked, the set's More), the shown card at full size (a session's page), a side pane each way in a region of its own (a document, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the draggable bars, the folded-pane note
   card_links.rs          file path links on a working set's cards (a session's rendered answer, an items card's bodies and detail): the cards' own link cache by card and text, dotenv files never linked, a click sent as `OpenFileLink`
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs

@@ -913,7 +913,7 @@ not fit at their least widths, the right first; otherwise the wider
 pane gives way to the card. The keys are in the README's Keys list;
 the chords (Cmd+[, Cmd+], Cmd+Shift+H, L, Y) work with a text field
 or terminal focused. Each pane also has a toggle at its end of the
-strip that sends the same `TogglePane`, lit while the pane is open and
+carousel's top row that sends the same `TogglePane`, lit while the pane is open and
 disabled while it is folded or while reopening it is refused
 (`pane_reopen_refused`); its hover text names the chord from
 `CAROUSEL_KEYS`.
@@ -6258,6 +6258,73 @@ frame or two at launch before the command lands; the real caption and
 preview overlays and the real pop-outs were checked only through the
 spike's builder flags; a `bg`-coloured bar (full-size content view) is
 not done.
+
+## Session view height (2026-12-11)
+
+Built (#520): the session view leaves the conversation more of the
+window. Nothing stored changes; no action, effect or port is added.
+
+- **The header.** The name is the 19 pt heading style in every session
+  view. Stop agent sits with the actions (after the open button, for an
+  agent while the Prompt Box is on; the plain message box keeps its own
+  Stop), and the host row above the Prompt Box is gone. Side, Terminal
+  and Expand activity join the actions, and a More menu holds what the
+  meta line and the run bar showed: the kind, the full directory, a
+  standing agent's restarts and hand-off age, Copy directory, Copy
+  session id and Copy transcript path, and a "Commands and services"
+  submenu with each entry's Run, Start or Stop and Open (the run bar's
+  logic, shared in `runbar.rs`) and Open Run tab. A standing agent's
+  stale and brief-not-sent chips follow the state text on the title
+  row. An agent's one meta line is its conversation's; a shell,
+  command or service page keeps kind, directory and Autostart. The run
+  bar stays on the board.
+- **One row or two.** Title and actions share a row from `TIGHT_HEADER`
+  (1295 pt), the width at which the longest set of actions (a standing
+  Claude Code agent with Undo discard and Review plan) still leaves the
+  name 120 pt; below it the actions, toggles and More wrap on a row of
+  their own. A carousel card at 1512 pt is narrower than that, so it
+  draws two rows.
+- **The carousel's top row.** A carousel with cards draws the set's
+  name, Grid | Carousel, the count and the strip on one row, with a
+  More (Clone, Move to, Add document card, Rename, Delete with its
+  confirmation) at the right, and a pane toggle (#516) at each end of
+  the row; under 120 pt left for the strip, the strip drops to a row
+  of its own while the toggles stay at the top row's ends. Grid sets and empty carousels keep their header.
+- **The message panel** opens at 252 pt instead of 300: the least at
+  which the Prompt Box editor shows three lines of prompt under the
+  crate's rows (with the speech-model row a fresh install shows). The
+  crate's editor is never less than four rows tall, so below that it
+  scrolls inside its viewport rather than shrinking. A test pins three
+  to four lines, so a crate rev that changes its rows fails it.
+
+Measured with `egui_kittest` (`session_view_rows` in `tests/ui.rs`) at
+1 point per pixel, the same in both themes; a conversation line is the
+14 pt body font's row, 19.19 pt.
+
+| Scene | Before | After |
+|---|---|---|
+| 1512 x 944, carousel, panes closed, run bar of two rows | conversation 285 pt, 14.9 lines | 510 pt, 26.6 lines |
+| 1728 x 1079, session page, no commands | 626 pt, 32.6 lines | 730 pt, 38.0 lines |
+
+On the carousel the rows above the conversation went from set name
+(49 pt), count, strip, title with actions (49), meta with toggles, two
+run-bar rows and the conversation's meta line, 339 pt in all, to the
+top row, the title, the actions and the conversation's meta line,
+162 pt; the panel went from 320 pt to 272.
+
+Known gaps:
+
+- The Prompt Box's own rows are out of scope: the status, listening
+  controls and CC in its top bar, the notification strip, the bottom
+  bar with Undo, Clear, Clean up and the rest, and the AI row. They
+  are drawn by `promptbox::ui::draw` at the pinned rev and follow in a
+  separate change to the promptbox crate, raised with the owner, after
+  which the rev moves and the panel's default height can drop again.
+- Both targets (20 and 30 lines) are met with those rows in place; the
+  figures are from the headless harness, not a screenshot of the
+  running app at those window sizes.
+- The panel's dragged height is not kept across launches (eframe
+  persistence is off).
 
 ## Open questions
 

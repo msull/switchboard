@@ -99,33 +99,36 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
     // The width `draw_frame` measured from this same `ui`, which the
     // core's steps use too.
     let columns = cx.state.working_set_columns;
-    let Some((name, rule, running_only, card_scale, layout, mut items)) =
-        cx.core.working_set(set).map(|s| {
-            (
-                s.name.clone(),
-                s.rule,
-                s.running_only,
-                s.card_scale,
-                s.layout,
-                cx.core.set_cards(s, columns).into_owned(),
-            )
-        })
-    else {
+    let Some((name, rule, running_only, layout, mut items)) = cx.core.working_set(set).map(|s| {
+        (
+            s.name.clone(),
+            s.rule,
+            s.running_only,
+            s.layout,
+            cx.core.set_cards(s, columns).into_owned(),
+        )
+    }) else {
         ui.label("This working set no longer exists.");
         return;
     };
     let carousel = layout == SetLayout::Carousel;
+    let tally = cx.core.rule_tally(set);
+    let count = count_text(items.len(), rule, running_only, tally);
+    // A carousel with cards puts its name, switch, count and strip on
+    // one row of its own, so the shown card starts higher.
+    if carousel && !items.is_empty() {
+        let top = super::carousel::TopRow {
+            name: &name,
+            count: &count,
+            tally,
+        };
+        super::carousel::show(cx, ui, set, &items, &top);
+        return;
+    }
     let fixed = items.is_empty() || rule.is_some() || carousel;
     header(cx, ui, set, &name, layout, fixed);
-    let tally = cx.core.rule_tally(set);
-    if let Some(rule) = rule {
-        rule_line(cx, ui, set, rule, running_only, card_scale);
-        filter_pills(cx, ui, set, rule, tally);
-    }
-    ui.label(theme::meta_text(
-        ui,
-        count_text(items.len(), rule, running_only, tally),
-    ));
+    rule_rows(cx, ui, set, tally);
+    ui.label(theme::meta_text(ui, count));
     if items.is_empty() {
         if rule.is_none() {
             empty_hint(ui);
@@ -133,10 +136,6 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
         return;
     }
     ui.add_space(8.0);
-    if carousel {
-        super::carousel::show(cx, ui, set, &items);
-        return;
-    }
     // A rule set's cards are laid out by the core, never dragged.
     let arranging = cx.state.arrange.on && rule.is_none();
     // The card being dragged is drawn where it would land, so it snaps
@@ -1353,7 +1352,7 @@ fn header(
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            layout_switch(cx, ui, set, layout);
+            layout_switch(cx, ui, set, layout, true);
             if !fixed {
                 let arranging = cx.state.arrange.on;
                 let button = if arranging {
@@ -1380,26 +1379,17 @@ fn header(
                 });
             }
             if theme::ghost(ui, "Clone")
-                .on_hover_text("A new working set with the same cards")
+                .on_hover_text(CLONE_HINT)
                 .clicked()
             {
-                cx.dispatch(AppAction::NewWorkingSet {
-                    name: None,
-                    clone_of: Some(set),
-                    with: None,
-                    columns: cx.state.working_set_columns,
-                });
+                clone_set(cx, set);
             }
             if offers_document_card(cx.core, set)
                 && theme::ghost(ui, "Add document card")
-                    .on_hover_text("A card that shows the file a path on another card names")
+                    .on_hover_text(DOCUMENT_CARD_HINT)
                     .clicked()
             {
-                cx.dispatch(AppAction::AddToWorkingSet {
-                    set,
-                    target: PinTarget::ActiveDocument,
-                    columns: cx.state.working_set_columns,
-                });
+                add_document_card(cx, set);
             }
             let editing = cx
                 .state
@@ -1422,17 +1412,118 @@ fn header(
     });
 }
 
-/// Grid | Carousel, the one in use lit; drawn right to left, so
-/// Carousel first. Every kind of set has both.
-fn layout_switch(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, layout: SetLayout) {
-    for (label, option, hint) in [
+const CLONE_HINT: &str = "A new working set with the same cards";
+const DOCUMENT_CARD_HINT: &str = "A card that shows the file a path on another card names";
+
+/// A new working set with `set`'s cards, shown.
+fn clone_set(cx: &mut DrawCtx<'_>, set: SetId) {
+    cx.dispatch(AppAction::NewWorkingSet {
+        name: None,
+        clone_of: Some(set),
+        with: None,
+        columns: cx.state.working_set_columns,
+    });
+}
+
+/// The active document card, added to `set`.
+fn add_document_card(cx: &mut DrawCtx<'_>, set: SetId) {
+    cx.dispatch(AppAction::AddToWorkingSet {
+        set,
+        target: PinTarget::ActiveDocument,
+        columns: cx.state.working_set_columns,
+    });
+}
+
+/// A carousel's More: the set's own actions, which its one top row has
+/// no room for. Delete still asks first.
+pub(super) fn set_more(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str) {
+    let button = theme::ghost_muted(ui, "More")
+        .on_hover_text("Clone, move, rename or delete this working set");
+    egui::Popup::menu(&button).show(|ui| {
+        if ui.button("Clone").on_hover_text(CLONE_HINT).clicked() {
+            clone_set(cx, set);
+            ui.close();
+        }
+        if cx.core.set_movable(set)
+            && let Some(from) = cx.core.working_set(set).map(|s| s.space)
+        {
+            super::dialogs::move_to_space_menu(cx, ui, from, |space| {
+                AppAction::MoveSetToSpace(set, space)
+            });
+        }
+        if offers_document_card(cx.core, set)
+            && ui
+                .button("Add document card")
+                .on_hover_text(DOCUMENT_CARD_HINT)
+                .clicked()
+        {
+            add_document_card(cx, set);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Rename").clicked() {
+            cx.state.set_rename = Some((set, name.to_owned()));
+            ui.close();
+        }
+        if ui.button("Delete").clicked() {
+            cx.state.delete_set = Some(set);
+            ui.close();
+        }
+    });
+}
+
+/// The set's name as a 19 pt heading or, while a rename is under way,
+/// its field; for a carousel's top row.
+pub(super) fn set_name(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str) {
+    let editing = cx
+        .state
+        .set_rename
+        .as_ref()
+        .is_some_and(|(id, _)| *id == set);
+    if editing {
+        name_editor(cx, ui, set);
+    } else {
+        let text = RichText::new(name).text_style(egui::TextStyle::Heading);
+        ui.add(egui::Label::new(text).truncate());
+    }
+}
+
+/// A rule set's rule line and filter pills, with its `tally`; nothing
+/// for a hand set.
+pub(super) fn rule_rows(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, tally: RuleTally) {
+    let Some((rule, running_only, card_scale)) = cx
+        .core
+        .working_set(set)
+        .and_then(|s| s.rule.map(|r| (r, s.running_only, s.card_scale)))
+    else {
+        return;
+    };
+    rule_line(cx, ui, set, rule, running_only, card_scale);
+    filter_pills(cx, ui, set, rule, tally);
+}
+
+/// Grid | Carousel, the one in use lit, and a separator after them.
+/// `right_to_left` draws them for a right-to-left row, Carousel first.
+/// Every kind of set has both.
+pub(super) fn layout_switch(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    layout: SetLayout,
+    right_to_left: bool,
+) {
+    let mut options = [
+        ("Grid", SetLayout::Grid, "Every card where it was put"),
         (
             "Carousel",
             SetLayout::Carousel,
             "One card at full size, with a pane on either side",
         ),
-        ("Grid", SetLayout::Grid, "Every card where it was put"),
-    ] {
+    ];
+    if right_to_left {
+        options.reverse();
+    }
+    for (label, option, hint) in options {
         if ui
             .selectable_label(layout == option, label)
             .on_hover_text(hint)

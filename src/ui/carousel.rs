@@ -15,20 +15,33 @@ use super::{CarouselKey, DrawCtx, chord_label, theme};
 use crate::core::carousel::{self, BAR, Widths};
 use crate::core::{
     ActiveDocument, AppAction, AppCore, Pane, PaneContent, PaneSlot, PinTarget, PinnedItem,
-    SessionKind, SessionRecord, SetId,
+    RuleTally, SessionKind, SessionRecord, SetId, SetLayout,
 };
 
-/// The carousel of `set`, whose cards in strip order are `items`. While
-/// it is drawn, a file link in a session view goes to the set.
-pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem]) {
+/// What the carousel's top row says of its set.
+pub struct TopRow<'a> {
+    /// The set's name.
+    pub name: &'a str,
+    /// How many cards, as the set's count line words it.
+    pub count: &'a str,
+    /// The rule's tally for the filter pills under the row.
+    pub tally: RuleTally,
+}
+
+/// The carousel of `set`, whose cards in strip order are `items`, under
+/// its top row. While it is drawn, a file link in a session view goes
+/// to the set.
+pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem], top: &TopRow<'_>) {
     cx.state.carousel_set = Some(set);
-    draw(cx, ui, set, items);
+    draw(cx, ui, set, items, top);
     cx.state.carousel_set = None;
     cx.state.in_pane = None;
 }
 
-fn draw(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem]) {
-    let Some(shown) = cx.core.active_card(set) else {
+fn draw(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem], top: &TopRow<'_>) {
+    let shown = cx.core.active_card(set);
+    let Some(shown) = shown else {
+        top_row(cx, ui, set, items, None, top, None);
         return;
     };
     let Some(ws) = cx.core.working_set(set) else {
@@ -38,8 +51,9 @@ fn draw(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem]) {
     let (left, right) = panes.map(|p| (p.left, p.right)).unwrap_or_default();
     let (left_permille, right_permille) = (ws.left_permille, ws.right_permille);
 
-    // `Widths` is computed before `strip` is drawn because the strip's
-    // toggles need `left_folded` and `right_folded`.
+    // `Widths` is computed before the top row is drawn because the
+    // pane toggles at its ends need `left_folded` and `right_folded`.
+    // The row is as wide as the carousel, so the width is the same.
     let total = ui.available_width();
     if (cx.core.carousel_width() - total).abs() >= 1.0 {
         cx.dispatch(AppAction::CarouselWidth(total));
@@ -70,7 +84,8 @@ fn draw(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem]) {
         left: left.open,
         right: right.open,
     };
-    strip(cx, ui, set, items, &shown, open, &widths);
+    top_row(cx, ui, set, items, Some(&shown), top, Some((open, &widths)));
+    super::working_set::rule_rows(cx, ui, set, top.tally);
     fold_note(ui, &widths);
 
     let area = ui.available_rect_before_wrap();
@@ -151,37 +166,64 @@ struct PanesOpen {
     right: bool,
 }
 
-/// The size of a pane's toggle at an end of the strip.
+/// The size of a pane's toggle at an end of the top row.
 const TOGGLE: egui::Vec2 = vec2(26.0, 22.0);
 
-/// The strip: a pane's toggle at each end, between them one chip per
-/// card in strip order, the shown one lit and a session waiting on the
-/// user marked. A click shows that card.
-fn strip(
+/// Below this the strip leaves the top row for a row of its own.
+const MIN_STRIP: f32 = 120.0;
+
+/// The set's one top row: the left pane's toggle, its name (or the
+/// rename field), Grid | Carousel, the count, then the strip in what is
+/// left, and More and the right pane's toggle at the right edge, so
+/// each toggle sits at its own pane's end. Where less than
+/// [`MIN_STRIP`] is left, the strip takes a row of its own under it.
+/// `toggles` is None while no card is shown: there are no panes.
+fn top_row(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
     set: SetId,
     items: &[PinnedItem],
-    shown: &PinTarget,
-    open: PanesOpen,
-    widths: &Widths,
+    shown: Option<&PinTarget>,
+    top: &TopRow<'_>,
+    toggles: Option<(PanesOpen, &Widths)>,
 ) {
+    let mut strip_fits = true;
     ui.horizontal(|ui| {
-        let spacing = ui.spacing().item_spacing.x;
-        pane_toggle(cx, ui, set, PaneSlot::Left, open.left, widths.left_folded);
-        let chips = (ui.available_width() - TOGGLE.x - spacing).max(0.0);
-        ui.allocate_ui(vec2(chips, ui.available_height()), |ui| {
-            chip_row(cx, ui, set, items, shown);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some((open, widths)) = toggles {
+                pane_toggle(
+                    cx,
+                    ui,
+                    set,
+                    PaneSlot::Right,
+                    open.right,
+                    widths.right_folded,
+                );
+            }
+            super::working_set::set_more(cx, ui, set, top.name);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some((open, widths)) = toggles {
+                    pane_toggle(cx, ui, set, PaneSlot::Left, open.left, widths.left_folded);
+                }
+                // The name gets up to a third of the row and truncates
+                // past it, so the strip keeps the rest.
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() / 3.0).max(80.0));
+                    super::working_set::set_name(cx, ui, set, top.name);
+                });
+                super::working_set::layout_switch(cx, ui, set, SetLayout::Carousel, false);
+                ui.label(theme::meta_text(ui, top.count));
+                strip_fits = ui.available_width() >= MIN_STRIP;
+                if strip_fits {
+                    strip(cx, ui, set, items, shown);
+                }
+            });
         });
-        pane_toggle(
-            cx,
-            ui,
-            set,
-            PaneSlot::Right,
-            open.right,
-            widths.right_folded,
-        );
     });
+    if !strip_fits {
+        strip(cx, ui, set, items, shown);
+    }
     ui.add_space(4.0);
 }
 
@@ -305,13 +347,14 @@ fn pane_toggle_hint(slot: PaneSlot, state: ToggleState, chord: &str) -> String {
     }
 }
 
-/// The strip's chips, scrolled sideways when they do not fit.
-fn chip_row(
+/// The strip: one chip per card in strip order, the shown one lit and
+/// a session waiting on the user marked. A click shows that card.
+fn strip(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
     set: SetId,
     items: &[PinnedItem],
-    shown: &PinTarget,
+    shown: Option<&PinTarget>,
 ) {
     let p = theme::palette(ui);
     egui::ScrollArea::horizontal()
@@ -328,7 +371,7 @@ fn chip_row(
                     } else {
                         RichText::new(name)
                     };
-                    let mut chip = ui.selectable_label(item.target == *shown, text);
+                    let mut chip = ui.selectable_label(shown == Some(&item.target), text);
                     if waiting {
                         chip = chip.on_hover_text("Waiting on you");
                     }

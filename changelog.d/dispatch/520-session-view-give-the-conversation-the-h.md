@@ -1,0 +1,1 @@
+Changed: The session view leaves the conversation more height: Stop agent sits with the header's actions, the commands and services row and the directory and id move under a More menu, the set's name, layout switch, count and strip share one row on a carousel, and the message panel opens shorter.
