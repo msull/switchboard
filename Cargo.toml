@@ -55,7 +55,7 @@ ignore = "0.4"
 glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 log = "0.4"
-promptbox = { git = "https://github.com/msull/promptbox", rev = "85f3cf81f2bd130b7f857fed6537fb4a1cfd8a81" }
+promptbox = { git = "https://github.com/msull/promptbox", rev = "09f9237286b6fa7a0f85d8ee55fa5ff1f97f32ce" }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

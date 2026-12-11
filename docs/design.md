@@ -998,6 +998,13 @@ prompt back to the editor, which still shows "Prompt sent" and lists
 the prompt in its recent list. The clipboard is never touched
 by Send; Copy still copies.
 
+The embedded editor is built compact (`Editor::set_compact`, #524): the
+prompt over one row of controls, the rest under the row's More, the AI
+row only when switched on from there (`show_ai_row`, per session and in
+memory, nothing stored) or while in use. The compact layout reverses the
+crate's fixed toast strip: the strip takes a row from the prompt only
+while it has a line. "Session view height" has the rows.
+
 Nothing is shared with the standalone Prompt Box app: settings are
 `Settings.prompt_box` and `Settings.voice` (trigger, model, captions) in
 Switchboard's `settings.json`; the `OpenAI` key is a Keychain item under
@@ -6311,12 +6318,23 @@ window. Nothing stored changes; no action, effect or port is added.
   confirmation) at the right, and a pane toggle (#516) at each end of
   the row; under 120 pt left for the strip, the strip drops to a row
   of its own while the toggles stay at the top row's ends. Grid sets and empty carousels keep their header.
-- **The message panel** opens at 252 pt instead of 300: the least at
-  which the Prompt Box editor shows three lines of prompt under the
-  crate's rows (with the speech-model row a fresh install shows). The
-  crate's editor is never less than four rows tall, so below that it
-  scrolls inside its viewport rather than shrinking. A test pins three
-  to four lines, so a crate rev that changes its rows fails it.
+- **The message panel** (#524) holds the Prompt Box in the crate's
+  compact layout (promptbox `09f9237`, `Editor::set_compact`) and opens
+  at 156 pt (300 before #520, 252 after it): the least at which the
+  editor shows three lines of prompt above its row of controls, with
+  the speech-model row a fresh install shows. The one row, at the
+  panel's bottom edge inside the prompt's frame, holds the status and
+  level, Start listening / Stop, CC, Undo, Clear, Clean up, More and
+  Send →; under More are Redo, Delete sentence, Save…, Copy and the
+  checkboxes "Ask the AI" and "Commands". The AI row shows only when
+  switched on there, while a dictated instruction is captured, or
+  while it holds text; the switch (`Editor::show_ai_row`) is per
+  session and in memory, like the draft. The toast strip takes a row
+  only while it has a line, taken from the prompt, which has it back
+  when the toast goes; the speech-model row shows only while the model
+  is missing. A test pins three to 3.1 lines, so a crate rev that
+  changes the row fails it. The header's More and the Prompt Box's
+  More both stay; on a session page the header's is the upper one.
 
 Measured with `egui_kittest` (`session_view_rows` in `tests/ui.rs`) at
 1 point per pixel, the same in both themes; a conversation line is the
@@ -6324,26 +6342,31 @@ Measured with `egui_kittest` (`session_view_rows` in `tests/ui.rs`) at
 
 | Scene | Before | After |
 |---|---|---|
-| 1512 x 944, carousel, panes closed, run bar of two rows | conversation 285 pt, 14.9 lines | 510 pt, 26.6 lines |
-| 1728 x 1079, session page, no commands | 626 pt, 32.6 lines | 730 pt, 38.0 lines |
+| 1512 x 944, carousel, panes closed, run bar of two rows | conversation 285 pt, 14.9 lines | 606 pt, 31.6 lines |
+| 1728 x 1079, session page, no commands | 626 pt, 32.6 lines | 826 pt, 43.0 lines |
+
+#520 alone gave 510 pt (26.6 lines) and 730 pt (38.0); the compact
+Prompt Box (#524) gave the rest. The panel is now 176 pt on the
+carousel and 172 on the page: the speech-model row, three lines of
+prompt and the compact row.
 
 On the carousel the rows above the conversation went from set name
 (49 pt), count, strip, title with actions (49), meta with toggles, two
 run-bar rows and the conversation's meta line, 339 pt in all, to the
 top row, the title, the actions and the conversation's meta line,
-162 pt; the panel went from 320 pt to 272.
+162 pt; the panel went from 320 pt to 272, then to 176 with #524.
 
 Known gaps:
 
-- The Prompt Box's own rows are out of scope: the status, listening
-  controls and CC in its top bar, the notification strip, the bottom
-  bar with Undo, Clear, Clean up and the rest, and the AI row. They
-  are drawn by `promptbox::ui::draw` at the pinned rev and follow in a
-  separate change to the promptbox crate, raised with the owner, after
-  which the rev moves and the panel's default height can drop again.
-- Both targets (20 and 30 lines) are met with those rows in place; the
-  figures are from the headless harness, not a screenshot of the
-  running app at those window sizes.
+- The figures are from the headless harness. Screenshots of the
+  running app at those window sizes, in both themes, with a toast and
+  with the AI row on (`prompt-toast`, `prompt-ai-row` script lines),
+  are taken at the try gate; whether the nine-control row fits a
+  carousel card at 1512 pt without wrapping is known only from them
+  (the row wraps rather than clips, so every control stays reachable).
+- While a toast shows, the prompt loses a row to the strip and has it
+  back when the toast goes: the compact layout reverses the crate's
+  fixed toast strip, accepted for the height it gives back.
 - The panel's dragged height is not kept across launches (eframe
   persistence is off).
 

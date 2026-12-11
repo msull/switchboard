@@ -439,6 +439,11 @@ fn failed<E: std::fmt::Display, W: Into<String>>(
     Some(AppAction::Failed(text))
 }
 
+/// Whether a session has a Prompt Box editor: only an agent's does.
+fn has_prompt(record: &SessionRecord) -> bool {
+    matches!(record.kind, SessionKind::Agent(_))
+}
+
 impl SwitchboardApp {
     /// Creates the app with the given adapters. Real ones are assembled in
     /// `main.rs`, which then calls [`Self::start`]; tests pass fakes and
@@ -5160,7 +5165,7 @@ impl SwitchboardApp {
         let Some(record) = record else {
             return Err(self.refuse(request, 404, "not_found", "no such session", true));
         };
-        if !matches!(record.kind, SessionKind::Agent(_)) {
+        if !has_prompt(record) {
             return Err(self.refuse(
                 request,
                 400,
@@ -5179,6 +5184,22 @@ impl SwitchboardApp {
             prompt_box::ensure_editor(&self.core, &self.services, &mut self.ui_state, record);
         let draft = serde_json::to_value(prompt_box::draft_view(editor)).unwrap_or_default();
         self.envelope(200, &serde_json::json!({ "draft": draft }), true)
+    }
+
+    /// An agent session's Prompt Box editor, made now if no frame has
+    /// drawn it yet, for the script's dev lines; `None` for a session
+    /// that is not an agent's or does not exist.
+    pub(crate) fn prompt_editor(&mut self, id: RecordId) -> Option<&mut promptbox::Editor> {
+        let record = self.core.session(id)?.clone();
+        if !has_prompt(&record) {
+            return None;
+        }
+        Some(prompt_box::ensure_editor(
+            &self.core,
+            &self.services,
+            &mut self.ui_state,
+            &record,
+        ))
     }
 
     /// A session's prompt, its Prompt Box editor on the host (§4.5):

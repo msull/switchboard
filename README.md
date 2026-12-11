@@ -442,7 +442,11 @@ Dev aids, all environment variables:
   `move-project`, `move-working-set`, `controller`,
   `open-terminal`, `update-check on|off`, `lan-refused <host:port>
   reached|failed` (a refused connect as `switchboard-mcp` reports it),
-  `prompt-box`, `theme`, `sleep`,
+  `prompt-box`, `prompt-ai-row <session> on|off` (the session's Prompt
+  Box shows or hides its AI row, as More's "Ask the AI" does),
+  `prompt-toast <session>` (the session's Prompt Box runs Copy, which
+  raises a toast: "Nothing to copy" on an empty prompt, else "Copied"
+  with the prompt on the clipboard), `theme`, `sleep`,
   `standing-new <name> [claude|codex]`, `standing-restart <name>`,
   `item-open <agent> <title> | <word>=<consequence> ...` (an item on a
   standing agent's board, a to-do when no option is given, saved as
@@ -575,7 +579,7 @@ src/script.rs            SWITCHBOARD_SCRIPT dev aid
 src/sync.rs              `lock_recover`: takes a mutex poisoned by another thread's panic back, logs the site once and clears the poison
 src/ui/
   mod.rs                 UiState, draw loop (collect actions, then dispatch; the first frame makes the main window opaque so its title bar is not see-through), keyboard, side panel tabs
-  prompt_box.rs          the Prompt Box editor per agent session (the message panel, opening at the height for three lines of prompt), one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
+  prompt_box.rs          the Prompt Box editor per agent session (the message panel, in the crate's compact layout, opening at the height for three lines of prompt), one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
   theme.rs               the look: color tokens per theme, Source Serif 4, type scale, shared widgets (dot, kicker, buttons)
   rail.rs                left project rail (brand, All sessions, Dispatch with its pending decisions, projects with dots, Go to, Settings); a session's neighbours beside it; its list scrolls between a fixed head and Go to / Settings
   switcher.rs            Settings menu and the toasts (notice, host error, the local network notice)

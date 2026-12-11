@@ -3827,7 +3827,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 [[package]]
 name = "promptbox"
 version = "0.1.0"
-source = "git+https://github.com/msull/promptbox?rev=85f3cf81f2bd130b7f857fed6537fb4a1cfd8a81#85f3cf81f2bd130b7f857fed6537fb4a1cfd8a81"
+source = "git+https://github.com/msull/promptbox?rev=09f9237286b6fa7a0f85d8ee55fa5ff1f97f32ce#09f9237286b6fa7a0f85d8ee55fa5ff1f97f32ce"
 dependencies = [
  "anyhow",
  "arboard",
