@@ -10,6 +10,23 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-11
+
+### Added
+
+- A working set's carousel has a toggle at each end of its strip that opens or closes the left or right side pane, shows whether it is open, and names the key.
+- A session view has the carousel's two resizable side panes (a document, another session of the project, its edited files, a standing agent's items), toggled from the ends of its header or with Cmd+Shift+H and Cmd+Shift+L, and a file link in the session opens in one at its line.
+
+### Changed
+
+- Light mode now tells the page, panes, cards and message panels apart, and its muted text meets WCAG AA.
+- The session view leaves the conversation more height: Stop agent sits with the header's actions, the commands and services row and the directory and id move under a More menu, the set's name, layout switch, count and strip share one row on a carousel, and the message panel opens shorter.
+- the message panel's Prompt Box is one compact row (listening, Undo, Clear, Clean up, More, Send), so the panel opens shorter and the conversation gets more of the window.
+
+### Fixed
+
+- The main window's title bar is no longer see-through on newer macOS.
+
 ## [0.25.0] - 2026-12-10
 
 ### Added
