@@ -12,9 +12,9 @@ use super::document::{self, Body};
 use super::{DrawCtx, GAP, Renaming, UiState, theme};
 use crate::core::grid::{MIN_HEIGHT, MIN_WIDTH};
 use crate::core::{
-    AppAction, AppCore, CardState, Composer, GridRect, KindGroup, MenuKind, PinTarget, PinnedItem,
-    RULE_SCALE, RadialMenu, RecordId, RuleTally, SessionKind, SessionRecord, SetId, SetLayout,
-    SetRule, UiRequest, clamp_scale,
+    AppAction, AppCore, CardState, Composer, GridRect, KindGroup, MenuKind, PaneHolder, PinTarget,
+    PinnedItem, RULE_SCALE, RadialMenu, RecordId, RuleTally, SessionKind, SessionRecord, SetId,
+    SetLayout, SetRule, UiRequest, clamp_scale,
 };
 
 /// Arrange mode: while on, cards are moved and resized instead of
@@ -648,7 +648,7 @@ fn set_card_answer(
                     ui.set_width(ui.available_width());
                     super::document::markdown_style(ui);
                     let from = PinTarget::Session(record.id);
-                    super::card_links::card_prose(cx, ui, set, &from, answer);
+                    super::card_links::card_prose(cx, ui, PaneHolder::Set(set), &from, answer);
                 });
         }
         Some(answer) if agent => {
@@ -929,7 +929,7 @@ pub(super) fn file_card(
     file_pane(
         cx,
         ui,
-        set,
+        PaneHolder::Set(set),
         FilePane {
             card: &target,
             kicker: format!("File · {}", project.name),
@@ -938,6 +938,7 @@ pub(super) fn file_card(
             menu: Some(target.clone()),
             open_button: false,
             close: None,
+            line: None,
         },
     );
 }
@@ -976,7 +977,7 @@ pub(super) fn active_document_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId
     file_pane(
         cx,
         ui,
-        set,
+        PaneHolder::Set(set),
         FilePane {
             card: &target,
             kicker: format!("Document · {name}"),
@@ -985,6 +986,7 @@ pub(super) fn active_document_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId
             menu,
             open_button: true,
             close: None,
+            line: None,
         },
     );
 }
@@ -1041,11 +1043,20 @@ pub(super) struct FilePane<'a> {
     /// In place of Take off, a Close that does this: a carousel's side
     /// pane is not a card of the set.
     pub close: Option<AppAction>,
+    /// The line a link named, marked in a text file, and whether to
+    /// scroll to it this frame. Markdown, PDF and other bodies ignore it.
+    pub line: Option<(u32, bool)>,
 }
 
 /// A file inside a card: kicker, Raw/Rendered and Wrap/Sideways, the
 /// file's name, the file scrolling, and Open in app and Take off.
-pub(super) fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) {
+/// Returns whether the pane's line was drawn in the text.
+pub(super) fn file_pane(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    holder: PaneHolder,
+    pane: FilePane<'_>,
+) -> bool {
     let p = theme::palette(ui);
     let FilePane {
         card,
@@ -1055,7 +1066,9 @@ pub(super) fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: Fil
         menu,
         open_button,
         close,
+        line,
     } = pane;
+    let mut line_drawn = false;
     let mut open = false;
     let mut mode = cx.state.file_modes.get(&path).copied().unwrap_or_default();
     let text_file = {
@@ -1124,11 +1137,11 @@ pub(super) fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: Fil
             body.set_clip_rect(body_rect.intersect(ui.clip_rect()));
             let renders = super::renders_dir(&cx.services.store.data_dir());
             let nudge = stick_scroll(cx, ui, card);
-            file_body(cx.state, &mut body, &path, mode, &renders, nudge);
+            line_drawn = file_body(cx.state, &mut body, &path, mode, &renders, nudge, line);
             ui.advance_cursor_after_rect(body_rect);
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
-                    open |= file_actions(cx, ui, set, card, &path, open_button, close.as_ref());
+                    open |= file_actions(cx, ui, holder, card, &path, open_button, close.as_ref());
                 });
             });
         });
@@ -1136,6 +1149,7 @@ pub(super) fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: Fil
     if open {
         cx.dispatch(show);
     }
+    line_drawn
 }
 
 /// A file card's actions row: Open (when asked for), Open in app, and
@@ -1143,7 +1157,7 @@ pub(super) fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: Fil
 fn file_actions(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
-    set: SetId,
+    holder: PaneHolder,
     card: &PinTarget,
     path: &Path,
     open_button: bool,
@@ -1166,7 +1180,11 @@ fn file_actions(
                 cx.dispatch(action.clone());
             }
         }
-        None => take_off_button(cx, ui, set, card),
+        None => {
+            if let PaneHolder::Set(set) = holder {
+                take_off_button(cx, ui, set, card);
+            }
+        }
     }
     open
 }
@@ -1183,7 +1201,9 @@ fn stick_scroll(cx: &DrawCtx<'_>, ui: &Ui, target: &PinTarget) -> Option<egui::V
 }
 
 /// The file inside its card: a scroll area, wrapped or sideways, with
-/// the preview rendered or its source.
+/// the preview rendered or its source. A text file with a `line` is
+/// drawn as the document view draws it, the line marked and scrolled to
+/// when asked; returns whether it was.
 fn file_body(
     state: &mut UiState,
     ui: &mut Ui,
@@ -1191,7 +1211,8 @@ fn file_body(
     mode: FileMode,
     renders: &Path,
     nudge: Option<egui::Vec2>,
-) {
+    line: Option<(u32, bool)>,
+) -> bool {
     let is_pdf = state
         .previews
         .get(path)
@@ -1207,14 +1228,26 @@ fn file_body(
                 }
                 document::pdf_page(state, ui, path, renders);
             });
-        return;
+        return false;
     }
     let UiState {
         previews, markdown, ..
     } = state;
     let Some(preview) = previews.get(path).and_then(Option::as_ref) else {
-        return;
+        return false;
     };
+    if let (Body::Text(text), Some((at, scroll))) = (&preview.body, line) {
+        egui::ScrollArea::both()
+            .id_salt(("file-card", path))
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                if let Some(delta) = nudge {
+                    ui.scroll_with_delta(delta);
+                }
+                document::draw_text(ui, preview, text, Some(at), scroll);
+            });
+        return true;
+    }
     let raw = match &preview.body {
         Body::Markdown(text) if mode.raw => Some(text),
         Body::Text(text) => Some(text),
@@ -1246,6 +1279,7 @@ fn file_body(
                 document::draw_body(preview, markdown, ui);
             }
         });
+    false
 }
 
 /// The working-set menu for `target`: one line per set, checked where

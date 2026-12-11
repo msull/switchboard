@@ -483,6 +483,40 @@ pub enum AppAction {
     /// Show the next session card, in strip order after the shown one
     /// and wrapping, that waits on the user.
     NextWaitingCard,
+    /// Open or close a side pane of `record`'s own session view.
+    ToggleSessionPane {
+        record: RecordId,
+        slot: crate::core::model::PaneSlot,
+    },
+    /// What pane `slot` of `record`'s session view shows; `Some` opens
+    /// it, `None` empties it for the chooser. What is already drawn (the
+    /// session itself, or the other open pane's) is refused.
+    SetSessionPaneContent {
+        record: RecordId,
+        slot: crate::core::model::PaneSlot,
+        content: Option<crate::core::model::PaneContent>,
+    },
+    /// A session view's bar let go: the pane's width in thousandths of
+    /// the view's, one pair for every session view.
+    SetSessionBar {
+        slot: crate::core::model::PaneSlot,
+        permille: u32,
+    },
+    /// How wide, in points, the session on screen draws its panes and
+    /// itself, so a file link skips a pane too narrow to show. A
+    /// measurement, never saved.
+    SessionPanesWidth(f32),
+    /// A file path link clicked in the session view of `holder`; `from`
+    /// is the session the text was in (the holder, or one shown in its
+    /// pane). It goes into a side pane of the view at `line` when one
+    /// can take it, else it opens in the document view as `ShowFileRef`
+    /// does. A dotenv file is refused.
+    OpenSessionFileLink {
+        holder: RecordId,
+        from: RecordId,
+        path: PathBuf,
+        line: Option<u32>,
+    },
     /// Read the diff of `path` (absolute), a file the session `record`
     /// edited, against the base of the checkout at `dir` as of `since`
     /// (the conversation's start), unless a read is on its way.
@@ -1580,9 +1614,11 @@ pub struct AppCore {
     /// Diffs of files sessions edited, for the carousel's edited-files
     /// pane. Never saved.
     pub(super) edited_diffs: super::carousel::EditedDiffs,
-    /// The width the carousel was last drawn at; `None` before one was.
-    /// Transient.
-    pub(super) carousel_width: Option<f32>,
+    /// The width each holder's panes were last drawn at; absent before
+    /// they were. Transient.
+    pub(super) pane_widths: HashMap<super::model::PaneHolder, f32>,
+    /// How many file links each pane took since launch. Transient.
+    pub(super) pane_link_requests: HashMap<(super::model::PaneHolder, super::model::PaneSlot), u64>,
     /// Until when, on the clock's `mono`, `switchboard-env`'s setup
     /// commands are accepted. Transient: a restart closes it.
     pub(super) env_setup_until: Option<Duration>,
@@ -1719,6 +1755,7 @@ impl AppCore {
             | AppAction::ShowDocument(..)
             | AppAction::ShowFileRef { .. }
             | AppAction::OpenFileLink { .. }
+            | AppAction::OpenSessionFileLink { .. }
             | AppAction::ShowFileAt { .. }
             | AppAction::OpenDocument(_)
             | AppAction::RevealDocument(_)
@@ -1801,6 +1838,10 @@ impl AppCore {
             | AppAction::SetCarouselBar { .. }
             | AppAction::CarouselWidth(_)
             | AppAction::NextWaitingCard
+            | AppAction::ToggleSessionPane { .. }
+            | AppAction::SetSessionPaneContent { .. }
+            | AppAction::SetSessionBar { .. }
+            | AppAction::SessionPanesWidth(_)
             | AppAction::ReadEditedDiff { .. }
             | AppAction::EditedDiffRead { .. } => self.carousel_action(action, &mut out),
             AppAction::ViewColumns(columns) => self.view_columns = Some(columns),
@@ -2449,7 +2490,11 @@ impl AppCore {
             s.items.iter().any(|i| !self.target_in(&i.target, s.space))
                 || s.dismissed.iter().any(|d| self.session(d.record).is_none())
                 || s.panes.iter().any(|p| !self.keeps_panes(s, &p.card))
-        });
+        }) || self
+            .views
+            .session_panes
+            .iter()
+            .any(|p| !self.keeps_session_panes(&p.card));
         if !stale {
             return;
         }
@@ -2466,7 +2511,14 @@ impl AppCore {
             let mut keep = keep.into_iter();
             set.panes.retain(|_| keep.next().unwrap_or(true));
         }
+        next.session_panes
+            .retain(|p| self.keeps_session_panes(&p.card));
         self.update_views(out, |v| *v = next);
+    }
+
+    /// Whether a session view's panes are kept: while its session is.
+    fn keeps_session_panes(&self, card: &PinTarget) -> bool {
+        matches!(card, PinTarget::Session(id) if self.session(*id).is_some())
     }
 
     /// Whether `set` keeps the carousel panes of `card`: not once its
@@ -2761,7 +2813,7 @@ impl AppCore {
             project,
             path: path.clone(),
         };
-        if self.link_into_pane(set, document, out) {
+        if self.link_into_pane(super::model::PaneHolder::Set(set), document, line, out) {
             return;
         }
         let has_card = self.working_set(set).is_some_and(|s| {
@@ -2778,6 +2830,45 @@ impl AppCore {
         } else {
             self.show_file_under(path, line, project, now, out);
         }
+    }
+
+    /// A file link in the session view of `holder`, from the text of
+    /// session `from`: into a side pane of the view when one can take it,
+    /// else the document view as [`Self::show_file_ref`] opens it. The
+    /// owner is the project whose root holds the file most closely, else
+    /// `from`'s.
+    fn open_session_file_link(
+        &mut self,
+        holder: RecordId,
+        from: RecordId,
+        path: PathBuf,
+        line: Option<u32>,
+        now: Clock,
+        out: &mut Out,
+    ) {
+        if super::file_refs::is_dotenv(&path) {
+            return;
+        }
+        let own = self
+            .session(from)
+            .or_else(|| self.session(holder))
+            .map(|s| s.project);
+        let Some(project) = self.project_holding(&path).or(own) else {
+            return;
+        };
+        let document = super::model::ActiveDocument {
+            project,
+            path: path.clone(),
+        };
+        if self.link_into_pane(
+            super::model::PaneHolder::Session(holder),
+            document,
+            line,
+            out,
+        ) {
+            return;
+        }
+        self.show_file_under(path, line, project, now, out);
     }
 
     /// The project whose root holds `path` most closely.
@@ -3394,6 +3485,11 @@ impl AppCore {
             })
             .collect()
     }
+    /// The user-arranged views as loaded and changed since.
+    #[must_use]
+    pub fn views(&self) -> &Views {
+        &self.views
+    }
     /// Every working set, in the user's order.
     #[must_use]
     pub fn working_sets(&self) -> &[WorkingSet] {
@@ -3725,6 +3821,12 @@ impl AppCore {
                 path,
                 line,
             } => self.open_file_link(set, &from, path, line, now, out),
+            AppAction::OpenSessionFileLink {
+                holder,
+                from,
+                path,
+                line,
+            } => self.open_session_file_link(holder, from, path, line, now, out),
             AppAction::ShowFileAt {
                 path,
                 line,

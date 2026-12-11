@@ -16,7 +16,7 @@ use egui::Ui;
 use super::DrawCtx;
 use crate::adapters::files::existing_file;
 use crate::core::file_refs::{self, Linked};
-use crate::core::{AppAction, AppCore, PinTarget, SetId};
+use crate::core::{AppAction, AppCore, PaneHolder, PinTarget};
 
 /// Linked card texts by the card they are on and [`file_refs::text_key`],
 /// with when each was scanned.
@@ -84,9 +84,15 @@ pub fn has_links(cx: &mut DrawCtx<'_>, from: &PinTarget, text: &str) -> bool {
 }
 
 /// Draw `text` as Markdown with the files it names as links; a click
-/// on one sends `OpenFileLink` for `set`. Text with no link draws as
-/// plain Markdown.
-pub fn card_prose(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, from: &PinTarget, text: &str) {
+/// on one sends `OpenFileLink` for a set, or `OpenSessionFileLink` for a
+/// session view's pane. Text with no link draws as plain Markdown.
+pub fn card_prose(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    holder: PaneHolder,
+    from: &PinTarget,
+    text: &str,
+) {
     let core = cx.core;
     let state = &mut *cx.state;
     let hit = match linked(&mut state.card_links, core, from, text) {
@@ -103,11 +109,24 @@ pub fn card_prose(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, from: &PinTarge
         }
     };
     if let Some((path, line)) = hit {
-        cx.dispatch(AppAction::OpenFileLink {
-            set,
-            from: from.clone(),
-            path,
-            line,
+        cx.dispatch(match holder {
+            PaneHolder::Set(set) => AppAction::OpenFileLink {
+                set,
+                from: from.clone(),
+                path,
+                line,
+            },
+            // Only an items card reaches a session view, and its text names no
+            // session, so its links resolve against the viewed session.
+            PaneHolder::Session(record) => AppAction::OpenSessionFileLink {
+                holder: record,
+                from: match from {
+                    PinTarget::Session(id) => *id,
+                    _ => record,
+                },
+                path,
+                line,
+            },
         });
     }
 }

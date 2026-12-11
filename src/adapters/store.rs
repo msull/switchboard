@@ -299,6 +299,7 @@ impl JsonStore {
                 schema_version: version as u32,
                 sets: Vec::new(),
                 spaces: Vec::new(),
+                ..Views::default()
             };
         }
         match serde_json::from_value::<Views>(value) {
@@ -741,10 +742,12 @@ mod tests {
                     project: ProjectId::new(),
                     path: PathBuf::from("/work/a.md"),
                 })),
+                line: None,
             },
             right: Pane {
                 open: false,
                 content: Some(PaneContent::Edited),
+                line: None,
             },
         });
         views.sets.push(set);
@@ -752,7 +755,7 @@ mod tests {
         assert_eq!(store.load_all().unwrap().views, views);
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("views.json")).unwrap()).unwrap();
-        assert_eq!(written["schema_version"], 11);
+        assert_eq!(written["schema_version"], VIEWS_SCHEMA_VERSION);
         assert_eq!(written["sets"][0]["layout"], "carousel");
         assert_eq!(written["sets"][0]["panes"][0]["right"]["content"], "edited");
         std::fs::write(
@@ -934,6 +937,54 @@ mod tests {
             written["schema_version"].as_u64(),
             Some(u64::from(VIEWS_SCHEMA_VERSION))
         );
+    }
+
+    #[test]
+    fn a_v11_views_file_reads_with_no_session_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        std::fs::write(
+            dir.path().join("views.json"),
+            "{\"schema_version\": 11, \"sets\": [], \"spaces\": []}",
+        )
+        .unwrap();
+        let loaded = store.load_all().unwrap().views;
+        assert_eq!(loaded.schema_version, VIEWS_SCHEMA_VERSION);
+        assert!(loaded.session_panes.is_empty());
+        assert_eq!(loaded.session_left_permille, 250);
+        assert_eq!(loaded.session_right_permille, 250);
+    }
+
+    #[test]
+    fn session_panes_their_bars_and_a_line_round_trip() {
+        use crate::core::{
+            ActiveDocument, CardPanes, Pane, PaneContent, PinTarget, ProjectId, RecordId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        let mut views = Views {
+            session_left_permille: 310,
+            session_right_permille: 405,
+            ..Views::default()
+        };
+        views.session_panes.push(CardPanes {
+            card: PinTarget::Session(RecordId::new()),
+            left: Pane {
+                open: true,
+                content: Some(PaneContent::Edited),
+                line: None,
+            },
+            right: Pane {
+                open: true,
+                content: Some(PaneContent::Document(ActiveDocument {
+                    project: ProjectId::new(),
+                    path: PathBuf::from("/work/src/main.rs"),
+                })),
+                line: Some(42),
+            },
+        });
+        store.save_views(&views).unwrap();
+        assert_eq!(store.load_all().unwrap().views, views);
     }
 
     /// A build from before the global space would move a global set

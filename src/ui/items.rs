@@ -15,7 +15,7 @@ use egui::{Button, RichText, Sense, Ui, vec2};
 
 use super::{DrawCtx, theme};
 use crate::core::items::{self, BoardItem, Item, ItemState, OWN_CHOICE};
-use crate::core::{AppAction, PinTarget, SetId};
+use crate::core::{AppAction, PaneHolder, PinTarget, SetId};
 
 /// Room kept under the scrolling list for the card's footer: the
 /// message box's two rows and the buttons.
@@ -56,15 +56,16 @@ fn local_time(t: SystemTime) -> String {
 
 /// The items card of `agent` on `set`.
 pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
-    items_view(cx, ui, set, agent, true);
+    items_view(cx, ui, PaneHolder::Set(set), agent, true);
 }
 
-/// [`items_card`], with Take off only when `take_off`: a carousel's side
-/// pane shows the items without being a card of the set.
+/// [`items_card`], with Take off only when `take_off`: a side pane shows
+/// the items without being a card of a set. The title's working-set menu
+/// and Take off are a set's alone.
 pub(super) fn items_view(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
-    set: SetId,
+    holder: PaneHolder,
     agent: &str,
     take_off: bool,
 ) {
@@ -87,11 +88,13 @@ pub(super) fn items_view(
                         .sense(Sense::click()),
                 )
                 .on_hover_text("Right-click for the working sets");
-            title.context_menu(|ui| {
-                if super::working_set::set_menu(cx, ui, &target) {
-                    ui.close();
-                }
-            });
+            if matches!(holder, PaneHolder::Set(_)) {
+                title.context_menu(|ui| {
+                    if super::working_set::set_menu(cx, ui, &target) {
+                        ui.close();
+                    }
+                });
+            }
             let body_height = (ui.available_height() - FOOTER_HEIGHT).max(MIN_BODY_HEIGHT);
             egui::ScrollArea::vertical()
                 .id_salt(("items-card", agent))
@@ -105,9 +108,9 @@ pub(super) fn items_view(
                         ));
                         return;
                     }
-                    group(cx, ui, set, agent, "Needs you", &board.needs_you);
-                    group(cx, ui, set, agent, "Answered", &board.answered);
-                    group(cx, ui, set, agent, "Waiting", &board.waiting);
+                    group(cx, ui, holder, agent, "Needs you", &board.needs_you);
+                    group(cx, ui, holder, agent, "Answered", &board.answered);
+                    group(cx, ui, holder, agent, "Waiting", &board.waiting);
                     if board.held {
                         ui.add_space(4.0);
                         ui.label(
@@ -121,14 +124,15 @@ pub(super) fn items_view(
                     ui.add_space(8.0);
                     theme::kicker(ui, &format!("Done today {}", board.done_today), p.n600);
                     if board.closed > 0 {
-                        closed_list(cx, ui, set, agent, board.closed);
+                        closed_list(cx, ui, holder, agent, board.closed);
                     }
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     super::action_spacing(ui);
                     send_button(cx, ui, agent, staged, &message_key);
-                    if take_off
+                    if let PaneHolder::Set(set) = holder
+                        && take_off
                         && theme::ghost_muted(ui, "Take off")
                             .on_hover_text("Take it off the working set")
                             .clicked()
@@ -246,7 +250,7 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&s
 fn group(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
-    set: SetId,
+    holder: PaneHolder,
     agent: &str,
     name: &str,
     rows: &[BoardItem],
@@ -258,7 +262,7 @@ fn group(
     ui.add_space(8.0);
     theme::kicker(ui, &format!("{name} {}", rows.len()), p.n600);
     for row in rows {
-        item_row(cx, ui, set, agent, row);
+        item_row(cx, ui, holder, agent, row);
     }
 }
 
@@ -292,7 +296,7 @@ fn other_button(
 
 /// The closed items under "Done today": a toggle with the count, then,
 /// shown, the newest [`CLOSED_PAGE`] at a time, read-only.
-fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, total: usize) {
+fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, total: usize) {
     let shown = cx.state.item_closed.get(agent).copied();
     let label = match shown {
         Some(_) => "Hide closed".to_owned(),
@@ -325,10 +329,10 @@ fn closed_list(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, total
         };
         ui.label(theme::meta_text(ui, closed));
         if !item.body.is_empty() {
-            item_body(cx, ui, set, agent, &item.body);
+            item_body(cx, ui, holder, agent, &item.body);
         }
         if open {
-            unfolded(cx, ui, set, agent, item);
+            unfolded(cx, ui, holder, agent, item);
         }
     }
     if shown < total && theme::ghost(ui, "Show more").clicked() {
@@ -359,7 +363,7 @@ fn fold_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, key: &str) -> (bo
 /// An open fold: the detail, what the cap left out of it, and the
 /// history, oldest first. Salted by agent and key, because the markdown
 /// viewer's own ids would collide between two open rows.
-fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, item: &Item) {
+fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, item: &Item) {
     let p = theme::palette(ui);
     ui.push_id(("item-fold", agent, &item.key), |ui| {
         egui::Frame::new()
@@ -370,7 +374,7 @@ fn unfolded(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, item: &I
             .show(ui, |ui| {
                 if !item.detail.is_empty() {
                     let from = PinTarget::StandingItems(agent.to_owned());
-                    super::card_links::card_prose(cx, ui, set, &from, &item.detail);
+                    super::card_links::card_prose(cx, ui, holder, &from, &item.detail);
                 }
                 if item.detail_left_out > 0 {
                     ui.label(
@@ -437,10 +441,10 @@ fn title_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) -
 
 /// An open row's unfolded detail and history. Every group has it,
 /// answered and fired rows too.
-fn row_fold(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, row: &BoardItem) {
+fn row_fold(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, row: &BoardItem) {
     let core = cx.core;
     if let Some(item) = core.standing_items(agent).and_then(|s| s.item(&row.key)) {
-        unfolded(cx, ui, set, agent, item);
+        unfolded(cx, ui, holder, agent, item);
     }
 }
 
@@ -463,27 +467,28 @@ fn silent_chips(ui: &mut Ui, row: &BoardItem) {
 }
 
 /// An item's body: plain, or, when it names a file, as Markdown with the
-/// file a link (`OpenFileLink` for `set`). The `has_links` probe is only
+/// file a link (a set holder opens it with `OpenFileLink`, a session
+/// view with `OpenSessionFileLink`). The `has_links` probe is only
 /// for the linkless body, which keeps `meta_text` styling that
 /// `card_prose`'s plain-Markdown fallback would lose.
-fn item_body(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, body: &str) {
+fn item_body(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, body: &str) {
     let from = PinTarget::StandingItems(agent.to_owned());
     if super::card_links::has_links(cx, &from, body) {
-        super::card_links::card_prose(cx, ui, set, &from, body);
+        super::card_links::card_prose(cx, ui, holder, &from, body);
     } else {
         ui.label(theme::meta_text(ui, body));
     }
 }
 
-fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str, row: &BoardItem) {
+fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, row: &BoardItem) {
     let p = theme::palette(ui);
     ui.add_space(4.0);
     let open = title_line(cx, ui, agent, row);
     if !row.body.is_empty() {
-        item_body(cx, ui, set, agent, &row.body);
+        item_body(cx, ui, holder, agent, &row.body);
     }
     if open {
-        row_fold(cx, ui, set, agent, row);
+        row_fold(cx, ui, holder, agent, row);
     }
     if let Some(words) = &row.answer {
         ui.label(

@@ -26,6 +26,7 @@ pub mod lan;
 pub mod markdown;
 pub mod notes;
 pub mod palette;
+mod panes;
 pub mod popout;
 pub mod prompt_box;
 mod rail;
@@ -227,9 +228,17 @@ pub struct UiState {
     pub working_set_columns: u32,
     /// Arrange mode of the working set and the drag under way.
     pub arrange: working_set::Arrange,
-    /// The working set whose carousel is being drawn right now, so a
-    /// file link in a session view on it goes to the set.
-    pub carousel_set: Option<SetId>,
+    /// Whose side panes are being drawn right now (a carousel's or a
+    /// session view's), so a file link in a session view goes to them
+    /// and a session's header knows whether to draw the pane toggles.
+    pub pane_holder: Option<crate::core::PaneHolder>,
+    /// Whether the left and right panes of `pane_holder` are folded this
+    /// frame, for the session header's toggles.
+    pub pane_folded: [bool; 2],
+    /// The last line each pane scrolled to, with its file and the link
+    /// request it answered, so a line is scrolled to once per request.
+    pub pane_lines:
+        HashMap<(crate::core::PaneHolder, crate::core::PaneSlot), (PathBuf, Option<u32>, u64)>,
     /// The session being drawn in a carousel side pane right now: it
     /// never shows the raw pane, which is one flag for every session
     /// view, and its message box is never the I key's target.
@@ -432,7 +441,9 @@ impl Default for UiState {
             message_view: dialogs::MessageView::Rendered,
             working_set_columns: 24,
             arrange: working_set::Arrange::default(),
-            carousel_set: None,
+            pane_holder: None,
+            pane_folded: [false, false],
+            pane_lines: HashMap::new(),
             in_pane: None,
             focus_message: None,
             edited_selected: HashMap::new(),
@@ -606,7 +617,14 @@ fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
                 View::Switchboard => switchboard::show(cx, ui),
                 View::WorkingSet(set) => working_set::show(cx, ui, set),
                 View::Board(pid) => board::show(cx, ui, pid),
-                View::Session(id) => session::show(cx, ui, id),
+                // A session with a window of its own shows only the
+                // pointer to it here, so it gets no panes.
+                View::Session(id) if cx.core.popped_out(id) => session::show(cx, ui, id),
+                View::Session(id) => {
+                    panes::columns(cx, ui, crate::core::PaneHolder::Session(id), |cx, ui| {
+                        session::show(cx, ui, id);
+                    });
+                }
                 View::Document(pid, path) => document::show(cx, ui, pid, &path),
                 View::Workflow(id) => workflow::show(cx, ui, id),
                 View::Dispatch | View::Ticket(_) if popout::dispatch_is_elsewhere(cx, &view) => {
@@ -931,6 +949,12 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
     {
         carousel_chords(cx, ctx, *set);
     }
+    if let View::Session(id) = view
+        && !has_dialog
+        && !cx.core.popped_out(*id)
+    {
+        pane_chords(cx, ctx, crate::core::PaneHolder::Session(*id));
+    }
     if let View::WorkingSet(set) = view
         && nothing_focused
         && !has_dialog
@@ -1060,9 +1084,34 @@ fn carousel_action(key: CarouselKey, set: SetId) -> AppAction {
 /// The carousel's chords, consumed before any widget sees them, so they
 /// work with the message box or a terminal focused.
 fn carousel_chords(cx: &mut DrawCtx<'_>, ctx: &egui::Context, set: SetId) {
+    chords(cx, ctx, |key| Some(carousel_action(key, set)));
+}
+
+/// A session view's two pane chords, Cmd+Shift+H and Cmd+Shift+L, from
+/// the carousel's table; no other carousel key is taken there, since a
+/// lone session has no strip to step along.
+fn pane_chords(cx: &mut DrawCtx<'_>, ctx: &egui::Context, holder: crate::core::PaneHolder) {
+    use crate::core::PaneSlot;
+    chords(cx, ctx, |key| match key {
+        CarouselKey::ToggleLeft => Some(panes::toggle_action(holder, PaneSlot::Left)),
+        CarouselKey::ToggleRight => Some(panes::toggle_action(holder, PaneSlot::Right)),
+        CarouselKey::Previous | CarouselKey::Next | CarouselKey::NextWaiting => None,
+    });
+}
+
+/// Consume the chord of each `CAROUSEL_KEYS` row `action` has an action
+/// for, and dispatch it.
+fn chords(
+    cx: &mut DrawCtx<'_>,
+    ctx: &egui::Context,
+    action: impl Fn(CarouselKey) -> Option<AppAction>,
+) {
     for binding in &CAROUSEL_KEYS {
+        let Some(act) = action(binding.key) else {
+            continue;
+        };
         if ctx.input_mut(|i| i.consume_key(binding.chord_modifiers, binding.chord_key)) {
-            cx.dispatch(carousel_action(binding.key, set));
+            cx.dispatch(act);
         }
     }
 }

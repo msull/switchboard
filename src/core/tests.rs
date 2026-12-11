@@ -22185,7 +22185,7 @@ mod carousel {
     use super::*;
     use crate::core::control::ControlAction;
     use crate::core::{
-        ActiveDocument, Pane, PaneContent, PaneSlot, PinnedItem, SetLayout, WorkingSet,
+        ActiveDocument, Pane, PaneContent, PaneHolder, PaneSlot, PinnedItem, SetLayout, WorkingSet,
     };
 
     /// Three agents in one project at `/work/p`, running, on a hand set
@@ -22550,7 +22550,8 @@ mod carousel {
             panes(&core).right,
             Pane {
                 open: true,
-                content: None
+                content: None,
+                line: None
             }
         );
         let content = |core: &mut AppCore, slot, c| {
@@ -22579,7 +22580,8 @@ mod carousel {
             panes(&core).left,
             Pane {
                 open: true,
-                content: Some(PaneContent::Session(ids[2]))
+                content: Some(PaneContent::Session(ids[2])),
+                line: None
             }
         );
         // Closing keeps the content.
@@ -22634,29 +22636,29 @@ mod carousel {
             core.dispatch(AppAction::TogglePane { set, slot }, Clock::at(31))
         };
         // A plain closed pane opens.
-        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        assert!(!core.pane_reopen_refused(PaneHolder::Set(set), PaneSlot::Left));
         // The left pane keeps a session the open right pane now shows.
         fill(&mut core, PaneSlot::Left, PaneContent::Session(ids[1]));
         toggle(&mut core, PaneSlot::Left);
         fill(&mut core, PaneSlot::Right, PaneContent::Session(ids[1]));
-        assert!(core.pane_reopen_refused(set, PaneSlot::Left));
+        assert!(core.pane_reopen_refused(PaneHolder::Set(set), PaneSlot::Left));
         // The query agrees with the action: nothing is saved.
         assert!(!saved(&toggle(&mut core, PaneSlot::Left)));
         // Once the right pane closes, the left reopens; open, it is never
         // refused.
         toggle(&mut core, PaneSlot::Right);
-        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        assert!(!core.pane_reopen_refused(PaneHolder::Set(set), PaneSlot::Left));
         toggle(&mut core, PaneSlot::Left);
-        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        assert!(!core.pane_reopen_refused(PaneHolder::Set(set), PaneSlot::Left));
         // A kept document may be shown twice.
         let doc = document(&core, "/work/p/a.md");
         fill(&mut core, PaneSlot::Left, doc.clone());
         toggle(&mut core, PaneSlot::Left);
         fill(&mut core, PaneSlot::Right, doc);
-        assert!(!core.pane_reopen_refused(set, PaneSlot::Left));
+        assert!(!core.pane_reopen_refused(PaneHolder::Set(set), PaneSlot::Left));
         // No shown card, nothing to refuse.
         let empty = new_set(&mut core, 40);
-        assert!(!core.pane_reopen_refused(empty, PaneSlot::Left));
+        assert!(!core.pane_reopen_refused(PaneHolder::Set(empty), PaneSlot::Left));
     }
 
     fn link(core: &mut AppCore, set: SetId, from: PinTarget, path: &str) -> Vec<Effect> {
@@ -22690,7 +22692,8 @@ mod carousel {
             panes(&core).right,
             Pane {
                 open: true,
-                content: Some(document(&core, "/work/p/a.md"))
+                content: Some(document(&core, "/work/p/a.md")),
+                line: None
             }
         );
         assert_eq!(core.view(), View::WorkingSet(set));
@@ -22856,7 +22859,7 @@ mod carousel {
         let (mut core, set, ids) = three();
         let card = PinTarget::Session(ids[0]);
         assert_eq!(
-            core.pane_sessions(set, &card, PaneSlot::Left),
+            core.pane_sessions(PaneHolder::Set(set), &card, PaneSlot::Left),
             vec![ids[1], ids[2]]
         );
         core.dispatch(
@@ -22868,9 +22871,12 @@ mod carousel {
             },
             Clock::at(30),
         );
-        assert_eq!(core.pane_sessions(set, &card, PaneSlot::Left), vec![ids[2]]);
         assert_eq!(
-            core.pane_sessions(set, &card, PaneSlot::Right),
+            core.pane_sessions(PaneHolder::Set(set), &card, PaneSlot::Left),
+            vec![ids[2]]
+        );
+        assert_eq!(
+            core.pane_sessions(PaneHolder::Set(set), &card, PaneSlot::Right),
             vec![ids[1], ids[2]]
         );
         // The standing agent whose items card is shown is not offered.
@@ -22891,11 +22897,11 @@ mod carousel {
             });
         let items = PinTarget::StandingItems("a".into());
         assert_eq!(
-            core.pane_item_agents(set, &card, PaneSlot::Left),
+            core.pane_item_agents(PaneHolder::Set(set), &card, PaneSlot::Left),
             vec!["a".to_owned()]
         );
         assert!(
-            core.pane_item_agents(set, &items, PaneSlot::Left)
+            core.pane_item_agents(PaneHolder::Set(set), &items, PaneSlot::Left)
                 .is_empty()
         );
         // Documents: the edited files, once each, never a dotenv file.
@@ -22905,7 +22911,7 @@ mod carousel {
             PathBuf::from("/work/p/x.rs"),
             PathBuf::from("/work/p/.env"),
         ];
-        let docs = core.pane_documents(set, Some((project, &files)));
+        let docs = core.pane_documents(PaneHolder::Set(set), Some((project, &files)));
         assert_eq!(
             docs,
             vec![ActiveDocument {
@@ -23043,5 +23049,374 @@ mod carousel {
         );
         let ws = core.working_set(id).unwrap();
         assert_eq!((ws.left_permille, ws.right_permille), (0, 1000));
+    }
+}
+
+mod session_panes {
+    use super::*;
+    use crate::core::carousel::pane_for_link;
+    use crate::core::{ActiveDocument, Pane, PaneContent, PaneHolder, PaneSlot, SetLayout};
+
+    /// Two agents in project `p` at `/work/p` and one in project `q` at
+    /// `/work/q`, none running, the first one's session view on screen.
+    fn two_projects() -> (AppCore, Vec<RecordId>) {
+        let mut p = project("p");
+        p.root = PathBuf::from("/work/p");
+        let mut q = project("q");
+        q.root = PathBuf::from("/work/q");
+        let (pid, qid) = (p.id, q.id);
+        let mut wp = Workspace::new(p);
+        wp.sessions.push(record(pid, agent(), 0));
+        wp.sessions.push(record(pid, agent(), 1));
+        let mut wq = Workspace::new(q);
+        wq.sessions.push(record(qid, agent(), 0));
+        let ids = vec![wp.sessions[0].id, wp.sessions[1].id, wq.sessions[0].id];
+        let (mut core, _) = loaded(vec![wp, wq], Vec::new());
+        core.dispatch(AppAction::ShowSession(ids[0]), Clock::at(10));
+        (core, ids)
+    }
+
+    fn saves(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::SaveViews(_)))
+            .count()
+    }
+
+    fn panes(core: &AppCore, id: RecordId) -> crate::core::CardPanes {
+        core.views().session_panes_of(id).cloned().unwrap()
+    }
+
+    fn doc(core: &AppCore, path: &str) -> PaneContent {
+        PaneContent::Document(ActiveDocument {
+            project: core.workspaces()[0].project.id,
+            path: PathBuf::from(path),
+        })
+    }
+
+    fn link(core: &mut AppCore, holder: RecordId, path: &str, line: Option<u32>) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::OpenSessionFileLink {
+                holder,
+                from: holder,
+                path: PathBuf::from(path),
+                line,
+            },
+            Clock::at(40),
+        )
+    }
+
+    #[test]
+    fn toggle_content_and_bars_change_the_session_panes_and_save_once() {
+        let (mut core, ids) = two_projects();
+        let e = core.dispatch(
+            AppAction::ToggleSessionPane {
+                record: ids[0],
+                slot: PaneSlot::Left,
+            },
+            Clock::at(20),
+        );
+        assert_eq!(saves(&e), 1);
+        assert!(panes(&core, ids[0]).left.open);
+        let e = core.dispatch(
+            AppAction::SetSessionPaneContent {
+                record: ids[0],
+                slot: PaneSlot::Right,
+                content: Some(PaneContent::Edited),
+            },
+            Clock::at(21),
+        );
+        assert_eq!(saves(&e), 1);
+        assert_eq!(
+            panes(&core, ids[0]).right,
+            Pane {
+                open: true,
+                content: Some(PaneContent::Edited),
+                line: None
+            }
+        );
+        let e = core.dispatch(
+            AppAction::SetSessionBar {
+                slot: PaneSlot::Right,
+                permille: 5_000,
+            },
+            Clock::at(22),
+        );
+        assert_eq!(saves(&e), 1);
+        assert_eq!(core.views().session_right_permille, 1000);
+        assert_eq!(core.views().session_left_permille, 250);
+    }
+
+    #[test]
+    fn a_session_view_and_a_carousel_keep_their_own_panes_for_one_session() {
+        let (mut core, ids) = two_projects();
+        let set = new_set(&mut core, 2);
+        core.dispatch(
+            AppAction::AddToWorkingSet {
+                set,
+                target: PinTarget::Session(ids[0]),
+                columns: 40,
+            },
+            Clock::at(11),
+        );
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Carousel,
+            },
+            Clock::at(12),
+        );
+        core.dispatch(
+            AppAction::ToggleSessionPane {
+                record: ids[0],
+                slot: PaneSlot::Left,
+            },
+            Clock::at(13),
+        );
+        assert!(core.working_set(set).unwrap().panes.is_empty());
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Right,
+            },
+            Clock::at(14),
+        );
+        let on_set = core
+            .working_set(set)
+            .unwrap()
+            .panes_of(&PinTarget::Session(ids[0]))
+            .cloned()
+            .unwrap();
+        assert!(on_set.right.open && !on_set.left.open);
+        let alone = panes(&core, ids[0]);
+        assert!(alone.left.open && !alone.right.open);
+    }
+
+    #[test]
+    fn what_is_drawn_already_is_refused_and_the_chooser_offers_the_project() {
+        let (mut core, ids) = two_projects();
+        let card = PinTarget::Session(ids[0]);
+        let holder = PaneHolder::Session(ids[0]);
+        // The session itself, and a session of another project, are not
+        // offered; its project's other session is.
+        assert_eq!(
+            core.pane_sessions(holder, &card, PaneSlot::Left),
+            vec![ids[1]]
+        );
+        let put = |core: &mut AppCore, slot, content| {
+            core.dispatch(
+                AppAction::SetSessionPaneContent {
+                    record: ids[0],
+                    slot,
+                    content: Some(content),
+                },
+                Clock::at(30),
+            )
+        };
+        assert_eq!(
+            saves(&put(
+                &mut core,
+                PaneSlot::Left,
+                PaneContent::Session(ids[0])
+            )),
+            0
+        );
+        put(&mut core, PaneSlot::Left, PaneContent::Session(ids[1]));
+        // The other open pane's session is refused.
+        let e = put(&mut core, PaneSlot::Right, PaneContent::Session(ids[1]));
+        assert_eq!(saves(&e), 0);
+        assert!(
+            core.pane_sessions(holder, &card, PaneSlot::Right)
+                .is_empty()
+        );
+        assert_eq!(core.session_pane_sessions(ids[0]), vec![ids[1]]);
+        // A session view offers only its own edited files as documents.
+        assert!(core.pane_documents(holder, None).is_empty());
+    }
+
+    #[test]
+    fn the_link_order_is_document_then_chooser_then_closed_and_skips_a_folded_pane() {
+        let closed = Pane::default();
+        let chooser = Pane {
+            open: true,
+            content: None,
+            line: None,
+        };
+        let document = Pane {
+            open: true,
+            content: Some(PaneContent::Edited),
+            line: None,
+        };
+        let holding = Pane {
+            open: true,
+            content: Some(PaneContent::Document(ActiveDocument {
+                project: ProjectId::new(),
+                path: PathBuf::from("/a"),
+            })),
+            line: None,
+        };
+        let cases: [(&Pane, &Pane, Option<f32>, Option<PaneSlot>); 8] = [
+            (&holding, &holding, None, Some(PaneSlot::Left)),
+            (&chooser, &holding, None, Some(PaneSlot::Right)),
+            (&chooser, &chooser, None, Some(PaneSlot::Right)),
+            (&chooser, &document, None, Some(PaneSlot::Left)),
+            (&closed, &closed, None, Some(PaneSlot::Right)),
+            (&closed, &document, None, Some(PaneSlot::Left)),
+            (&document, &document, None, None),
+            // At 700 points a second pane folds: the closed right is
+            // skipped beside an open left.
+            (&document, &closed, Some(700.0), None),
+        ];
+        for (left, right, width, want) in cases {
+            assert_eq!(pane_for_link(left, right, 250, 250, width), want);
+        }
+    }
+
+    #[test]
+    fn a_link_records_its_line_and_a_chooser_pick_clears_it() {
+        let (mut core, ids) = two_projects();
+        link(&mut core, ids[0], "/work/p/src/a.rs", Some(12));
+        let right = panes(&core, ids[0]).right;
+        assert_eq!(right.content, Some(doc(&core, "/work/p/src/a.rs")));
+        assert_eq!(right.line, Some(12));
+        assert!(right.open);
+        assert_eq!(core.view(), View::Session(ids[0]));
+        let first = core.pane_link_request(PaneHolder::Session(ids[0]), PaneSlot::Right);
+        // The same link again is a new request.
+        link(&mut core, ids[0], "/work/p/src/a.rs", Some(12));
+        assert_eq!(
+            core.pane_link_request(PaneHolder::Session(ids[0]), PaneSlot::Right),
+            first + 1
+        );
+        core.dispatch(
+            AppAction::SetSessionPaneContent {
+                record: ids[0],
+                slot: PaneSlot::Right,
+                content: Some(doc(&core, "/work/p/src/b.rs")),
+            },
+            Clock::at(41),
+        );
+        assert_eq!(panes(&core, ids[0]).right.line, None);
+    }
+
+    #[test]
+    fn a_carousel_link_now_records_its_line() {
+        let (mut core, ids) = two_projects();
+        let set = new_set(&mut core, 2);
+        core.dispatch(
+            AppAction::AddToWorkingSet {
+                set,
+                target: PinTarget::Session(ids[0]),
+                columns: 40,
+            },
+            Clock::at(11),
+        );
+        core.dispatch(AppAction::ShowWorkingSet(set), Clock::at(12));
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Carousel,
+            },
+            Clock::at(13),
+        );
+        core.dispatch(
+            AppAction::OpenFileLink {
+                set,
+                from: PinTarget::Session(ids[0]),
+                path: PathBuf::from("/work/p/a.rs"),
+                line: Some(7),
+            },
+            Clock::at(14),
+        );
+        let p = core
+            .working_set(set)
+            .unwrap()
+            .panes_of(&PinTarget::Session(ids[0]))
+            .cloned()
+            .unwrap();
+        assert_eq!(p.right.line, Some(7));
+    }
+
+    #[test]
+    fn the_measured_width_is_kept_per_holder() {
+        let (mut core, ids) = two_projects();
+        let set = new_set(&mut core, 2);
+        core.dispatch(AppAction::ShowSession(ids[0]), Clock::at(10));
+        core.dispatch(AppAction::SessionPanesWidth(700.0), Clock::at(11));
+        core.dispatch(AppAction::ShowWorkingSet(set), Clock::at(12));
+        core.dispatch(AppAction::CarouselWidth(2_000.0), Clock::at(13));
+        assert!((core.pane_width(PaneHolder::Session(ids[0])) - 700.0).abs() < f32::EPSILON);
+        assert!((core.pane_width(PaneHolder::Set(set)) - 2_000.0).abs() < f32::EPSILON);
+        // Back on the session at 700: with the left open on something
+        // else, the folded right is skipped and the link opens the
+        // document view.
+        core.dispatch(AppAction::ShowSession(ids[0]), Clock::at(14));
+        core.dispatch(
+            AppAction::SetSessionPaneContent {
+                record: ids[0],
+                slot: PaneSlot::Left,
+                content: Some(PaneContent::Edited),
+            },
+            Clock::at(15),
+        );
+        link(&mut core, ids[0], "/work/p/a.rs", Some(3));
+        assert_eq!(panes(&core, ids[0]).right, Pane::default());
+        assert!(matches!(core.view(), View::Document(..)));
+        assert_eq!(core.document_line().map(|(_, l, _)| l), Some(3));
+    }
+
+    #[test]
+    fn with_no_pane_free_a_link_opens_the_document_view_and_dotenv_does_nothing() {
+        let (mut core, ids) = two_projects();
+        for (slot, content) in [
+            (PaneSlot::Left, PaneContent::Edited),
+            (PaneSlot::Right, PaneContent::Session(ids[1])),
+        ] {
+            core.dispatch(
+                AppAction::SetSessionPaneContent {
+                    record: ids[0],
+                    slot,
+                    content: Some(content),
+                },
+                Clock::at(20),
+            );
+        }
+        let e = link(&mut core, ids[0], "/work/p/.env", None);
+        assert_eq!(saves(&e), 0);
+        assert_eq!(core.view(), View::Session(ids[0]));
+        link(&mut core, ids[0], "/work/p/a.md", None);
+        assert!(
+            matches!(core.view(), View::Document(_, p) if p == std::path::Path::new("/work/p/a.md"))
+        );
+    }
+
+    #[test]
+    fn a_removed_session_loses_its_panes_and_a_set_is_untouched() {
+        let (mut core, ids) = two_projects();
+        let set = recent_set(&mut core, 24, 11);
+        core.dispatch(
+            AppAction::ToggleSessionPane {
+                record: ids[1],
+                slot: PaneSlot::Left,
+            },
+            Clock::at(20),
+        );
+        core.dispatch(
+            AppAction::ToggleSessionPane {
+                record: ids[2],
+                slot: PaneSlot::Left,
+            },
+            Clock::at(21),
+        );
+        dismiss(&mut core, set, ids[0], 22);
+        let before = core.working_set(set).unwrap().clone();
+        let e = core.dispatch(AppAction::RemoveSession(ids[1]), Clock::at(23));
+        assert!(saves(&e) >= 1);
+        assert!(core.views().session_panes_of(ids[1]).is_none());
+        assert!(core.views().session_panes_of(ids[2]).is_some());
+        assert_eq!(core.working_set(set).unwrap().dismissed, before.dismissed);
+        let qid = core.session(ids[2]).unwrap().project;
+        core.dispatch(AppAction::RemoveProject(qid), Clock::at(24));
+        assert!(core.views().session_panes.is_empty());
     }
 }
