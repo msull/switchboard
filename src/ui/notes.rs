@@ -33,7 +33,6 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
             .hint_text("Notes about this session: what it is for, where it was left")
             .font(theme::meta())
             .text_color(p.n700)
-            .background_color(p.surface)
             .margin(Margin::symmetric(10, 8)),
     );
     ui.ctx()

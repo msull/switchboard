@@ -208,7 +208,6 @@ fn send_button(
 /// The card's message box: several lines, Enter making a new one, sent
 /// only by the Send button. `disabled` is why it takes no text.
 fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&str>) {
-    let p = theme::palette(ui);
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
     #[allow(clippy::cast_precision_loss)]
     let max_height = row_height * MESSAGE_ROWS as f32 + 8.0;
@@ -225,7 +224,6 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&s
                         .id(ui.scope_id().with(("items-message", key)))
                         .hint_text("Message to the agent, sent with the answers")
                         .desired_rows(MESSAGE_ROWS)
-                        .background_color(p.surface)
                         .desired_width(f32::INFINITY),
                 ),
             );

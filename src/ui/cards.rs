@@ -203,7 +203,7 @@ pub fn session_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     frame = if hollow {
         frame.stroke(egui::Stroke::new(1.0, p.n300))
     } else {
-        frame.fill(p.surface)
+        frame.fill(p.surface).stroke(theme::block_edge(p))
     };
     let mut open = false;
     frame.show(ui, |ui| {

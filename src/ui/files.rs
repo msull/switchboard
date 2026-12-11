@@ -182,14 +182,12 @@ pub fn show(
     ui.horizontal(|ui| {
         // The label is invisible but keeps the field findable by name.
         let label = ui.add(egui::Label::new(RichText::new("Find").size(0.1))).id;
-        let p = theme::palette(ui);
         let field = ui
             .add(
                 egui::TextEdit::singleline(&mut state.query)
                     .hint_text("Find a path…")
                     .font(theme::meta())
                     .margin(egui::Margin::symmetric(10, 7))
-                    .background_color(p.surface)
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(label);

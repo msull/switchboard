@@ -441,6 +441,11 @@ fn pane(
     this: &Pane,
 ) {
     let p = theme::palette(ui);
+    // The pane's own ground: a step off the page in light, the page
+    // itself in dark. Painted on `max_rect`, not a `Frame`: a frame
+    // shrinks to its content and would leave the column unfilled.
+    ui.painter().rect_filled(ui.max_rect(), 0.0, p.pane);
+    theme::on_pane(ui);
     let toggle = AppAction::TogglePane { set, slot };
     ui.horizontal(|ui| {
         theme::kicker(ui, content_label(this.content.as_ref()), p.n600);

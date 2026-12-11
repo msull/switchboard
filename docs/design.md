@@ -809,6 +809,24 @@ Built:
   exists. Restoring is only a view change: nothing is launched or
   resumed. A document preview remembers its board.
 
+Light mode is a three-step ladder:
+
+- A grey ground (`bg` e0dede), near-white blocks on it (`surface` f4f3f3,
+  1.21:1 and 7.3 L* off the ground, at least dark's step), and white
+  blocks on a pane (`raised`).
+- The file side pane and the carousel panes take `pane` (`surface` in
+  light, the ground in dark); `theme::on_pane` steps the blocks and
+  inputs drawn inside them up to `raised`. Text editors read the `Ui`'s
+  `text_edit_bg_color` rather than setting a fill, so they step too.
+- Surface blocks, and the user turn, get a 1 px opaque `edge` border in
+  light only; dark is unchanged, pinned by `dark_tokens_are_pinned`.
+- `light_contrasts_hold` checks the floors: `text`, `n700`, `n600`,
+  `accent_text` and `accent_2_text` at 4.5:1 or more on `bg`, `surface`
+  and `raised` (muted `n600` is 4.94 on `bg`); the user-turn
+  `accent_fill` at least 12 CIE76 ΔE from each ground, since a fill
+  between two grounds 1.21:1 apart cannot be told from both by
+  lightness.
+
 Known gaps:
 
 - The rail width is not persisted across launches (egui keeps it for the
@@ -819,6 +837,9 @@ Known gaps:
   only appears once the transcript has been read.
 - egui has no letter-spacing per style, so kickers set it at the call
   site (`theme::kicker`); there is no keyboard-focus ring beyond egui's.
+- The primary button's label (`on_accent`, white on `accent`) is 4.08:1
+  in light, below AA for 13 px text; reaching 4.5 means a darker
+  `accent`, which both themes share.
 
 ## Working sets status (2026-09-14)
 

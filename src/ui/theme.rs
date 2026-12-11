@@ -23,9 +23,18 @@ pub struct Palette {
     pub bg: Color32,
     /// Rail, cards, response blocks, inputs.
     pub surface: Color32,
+    /// A block sitting on a pane that is itself `surface`: one step
+    /// further from the ground, so it still reads as a block.
+    pub raised: Color32,
+    /// The fill of a side pane (the file side, a carousel pane).
+    pub pane: Color32,
+    /// The opaque 1 px border light mode draws around a surface block.
+    pub edge: Color32,
     pub text: Color32,
     /// Cyan: primary button fill, the *working* dot.
     pub accent: Color32,
+    /// Text on an `accent` fill: the primary button's label.
+    pub on_accent: Color32,
     /// Cyan that reads as text at small sizes (links, ghost buttons).
     pub accent_text: Color32,
     /// Cyan one step lighter, for the *starting* dot.
@@ -63,20 +72,24 @@ const fn rgb(hex: u32) -> Color32 {
 
 const LIGHT: Palette = Palette {
     dark: false,
-    bg: rgb(0xf3f2f2),
-    surface: rgb(0xeae9e9),
+    bg: rgb(0xe0dede),
+    surface: rgb(0xf4f3f3),
+    raised: rgb(0xffffff),
+    pane: rgb(0xf4f3f3),
+    edge: rgb(0xbab6b6),
     text: rgb(0x201e1d),
     accent: rgb(0x0088b0),
+    on_accent: rgb(0xffffff),
     accent_text: rgb(0x006786),
     accent_soft: rgb(0x62c5ee),
-    accent_fill: rgb(0xe9f8ff),
+    accent_fill: rgb(0xc6ecfb),
     accent_on_fill: rgb(0x0a303e),
     accent_2: rgb(0xd6006c),
     accent_2_text: rgb(0xaa0b56),
-    n300: rgb(0xd7d3d3),
+    n300: rgb(0xc4c0c0),
     n400: rgb(0xbab6b6),
     n500: rgb(0x9b9797),
-    n600: rgb(0x7d7979),
+    n600: rgb(0x5f5c5c),
     n700: rgb(0x605d5d),
     n800: rgb(0x444141),
     code_fill: rgb(0x2d2b2b),
@@ -91,8 +104,17 @@ const DARK: Palette = Palette {
     dark: true,
     bg: rgb(0x201e1d),
     surface: rgb(0x2d2b2b),
+    // Dark keeps what it drew before these tokens existed: a block on a
+    // pane is `surface`, a pane is the ground, there is no border, and
+    // the primary label is the ground's colour.
+    raised: rgb(0x2d2b2b),
+    pane: rgb(0x201e1d),
+    // Never read in dark: `block_edge` returns no stroke there. It is the
+    // ground only because the field must hold something.
+    edge: rgb(0x201e1d),
     text: rgb(0xf3f2f2),
     accent: rgb(0x0088b0),
+    on_accent: rgb(0x201e1d),
     accent_text: rgb(0x62c5ee),
     accent_soft: rgb(0x62c5ee),
     accent_fill: rgb(0x0a303e),
@@ -443,7 +465,7 @@ pub fn section(ui: &mut Ui, text: &str) {
 pub fn primary(ui: &mut Ui, text: &str) -> Response {
     let p = palette(ui);
     ui.add(
-        Button::new(RichText::new(text).color(p.bg))
+        Button::new(RichText::new(text).color(p.on_accent))
             .fill(p.accent)
             .corner_radius(2),
     )
@@ -489,11 +511,46 @@ pub fn mono_text(ui: &Ui, text: impl Into<String>) -> RichText {
 }
 
 /// The `Frame` of a surface-filled block: cards, response blocks,
-/// the preview pane. No border; the fill is the edge.
+/// the preview pane. In dark the fill is the edge; light's steps are too
+/// close for that, so it adds a 1 px border. The fill is the `Ui`'s
+/// `faint_bg_color`, which is `surface` except inside a light pane
+/// ([`on_pane`]), where it is `raised`.
 pub fn surface(ui: &Ui) -> egui::Frame {
-    egui::Frame::new()
-        .fill(palette(ui).surface)
-        .corner_radius(2)
+    surface_frame(palette(ui), ui.visuals().faint_bg_color)
+}
+
+fn surface_frame(p: &Palette, fill: Color32) -> egui::Frame {
+    let frame = egui::Frame::new().fill(fill).corner_radius(2);
+    if p.dark {
+        frame
+    } else {
+        frame.stroke(block_edge(p))
+    }
+}
+
+/// The border a filled block draws: light's opaque `edge`, none in dark.
+#[must_use]
+pub fn block_edge(p: &Palette) -> Stroke {
+    if p.dark {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, p.edge)
+    }
+}
+
+/// Style a pane's `Ui` so the blocks and inputs drawn in it step up to
+/// `raised`: in light the pane is `surface`, and a `surface` block on it
+/// would vanish. A `Ui`'s style is inherited by its children and dropped
+/// with it, so this reaches only what the pane draws. A no-op in dark.
+pub fn on_pane(ui: &mut Ui) {
+    let p = palette(ui);
+    if p.dark {
+        return;
+    }
+    let v = ui.visuals_mut();
+    v.faint_bg_color = p.raised;
+    v.extreme_bg_color = p.raised;
+    v.text_edit_bg_color = Some(p.raised);
 }
 
 /// Draw a 1 px dashed rectangle outline, for the "+ New session" cell.
@@ -512,5 +569,201 @@ pub fn dashed_rect(ui: &Ui, rect: egui::Rect, color: Color32) {
             4.0,
             3.0,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Color32, DARK, LIGHT, Palette, Stroke, surface_frame};
+
+    fn linear(c: u8) -> f64 {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// WCAG 2.x relative luminance.
+    fn luminance(c: Color32) -> f64 {
+        0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    }
+
+    /// WCAG 2.x contrast ratio, always at least 1.
+    fn ratio(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// CIE Lab under D65.
+    fn lab(color: Color32) -> [f64; 3] {
+        let rgb = [linear(color.r()), linear(color.g()), linear(color.b())];
+        let row = |m: [f64; 3]| m[0] * rgb[0] + m[1] * rgb[1] + m[2] * rgb[2];
+        let x = row([0.4124, 0.3576, 0.1805]) / 0.95047;
+        let y = row([0.2126, 0.7152, 0.0722]);
+        let z = row([0.0193, 0.1192, 0.9505]) / 1.08883;
+        let curve = |t: f64| {
+            if t > 216.0 / 24389.0 {
+                t.cbrt()
+            } else {
+                (24389.0 / 27.0 * t + 16.0) / 116.0
+            }
+        };
+        let (fx, fy, fz) = (curve(x), curve(y), curve(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// CIE76 colour difference.
+    fn delta_e(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (lab(a), lab(b));
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    fn hex(c: Color32) -> u32 {
+        u32::from_be_bytes([0, c.r(), c.g(), c.b()])
+    }
+
+    #[track_caller]
+    fn at_least(what: &str, value: f64, floor: f64) {
+        assert!(value >= floor, "{what}: {value:.2} is below {floor}");
+    }
+
+    #[test]
+    fn dark_tokens_are_pinned() {
+        let Palette {
+            dark,
+            bg,
+            surface,
+            raised,
+            pane,
+            edge,
+            text,
+            accent,
+            on_accent,
+            accent_text,
+            accent_soft,
+            accent_fill,
+            accent_on_fill,
+            accent_2,
+            accent_2_text,
+            n300,
+            n400,
+            n500,
+            n600,
+            n700,
+            n800,
+            code_fill,
+            code_text,
+            diff_add,
+            diff_add_word,
+            diff_del,
+            diff_del_word,
+        } = DARK;
+        assert!(dark);
+        let pinned = [
+            (bg, 0x201e1d),
+            (surface, 0x2d2b2b),
+            (raised, 0x2d2b2b),
+            (pane, 0x201e1d),
+            (edge, 0x201e1d),
+            (text, 0xf3f2f2),
+            (accent, 0x0088b0),
+            (on_accent, 0x201e1d),
+            (accent_text, 0x62c5ee),
+            (accent_soft, 0x62c5ee),
+            (accent_fill, 0x0a303e),
+            (accent_on_fill, 0xe9f8ff),
+            (accent_2, 0xd6006c),
+            (accent_2_text, 0xff90b1),
+            (n300, 0x444141),
+            (n400, 0x605d5d),
+            (n500, 0x7d7979),
+            (n600, 0x9b9797),
+            (n700, 0xbab6b6),
+            (n800, 0xd7d3d3),
+            (code_fill, 0x2d2b2b),
+            (code_text, 0xf8f4f4),
+            (diff_add, 0x1f3326),
+            (diff_add_word, 0x2f5a3b),
+            (diff_del, 0x3d2226),
+            (diff_del_word, 0x6e3139),
+        ];
+        for (i, (color, want)) in pinned.into_iter().enumerate() {
+            assert_eq!(hex(color), want, "dark token {i} moved");
+        }
+        // The dark primary label is the ground, as it was before
+        // `on_accent` existed.
+        assert_eq!(DARK.on_accent, DARK.bg);
+        // Dark blocks have no border: the fill is the edge.
+        assert_eq!(surface_frame(&DARK, DARK.surface).stroke, Stroke::NONE);
+        assert_eq!(
+            surface_frame(&LIGHT, LIGHT.surface).stroke,
+            Stroke::new(1.0, LIGHT.edge)
+        );
+    }
+
+    #[test]
+    fn light_contrasts_hold() {
+        let p = LIGHT;
+        assert!(!p.dark);
+        let grounds = [("bg", p.bg), ("surface", p.surface), ("raised", p.raised)];
+        let texts = [
+            ("text", p.text),
+            ("n700", p.n700),
+            ("n600", p.n600),
+            ("accent_text", p.accent_text),
+            ("accent_2_text", p.accent_2_text),
+        ];
+        for (g, ground) in grounds {
+            for (t, color) in texts {
+                at_least(&format!("{t} on {g}"), ratio(color, ground), 4.5);
+            }
+        }
+        at_least(
+            "accent_on_fill on accent_fill",
+            ratio(p.accent_on_fill, p.accent_fill),
+            4.5,
+        );
+        at_least("text on accent_fill", ratio(p.text, p.accent_fill), 4.5);
+        // Not AA for 13 px text, but no worse than the label it replaces
+        // (the old light `bg`, f3f2f2, on `accent`).
+        at_least(
+            "on_accent on accent",
+            ratio(p.on_accent, p.accent),
+            ratio(crate::ui::theme::rgb(0xf3f2f2), p.accent),
+        );
+
+        // The surface step is at least dark's (about 1.18:1, 6.3 L*),
+        // computed here so it follows dark if dark ever moves.
+        let (dark_ratio, dark_l) = (
+            ratio(DARK.surface, DARK.bg),
+            lab(DARK.surface)[0] - lab(DARK.bg)[0],
+        );
+        at_least("surface over bg", ratio(p.surface, p.bg), dark_ratio);
+        at_least(
+            "surface over bg, L*",
+            lab(p.surface)[0] - lab(p.bg)[0],
+            dark_l,
+        );
+        at_least("raised over surface", ratio(p.raised, p.surface), 1.05);
+        at_least("pane over bg", ratio(p.pane, p.bg), dark_ratio);
+
+        // The user-turn fill is told from the grounds by colour, not by
+        // lightness: a fill lying between `bg` and `surface`, which are
+        // only 1.21:1 apart, cannot be 1.10:1 from both, so the bar is a
+        // CIE76 difference a reader sees as a different colour.
+        for (g, ground) in grounds {
+            at_least(
+                &format!("accent_fill from {g} (ΔE)"),
+                delta_e(p.accent_fill, ground),
+                12.0,
+            );
+        }
+
+        // Borders and outlines that must show on the ground they sit on.
+        at_least("edge on bg", ratio(p.edge, p.bg), 1.4);
+        at_least("edge on surface", ratio(p.edge, p.surface), 1.4);
+        at_least("n300 outline on bg", ratio(p.n300, p.bg), 1.3);
     }
 }
