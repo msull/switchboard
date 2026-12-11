@@ -1,1 +1,0 @@
-Added: A working set can be shown as a carousel: one card at full size with a strip of every card and two resizable side panes for a document, another session, the files the shown session edited, or a standing agent's items.

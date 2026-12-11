@@ -10,6 +10,16 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-10
+
+### Added
+
+- A working set can be shown as a carousel: one card at full size with a strip of every card and two resizable side panes for a document, another session, the files the shown session edited, or a standing agent's items.
+
+### Changed
+
+- on the headset, a Markdown file in a side pane, a board tile or a file window is drawn as a document, with headings, lists, task boxes, code blocks, quotes and tables, where it showed the source with only bold and links read. A button in its bar shows the source by line.
+
 ## [0.24.0] - 2026-12-10
 
 ### Added
