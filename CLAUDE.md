@@ -256,7 +256,7 @@ cross compiler), so the app's Linux arms are checked by the Linux CI job alone.
 - Prefer simple idiomatic code over clever code. Pure functions in the
   core, small adapters, plain structs with public fields for fakes.
 - Dev aids are environment variables prefixed `SWITCHBOARD_`, documented
-  in the README's Development section.
+  in the README's Dev aids section.
 - Local secrets for development live in `.env`, which is git-ignored.
   Never print them.
 

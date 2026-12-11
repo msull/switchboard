@@ -1,6 +1,6 @@
 //! Dev aid: `SWITCHBOARD_SCRIPT=<file>` dispatches one action per line
 //! after startup, so the real app can be put into a known state without
-//! clicking. The README's Development section lists every line.
+//! clicking. The README's Dev aids section lists every line.
 //! Blank lines and `#` comments are ignored; unknown lines are logged.
 
 use std::path::PathBuf;
