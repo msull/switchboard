@@ -1022,34 +1022,59 @@ fn board_separates_commands_and_services_from_sessions() {
     ));
 }
 
+/// Click `item` in the session header's More, under "Commands and
+/// services".
+fn more_entry(harness: &mut Harness<'static, SwitchboardApp>, item: &str) {
+    if harness.query_by_label("Commands and services").is_none() {
+        click(harness, "More");
+    }
+    click(harness, "Commands and services");
+    click(harness, item);
+}
+
 #[test]
 fn run_bar_runs_commands_and_toggles_services() {
     let (mut harness, ids) = harness();
     showing(&mut harness, View::Session(ids.server));
-    // The glyph runs or starts; the name opens.
-    click(&mut harness, "Run build");
-    click(&mut harness, "Start deploy");
-    click(&mut harness, "Open lint");
+    // A session page has no run bar: the entries are under More.
+    assert!(harness.query_by_label("Open build").is_none());
+    more_entry(&mut harness, "Run build");
+    more_entry(&mut harness, "Start deploy");
+    more_entry(&mut harness, "Open lint");
     let dispatched = actions(&harness);
     assert!(dispatched.contains(&AppAction::RestartSession(ids.build)));
     assert!(dispatched.contains(&AppAction::RestartSession(ids.deploy)));
-    // Unapproved: the bar opens the Run tab instead of the page, and
-    // its glyph does nothing.
+    // Unapproved: Open shows the Run tab instead of the page, opening
+    // the side, and its Run is not offered.
     assert!(!dispatched.contains(&AppAction::RestartSession(ids.lint)));
     assert!(!dispatched.contains(&AppAction::ShowSession(ids.lint)));
     assert!(dispatched.contains(&AppAction::SetSideTab(SideTab::Run)));
     assert!(dispatched.contains(&AppAction::SetFilesOpen(true)));
     harness.get_by_label("cargo clippy");
     harness.state_mut().dispatched.clear();
-    click(&mut harness, "Run lint");
+    more_entry(&mut harness, "Run lint");
     assert!(actions(&harness).is_empty());
-    click(&mut harness, "Open build");
+    more_entry(&mut harness, "Open build");
     assert_eq!(actions(&harness), vec![AppAction::ShowSession(ids.build)]);
-    // The bar is on the board too, without opening anything; build is
+    // The bar is on the board, without opening anything; build is
     // running since the click, so its glyph now stops it.
     showing(&mut harness, View::Board(ids.alpha));
     harness.get_by_label("Open build");
     harness.get_by_label("Stop build");
+}
+
+#[test]
+fn more_opens_the_run_tab_and_the_side() {
+    let (mut harness, ids) = harness();
+    showing(&mut harness, View::Session(ids.server));
+    more_entry(&mut harness, "Open Run tab (Cmd+R)");
+    assert_eq!(
+        actions(&harness),
+        vec![
+            AppAction::SetSideTab(SideTab::Run),
+            AppAction::SetFilesOpen(true)
+        ]
+    );
 }
 
 #[test]
@@ -1060,7 +1085,7 @@ fn run_bar_shows_a_running_commands_last_line_and_hover_after() {
         .ui_state
         .captions
         .insert(ids.build, "compiled 12 files".into());
-    showing(&mut harness, View::Session(ids.server));
+    showing(&mut harness, View::Board(ids.alpha));
     // Finished: the line is on the hover only.
     assert!(harness.query_by_label("compiled 12 files").is_none());
     harness
@@ -3659,14 +3684,14 @@ fn a_session_shrinks_to_the_width_a_wide_side_leaves_it() {
     assert!(edge < 520.0, "the side did not widen: edge at {edge}");
     // Nothing in the session view may reach under the side: neither the
     // header rows, nor the conversation, nor the message box.
-    for label in ["Back", "Open in terminal", "Message", "Send", "Side"] {
+    for label in ["Message", "Send", "Side", "More"] {
         let right = harness.get_by_label(label).rect().right();
         assert!(
             right <= edge,
             "{label} reaches {right}, past the side at {edge}"
         );
     }
-    for needle in ["word word", "ctx 84k", "Bash: Read crate name", "/work/"] {
+    for needle in ["word word", "ctx 84k", "Bash: Read crate name"] {
         let right = harness
             .query_all_by_label_contains(needle)
             .map(|n| n.rect().right())
@@ -3686,7 +3711,7 @@ fn a_session_shrinks_to_the_width_a_wide_side_leaves_it() {
     harness.run_steps(4);
     let edge = harness.get_by_label("Find").rect().left() - 8.0;
     assert!(edge < 900.0, "the side is off screen at {edge}");
-    for label in ["Back", "Open in terminal", "Message", "Send"] {
+    for label in ["Message", "Send", "More"] {
         let right = harness.get_by_label(label).rect().right();
         assert!(
             right <= edge,
@@ -3701,6 +3726,9 @@ fn a_session_shrinks_to_the_width_a_wide_side_leaves_it() {
         answer <= edge,
         "the answer reaches {answer}, past the side at {edge} in a 900 px window"
     );
+    // The directory is under More, whole.
+    click(&mut harness, "More");
+    harness.get_by_label("/work/claude-agent");
 }
 
 #[test]
@@ -4979,7 +5007,7 @@ fn the_id_menu_copies_the_session_id_or_its_transcript_path() {
             .query_by_label_contains(&handle.provider_id())
             .is_none()
     );
-    click(&mut harness, "ID");
+    click(&mut harness, "More");
     harness.get_by_label("Copy session id").click();
     harness.step();
     let copied = |h: &Harness<'static, SwitchboardApp>, text: String| {
@@ -4991,7 +5019,7 @@ fn the_id_menu_copies_the_session_id_or_its_transcript_path() {
     };
     assert!(copied(&harness, handle.provider_id()));
     harness.run_steps(2);
-    click(&mut harness, "ID");
+    click(&mut harness, "More");
     harness.get_by_label("Copy transcript path").click();
     harness.step();
     assert!(copied(
@@ -8711,7 +8739,10 @@ fn standing_harness(
 #[test]
 fn a_standing_agent_has_restart_and_its_restart_count() {
     let (mut harness, id, _) = standing_harness("Watch.", Some("hash-6"));
+    // The count is under More.
+    click(&mut harness, "More");
     harness.get_by_label_contains("restarted 2×");
+    click(&mut harness, "More");
     click(&mut harness, "Restart");
     assert!(actions(&harness).contains(&AppAction::RestartSession(id)));
 }
@@ -10434,4 +10465,464 @@ fn main_window_is_made_opaque_once_on_the_first_frame() {
     harness.step();
     assert_eq!(sent(&harness), 1);
     assert!(harness.state().ui_state.opaque_sent);
+}
+
+// ---- the session view's height ------------------------------------------
+
+/// Commands and services added to beta, enough that its run bar wraps
+/// in a carousel card at 1512 points.
+fn seed_entries(harness: &mut Harness<'static, SwitchboardApp>, ids: &Seeded) {
+    let core = harness.state_mut().core_mut_for_seeding();
+    let mut workspaces = core.workspaces().to_vec();
+    let beta = workspaces
+        .iter_mut()
+        .find(|w| w.project.id == ids.beta)
+        .unwrap();
+    for (i, name) in [
+        "build-all-targets",
+        "test-everything",
+        "lint-and-format",
+        "docs-site",
+        "bundle-release",
+        "integration-suite",
+        "api-server",
+        "web-frontend",
+        "worker-queue",
+        "storybook",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let kind = if i < 6 {
+            SessionKind::Command
+        } else {
+            SessionKind::Service
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let mut entry = record(ids.beta, name, kind, 10 + i as u32);
+        entry.launch = Launch::Command {
+            command: format!("make {name}"),
+            shell: "/bin/zsh".into(),
+        };
+        beta.sessions.push(entry);
+    }
+    let host = workspaces
+        .iter()
+        .flat_map(|w| &w.sessions)
+        .filter_map(|r| core.host_status(r.id).cloned())
+        .collect();
+    core.seed(workspaces, host);
+}
+
+/// The session view's rows top to bottom as `(row, top, height)` in
+/// points, each read from a widget in that row; a row with no widget on
+/// screen is left out. `set` names the working set around the view.
+fn session_rows(
+    h: &Harness<'static, SwitchboardApp>,
+    session: &str,
+    set: Option<&str>,
+    other_card: Option<&str>,
+) -> Vec<(&'static str, f32, f32)> {
+    let label_is = |role: Role, text: &str| {
+        h.query_all_by_label(text)
+            .find(|n| (n.accesskit_node().role() == Role::Button) == (role == Role::Button))
+            .map(|n| n.rect())
+    };
+    let label_has = |text: &str| h.query_all_by_label_contains(text).next().map(|n| n.rect());
+    let mut rows: Vec<(&'static str, Option<egui::Rect>)> = vec![
+        ("set name", set.and_then(|s| label_is(Role::Label, s))),
+        ("count", label_has(" cards")),
+        ("strip", other_card.and_then(|c| label_is(Role::Button, c))),
+        ("session title", label_is(Role::Label, session)),
+        ("actions", label_is(Role::Button, "Pop out")),
+        ("toggles", label_is(Role::Button, "Side")),
+        ("run bar", label_has("Open build-all-targets")),
+        ("conversation meta", label_has(" turns · ")),
+        (
+            "crate top bar",
+            h.query_all_by_label("CC").next().map(|n| n.rect()),
+        ),
+        ("crate model row", label_has("Download base.en")),
+        (
+            "crate editor",
+            h.query_all_by_role_and_label(Role::MultilineTextInput, "Prompt")
+                .next()
+                .map(|n| n.rect()),
+        ),
+        ("crate AI row", label_is(Role::Button, "Ask")),
+        ("crate bottom bar", label_is(Role::Button, "Undo")),
+    ];
+    // The conversation is what lies between its meta line and the
+    // message panel's top edge (its resize handle).
+    let meta = rows
+        .iter()
+        .find(|(n, _)| *n == "conversation meta")
+        .and_then(|(_, r)| *r);
+    let panel_top = h
+        .query_all_by_role_and_label(Role::Splitter, "Resize panel")
+        .map(|n| n.rect())
+        .filter(|r| r.width() > r.height())
+        .map(|r| r.center().y)
+        .reduce(f32::max);
+    if let (Some(meta), Some(top)) = (meta, panel_top) {
+        rows.push((
+            "conversation",
+            Some(egui::Rect::from_min_max(
+                egui::pos2(meta.left(), meta.bottom()),
+                egui::pos2(meta.right(), top),
+            )),
+        ));
+        rows.push((
+            "message panel",
+            Some(egui::Rect::from_min_max(
+                egui::pos2(meta.left(), top),
+                egui::pos2(meta.right(), h.ctx.content_rect().bottom()),
+            )),
+        ));
+    }
+    let mut out: Vec<(&'static str, f32, f32)> = rows
+        .into_iter()
+        .filter_map(|(n, r)| r.map(|r| (n, r.top(), r.height())))
+        .collect();
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
+}
+
+/// One conversation line: the body font's row height (lines of a
+/// wrapped paragraph sit this far apart).
+fn conversation_line(h: &Harness<'static, SwitchboardApp>) -> f32 {
+    h.ctx
+        .fonts_mut(|f| f.row_height(&egui::FontId::proportional(14.0)))
+}
+
+/// The two scenes the session view is measured in: a carousel card at
+/// 1512 x 944 with both panes closed and a wrapping run bar, and a
+/// session page at 1728 x 1079 with no commands. Returns the rows and
+/// the conversation's height in points.
+fn measure_scene(carousel: bool, dark: bool) -> (Vec<(&'static str, f32, f32)>, f32, f32) {
+    let (mut harness, ids) = harness();
+    if dark {
+        harness
+            .state_mut()
+            .dispatch(AppAction::SetTheme(ThemeMode::Dark));
+    }
+    let claude = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    let set_name = if carousel {
+        seed_entries(&mut harness, &ids);
+        let core = harness.state_mut().core_mut_for_seeding();
+        core.dispatch(
+            AppAction::NewWorkingSet {
+                name: None,
+                clone_of: None,
+                with: Some(PinTarget::Session(claude)),
+                columns: 30,
+            },
+            switchboard::core::Clock::at(1),
+        );
+        let set = core.working_sets()[0].id;
+        for action in [
+            AppAction::AddToWorkingSet {
+                set,
+                target: PinTarget::Session(ids.agent),
+                columns: 30,
+            },
+            AppAction::SetSetLayout {
+                set,
+                layout: switchboard::core::SetLayout::Carousel,
+            },
+        ] {
+            core.dispatch(action, switchboard::core::Clock::at(2));
+        }
+        let name = core.working_sets()[0].name.clone();
+        harness.set_size(egui::vec2(1512.0, 944.0));
+        showing(&mut harness, View::WorkingSet(set));
+        Some(name)
+    } else {
+        harness.set_size(egui::vec2(1728.0, 1079.0));
+        showing(&mut harness, View::Session(claude));
+        None
+    };
+    harness.run_steps(4);
+    let rows = session_rows(
+        &harness,
+        "claude-agent",
+        set_name.as_deref(),
+        carousel.then_some("codex-agent"),
+    );
+    let conversation = rows
+        .iter()
+        .find(|r| r.0 == "conversation")
+        .map_or(0.0, |r| r.2);
+    (rows, conversation, conversation_line(&harness))
+}
+
+/// Prints the session view's rows in both scenes and both themes, for
+/// the report: `cargo test --test ui session_view_rows -- --nocapture`.
+#[test]
+fn session_view_rows() {
+    for carousel in [true, false] {
+        let mut light_rows = Vec::new();
+        for dark in [false, true] {
+            let (rows, conversation, line) = measure_scene(carousel, dark);
+            eprintln!(
+                "scene {} {}: line {line:.2} pt, conversation {conversation:.1} pt = {:.1} lines",
+                if carousel {
+                    "1512x944 carousel"
+                } else {
+                    "1728x1079 page"
+                },
+                if dark { "dark" } else { "light" },
+                conversation / line
+            );
+            for (row, top, height) in &rows {
+                eprintln!("  {row:<20} top {top:7.1}  height {height:6.1}");
+            }
+            if dark {
+                assert_eq!(rows, light_rows, "the themes lay out alike");
+            } else {
+                light_rows = rows;
+            }
+        }
+    }
+}
+
+#[test]
+fn stop_agent_sits_with_the_header_actions_and_the_panel_has_no_host_row() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.set_size(egui::vec2(1800.0, 900.0));
+    showing(&mut harness, View::Session(id));
+    // One Stop agent, on the actions' row and not above the editor.
+    let stop = harness.get_by_label("Stop agent").rect();
+    let back = harness.get_by_label("Back").rect();
+    assert!((stop.center().y - back.center().y).abs() < 4.0);
+    assert!(stop.bottom() < prompt_field(&mut harness).rect().top() - 100.0);
+    click(&mut harness, "Stop agent");
+    assert_eq!(actions(&harness), vec![AppAction::Interrupt(id)]);
+    // Not running: there is nothing to stop.
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostListed(Vec::new()));
+    harness.run_steps(2);
+    assert!(
+        harness
+            .get_by_label("Stop agent")
+            .accesskit_node()
+            .is_disabled()
+    );
+    // The plain message box keeps its own Stop, so the header has none.
+    plain_message_box(&mut harness);
+    harness.run_steps(2);
+    assert_eq!(harness.query_all_by_label("Stop agent").count(), 0);
+}
+
+/// The session's title: the topmost label with its name (the rail may
+/// name it too, further down).
+fn session_title(h: &Harness<'static, SwitchboardApp>, name: &str) -> egui::Rect {
+    h.query_all_by_label(name)
+        .filter(|n| n.accesskit_node().role() != Role::Button)
+        .map(|n| n.rect())
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the session's title")
+}
+
+#[test]
+fn the_session_header_is_one_row_when_wide_and_two_when_narrow() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(id, two_turns());
+    harness.set_size(egui::vec2(1800.0, 900.0));
+    showing(&mut harness, View::Session(id));
+    let title = session_title(&harness, "claude-agent");
+    for label in ["Back", "Side", "Expand activity", "More"] {
+        let at = harness.get_by_label(label).rect();
+        assert!(
+            (title.center().y - at.center().y).abs() < 4.0,
+            "{label} at {at:?}, the title at {title:?}"
+        );
+    }
+    // The 19 pt heading style, not the 36 pt page title.
+    assert!(
+        title.height() < 30.0,
+        "the title is {} tall",
+        title.height()
+    );
+    // An agent's meta line is its conversation's: the directory is
+    // under More, not on a line of its own.
+    assert!(harness.query_by_label("/work/claude-agent").is_none());
+    harness.get_by_label_contains(" turns · ");
+    // About 600 points of column: the title keeps its row, the toggles
+    // and More take one more, and the actions are in More's Actions, so
+    // the header is two rows however many actions the session has.
+    harness.set_size(egui::vec2(848.0, 900.0));
+    harness.run_steps(3);
+    let title = session_title(&harness, "claude-agent");
+    let more = harness.get_by_label("More").rect();
+    for label in ["Side", "Terminal", "Expand activity"] {
+        let at = harness.get_by_label(label).rect();
+        assert!(at.top() >= title.bottom(), "{label} {at:?} under {title:?}");
+        assert!(
+            (at.center().y - more.center().y).abs() < 4.0,
+            "{label} with More"
+        );
+    }
+    assert!(more.top() >= title.bottom(), "{more:?} under {title:?}");
+    assert!(harness.query_by_label("Back").is_none());
+    harness.get_by_label("More").click();
+    harness.run_steps(2);
+    harness.get_by_label("Actions").click();
+    harness.run_steps(2);
+    harness.get_by_label("Back");
+}
+
+/// The working set's More, the topmost one: a carousel's card has a
+/// session header with a More of its own.
+fn set_more(harness: &mut Harness<'static, SwitchboardApp>) {
+    harness
+        .query_all_by_label("More")
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .expect("the set's More")
+        .click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn a_carousel_puts_its_name_switch_count_and_strip_on_one_row() {
+    let (mut harness, ids) = harness();
+    let (set, _, _) = carousel_of_two(&mut harness, &ids);
+    let name = harness
+        .state()
+        .core()
+        .working_set(set)
+        .unwrap()
+        .name
+        .clone();
+    let title = session_title(&harness, &name);
+    let chip = |h: &Harness<'static, SwitchboardApp>| {
+        h.query_all_by_role(Role::Button)
+            .find(|n| n.accesskit_node().label().as_deref() == Some("codex-agent"))
+            .map(|n| n.rect())
+            .expect("the strip's chip")
+    };
+    let mut row = vec![
+        harness.get_by_label("Grid").rect(),
+        harness.get_by_label("Carousel").rect(),
+        harness.get_by_label("2 cards").rect(),
+        chip(&harness),
+    ];
+    row.push(title);
+    for at in &row {
+        assert!(
+            (title.center().y - at.center().y).abs() < 6.0,
+            "{at:?} is off the row of {title:?}"
+        );
+    }
+    assert!(
+        title.height() < 30.0,
+        "the set name is {} tall",
+        title.height()
+    );
+    // A narrow card leaves the strip less than its room: it drops to a
+    // row of its own.
+    harness.set_size(egui::vec2(700.0, 900.0));
+    harness.run_steps(3);
+    let title = session_title(&harness, &name);
+    assert!(chip(&harness).top() >= title.bottom());
+    harness.set_size(egui::vec2(1600.0, 900.0));
+    harness.run_steps(3);
+    // The set's own actions are under its More.
+    set_more(&mut harness);
+    click(&mut harness, "Clone");
+    assert!(actions(&harness).contains(&AppAction::NewWorkingSet {
+        name: None,
+        clone_of: Some(set),
+        with: None,
+        columns: harness.state().ui_state.working_set_columns,
+    }));
+    showing(&mut harness, View::WorkingSet(set));
+    harness.state_mut().dispatched.clear();
+    set_more(&mut harness);
+    click(&mut harness, "Add document card");
+    assert!(actions(&harness).contains(&AppAction::AddToWorkingSet {
+        set,
+        target: PinTarget::ActiveDocument,
+        columns: harness.state().ui_state.working_set_columns,
+    }));
+    set_more(&mut harness);
+    // The menu opens under More at the right; the card's session has a
+    // Rename of its own beside its title.
+    harness
+        .query_all_by_label("Rename")
+        .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .unwrap()
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("Working set name");
+    assert!(
+        harness
+            .state()
+            .ui_state
+            .set_rename
+            .as_ref()
+            .is_some_and(|(id, _)| *id == set)
+    );
+    harness.state_mut().ui_state.set_rename = None;
+    harness.run_steps(2);
+    set_more(&mut harness);
+    click(&mut harness, "Delete");
+    assert_eq!(harness.state().ui_state.delete_set, Some(set));
+    harness.get_by_label("Delete working set");
+}
+
+/// Where the Prompt Box editor's scroll area ends above its AI row's
+/// Ask button: the two panels' margins, measured with the editor whole.
+const EDITOR_TO_ASK: f32 = 10.9;
+
+/// How many lines of prompt the editor shows: its viewport, which ends
+/// above the AI row however tall the field inside it is, less the
+/// field's own padding, in conversation lines.
+fn editor_lines(harness: &mut Harness<'static, SwitchboardApp>) -> f32 {
+    let editor = prompt_field(harness).rect();
+    let ask = harness
+        .query_all_by_label("Ask")
+        .find(|n| n.accesskit_node().role() == Role::Button)
+        .map(|n| n.rect())
+        .expect("the AI row's Ask");
+    let padding = 2.0 * harness.ctx.global_style().spacing.button_padding.y;
+    let viewport = editor.bottom().min(ask.top() - EDITOR_TO_ASK) - editor.top();
+    (viewport - padding) / conversation_line(harness)
+}
+
+/// The message panel's default height is the least that shows three
+/// lines of prompt under the Prompt Box's own rows. A rev of the crate
+/// that changes those rows fails this until the height is measured
+/// again.
+#[test]
+fn the_message_panel_opens_with_three_lines_of_prompt() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.set_size(egui::vec2(1512.0, 944.0));
+    showing(&mut harness, View::Session(id));
+    harness.run_steps(2);
+    let lines = editor_lines(&mut harness);
+    assert!(
+        (3.0..4.0).contains(&lines),
+        "the editor shows {lines:.2} lines at its default height"
+    );
+}
+
+/// The conversation's room at the issue's two window sizes: at least
+/// 20 lines on a carousel card at 1512 x 944 with its panes closed, 30
+/// on a session page at 1728 x 1079.
+#[test]
+fn the_conversation_gets_its_lines_at_both_window_sizes() {
+    let (_, carousel, line) = measure_scene(true, false);
+    assert!(
+        carousel / line >= 20.0,
+        "{:.1} lines on the carousel",
+        carousel / line
+    );
+    let (_, page, line) = measure_scene(false, false);
+    assert!(page / line >= 30.0, "{:.1} lines on the page", page / line);
 }

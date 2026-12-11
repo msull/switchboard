@@ -1,17 +1,109 @@
 //! One button per command and service of a project, drawn under the
-//! board strip and the session header so a rerun or a start/stop is a
-//! click away from anywhere in the project. Entries that are not
-//! approved yet open the Run tab instead, where the definition can be
-//! read before it is allowed to run.
+//! board strip, and the same entries in a session header's More menu,
+//! so a rerun or a start/stop is a click away from anywhere in the
+//! project. Entries that are not approved yet open the Run tab instead,
+//! where the definition can be read before it is allowed to run.
 
 use egui::{RichText, Ui};
 
 use super::{DrawCtx, theme};
-use crate::core::{AppAction, Launch, ProjectId, SessionKind, SideTab};
+use crate::core::{AppAction, Launch, ProjectId, SessionKind, SessionRecord, SideTab};
 
-/// `open_side` is set on a session view, where the side panel may be
-/// closed and has to be opened for the Run tab to show.
-pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, pid: ProjectId, open_side: bool) {
+/// What an entry's run control does now, for the bar's glyph and the
+/// menu's item alike.
+struct RunControl {
+    /// Run, Start or Stop: what the control is called.
+    verb: &'static str,
+    glyph: &'static str,
+    hint: &'static str,
+    /// None for an entry not approved yet: it runs from the Run tab.
+    action: Option<AppAction>,
+}
+
+fn run_control(record: &SessionRecord, running: bool) -> RunControl {
+    let service = record.kind == SessionKind::Service;
+    let verb = if running {
+        "Stop"
+    } else if service {
+        "Start"
+    } else {
+        "Run"
+    };
+    let (glyph, hint, action) = if running {
+        ("■", "Stop", Some(AppAction::KillSession(record.id)))
+    } else if !record.runnable() {
+        ("▶", "Not approved yet: open it on the Run tab", None)
+    } else if service {
+        ("▶", "Start", Some(AppAction::RestartSession(record.id)))
+    } else {
+        ("▶", "Run", Some(AppAction::RestartSession(record.id)))
+    };
+    RunControl {
+        verb,
+        glyph,
+        hint,
+        action,
+    }
+}
+
+/// Open an entry: its page or, for one not approved yet, the Run tab.
+fn open_entry(cx: &mut DrawCtx<'_>, record: &SessionRecord) {
+    if record.runnable() {
+        cx.dispatch(AppAction::ShowSession(record.id));
+    } else {
+        open_run_tab(cx);
+    }
+}
+
+/// The Run tab, opening the side first when it is closed.
+fn open_run_tab(cx: &mut DrawCtx<'_>) {
+    cx.dispatch(AppAction::SetSideTab(SideTab::Run));
+    if !cx.core.settings().files_open {
+        cx.dispatch(AppAction::SetFilesOpen(true));
+    }
+}
+
+/// The entries as menu items, for a session header's More: per entry
+/// its run control and Open, then the Run tab. A session view's side
+/// may be closed, so reaching the Run tab opens it.
+pub fn menu(cx: &mut DrawCtx<'_>, ui: &mut Ui, pid: ProjectId) {
+    let core = cx.core;
+    for record in core.run_entries(pid) {
+        let running = core.is_running(record.id);
+        let control = run_control(record, running);
+        ui.horizontal(|ui| {
+            let run = ui
+                .add_enabled(
+                    control.action.is_some(),
+                    egui::Button::new(format!("{} {}", control.verb, record.name)),
+                )
+                .on_hover_text(control.hint)
+                .on_disabled_hover_text(control.hint);
+            if run.clicked()
+                && let Some(action) = control.action
+            {
+                cx.dispatch(action);
+                ui.close();
+            }
+            if ui
+                .button(format!("Open {}", record.name))
+                .on_hover_text("Its runs and output")
+                .clicked()
+            {
+                open_entry(cx, record);
+                ui.close();
+            }
+        });
+    }
+    ui.separator();
+    if ui.button("Open Run tab (Cmd+R)").clicked() {
+        open_run_tab(cx);
+        ui.close();
+    }
+}
+
+/// The bar.
+pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, pid: ProjectId) {
     let core = cx.core;
     let entries = core.run_entries(pid);
     if entries.is_empty() {
@@ -46,49 +138,25 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, pid: ProjectId, open_side: bool) 
             ui.ctx().accesskit_node_builder(name_button.id, |node| {
                 node.set_label(format!("Open {}", record.name));
             });
-            let opened = name_button.clicked();
-            if opened {
-                if record.runnable() {
-                    cx.dispatch(AppAction::ShowSession(record.id));
-                } else {
-                    cx.dispatch(AppAction::SetSideTab(SideTab::Run));
-                    if open_side && !core.settings().files_open {
-                        cx.dispatch(AppAction::SetFilesOpen(true));
-                    }
-                }
+            if name_button.clicked() {
+                open_entry(cx, record);
             }
-            let (glyph, hint, action) = if running {
-                ("■", "Stop", Some(AppAction::KillSession(record.id)))
-            } else if !record.runnable() {
-                ("▶", "Not approved yet: open it on the Run tab", None)
-            } else if service {
-                ("▶", "Start", Some(AppAction::RestartSession(record.id)))
-            } else {
-                ("▶", "Run", Some(AppAction::RestartSession(record.id)))
-            };
-            let glyph_text =
-                RichText::new(glyph)
-                    .text_style(theme::meta())
-                    .color(if action.is_some() {
-                        p.accent_text
-                    } else {
-                        p.n500
-                    });
+            let control = run_control(record, running);
+            let glyph_text = RichText::new(control.glyph)
+                .text_style(theme::meta())
+                .color(if control.action.is_some() {
+                    p.accent_text
+                } else {
+                    p.n500
+                });
             let glyph_button = ui
                 .add(egui::Button::new(glyph_text).frame_when_inactive(false))
-                .on_hover_text(hint);
-            let verb = if running {
-                "Stop"
-            } else if service {
-                "Start"
-            } else {
-                "Run"
-            };
+                .on_hover_text(control.hint);
             ui.ctx().accesskit_node_builder(glyph_button.id, |node| {
-                node.set_label(format!("{verb} {}", record.name));
+                node.set_label(format!("{} {}", control.verb, record.name));
             });
             if glyph_button.clicked()
-                && let Some(action) = action
+                && let Some(action) = control.action
             {
                 cx.dispatch(action);
             }

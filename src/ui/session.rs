@@ -125,28 +125,54 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
     }
 }
 
-/// Below this width the header's actions get their own row.
-const TIGHT_HEADER: f32 = 640.0;
+/// Below this width the header's actions, toggles and More get a
+/// wrapped row of their own under the title. Measured: a standing
+/// Claude Code agent's longest set of actions (Stop agent, Undo
+/// discard, Review plan, Restart, Instructions and the rest) with the
+/// toggles and More spans 1045 pt, and the title row's Rename, dot and
+/// state text with the gaps about 125 more, so from this width the name
+/// keeps at least 120 pt on the one row.
+const TIGHT_HEADER: f32 = 1295.0;
+
+/// Below this width even a wrapped row of actions would make the header
+/// three rows, so only the toggles and More take the second row and the
+/// actions go inside More.
+const COMPACT_HEADER: f32 = 700.0;
 
 /// The header: the name as a title with the state beside it and the
-/// actions at the right, then a meta line (kind, directory, resume
-/// handle), then the run bar. No frame; the whitespace is the edge.
+/// actions, the view's toggles and More at the right. A shell, command
+/// or service page adds one meta line (kind, directory, autostart); an
+/// agent's meta line is its conversation's, so it has none here. The
+/// directory, the resume handle and the project's commands and
+/// services are under More. No frame; the whitespace is the edge.
 ///
 /// Every row here can shrink: a row that cannot widens everything drawn
 /// after it, and the conversation would then run under the side panel
 /// instead of wrapping. The title truncates, and when the column is
-/// tight the actions move to a wrapped row of their own.
+/// tight the actions move to a wrapped row of their own, and in a
+/// compact one (under [`COMPACT_HEADER`]) into More: at most two rows.
 fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
-    let p = theme::palette(ui);
     let state = cx.core.card_state(record.id);
     let running = cx.core.is_running(record.id);
     questions(cx, ui, record);
-    if ui.available_width() < TIGHT_HEADER {
+    if ui.available_width() < COMPACT_HEADER {
         ui.horizontal(|ui| title_row(cx, ui, record, &state));
-        ui.horizontal_wrapped(|ui| header_actions(cx, ui, record, running, false));
+        ui.horizontal(|ui| {
+            header_toggles(cx, ui, record, false);
+            header_more(cx, ui, record, true);
+        });
+    } else if ui.available_width() < TIGHT_HEADER {
+        ui.horizontal(|ui| title_row(cx, ui, record, &state));
+        ui.horizontal_wrapped(|ui| {
+            header_actions(cx, ui, record, running, false);
+            header_toggles(cx, ui, record, false);
+            header_more(cx, ui, record, false);
+        });
     } else {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                header_more(cx, ui, record, false);
+                header_toggles(cx, ui, record, true);
                 header_actions(cx, ui, record, running, true);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     title_row(cx, ui, record, &state);
@@ -154,57 +180,21 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             });
         });
     }
+    if !matches!(record.kind, SessionKind::Agent(_)) {
+        page_meta(cx, ui, record);
+    }
+}
+
+/// A shell's, command's or service's one meta line: its kind, its
+/// directory and, for a service the user made, the Autostart checkbox.
+fn page_meta(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
+    let p = theme::palette(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(theme::meta_text(ui, kind_label(record.kind)).color(p.n700));
         ui.label(theme::meta_text(ui, "·"));
-        if let Some(standing) = &record.standing {
-            standing_line(cx, ui, record.id, standing);
-        }
         let path = record.cwd.display().to_string();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
-            let files_open = cx.core.settings().files_open;
-            let side_button = if files_open {
-                theme::ghost(ui, "Side")
-            } else {
-                theme::ghost_muted(ui, "Side")
-            };
-            if side_button
-                .on_hover_text(
-                    "Show the project's files and its Run tab beside the session (Cmd+B, Cmd+R)",
-                )
-                .clicked()
-            {
-                cx.dispatch(AppAction::SetFilesOpen(!files_open));
-            }
-            // The conversation's toggles sit on this line rather than
-            // on one of their own, so the conversation starts higher.
-            if matches!(record.kind, SessionKind::Agent(_)) && cx.state.in_pane != Some(record.id) {
-                let terminal = if cx.state.terminal_open {
-                    theme::ghost(ui, "Terminal")
-                } else {
-                    theme::ghost_muted(ui, "Terminal")
-                };
-                if terminal
-                    .on_hover_text("Show the raw pane under the message box (Cmd+T)")
-                    .clicked()
-                {
-                    cx.state.terminal_open = !cx.state.terminal_open;
-                }
-                let expand = if cx.state.expand_activity {
-                    theme::ghost(ui, "Expand activity")
-                } else {
-                    theme::ghost_muted(ui, "Expand activity")
-                };
-                if expand.clicked() {
-                    cx.state.expand_activity = !cx.state.expand_activity;
-                }
-            }
-            if let Some(handle) = &record.resume {
-                id_menu(ui, handle);
-            }
             // A defined service's autostart is the file's request,
             // shown on the Run tab; only the user's own records
             // carry the checkbox.
@@ -226,31 +216,165 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             });
         });
     });
-    super::runbar::show(cx, ui, record.project, true);
 }
 
-/// A standing agent's part of the meta line: how often it restarted,
-/// how old its hand-off is, and the chips that say a Restart is due or
-/// its launch prompt never went in.
-fn standing_line(cx: &DrawCtx<'_>, ui: &mut Ui, id: RecordId, standing: &Standing) {
+/// The view's own toggles: Side, and for an agent outside a carousel's
+/// pane, Terminal and Expand activity. `reversed` draws them last to
+/// first, for a right-to-left row.
+fn header_toggles(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, reversed: bool) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+    let agent_view =
+        matches!(record.kind, SessionKind::Agent(_)) && cx.state.in_pane != Some(record.id);
+    let mut order = [Toggle::Side, Toggle::Terminal, Toggle::Activity];
+    let shown = if agent_view { 3 } else { 1 };
+    let order = &mut order[..shown];
+    if reversed {
+        order.reverse();
+    }
+    for toggle in order.iter() {
+        match toggle {
+            Toggle::Side => {
+                let on = cx.core.settings().files_open;
+                let hint =
+                    "Show the project's files and its Run tab beside the session (Cmd+B, Cmd+R)";
+                if toggle_button(ui, "Side", on, Some(hint)).clicked() {
+                    cx.dispatch(AppAction::SetFilesOpen(!on));
+                }
+            }
+            Toggle::Terminal => {
+                let on = cx.state.terminal_open;
+                let hint = "Show the raw pane under the message box (Cmd+T)";
+                if toggle_button(ui, "Terminal", on, Some(hint)).clicked() {
+                    cx.state.terminal_open = !on;
+                }
+            }
+            Toggle::Activity => {
+                let on = cx.state.expand_activity;
+                if toggle_button(ui, "Expand activity", on, None).clicked() {
+                    cx.state.expand_activity = !on;
+                }
+            }
+        }
+    }
+}
+
+/// The header's toggles, in the order they read left to right.
+enum Toggle {
+    Side,
+    Terminal,
+    Activity,
+}
+
+/// A ghost button lit while `on`, with `hint` on hover when it has one.
+fn toggle_button(ui: &mut Ui, label: &str, on: bool, hint: Option<&str>) -> egui::Response {
+    let button = if on {
+        theme::ghost(ui, label)
+    } else {
+        theme::ghost_muted(ui, label)
+    };
+    match hint {
+        Some(hint) => button.on_hover_text(hint),
+        None => button,
+    }
+}
+
+/// More: what kind of session this is and where it works, its resume
+/// handle on the clipboard, and the project's commands and services.
+///
+/// `with_actions` adds the header's actions as a submenu, for the narrow
+/// header whose second row has room for the toggles and More alone.
+fn header_more(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, with_actions: bool) {
     let p = theme::palette(ui);
+    ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+    let button = theme::ghost_muted(ui, "More")
+        .on_hover_text("The directory, the session id, and the project's commands and services");
+    egui::Popup::menu(&button).show(|ui| {
+        ui.label(theme::meta_text(ui, kind_label(record.kind)).color(p.n700));
+        ui.label(theme::mono_text(ui, record.cwd.display().to_string()));
+        if let Some(standing) = &record.standing {
+            ui.label(theme::meta_text(ui, standing_text(standing)).color(p.n700));
+        }
+        ui.separator();
+        if with_actions {
+            let running = cx.core.is_running(record.id);
+            ui.menu_button("Actions", |ui| {
+                header_actions(cx, ui, record, running, false);
+            });
+        }
+        if ui.button("Copy directory").clicked() {
+            ui.ctx().copy_text(record.cwd.display().to_string());
+            ui.close();
+        }
+        if let Some(handle) = &record.resume {
+            id_items(ui, handle);
+        }
+        if !cx.core.run_entries(record.project).is_empty() {
+            ui.separator();
+            ui.menu_button("Commands and services", |ui| {
+                super::runbar::menu(cx, ui, record.project);
+            });
+        }
+    });
+}
+
+/// What a standing agent's More says of it: how often it restarted and
+/// how old its hand-off is.
+fn standing_text(standing: &Standing) -> String {
     let mut text = format!("standing · restarted {}×", standing.restart_count);
     if let Some(at) = standing.handoff_at {
         text.push_str(" · hand-off ");
         text.push_str(&super::cards::ago_text(at, SystemTime::now()));
     }
-    ui.label(theme::meta_text(ui, text).color(p.n700));
+    text
+}
+
+/// A standing agent's chips that say a Restart is due or its launch
+/// prompt never went in, after the state text on the title row.
+fn standing_chips(cx: &DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
+    let p = theme::palette(ui);
+    for (text, hint) in standing_chip_texts(cx, id) {
+        theme::kicker(ui, text, p.accent_2_text).on_hover_text(hint);
+    }
+}
+
+/// The width [`standing_chips`] takes, so the title row can reserve it.
+/// A chip is the text upper case in the kicker font, with
+/// `extra_letter_spacing(1.0)` after every character, plus the gap before it.
+#[allow(clippy::cast_precision_loss)]
+fn standing_chips_width(cx: &DrawCtx<'_>, ui: &Ui, id: RecordId) -> f32 {
+    let p = theme::palette(ui);
+    let font = theme::kicker_style().resolve(ui.style());
+    standing_chip_texts(cx, id)
+        .iter()
+        .map(|(text, _)| {
+            let upper = text.to_uppercase();
+            let glyphs = ui
+                .painter()
+                .layout_no_wrap(upper.clone(), font.clone(), p.text)
+                .size()
+                .x;
+            glyphs + upper.chars().count() as f32 + ui.spacing().item_spacing.x
+        })
+        .sum()
+}
+
+/// The standing chips `id` shows, with their hover text.
+fn standing_chip_texts(cx: &DrawCtx<'_>, id: RecordId) -> Vec<(&'static str, &'static str)> {
+    let mut chips = Vec::new();
     if cx.core.standing_stale(id) {
-        theme::kicker(ui, "stale", p.accent_2_text)
-            .on_hover_text("Its instructions changed since it started; Restart to use them");
+        chips.push((
+            "stale",
+            "Its instructions changed since it started; Restart to use them",
+        ));
     }
     if cx.core.standing_brief_unsent(id) {
-        theme::kicker(ui, "brief not sent", p.accent_2_text).on_hover_text(
+        chips.push((
+            "brief not sent",
             "Its launch prompt did not go in; Restart, or tell it to read its notes",
-        );
+        ));
     }
-    // The separator before the next meta item, which the caller draws.
-    ui.label(theme::meta_text(ui, "·"));
+    chips
 }
 
 /// What waits on the owner above the title: Claude's folder trust
@@ -284,23 +408,20 @@ fn questions(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     }
 }
 
-/// The resume handle behind a small menu: copy the session id, or the
+/// The resume handle's items in More: copy the session id, or the
 /// path of the conversation on disk. The id itself is not shown; it
-/// took most of the line and is only ever wanted on the clipboard.
-fn id_menu(ui: &mut Ui, handle: &ResumeHandle) {
-    let button = theme::ghost_muted(ui, "ID").on_hover_text("Copy the session id or its file");
-    egui::Popup::menu(&button).show(|ui| {
-        if ui.button("Copy session id").clicked() {
-            ui.ctx().copy_text(handle.provider_id());
-            ui.close();
-        }
-        if let Some(path) = handle.transcript()
-            && ui.button("Copy transcript path").clicked()
-        {
-            ui.ctx().copy_text(path.display().to_string());
-            ui.close();
-        }
-    });
+/// is only ever wanted on the clipboard.
+fn id_items(ui: &mut Ui, handle: &ResumeHandle) {
+    if ui.button("Copy session id").clicked() {
+        ui.ctx().copy_text(handle.provider_id());
+        ui.close();
+    }
+    if let Some(path) = handle.transcript()
+        && ui.button("Copy transcript path").clicked()
+    {
+        ui.ctx().copy_text(path.display().to_string());
+        ui.close();
+    }
 }
 
 /// The title, Rename, and the state with its dot. The title truncates to
@@ -318,10 +439,12 @@ fn title_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, state: &
             .x
     };
     let button_font = egui::TextStyle::Button.resolve(ui.style());
+    let chips_width = standing_chips_width(cx, ui, record.id);
     let reserve = measure(ui, "Rename", button_font)
         + 2.0 * ui.spacing().button_padding.x
         + 8.0
         + measure(ui, &state_text, meta_font)
+        + chips_width
         + 4.0 * ui.spacing().item_spacing.x;
     ui.scope(|ui| {
         ui.set_max_width((ui.available_width() - reserve).max(60.0));
@@ -357,10 +480,11 @@ fn title_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, state: &
         )
         .truncate(),
     );
+    standing_chips(cx, ui, record.id);
 }
 
-/// Open in terminal (or Return), Restart, Kill, Back. `reversed` draws
-/// them last to first, for a right-to-left row.
+/// Open in terminal (or Return), Stop agent, Restart, Kill, Back.
+/// `reversed` draws them last to first, for a right-to-left row.
 #[allow(clippy::too_many_lines)] // one arm per button
 fn header_actions(
     cx: &mut DrawCtx<'_>,
@@ -419,6 +543,11 @@ fn header_actions(
     if undo {
         order.insert(1, "Undo discard");
     }
+    // With the Prompt Box the message panel has no Stop of its own; the
+    // plain message box keeps one beside Send.
+    if agent && cx.core.settings().prompt_box {
+        order.insert(1, "Stop agent");
+    }
     // In its own window Back means nothing; Close window puts the page
     // back in the main window. Elsewhere, Pop out gives it a window.
     let in_popout = cx.state.in_popout == Some(record.id);
@@ -463,6 +592,10 @@ fn header_actions(
                 "Have a fresh reviewer and a clone of this session revise a plan it wrote",
             ),
             "Stop" => theme::ghost_muted(ui, button).on_hover_text("Kill the process"),
+            "Stop agent" => ui
+                .add_enabled_ui(running, |ui| theme::ghost_muted(ui, button))
+                .inner
+                .on_hover_text("Send Escape to the agent (Cmd+.)"),
             "▶ Run" | "▶ Start" => ui
                 .add_enabled_ui(record.runnable(), |ui| theme::secondary(ui, button))
                 .inner
@@ -485,6 +618,7 @@ fn header_actions(
                 cx.state.review_dialog = Some(draft);
             }
             "Kill" | "Stop" => cx.dispatch(AppAction::KillSession(record.id)),
+            "Stop agent" => cx.dispatch(AppAction::Interrupt(record.id)),
             "Undo discard" => cx.dispatch(AppAction::UndoDiscard(record.id)),
             "Back" => cx.dispatch(AppAction::Back),
             "Pop out" => cx.dispatch(AppAction::PopOut(record.id)),
@@ -503,7 +637,8 @@ fn name_or_editor(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
         .as_ref()
         .is_some_and(|(id, _)| *id == record.id);
     if !editing {
-        ui.add(egui::Label::new(RichText::new(&record.name).text_style(theme::h1())).truncate());
+        let name = RichText::new(&record.name).text_style(egui::TextStyle::Heading);
+        ui.add(egui::Label::new(name).truncate());
         return;
     }
     let Some((_, draft)) = cx.state.rename_draft.as_mut() else {

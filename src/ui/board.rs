@@ -139,7 +139,7 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, pid: ProjectId) {
                 );
             }
             ui.add_space(6.0);
-            runbar::show(cx, ui, pid, false);
+            runbar::show(cx, ui, pid);
 
             let sessions = core.board_sessions(pid);
             theme::section(ui, "Agents and shells");

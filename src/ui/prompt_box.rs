@@ -450,12 +450,12 @@ pub fn ensure_editor<'a>(
 }
 
 /// Height the editor panel opens at; the user drags it afterwards.
-pub(super) const DEFAULT_HEIGHT: f32 = 300.0;
+pub(super) const DEFAULT_HEIGHT: f32 = 252.0;
 
-/// The message panel of an agent session: a host row (Stop) above the
-/// Prompt Box editor. Files dropped on it land in the prompt as paths.
+/// The message panel of an agent session: the Prompt Box editor alone,
+/// so the conversation keeps the height; Stop agent sits with the
+/// header's actions. Files dropped on it land in the prompt as paths.
 pub fn panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
-    let running = cx.core.is_running(record.id);
     let captions = cx.core.settings().voice.captions;
     let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
         i.raw
@@ -463,23 +463,6 @@ pub fn panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             .iter()
             .map(|f| f.path().to_path_buf())
             .collect()
-    });
-    // One slim row of the host's own controls; everything else is
-    // Prompt Box's, so the editor gets the height.
-    let mut interrupt = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled_ui(running, |ui| theme::ghost_muted(ui, "Stop agent"))
-                .inner
-                .on_hover_text("Send Escape to the agent (Cmd+.)")
-                .clicked()
-            {
-                interrupt = true;
-            }
-        });
     });
     let focus = super::session::take_focus_request(cx, record.id);
     let editor = editor_for(cx, record);
@@ -525,9 +508,6 @@ pub fn panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             captions: toggled,
             ..voice
         }));
-    }
-    if interrupt {
-        cx.dispatch(AppAction::Interrupt(record.id));
     }
 }
 
