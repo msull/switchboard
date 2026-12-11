@@ -5,7 +5,7 @@ Claude Code and Codex session, shell, dev server and command you start
 as a durable record per project, hosts the processes on a private tmux
 server, and shows on one board which agents are waiting on you.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/grid-dark.png"><img src="assets/readme/grid-light.png" alt="A working set as a grid of eight cards from three projects: one agent waiting on you with its question shown, two working, a plan document, two shells and a running service."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/grid-dark.png"><img src="assets/readme/grid-light.png" alt="A working set as a grid of eight cards from three projects: one agent waiting on you with its question shown, two working, one idle, a plan document, two shells and a running service."></picture>
 
 Quit the app, update it, or reboot the Mac: every project comes back
 with its sessions by name, their scrollback, your notes, and a one-click
@@ -21,10 +21,11 @@ processes are a cache of them.
   started on its own except approved services, and no agent is ever
   resumed without your click.
 - **A board of who is waiting.** Claude Code hooks mark a session the
-  moment it stops for a permission, a question, a rate limit or the end
-  of a turn. The board sorts those to the top across every project, and
-  a session can ask you a structured question with `switchboard-ask`
-  and get the answer back as its next prompt.
+  moment it stops for a permission, a question or a rate limit, and the
+  board sorts those to the top across every project; a session that
+  finished its turn reads as idle. A session can also ask you a
+  structured question with `switchboard-ask` and get the answer back as
+  its next prompt.
 - **Working sets, as a grid or a carousel.** Pin sessions, files and a
   live document card from any project onto a grid for the task at hand,
   or step through them one at full size with a document, a second
@@ -53,10 +54,12 @@ processes are a cache of them.
   Switchboard as its process host. Example pipelines are in
   `pipelines/examples/`, and `dispatch check` validates one before a
   ticket runs (`docs/dispatch.md`).
-- **Remote clients.** A visionOS app, an iPadOS client core and a
-  dependency-free web page browse the sessions of several hosts over a
-  pinned-TLS port, send prompts, open the files an agent names, and pin
-  live tiles onto boards (`docs/remote-client.md`, `client/`, `web/`).
+- **Remote clients.** A visionOS app and a dependency-free web page
+  browse the sessions of several hosts over a pinned-TLS port and send
+  prompts; the headset also opens the files an agent names and pins
+  live tiles onto boards. The Swift client core is built to be reused
+  by an iPadOS app, which does not exist yet
+  (`docs/remote-client.md`, `client/`, `web/`).
 - **An MCP server.** `switchboard-mcp`, in the bundle, lets an agent
   session watch and drive paired hosts: a project brief, a channel to a
   project's supervisor, decisions, and runs of approved commands.
@@ -103,13 +106,15 @@ agent windows, and `claude` and/or `codex` on `PATH`.
 
 ```sh
 brew install tmux
-gh release download -R msull/switchboard -p 'Switchboard-*.zip' -D ~/Downloads
-ditto -x -k ~/Downloads/Switchboard-*.zip ~/Applications
+dir=$(mktemp -d)             # an empty folder, so the next line's pattern matches one zip
+gh release download -R msull/switchboard -p 'Switchboard-*.zip' -D "$dir"
+ditto -x -k "$dir"/Switchboard-*.zip ~/Applications
 open ~/Applications/Switchboard.app
 ```
 
 The bundle is signed and notarized, so a copy downloaded in a browser
-opens as well. From then on the app updates itself from GitHub
+opens as well. The app tells you at the bottom of the window when tmux
+is missing. From then on the app updates itself from GitHub
 Releases. Each Mac makes its own identity and key on first launch, so a
 second Mac is a second host to the remote clients, never a copy of the
 first.
@@ -242,7 +247,8 @@ The bundle carries the binaries side by side in `Contents/MacOS`:
 `switchboard`, `switchboard-hook` and `switchboard-item` (which the app
 locates next to its own executable; a standing agent is taught and
 allowed the latter only when it is there), `switchboard-env` and
-`switchboard-ask` (which Dispatch locates next to its own) and
+`switchboard-ask` (which Dispatch locates next to its own),
+`switchboard-mcp` (the MCP server an agent session runs) and
 `dispatch`. Raising a Ghostty
 window needs Accessibility, and macOS ties that grant to the code
 signature, and the Keychain ties its per-item "always allow" to the
