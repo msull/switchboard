@@ -1,9 +1,10 @@
-//! The Prompt Box editor as an agent session's message box. One
-//! [`Editor`] per session keeps its own draft and undo history in memory;
-//! one [`Voice`] runtime, bound to at most one session, keeps listening
-//! while other views are on screen. Send hands the prompt to the
-//! session's pane; nothing here touches the clipboard or any file of the
-//! standalone Prompt Box app.
+//! The Prompt Box editor as an agent session's message box, in the
+//! crate's compact layout: the prompt over one row of controls, the rest
+//! under the row's More. One [`Editor`] per session keeps its own draft,
+//! undo history and AI-row switch in memory; one [`Voice`] runtime,
+//! bound to at most one session, keeps listening while other views are
+//! on screen. Send hands the prompt to the session's pane; nothing here
+//! touches the clipboard or any file of the standalone Prompt Box app.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -410,6 +411,7 @@ pub fn ensure_editor<'a>(
         let mut editor = Editor::with_services(clipboard, Box::new(MemoryStore::default()));
         editor.set_id(egui::Id::unique(("prompt-box", record.id)));
         editor.set_embedded(true);
+        editor.set_compact(true);
         editor.set_sink(Box::new(PaneSink {
             id: record.id,
             running,
@@ -449,12 +451,16 @@ pub fn ensure_editor<'a>(
     editor
 }
 
-/// Height the editor panel opens at; the user drags it afterwards.
-pub(super) const DEFAULT_HEIGHT: f32 = 252.0;
+/// Height the editor panel opens at, the least at which the compact
+/// editor shows three lines of prompt above its row of controls with
+/// the speech-model row a fresh install shows (measured in
+/// `tests/ui.rs`); the user drags it afterwards.
+pub(super) const DEFAULT_HEIGHT: f32 = 156.0;
 
 /// The message panel of an agent session: the Prompt Box editor alone,
-/// so the conversation keeps the height; Stop agent sits with the
-/// header's actions. Files dropped on it land in the prompt as paths.
+/// the prompt over its one compact row, so the conversation keeps the
+/// height; Stop agent sits with the header's actions. Files dropped on
+/// it land in the prompt as paths.
 pub fn panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     let captions = cx.core.settings().voice.captions;
     let dropped: Vec<std::path::PathBuf> = ui.input(|i| {

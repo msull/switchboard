@@ -110,6 +110,8 @@ const EXTRA_LINES: &[&str] = &[
     "update-check",
     "lan-refused",
     "prompt-box",
+    "prompt-ai-row",
+    "prompt-toast",
     "theme",
     "sleep",
     "standing-new",
@@ -534,6 +536,17 @@ const CARD_LINES: &[&str] = &[
     "activate-card",
 ];
 
+/// The Prompt Box editor of the session called `name`, for the
+/// `prompt-ai-row` and `prompt-toast` dev lines.
+fn prompt_of<'a>(
+    app: &'a mut SwitchboardApp,
+    name: &str,
+) -> Result<&'a mut promptbox::Editor, String> {
+    let id = session(app, name)?;
+    app.prompt_editor(id)
+        .ok_or_else(|| format!("{name} has no prompt"))
+}
+
 /// The working-set lines (show it, put a session on it by name, put a
 /// file on it by project and relative path), the message dialog, the
 /// theme, and sleep: what did not fit in `step`.
@@ -546,6 +559,12 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
         ["update-check", on] => app.dispatch(AppAction::SetCheckForUpdates(*on == "on")),
         ["lan-refused", target, control] => lan_refused(app, target, control)?,
         ["prompt-box", on] => app.dispatch(AppAction::SetPromptBox(*on == "on")),
+        ["prompt-ai-row", name, on] => prompt_of(app, name)?.show_ai_row = *on == "on",
+        // The crate has no public toast setter, so the toast comes from
+        // Copy through its own path ("Copied", or "Nothing to copy").
+        ["prompt-toast", name] => {
+            prompt_of(app, name)?.dispatch(promptbox::core::AppAction::CopyPrompt);
+        }
         ["clone-session", name, turn] => {
             let (id, before, prompt) = turn_of(app, name, turn)?;
             app.dispatch(AppAction::CloneSession { id, before, prompt });

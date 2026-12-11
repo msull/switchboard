@@ -2927,6 +2927,8 @@ fn saving_from_the_prompt_box_refreshes_the_projects_file_tree() {
     std::fs::write(dir.path().join("notes.md"), "a note").unwrap();
     harness.run_steps(2);
     assert!(harness.query_by_label("  notes.md").is_none());
+    // Save… is under the compact row's More.
+    prompt_more(&mut harness);
     click(&mut harness, "Save…");
     harness.get_by_label("  notes.md");
     harness.get_by_label("  README.md");
@@ -8739,10 +8741,10 @@ fn standing_harness(
 #[test]
 fn a_standing_agent_has_restart_and_its_restart_count() {
     let (mut harness, id, _) = standing_harness("Watch.", Some("hash-6"));
-    // The count is under More.
-    click(&mut harness, "More");
+    // The count is under the header's More.
+    header_more(&mut harness);
     harness.get_by_label_contains("restarted 2×");
-    click(&mut harness, "More");
+    header_more(&mut harness);
     click(&mut harness, "Restart");
     assert!(actions(&harness).contains(&AppAction::RestartSession(id)));
 }
@@ -10538,10 +10540,6 @@ fn session_rows(
         ("toggles", label_is(Role::Button, "Side")),
         ("run bar", label_has("Open build-all-targets")),
         ("conversation meta", label_has(" turns · ")),
-        (
-            "crate top bar",
-            h.query_all_by_label("CC").next().map(|n| n.rect()),
-        ),
         ("crate model row", label_has("Download base.en")),
         (
             "crate editor",
@@ -10549,8 +10547,7 @@ fn session_rows(
                 .next()
                 .map(|n| n.rect()),
         ),
-        ("crate AI row", label_is(Role::Button, "Ask")),
-        ("crate bottom bar", label_is(Role::Button, "Undo")),
+        ("crate compact row", label_is(Role::Button, "Send →")),
     ];
     // The conversation is what lies between its meta line and the
     // message panel's top edge (its resize handle).
@@ -10735,13 +10732,25 @@ fn the_session_header_is_one_row_when_wide_and_two_when_narrow() {
     harness.set_size(egui::vec2(1800.0, 900.0));
     showing(&mut harness, View::Session(id));
     let title = session_title(&harness, "claude-agent");
-    for label in ["Back", "Side", "Expand activity", "More"] {
+    // The topmost More is the header's; the Prompt Box has its own.
+    let header_more_at = |h: &Harness<'static, SwitchboardApp>| {
+        h.query_all_by_label("More")
+            .map(|n| n.rect())
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("the header's More")
+    };
+    for label in ["Back", "Side", "Expand activity"] {
         let at = harness.get_by_label(label).rect();
         assert!(
             (title.center().y - at.center().y).abs() < 4.0,
             "{label} at {at:?}, the title at {title:?}"
         );
     }
+    let at = header_more_at(&harness);
+    assert!(
+        (title.center().y - at.center().y).abs() < 4.0,
+        "More at {at:?}, the title at {title:?}"
+    );
     // The 19 pt heading style, not the 36 pt page title.
     assert!(
         title.height() < 30.0,
@@ -10758,7 +10767,7 @@ fn the_session_header_is_one_row_when_wide_and_two_when_narrow() {
     harness.set_size(egui::vec2(848.0, 900.0));
     harness.run_steps(3);
     let title = session_title(&harness, "claude-agent");
-    let more = harness.get_by_label("More").rect();
+    let more = header_more_at(&harness);
     for label in ["Side", "Terminal", "Expand activity"] {
         let at = harness.get_by_label(label).rect();
         assert!(at.top() >= title.bottom(), "{label} {at:?} under {title:?}");
@@ -10769,8 +10778,7 @@ fn the_session_header_is_one_row_when_wide_and_two_when_narrow() {
     }
     assert!(more.top() >= title.bottom(), "{more:?} under {title:?}");
     assert!(harness.query_by_label("Back").is_none());
-    harness.get_by_label("More").click();
-    harness.run_steps(2);
+    header_more(&mut harness);
     harness.get_by_label("Actions").click();
     harness.run_steps(2);
     harness.get_by_label("Back");
@@ -10783,6 +10791,23 @@ fn set_more(harness: &mut Harness<'static, SwitchboardApp>) {
         .query_all_by_label("More")
         .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
         .expect("the set's More")
+        .click();
+    harness.run_steps(2);
+}
+
+/// The session header's More, the topmost one on a session page: the
+/// Prompt Box's compact row has a More of its own under it.
+fn header_more(harness: &mut Harness<'static, SwitchboardApp>) {
+    set_more(harness);
+}
+
+/// The Prompt Box's More, the lowest one: the compact row is the
+/// message panel's bottom edge.
+fn prompt_more(harness: &mut Harness<'static, SwitchboardApp>) {
+    harness
+        .query_all_by_label("More")
+        .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .expect("the Prompt Box's More")
         .click();
     harness.run_steps(2);
 }
@@ -10875,29 +10900,32 @@ fn a_carousel_puts_its_name_switch_count_and_strip_on_one_row() {
     harness.get_by_label("Delete working set");
 }
 
-/// Where the Prompt Box editor's scroll area ends above its AI row's
-/// Ask button: the two panels' margins, measured with the editor whole.
-const EDITOR_TO_ASK: f32 = 10.9;
+/// Where the Prompt Box editor's scroll area ends above its compact
+/// row's Undo: the prompt's frame and the row's margins, measured with
+/// the editor whole.
+const EDITOR_TO_ROW: f32 = 9.0;
 
 /// How many lines of prompt the editor shows: its viewport, which ends
-/// above the AI row however tall the field inside it is, less the
-/// field's own padding, in conversation lines.
+/// above whatever row is under it however tall the field inside it is,
+/// less the field's own padding, in conversation lines. The anchor is
+/// the compact row, which is always there, with nothing between.
 fn editor_lines(harness: &mut Harness<'static, SwitchboardApp>) -> f32 {
     let editor = prompt_field(harness).rect();
-    let ask = harness
-        .query_all_by_label("Ask")
-        .find(|n| n.accesskit_node().role() == Role::Button)
+    let undo = harness
+        .query_all_by_label("Undo")
+        .filter(|n| n.accesskit_node().role() == Role::Button)
         .map(|n| n.rect())
-        .expect("the AI row's Ask");
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the compact row's Undo");
     let padding = 2.0 * harness.ctx.global_style().spacing.button_padding.y;
-    let viewport = editor.bottom().min(ask.top() - EDITOR_TO_ASK) - editor.top();
+    let viewport = editor.bottom().min(undo.top() - EDITOR_TO_ROW) - editor.top();
     (viewport - padding) / conversation_line(harness)
 }
 
 /// The message panel's default height is the least that shows three
-/// lines of prompt under the Prompt Box's own rows. A rev of the crate
-/// that changes those rows fails this until the height is measured
-/// again.
+/// lines of prompt above the Prompt Box's compact row, with the
+/// speech-model row a fresh install shows. A rev of the crate that
+/// changes those rows fails this until the height is measured again.
 #[test]
 fn the_message_panel_opens_with_three_lines_of_prompt() {
     let (mut harness, ids) = harness();
@@ -10905,24 +10933,133 @@ fn the_message_panel_opens_with_three_lines_of_prompt() {
     harness.set_size(egui::vec2(1512.0, 944.0));
     showing(&mut harness, View::Session(id));
     harness.run_steps(2);
+    harness.get_by_label_contains("Download base.en");
     let lines = editor_lines(&mut harness);
     assert!(
-        (3.0..4.0).contains(&lines),
+        (3.0..3.1).contains(&lines),
         "the editor shows {lines:.2} lines at its default height"
     );
 }
 
-/// The conversation's room at the issue's two window sizes: at least
-/// 20 lines on a carousel card at 1512 x 944 with its panes closed, 30
-/// on a session page at 1728 x 1079.
+/// The compact row holds the everyday controls; the rest is under its
+/// More, apart from the session header's More above it.
+#[test]
+fn the_prompt_box_is_one_compact_row_with_the_rest_under_more() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.set_size(egui::vec2(1512.0, 944.0));
+    showing(&mut harness, View::Session(id));
+    harness.run_steps(2);
+    let send = harness.get_by_label("Send →").rect();
+    for label in ["Undo", "Clear", "Clean up", "Start listening", "CC"] {
+        let at = harness
+            .query_all_by_label(label)
+            .filter(|n| n.accesskit_node().role() == Role::Button)
+            .map(|n| n.rect())
+            .max_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap_or_else(|| panic!("{label} in the row"));
+        assert!(
+            (at.center().y - send.center().y).abs() < 4.0,
+            "{label} at {at:?}, Send at {send:?}"
+        );
+    }
+    for label in ["Redo", "Delete sentence", "Copy", "Ask the AI", "Commands"] {
+        assert!(harness.query_by_label(label).is_none(), "{label} is hidden");
+    }
+    assert!(harness.query_by_label("Ask").is_none(), "no AI row");
+    prompt_more(&mut harness);
+    for label in [
+        "Redo",
+        "Delete sentence",
+        "Save…",
+        "Copy",
+        "Ask the AI",
+        "Commands",
+    ] {
+        harness.get_by_label(label);
+    }
+}
+
+/// The AI row, switched on, takes its height from the prompt and not
+/// from the row of controls: it sits where the prompt's last line was.
+/// (The field keeps its own height and is clipped, so the row is
+/// compared with where the field ended, not with the field.)
+#[test]
+fn the_ai_row_takes_its_row_from_the_prompt() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.set_size(egui::vec2(1512.0, 944.0));
+    showing(&mut harness, View::Session(id));
+    harness.run_steps(2);
+    let before = prompt_field(&mut harness).rect();
+    let row = harness.get_by_label("Send →").rect();
+    editor_of(&mut harness, id).show_ai_row = true;
+    harness.run_steps(2);
+    let ask = harness
+        .query_all_by_label("Ask")
+        .find(|n| n.accesskit_node().role() == Role::Button)
+        .map(|n| n.rect())
+        .expect("the AI row's Ask");
+    assert_eq!(harness.get_by_label("Send →").rect(), row, "the row stays");
+    assert!(ask.bottom() <= row.top(), "{ask:?} above {row:?}");
+    assert!(
+        ask.top() < before.bottom() - 10.0,
+        "{ask:?} over the prompt's {before:?}"
+    );
+}
+
+/// A session's Prompt Box editor, drawn at least once.
+fn editor_of<'a>(
+    harness: &'a mut Harness<'static, SwitchboardApp>,
+    id: switchboard::core::RecordId,
+) -> &'a mut promptbox::Editor {
+    harness
+        .state_mut()
+        .ui_state
+        .prompt_boxes
+        .editors
+        .get_mut(&id)
+        .expect("the session's editor")
+}
+
+/// A toast takes a row from the prompt while it shows (the strip sits
+/// where the prompt's last line was), and the prompt has it back once
+/// the toast expires.
+#[test]
+fn a_toast_takes_a_row_from_the_prompt_until_it_goes() {
+    let (mut harness, ids) = harness();
+    let id = seed_claude(&mut harness, &ids);
+    harness.set_size(egui::vec2(1512.0, 944.0));
+    showing(&mut harness, View::Session(id));
+    harness.run_steps(2);
+    let before = prompt_field(&mut harness).rect();
+    editor_of(&mut harness, id).dispatch(promptbox::core::AppAction::CopyPrompt);
+    harness.run_steps(2);
+    let toast = harness.get_by_label_contains("Nothing to copy").rect();
+    let row = harness.get_by_label("Send →").rect();
+    assert!(toast.bottom() <= row.top(), "{toast:?} above {row:?}");
+    assert!(
+        toast.top() < before.bottom() - 10.0,
+        "{toast:?} over the prompt's {before:?}"
+    );
+    editor_of(&mut harness, id).advance_time(Duration::from_secs(10));
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains("Nothing to copy").is_none());
+    assert_eq!(prompt_field(&mut harness).rect(), before);
+}
+
+/// The conversation's room at the two window sizes: at least 30 lines
+/// on a carousel card at 1512 x 944 with its panes closed, 41 on a
+/// session page at 1728 x 1079 (31.6 and 43.0 with the compact Prompt
+/// Box, less a margin).
 #[test]
 fn the_conversation_gets_its_lines_at_both_window_sizes() {
     let (_, carousel, line) = measure_scene(true, false);
     assert!(
-        carousel / line >= 20.0,
+        carousel / line >= 30.0,
         "{:.1} lines on the carousel",
         carousel / line
     );
     let (_, page, line) = measure_scene(false, false);
-    assert!(page / line >= 30.0, "{:.1} lines on the page", page / line);
+    assert!(page / line >= 41.0, "{:.1} lines on the page", page / line);
 }
