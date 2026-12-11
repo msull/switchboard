@@ -11,7 +11,7 @@ use egui::{Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 
 use super::cards::file_name;
 use super::working_set::FilePane;
-use super::{DrawCtx, theme};
+use super::{CarouselKey, DrawCtx, chord_label, theme};
 use crate::core::carousel::{self, BAR, Widths};
 use crate::core::{
     ActiveDocument, AppAction, AppCore, Pane, PaneContent, PaneSlot, PinTarget, PinnedItem,
@@ -37,8 +37,9 @@ fn draw(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem]) {
     let panes = ws.panes_of(&shown).cloned();
     let (left, right) = panes.map(|p| (p.left, p.right)).unwrap_or_default();
     let (left_permille, right_permille) = (ws.left_permille, ws.right_permille);
-    strip(cx, ui, set, items, &shown);
 
+    // `Widths` is computed before `strip` is drawn because the strip's
+    // toggles need `left_folded` and `right_folded`.
     let total = ui.available_width();
     if (cx.core.carousel_width() - total).abs() >= 1.0 {
         cx.dispatch(AppAction::CarouselWidth(total));
@@ -65,6 +66,11 @@ fn draw(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem]) {
         left.open.then_some(left_at),
         right.open.then_some(right_at),
     );
+    let open = PanesOpen {
+        left: left.open,
+        right: right.open,
+    };
+    strip(cx, ui, set, items, &shown, open, &widths);
     fold_note(ui, &widths);
 
     let area = ui.available_rect_before_wrap();
@@ -138,9 +144,175 @@ fn card_name(core: &AppCore, target: &PinTarget) -> String {
     }
 }
 
-/// The strip: one chip per card in strip order, the shown one lit and
-/// a session waiting on the user marked. A click shows that card.
-fn strip(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem], shown: &PinTarget) {
+/// Whether each pane of the shown card is open.
+#[derive(Clone, Copy)]
+struct PanesOpen {
+    left: bool,
+    right: bool,
+}
+
+/// The size of a pane's toggle at an end of the strip.
+const TOGGLE: egui::Vec2 = vec2(26.0, 22.0);
+
+/// The strip: a pane's toggle at each end, between them one chip per
+/// card in strip order, the shown one lit and a session waiting on the
+/// user marked. A click shows that card.
+fn strip(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    items: &[PinnedItem],
+    shown: &PinTarget,
+    open: PanesOpen,
+    widths: &Widths,
+) {
+    ui.horizontal(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
+        pane_toggle(cx, ui, set, PaneSlot::Left, open.left, widths.left_folded);
+        let chips = (ui.available_width() - TOGGLE.x - spacing).max(0.0);
+        ui.allocate_ui(vec2(chips, ui.available_height()), |ui| {
+            chip_row(cx, ui, set, items, shown);
+        });
+        pane_toggle(
+            cx,
+            ui,
+            set,
+            PaneSlot::Right,
+            open.right,
+            widths.right_folded,
+        );
+    });
+    ui.add_space(4.0);
+}
+
+/// A pane's toggle: a click opens or closes `slot`'s pane, as its chord
+/// does. It is drawn lit while the pane is open, and disabled while the
+/// pane is folded or what it kept is drawn already, when a click would
+/// do nothing.
+fn pane_toggle(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    slot: PaneSlot,
+    open: bool,
+    folded: bool,
+) {
+    let refused = cx.core.pane_reopen_refused(set, slot);
+    let state = if folded {
+        ToggleState::Folded
+    } else if refused {
+        ToggleState::Refused
+    } else if open {
+        ToggleState::Open
+    } else {
+        ToggleState::Closed
+    };
+    let enabled = matches!(state, ToggleState::Open | ToggleState::Closed);
+    let key = match slot {
+        PaneSlot::Left => CarouselKey::ToggleLeft,
+        PaneSlot::Right => CarouselKey::ToggleRight,
+    };
+    let hint = pane_toggle_hint(slot, state, &chord_label(key));
+    let name = match slot {
+        PaneSlot::Left => "Left pane",
+        PaneSlot::Right => "Right pane",
+    };
+    let p = theme::palette(ui);
+    let clicked = ui
+        .add_enabled_ui(enabled, |ui| {
+            let (rect, response) = ui.allocate_exact_size(TOGGLE, Sense::click());
+            response.widget_info(|| egui::WidgetInfo::selected(Role::Button, enabled, open, name));
+            let lit = open || (enabled && response.hovered());
+            let line = if lit { p.accent } else { p.n300 };
+            paint_pane_glyph(ui.painter(), rect, slot, open, line, p.accent);
+            let response = if enabled {
+                response.on_hover_text(&hint)
+            } else {
+                response.on_disabled_hover_text(&hint)
+            };
+            response.clicked()
+        })
+        .inner;
+    if clicked {
+        cx.dispatch(AppAction::TogglePane { set, slot });
+    }
+}
+
+/// A rounded outline with a band on `slot`'s side: filled while the pane
+/// is `open`, divided off from the rest while it is closed.
+fn paint_pane_glyph(
+    painter: &egui::Painter,
+    rect: Rect,
+    slot: PaneSlot,
+    open: bool,
+    line: egui::Color32,
+    fill: egui::Color32,
+) {
+    let frame = rect.shrink2(vec2(3.0, 4.0));
+    painter.rect_stroke(
+        frame,
+        3.0,
+        egui::Stroke::new(1.0, line),
+        egui::StrokeKind::Inside,
+    );
+    let band_w = frame.width() / 3.0;
+    let band = match slot {
+        PaneSlot::Left => {
+            Rect::from_min_max(frame.min, pos2(frame.left() + band_w, frame.bottom()))
+        }
+        PaneSlot::Right => Rect::from_min_max(pos2(frame.right() - band_w, frame.top()), frame.max),
+    };
+    if open {
+        painter.rect_filled(band, 3.0, fill);
+    } else {
+        let divider = match slot {
+            PaneSlot::Left => band.right(),
+            PaneSlot::Right => band.left(),
+        };
+        painter.vline(divider, band.y_range(), egui::Stroke::new(1.0, line));
+    }
+}
+
+/// What a pane's toggle can be doing, which decides its hover text and
+/// whether it is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleState {
+    Open,
+    Closed,
+    /// Open, but too narrow a window to show it.
+    Folded,
+    /// Closed, and reopening is refused because its kept content is drawn
+    /// in the other pane.
+    Refused,
+}
+
+/// What a pane's toggle says on hover: what a click does and the chord
+/// that does the same, or why a click does nothing.
+fn pane_toggle_hint(slot: PaneSlot, state: ToggleState, chord: &str) -> String {
+    let side = match slot {
+        PaneSlot::Left => "left",
+        PaneSlot::Right => "right",
+    };
+    match state {
+        ToggleState::Folded => format!(
+            "The {side} pane is open but folded: widen the window to see it, or close it with {chord}"
+        ),
+        ToggleState::Refused => {
+            format!("The {side} pane stays closed: what it kept is already shown in the other pane")
+        }
+        ToggleState::Open => format!("Close the {side} pane ({chord})"),
+        ToggleState::Closed => format!("Open the {side} pane ({chord})"),
+    }
+}
+
+/// The strip's chips, scrolled sideways when they do not fit.
+fn chip_row(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    items: &[PinnedItem],
+    shown: &PinTarget,
+) {
     let p = theme::palette(ui);
     egui::ScrollArea::horizontal()
         .id_salt(("carousel-strip", set))
@@ -169,7 +341,6 @@ fn strip(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, items: &[PinnedItem], sh
                 }
             });
         });
-    ui.add_space(4.0);
 }
 
 /// A line saying which open pane the window is too narrow for.
@@ -545,4 +716,31 @@ fn edited(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
 fn shown_path(path: &Path, cwd: &Path) -> String {
     path.strip_prefix(cwd)
         .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ToggleState, pane_toggle_hint};
+    use crate::core::PaneSlot;
+
+    #[test]
+    fn a_toggle_hint_says_what_a_click_does_or_why_it_does_nothing() {
+        let chord = "Cmd+Shift+H";
+        assert_eq!(
+            pane_toggle_hint(PaneSlot::Left, ToggleState::Closed, chord),
+            "Open the left pane (Cmd+Shift+H)"
+        );
+        assert_eq!(
+            pane_toggle_hint(PaneSlot::Right, ToggleState::Open, "Cmd+Shift+L"),
+            "Close the right pane (Cmd+Shift+L)"
+        );
+        assert_eq!(
+            pane_toggle_hint(PaneSlot::Left, ToggleState::Folded, chord),
+            "The left pane is open but folded: widen the window to see it, or close it with Cmd+Shift+H"
+        );
+        assert_eq!(
+            pane_toggle_hint(PaneSlot::Right, ToggleState::Refused, chord),
+            "The right pane stays closed: what it kept is already shown in the other pane"
+        );
+    }
 }
