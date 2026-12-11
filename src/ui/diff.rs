@@ -4,7 +4,7 @@
 //! holds the diff and says what folds; this only draws.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Ui};
@@ -79,10 +79,21 @@ fn body(
                         format!("@@ -{} +{} @@", hunk.old_start, hunk.new_start),
                     ));
                 }
+                let source = Source {
+                    fold: (
+                        lane.ticket.id.clone(),
+                        lane.lane.to_owned(),
+                        file.path.clone(),
+                    ),
+                    path: Path::new(&file.path),
+                    open: lane
+                        .tree
+                        .map(|t| (t.join(&file.path), lane.ticket.root_project.clone())),
+                };
                 egui::ScrollArea::horizontal()
                     .id_salt(("diff", &lane.ticket.id, lane.lane, &file.path, i))
                     .auto_shrink([false, true])
-                    .show(ui, |ui| draw_hunk(cx, ui, lane, file, hunk));
+                    .show(ui, |ui| draw_hunk(cx, ui, &source, hunk));
             }
             return;
         }
@@ -94,28 +105,70 @@ fn body(
     ui.label(theme::meta_text(ui, note));
 }
 
+/// Where a diff's lines came from, for what drawing them needs.
+struct Source<'a> {
+    /// What a fold is remembered under, with its first line's number.
+    fold: (String, String, String),
+    /// The file, for its highlighting.
+    path: &'a Path,
+    /// Where a click on a new-side number opens the file (absolute) and
+    /// the project to name; `None`, the numbers are not links.
+    open: Option<(PathBuf, Option<String>)>,
+}
+
+/// A file's diff with nothing around it, for the files a session
+/// edited: each hunk scrolling sideways, or a note in their place.
+pub(super) fn plain(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    record: crate::core::RecordId,
+    path: &Path,
+    diff: &FileDiff,
+) {
+    let note = match &diff.body {
+        DiffBody::Hunks(hunks) => {
+            let source = Source {
+                fold: (
+                    "edited".to_owned(),
+                    record.0.to_string(),
+                    path.display().to_string(),
+                ),
+                path,
+                open: Some((path.to_path_buf(), None)),
+            };
+            for (i, hunk) in hunks.iter().enumerate() {
+                if hunks.len() > 1 {
+                    ui.label(theme::mono_text(
+                        ui,
+                        format!("@@ -{} +{} @@", hunk.old_start, hunk.new_start),
+                    ));
+                }
+                egui::ScrollArea::horizontal()
+                    .id_salt(("edited-diff", record, path, i))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| draw_hunk(cx, ui, &source, hunk));
+            }
+            return;
+        }
+        DiffBody::Binary => "Binary file.",
+        DiffBody::TooLarge { .. } => "Too large to show here.",
+        DiffBody::Empty => "No line changes.",
+    };
+    ui.label(theme::meta_text(ui, note));
+}
+
 /// A hunk as its runs: folded stretches as one button each, unless the
 /// owner expanded them, and the rest as blocks of lines. A fold is
 /// remembered by its first line's new-side number, so it stays with
 /// those lines when a re-read moves the hunks.
-fn draw_hunk(
-    cx: &mut DrawCtx<'_>,
-    ui: &mut Ui,
-    lane: &LaneChanges<'_>,
-    file: &FileStat,
-    hunk: &Hunk,
-) {
+fn draw_hunk(cx: &mut DrawCtx<'_>, ui: &mut Ui, source: &Source<'_>, hunk: &Hunk) {
     ui.spacing_mut().item_spacing.y = 0.0;
     for run in runs(&hunk.lines) {
         let lines = match run {
             Run::Lines(r) => r,
             Run::Folded(r) => {
-                let key = (
-                    lane.ticket.id.clone(),
-                    lane.lane.to_owned(),
-                    file.path.clone(),
-                    hunk.lines[r.start].new_no,
-                );
+                let (a, b, c) = source.fold.clone();
+                let key = (a, b, c, hunk.lines[r.start].new_no);
                 if !cx.state.diff_unfolded.contains(&key) {
                     let text = format!("⋯ {} unchanged lines", r.len());
                     if theme::ghost_muted(ui, &text).clicked() {
@@ -126,20 +179,14 @@ fn draw_hunk(
                 r
             }
         };
-        draw_lines(cx, ui, lane, file, &hunk.lines[lines]);
+        draw_lines(cx, ui, source, &hunk.lines[lines]);
     }
 }
 
 /// Lines as a gutter of line numbers and a block of highlighted code,
 /// changed rows tinted full width behind both. A new-side number opens
 /// the file at that line while the tree stands.
-fn draw_lines(
-    cx: &mut DrawCtx<'_>,
-    ui: &mut Ui,
-    lane: &LaneChanges<'_>,
-    file: &FileStat,
-    lines: &[DiffLine],
-) {
+fn draw_lines(cx: &mut DrawCtx<'_>, ui: &mut Ui, source: &Source<'_>, lines: &[DiffLine]) {
     let p = theme::palette(ui);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let gutter: String = lines
@@ -156,13 +203,13 @@ fn draw_lines(
         .collect::<Vec<_>>()
         .join("\n");
     let gutter = ui.painter().layout_no_wrap(gutter, font, p.n600);
-    let code = code_job(ui, Path::new(&file.path), lines);
+    let code = code_job(ui, source.path, lines);
     let code = ui.painter().layout_job(code);
     // Reserved before the text so the tints are painted under it.
     let tints = ui.painter().add(egui::Shape::Noop);
     let (g, c) = ui
         .horizontal(|ui| {
-            let sense = if lane.tree.is_some() {
+            let sense = if source.open.is_some() {
                 egui::Sense::click()
             } else {
                 egui::Sense::hover()
@@ -202,7 +249,7 @@ fn draw_lines(
         })
         .collect::<Vec<_>>();
     ui.painter().set(tints, egui::Shape::Vec(shapes));
-    let Some(tree) = lane.tree else {
+    let Some((file, project)) = &source.open else {
         return;
     };
     let line_at = |y: f32| {
@@ -216,9 +263,9 @@ fn draw_lines(
         && let Some(line) = g.interact_pointer_pos().and_then(|pos| line_at(pos.y))
     {
         cx.dispatch(AppAction::ShowFileAt {
-            path: tree.join(&file.path),
+            path: file.clone(),
             line,
-            project: lane.ticket.root_project.clone(),
+            project: project.clone(),
         });
     }
 }

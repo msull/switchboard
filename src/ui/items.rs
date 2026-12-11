@@ -56,6 +56,18 @@ fn local_time(t: SystemTime) -> String {
 
 /// The items card of `agent` on `set`.
 pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
+    items_view(cx, ui, set, agent, true);
+}
+
+/// [`items_card`], with Take off only when `take_off`: a carousel's side
+/// pane shows the items without being a card of the set.
+pub(super) fn items_view(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    agent: &str,
+    take_off: bool,
+) {
     let p = theme::palette(ui);
     let target = PinTarget::StandingItems(agent.to_owned());
     let present = cx.core.standing_items(agent).is_some();
@@ -116,9 +128,10 @@ pub fn items_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, agent: &str) {
                 ui.horizontal(|ui| {
                     super::action_spacing(ui);
                     send_button(cx, ui, agent, staged, &message_key);
-                    if theme::ghost_muted(ui, "Take off")
-                        .on_hover_text("Take it off the working set")
-                        .clicked()
+                    if take_off
+                        && theme::ghost_muted(ui, "Take off")
+                            .on_hover_text("Take it off the working set")
+                            .clicked()
                     {
                         cx.dispatch(AppAction::RemoveFromWorkingSet {
                             set,

@@ -641,8 +641,11 @@ pub struct WindowFrame {
 /// (`PinTarget::ActiveDocument`) and the file it follows
 /// (`WorkingSet.active_document`); a v9 file reads with no active
 /// document. Each of those two bumps keeps an older build, which cannot
-/// read the new card, from rewriting a file that holds one.
-pub const VIEWS_SCHEMA_VERSION: u32 = 10;
+/// read the new card, from rewriting a file that holds one. v11 added a
+/// set's carousel view (`layout`, `shown`, `panes` and the two bar
+/// widths); a v10 file reads as a grid with the default bars, and the
+/// bump keeps an older build from dropping them on its next save.
+pub const VIEWS_SCHEMA_VERSION: u32 = 11;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -792,6 +795,116 @@ pub struct WorkingSet {
     /// read while the set holds a `PinTarget::ActiveDocument` card.
     #[serde(default)]
     pub active_document: Option<ActiveDocument>,
+    /// How the set is drawn: a grid of every card, or one card at a time.
+    #[serde(default)]
+    pub layout: SetLayout,
+    /// The card the carousel shows; read only while the set still shows
+    /// it, else the first card stands in.
+    #[serde(default)]
+    pub shown: Option<PinTarget>,
+    /// Each card's side panes in the carousel. A list of pairs because a
+    /// JSON object cannot be keyed by a `PinTarget`.
+    #[serde(default)]
+    pub panes: Vec<CardPanes>,
+    /// The left bar's place: the left pane's width in thousandths of the
+    /// view's width, so a resized window keeps the proportions. Integers
+    /// keep the set `Eq`.
+    #[serde(default = "WorkingSet::default_bar_permille")]
+    pub left_permille: u32,
+    /// The right pane's width, as `left_permille`.
+    #[serde(default = "WorkingSet::default_bar_permille")]
+    pub right_permille: u32,
+}
+
+/// How a working set is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetLayout {
+    /// Every card where it was put.
+    #[default]
+    Grid,
+    /// One card at full size, a strip naming every card, and a pane on
+    /// either side.
+    Carousel,
+}
+
+/// One side of the carousel's shown card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneSlot {
+    /// The pane left of the card.
+    Left,
+    /// The pane right of the card.
+    Right,
+}
+
+impl PaneSlot {
+    /// The pane on the card's other side.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// What a carousel side pane shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneContent {
+    /// A file, absolute, under the project that holds it.
+    Document(ActiveDocument),
+    /// Another session of the set.
+    Session(RecordId),
+    /// The files the card's own session edited; follows the card.
+    Edited,
+    /// A standing agent's items, by name.
+    Items(String),
+}
+
+/// One side pane: whether it is open, and what it shows. Closed, the
+/// content is kept for the next opening.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pane {
+    /// Whether the pane is drawn (width allowing).
+    #[serde(default)]
+    pub open: bool,
+    /// What it shows; `None` shows the chooser.
+    #[serde(default)]
+    pub content: Option<PaneContent>,
+}
+
+/// The two side panes of one card in the carousel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPanes {
+    /// The card these panes belong to.
+    pub card: PinTarget,
+    /// The pane left of the card.
+    #[serde(default)]
+    pub left: Pane,
+    /// The pane right of the card.
+    #[serde(default)]
+    pub right: Pane,
+}
+
+impl CardPanes {
+    /// The pane in `slot`.
+    #[must_use]
+    pub fn slot(&self, slot: PaneSlot) -> &Pane {
+        match slot {
+            PaneSlot::Left => &self.left,
+            PaneSlot::Right => &self.right,
+        }
+    }
+
+    /// The pane in `slot`, to change.
+    pub fn slot_mut(&mut self, slot: PaneSlot) -> &mut Pane {
+        match slot {
+            PaneSlot::Left => &mut self.left,
+            PaneSlot::Right => &mut self.right,
+        }
+    }
 }
 
 /// The file an active document card follows: the last one a link on
@@ -818,6 +931,11 @@ impl Default for WorkingSet {
             running_only: false,
             card_scale: Self::default_card_scale(),
             active_document: None,
+            layout: SetLayout::Grid,
+            shown: None,
+            panes: Vec::new(),
+            left_permille: Self::default_bar_permille(),
+            right_permille: Self::default_bar_permille(),
         }
     }
 }
@@ -827,6 +945,19 @@ impl WorkingSet {
     #[must_use]
     pub fn default_card_scale() -> u32 {
         100
+    }
+
+    /// A carousel pane's width before the user drags its bar, in
+    /// thousandths of the view's width.
+    #[must_use]
+    pub fn default_bar_permille() -> u32 {
+        250
+    }
+
+    /// The side panes of `card`, if any were ever set.
+    #[must_use]
+    pub fn panes_of(&self, card: &PinTarget) -> Option<&CardPanes> {
+        self.panes.iter().find(|p| p.card == *card)
     }
 
     /// An empty set called `name`.
@@ -843,6 +974,11 @@ impl WorkingSet {
             running_only: false,
             card_scale: Self::default_card_scale(),
             active_document: None,
+            layout: SetLayout::Grid,
+            shown: None,
+            panes: Vec::new(),
+            left_permille: Self::default_bar_permille(),
+            right_permille: Self::default_bar_permille(),
         }
     }
 }

@@ -625,6 +625,7 @@ mod tests {
             running_only: false,
             card_scale: WorkingSet::default_card_scale(),
             active_document: None,
+            ..WorkingSet::default()
         });
         store.save_views(&views).unwrap();
         assert_eq!(store.load_all().unwrap().views, views);
@@ -677,6 +678,7 @@ mod tests {
             running_only: false,
             card_scale: WorkingSet::default_card_scale(),
             active_document: None,
+            ..WorkingSet::default()
         }
     }
 
@@ -715,6 +717,60 @@ mod tests {
         let old = store.load_all().unwrap().views;
         assert_eq!(old.sets[0].rule, None);
         assert!(old.sets[0].dismissed.is_empty());
+    }
+
+    #[test]
+    fn a_carousel_round_trips_and_a_v10_set_reads_as_a_grid() {
+        use crate::core::{
+            ActiveDocument, CardPanes, Pane, PaneContent, ProjectId, SetLayout, WorkingSet,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        let mut views = Views::default();
+        let mut set = set_in(SpaceId::DEFAULT);
+        let card = set.items[0].target.clone();
+        set.layout = SetLayout::Carousel;
+        set.shown = Some(card.clone());
+        set.left_permille = 300;
+        set.right_permille = 420;
+        set.panes.push(CardPanes {
+            card,
+            left: Pane {
+                open: true,
+                content: Some(PaneContent::Document(ActiveDocument {
+                    project: ProjectId::new(),
+                    path: PathBuf::from("/work/a.md"),
+                })),
+            },
+            right: Pane {
+                open: false,
+                content: Some(PaneContent::Edited),
+            },
+        });
+        views.sets.push(set);
+        store.save_views(&views).unwrap();
+        assert_eq!(store.load_all().unwrap().views, views);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("views.json")).unwrap()).unwrap();
+        assert_eq!(written["schema_version"], 11);
+        assert_eq!(written["sets"][0]["layout"], "carousel");
+        assert_eq!(written["sets"][0]["panes"][0]["right"]["content"], "edited");
+        std::fs::write(
+            dir.path().join("views.json"),
+            "{\"schema_version\": 10, \"sets\": [{\"name\": \"Old\", \"items\": []}]}",
+        )
+        .unwrap();
+        let old = store.load_all().unwrap().views;
+        assert_eq!(old.sets[0].layout, SetLayout::Grid);
+        assert_eq!(old.sets[0].shown, None);
+        assert!(old.sets[0].panes.is_empty());
+        assert_eq!(
+            (old.sets[0].left_permille, old.sets[0].right_permille),
+            (
+                WorkingSet::default_bar_permille(),
+                WorkingSet::default_bar_permille()
+            )
+        );
     }
 
     #[test]

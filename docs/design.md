@@ -825,7 +825,7 @@ Known gaps:
 A working set is the user's own grid of cards from any project:
 sessions of every kind and files. There can be any number; each has an
 id (`SetId`) and a name. They live in `views.json` in the data
-directory (schema version `VIEWS_SCHEMA_VERSION`, now 2: v1 sets had no
+directory (schema version `VIEWS_SCHEMA_VERSION`, now 11: v1 sets had no
 id and get one on load; atomic write with `.bak`; a file from a newer
 build is kept and never written over). An item is a target (a record
 id, or a project id and a relative path) and a rectangle in grid units;
@@ -883,6 +883,42 @@ file cards are loaded per path and reloaded when the file changes.
 A hand set can also hold one active document card (2026-12-09), which
 shows the file a path link on a session's answer or a standing agent's
 items last named: see "Active document card".
+
+Carousel (2026-12-10). Any set, hand or rule, can be drawn as a
+carousel instead of a grid (the header's Grid | Carousel switch,
+`SetSetLayout`): a strip naming every card in `set_cards` order (the
+shown one lit, a session that `counts_as_waiting` marked), the shown
+card at full size between two side panes, and a bar between each pane
+and the card. A session card is the session's own page; a file, active
+document or items card is the card the grid draws. The shown card,
+each card's panes (`CardPanes`: open or closed, and a document,
+another session of the set, the shown agent's edited files with a
+diff, or a standing agent's items) and the two bars' places in
+thousandths of the view's width are on the set (`views.json` v11; a
+v10 file reads as a grid). The shown card has one writer,
+`activate_card`: a click on a chip, a step (Left and Right along the
+strip, at the edge nothing moves), the stick's flick and next waiting
+save it; a card that left the set falls back to the first. Dispatch's
+`set.sync` replaces only `items`, so the view survives its redraws. A
+session is never drawn twice: the chooser does not offer the card's
+own session and the core refuses it, or the other open pane's. A
+session in a pane never shows the raw pane, whose flag is one for
+every session view. A file link in the shown session goes to the set
+(`OpenFileLink`): an open document pane takes it, else a free pane
+(open on its chooser, then closed; right first) opens with it, else the
+document view as on a grid. Widths are one pure function
+(`core::carousel::widths`, `MIN_PANE` 200, `MIN_CARD` 320, `BAR` 6): a
+pane folds, its content kept, only when the card and the open panes do
+not fit at their least widths, the right first; otherwise the wider
+pane gives way to the card. The keys are in the README's Keys list;
+the chords (Cmd+[, Cmd+], Cmd+Shift+H, L, Y) work with a text field
+or terminal focused.
+
+Known gaps: no game controller beyond the stick's steps; no web page
+pane (the Mac has no web view); the remote port and the headset do not
+see the view (`SetView` has no layout field); an items card is never
+marked waiting on the strip; the least widths have not yet been seen
+on the owner's display.
 
 ## Clone session status (2026-09-15)
 
