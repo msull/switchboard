@@ -251,13 +251,14 @@ fn showing(harness: &mut Harness<'static, SwitchboardApp>, view: View) {
     harness.run_steps(2);
 }
 
-/// Every action a test's clicks dispatched, without the per-frame ticks.
+/// Every action a test's clicks dispatched, without the per-frame ticks
+/// and a session view's width measurements.
 fn actions(harness: &Harness<'static, SwitchboardApp>) -> Vec<AppAction> {
     harness
         .state()
         .dispatched
         .iter()
-        .filter(|a| **a != AppAction::Tick)
+        .filter(|a| **a != AppAction::Tick && !matches!(a, AppAction::SessionPanesWidth(_)))
         .cloned()
         .collect()
 }
@@ -2417,12 +2418,50 @@ fn a_file_an_agent_names_is_a_link_that_opens_it_at_the_line() {
         .unwrap()
         .click();
     harness.run_steps(2);
-    assert!(actions(&harness).contains(&AppAction::ShowFileRef {
-        record: id,
+    assert!(actions(&harness).contains(&AppAction::OpenSessionFileLink {
+        holder: id,
+        from: id,
         path: dir.path().join("src/core/action.rs"),
         line: Some(1629),
     }));
-    // The document view names the line under the title.
+    // The session view's right pane opens with it at the line.
+    let right = harness
+        .state()
+        .core()
+        .views()
+        .session_panes_of(id)
+        .unwrap()
+        .right
+        .clone();
+    assert!(right.open);
+    assert_eq!(right.line, Some(1629));
+    // With both panes taken, the document view opens it and names the
+    // line under the title.
+    for (slot, content) in [
+        (
+            switchboard::core::PaneSlot::Left,
+            switchboard::core::PaneContent::Session(ids.agent),
+        ),
+        (
+            switchboard::core::PaneSlot::Right,
+            switchboard::core::PaneContent::Edited,
+        ),
+    ] {
+        harness
+            .state_mut()
+            .dispatch(AppAction::SetSessionPaneContent {
+                record: id,
+                slot,
+                content: Some(content),
+            });
+    }
+    harness.run_steps(2);
+    harness
+        .query_all_by_role(Role::Link)
+        .find(|n| n.accesskit_node().label().as_deref() == Some("src/core/action.rs:1629"))
+        .unwrap()
+        .click();
+    harness.run_steps(2);
     harness.get_by_label(&format!(
         "{}:1629",
         dir.path().join("src/core/action.rs").display()
@@ -11062,4 +11101,324 @@ fn the_conversation_gets_its_lines_at_both_window_sizes() {
     );
     let (_, page, line) = measure_scene(false, false);
     assert!(page / line >= 41.0, "{:.1} lines on the page", page / line);
+}
+
+// --- a session view's own side panes
+
+/// The claude agent's session view, alone, the plain message box on,
+/// the window 1600 wide; the claude agent's id and the codex agent's,
+/// which is of the same project.
+fn session_with_panes(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    ids: &Seeded,
+    cwd: Option<PathBuf>,
+) -> (RecordId, RecordId) {
+    plain_message_box(harness);
+    let claude = seed_claude_at(harness, ids, cwd);
+    harness.set_size(egui::vec2(1600.0, 900.0));
+    showing(harness, View::Session(claude));
+    harness.state_mut().dispatched.clear();
+    (claude, ids.agent)
+}
+
+/// Put `content` in pane `slot` of `record`'s view, as the chooser does.
+fn session_pane_with(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    record: RecordId,
+    slot: switchboard::core::PaneSlot,
+    content: switchboard::core::PaneContent,
+) {
+    harness
+        .state_mut()
+        .dispatch(AppAction::SetSessionPaneContent {
+            record,
+            slot,
+            content: Some(content),
+        });
+    harness.run_steps(2);
+    harness.state_mut().dispatched.clear();
+}
+
+fn toggle_rect(harness: &Harness<'static, SwitchboardApp>, name: &str) -> egui::Rect {
+    harness.get_by_role_and_label(Role::Button, name).rect()
+}
+
+#[test]
+fn a_session_view_has_pane_toggles_at_its_header_ends_and_a_carousel_card_none() {
+    let (mut harness, ids) = harness();
+    let (_claude, _) = session_with_panes(&mut harness, &ids, None);
+    for width in [1600.0, 1000.0, 700.0] {
+        harness.set_size(egui::vec2(width, 900.0));
+        harness.run_steps(3);
+        let left = toggle_rect(&harness, "Left pane");
+        let right = toggle_rect(&harness, "Right pane");
+        // The rail names it too, further left.
+        let title = harness
+            .query_all_by_label("claude-agent")
+            .map(|n| n.rect())
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap();
+        // On one row, the left before the title, the right at the far
+        // end.
+        assert!(left.right() <= title.left(), "{width}: {left:?} {title:?}");
+        assert!(right.left() > title.right(), "{width}: {right:?} {title:?}");
+        assert!((left.center().y - right.center().y).abs() < 4.0, "{width}");
+        assert!(right.right() > width - 120.0, "{width}: {right:?}");
+    }
+    // A card on a carousel draws none of its own: the strip has them.
+    let (mut harness, ids) = harness_fresh();
+    carousel_of_two(&mut harness, &ids);
+    assert_eq!(
+        harness
+            .query_all_by_role_and_label(Role::Button, "Left pane")
+            .count(),
+        1
+    );
+}
+
+fn harness_fresh() -> (Harness<'static, SwitchboardApp>, Seeded) {
+    harness()
+}
+
+#[test]
+fn a_session_pane_toggle_and_its_chords_toggle_and_bare_keys_do_not() {
+    let (mut harness, ids) = harness();
+    let (claude, _) = session_with_panes(&mut harness, &ids, None);
+    harness
+        .get_by_role_and_label(Role::Button, "Left pane")
+        .click();
+    harness.run_steps(2);
+    assert!(actions(&harness).contains(&AppAction::ToggleSessionPane {
+        record: claude,
+        slot: switchboard::core::PaneSlot::Left,
+    }));
+    // The open pane draws its chooser.
+    harness.get_by_label("Choose what this pane shows, or click a file path on the card.");
+    harness.state_mut().dispatched.clear();
+    harness
+        .get_by_role_and_label(Role::MultilineTextInput, "Message")
+        .focus();
+    harness.run_steps(2);
+    for key in [egui::Key::H, egui::Key::L, egui::Key::Y] {
+        harness.key_press(key);
+        harness.run_steps(2);
+    }
+    assert!(
+        !actions(&harness).iter().any(|a| matches!(
+            a,
+            AppAction::ToggleSessionPane { .. }
+                | AppAction::StepCard(_)
+                | AppAction::NextWaitingCard
+        )),
+        "{:?}",
+        actions(&harness)
+    );
+    for (key, slot) in [
+        (egui::Key::H, switchboard::core::PaneSlot::Left),
+        (egui::Key::L, switchboard::core::PaneSlot::Right),
+    ] {
+        harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, key);
+        harness.run_steps(2);
+        assert!(
+            actions(&harness).contains(&AppAction::ToggleSessionPane {
+                record: claude,
+                slot
+            }),
+            "{:?}",
+            actions(&harness)
+        );
+    }
+    // Cmd+Shift+Y is the carousel's alone.
+    harness.state_mut().dispatched.clear();
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Y,
+    );
+    harness.run_steps(2);
+    assert!(!actions(&harness).contains(&AppAction::NextWaitingCard));
+}
+
+#[test]
+fn a_session_in_a_session_pane_draws_whole_without_its_raw_pane_and_links_go_to_the_panes() {
+    let (mut harness, ids) = harness();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "# Notes\n").unwrap();
+    let (claude, codex) = session_with_panes(&mut harness, &ids, Some(dir.path().to_path_buf()));
+    session_pane_with(
+        &mut harness,
+        claude,
+        switchboard::core::PaneSlot::Left,
+        switchboard::core::PaneContent::Session(codex),
+    );
+    harness.get_by_label("SESSION");
+    assert_eq!(message_fields(&harness).len(), 2);
+    // Only the session itself offers the raw pane, and only it has the
+    // pane toggles.
+    assert_eq!(harness.query_all_by_label("Terminal").count(), 1);
+    assert_eq!(
+        harness
+            .query_all_by_role_and_label(Role::Button, "Right pane")
+            .count(),
+        1
+    );
+    let mut conversation = two_turns();
+    conversation.turns[1].final_text = "See `notes.md` for it.".into();
+    harness.state_mut().conversations.seed(claude, conversation);
+    harness.run_steps(2);
+    harness
+        .query_all_by_role(Role::Link)
+        .find(|n| n.accesskit_node().label().as_deref() == Some("notes.md"))
+        .expect("the path is a link")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        actions(&harness).contains(&AppAction::OpenSessionFileLink {
+            holder: claude,
+            from: claude,
+            path: dir.path().join("notes.md"),
+            line: None,
+        }),
+        "{:?}",
+        actions(&harness)
+    );
+    // The right pane took it, and the view stayed on the session.
+    assert_eq!(harness.state().core().view(), View::Session(claude));
+    let panes = harness
+        .state()
+        .core()
+        .views()
+        .session_panes_of(claude)
+        .cloned()
+        .unwrap();
+    assert!(panes.right.open);
+    harness.get_by_label("DOCUMENT · BETA");
+}
+
+#[test]
+fn dragging_a_session_bar_saves_its_place_once_on_release() {
+    let (mut harness, ids) = harness();
+    let (claude, _) = session_with_panes(&mut harness, &ids, None);
+    harness.state_mut().dispatch(AppAction::ToggleSessionPane {
+        record: claude,
+        slot: switchboard::core::PaneSlot::Left,
+    });
+    harness.run_steps(2);
+    harness.state_mut().dispatched.clear();
+    let bar = harness
+        .get_by_role_and_label(Role::Splitter, "Resize left pane")
+        .rect();
+    let from = bar.center();
+    drag(&mut harness, from, egui::pos2(from.x + 150.0, from.y));
+    let saved: Vec<u32> = actions(&harness)
+        .iter()
+        .filter_map(|a| match a {
+            AppAction::SetSessionBar { permille, .. } => Some(*permille),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(
+        harness.state().core().views().session_left_permille
+            > switchboard::core::WorkingSet::default_bar_permille()
+    );
+}
+
+/// The request each pane last scrolled for, as the UI keeps it.
+fn scrolled(
+    harness: &Harness<'static, SwitchboardApp>,
+    claude: RecordId,
+) -> Option<(PathBuf, Option<u32>, u64)> {
+    harness
+        .state()
+        .ui_state
+        .pane_lines
+        .get(&(
+            switchboard::core::PaneHolder::Session(claude),
+            switchboard::core::PaneSlot::Right,
+        ))
+        .cloned()
+}
+
+#[test]
+fn a_link_at_a_line_scrolls_its_pane_once_per_click() {
+    let (mut harness, ids) = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let text = (1..=300).fold(String::new(), |t, n| t + "line " + &n.to_string() + "\n");
+    std::fs::write(dir.path().join("long.rs"), text).unwrap();
+    let (claude, _) = session_with_panes(&mut harness, &ids, Some(dir.path().to_path_buf()));
+    let path = dir.path().join("long.rs");
+    let link = AppAction::OpenSessionFileLink {
+        holder: claude,
+        from: claude,
+        path: path.clone(),
+        line: Some(250),
+    };
+    harness.state_mut().dispatch(link.clone());
+    harness.run_steps(3);
+    let first = scrolled(&harness, claude).expect("scrolled once");
+    assert_eq!((first.0.clone(), first.1), (path.clone(), Some(250)));
+    // Later frames, a close and re-open, and leaving and coming back do
+    // not ask again.
+    harness.run_steps(3);
+    let toggle = AppAction::ToggleSessionPane {
+        record: claude,
+        slot: switchboard::core::PaneSlot::Right,
+    };
+    harness.state_mut().dispatch(toggle.clone());
+    harness.run_steps(2);
+    harness.state_mut().dispatch(toggle);
+    harness.run_steps(2);
+    showing(&mut harness, View::Board(ids.beta));
+    showing(&mut harness, View::Session(claude));
+    harness.run_steps(2);
+    assert_eq!(scrolled(&harness, claude), Some(first.clone()));
+    // A second click on the same link is a new request.
+    harness.state_mut().dispatch(link);
+    harness.run_steps(3);
+    let second = scrolled(&harness, claude).unwrap();
+    assert_eq!(second.2, first.2 + 1);
+}
+
+#[test]
+fn with_the_files_side_open_a_narrow_session_view_folds_a_pane_and_keeps_the_side() {
+    let (mut harness, ids) = harness();
+    let (claude, codex) = session_with_panes(&mut harness, &ids, None);
+    harness.state_mut().dispatch(AppAction::SetFilesOpen(true));
+    session_pane_with(
+        &mut harness,
+        claude,
+        switchboard::core::PaneSlot::Left,
+        switchboard::core::PaneContent::Edited,
+    );
+    session_pane_with(
+        &mut harness,
+        claude,
+        switchboard::core::PaneSlot::Right,
+        switchboard::core::PaneContent::Session(codex),
+    );
+    let measured = |harness: &Harness<'static, SwitchboardApp>| {
+        harness
+            .state()
+            .core()
+            .pane_width(switchboard::core::PaneHolder::Session(claude))
+    };
+    harness.run_steps(2);
+    let window = 1600.0;
+    let beside = window - measured(&harness);
+    // Both open need the card's least width and two panes and bars.
+    let fold = switchboard::core::carousel::MIN_CARD
+        + 2.0 * (switchboard::core::carousel::MIN_PANE + switchboard::core::carousel::BAR);
+    for (offset, drawn) in [(1.0, true), (-1.0, false)] {
+        harness.set_size(egui::vec2(fold + beside + offset, 900.0));
+        harness.run_steps(3);
+        let carried = measured(&harness);
+        assert_eq!(carried >= fold, drawn, "{carried} against {fold}");
+        assert_eq!(
+            harness.query_by_label("Resize right pane").is_some(),
+            drawn,
+            "at {carried}"
+        );
+        harness.get_by_label("Resize left pane");
+        harness.get_by_label("Find");
+    }
 }

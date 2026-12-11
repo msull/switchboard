@@ -1,0 +1,1 @@
+Added: A session view has the carousel's two resizable side panes (a document, another session of the project, its edited files, a standing agent's items), toggled from the ends of its header or with Cmd+Shift+H and Cmd+Shift+L, and a file link in the session opens in one at its line.

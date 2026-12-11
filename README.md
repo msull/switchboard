@@ -100,15 +100,17 @@ windows of their own and where each window sits, where the main
 window sits, the zoom of each display, the workflow round cap and the
 user's workflow definitions, and the environment sets: each set's
 variables, which of them are secret, and its AWS method),
-`views.json` (schema v11: the workspaces, and the working sets: each
+`views.json` (schema v12: the workspaces, and the working sets: each
 one's name, workspace, which sessions, files, items cards and active
 document card are on it, the file that active document card follows
 (kept while the card is off), and where each card sits on its grid;
 whether it is drawn as a grid or a carousel, the card the carousel
 shows, each card's two side panes (open or closed, and what each
 shows: a document, another session, the shown session's edited files
-or a standing agent's items) and the two bars' places as thousandths
-of the view's width,
+or a standing agent's items, and for a document the line a link
+named) and the two bars' places as thousandths of the view's width;
+each session view's own two side panes, kept apart from any set's, and
+one pair of bar places for every session view,
 with a `.bak`; a set made in the global
 workspace, "Everywhere", is in no real workspace and may hold cards
 from all of them; a rule set stores its rule, such as "active in the
@@ -430,6 +432,9 @@ Dev aids, all environment variables:
   when no set is named), `carousel-pane-document left|right <project>
   <relative path>` and `carousel-pane-edited left|right` (the shown
   card's pane on the set on screen, or the first, opened with that),
+  `session-pane-document <session> left|right <project> <relative path>`
+  and `session-pane-edited <session> left|right` (that session view's
+  own pane opened with that),
   `activate-card <session>` (that session becomes the shown card),
   `arrange`, `show-message`, `clone-session`,
   `discard-to`, `undo-discard`, `review-plan`, `show-review`,
@@ -484,8 +489,10 @@ carousel:
 - Board and session: Cmd+B Files, Cmd+R Run, Cmd+N Notes (session
   only).
 - Session: Cmd+Shift+P its own window, Cmd+. Escape to the agent,
-  Cmd+T the raw pane; in the message box Enter or Cmd+Enter sends and
-  Shift+Enter is a new line.
+  Cmd+T the raw pane, Cmd+Shift+H the left pane and Cmd+Shift+L the
+  right pane (also the two toggles at the ends of the header's first
+  row; no other carousel key); in the message box Enter or Cmd+Enter
+  sends and Shift+Enter is a new line.
 - Session window: Cmd+W closes it, Cmd+., Cmd+T and Cmd+B, Cmd+R,
   Cmd+N as in the main window.
 - Working set grid, with nothing focused: H, J, K, L or the arrows move
@@ -521,7 +528,7 @@ src/core/
   items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time, an event or a ticket), a Send of several answers, answers in the owner's own words (`tap_own`, `typed_own`) and a message, recorded in one save before it is typed, held until the agent is between turns and joined with a later Send (`HeldSend`), and refused whole when one part cannot go (`item_send`, `item_send_blocked`, `item_tap_gate`, `item_agent_gate`, `typed_batch`, `SEND_MAX`), the board's groups and "other" choice (`item_board`), the closed list (`closed_items`), the card's history lines (`card_history`), the amended mark and its seen count (`amended_since_seen`, `ItemSeen`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set (on a carousel the shown card, saved on the set; steps along the strip), Z's radial menu, the session C holds open
-  carousel.rs            a working set as a carousel: the side panes' and card's widths (`widths`, `MIN_PANE`, `MIN_CARD`, `BAR`; the right pane folds first), the panes' actions (a session already drawn refused), next session waiting in strip order, a file link into a document or free pane, the edited files' diffs held per session and path
+  carousel.rs            the side panes of a working set's carousel and of a session view (`PaneHolder`): the panes' and card's widths (`widths`, `MIN_PANE`, `MIN_CARD`, `BAR`; the right pane folds first), the panes' actions for either holder (a session already drawn refused), the measured width per holder, next session waiting in strip order, a file link into a document or free pane at its line (`pane_for_link`), the edited files' diffs held per session and path
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
   env.rs                 environment resolution for a new session: global variables, opted-in .env files, the project's own; secrets by account name
   file_refs.rs           file paths in an agent's prose as links: finder, rewrite given which name a file, per-message cache; the files a conversation's tool calls wrote (`written_files`)
@@ -606,11 +613,12 @@ src/ui/
   diff.rs                a changed file's diff on the ticket page: highlighted hunks beside a line-number gutter, changed rows tinted, folds, a new-side number opens the file; the same hunks bare for a carousel's edited-files pane (`plain`)
   ticket.rs              one ticket's page: header, pending decisions pinned, tabs for timeline, issue, plan with its review rounds, notes, code review, branch changes read on a thread with a file's diff under its row, and usage (tokens by model, then each attempt's sessions with their time, read from the runner once per change of the ticket); the owner's feedback on a pending finalize pinned above the plan
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
-  session.rs             session view: header (title, actions with Stop agent, toggles, More with the directory, id and commands; one row when wide), embedded terminal or conversation + message box
+  session.rs             session view: header (the pane toggles at the ends of its first row, title, actions with Stop agent, toggles, More with the directory, id and commands; one row when wide), embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
   items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires) and Done today, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
   working_set.rs         a working set: the user's grid of session, file and active document cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls; the Grid | Carousel switch
-  carousel.rs            a working set as a carousel: one top row (a toggle for each pane at its ends, name, Grid | Carousel, count, the strip of cards with the shown one lit and a waiting session marked, the set's More), the shown card at full size (a session's page), a side pane each way in a region of its own (a document, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the draggable bars, the folded-pane note
+  carousel.rs            a working set as a carousel: one top row (a toggle for each pane at its ends, name, Grid | Carousel, count, the strip of cards with the shown one lit and a waiting session marked, the set's More), the shown card at full size (a session's page) between the shared panes
+  panes.rs               the side panes either side of a card, shared by the carousel and the session view: the measured widths, a side pane each way in a region of its own (a document, marked and scrolled once to a link's line, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the pane toggles, the draggable bars, the folded-pane note
   card_links.rs          file path links on a working set's cards (a session's rendered answer, an items card's bodies and detail): the cards' own link cache by card and text, dotenv files never linked, a click sent as `OpenFileLink`
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation
 assets/fonts/            Source Serif 4 (Regular, Semibold, Italic; OFL), embedded by theme.rs

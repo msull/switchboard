@@ -20,8 +20,8 @@ use super::{DrawCtx, GAP, Renaming, UiState, theme};
 use crate::adapters::files::existing_file;
 use crate::core::file_refs;
 use crate::core::{
-    AgentKind, AppAction, CardState, Composer, PinTarget, RecordId, ResumeHandle, SessionKind,
-    SessionRecord, Standing, View,
+    AgentKind, AppAction, CardState, Composer, PaneHolder, PaneSlot, PinTarget, RecordId,
+    ResumeHandle, SessionKind, SessionRecord, Standing, View,
 };
 use crate::ports::host::HostId;
 use crate::ports::transcript::{
@@ -156,13 +156,13 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     let running = cx.core.is_running(record.id);
     questions(cx, ui, record);
     if ui.available_width() < COMPACT_HEADER {
-        ui.horizontal(|ui| title_row(cx, ui, record, &state));
+        first_row(cx, ui, record, &state);
         ui.horizontal(|ui| {
             header_toggles(cx, ui, record, false);
             header_more(cx, ui, record, true);
         });
     } else if ui.available_width() < TIGHT_HEADER {
-        ui.horizontal(|ui| title_row(cx, ui, record, &state));
+        first_row(cx, ui, record, &state);
         ui.horizontal_wrapped(|ui| {
             header_actions(cx, ui, record, running, false);
             header_toggles(cx, ui, record, false);
@@ -171,10 +171,12 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     } else {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                pane_toggle(cx, ui, record, PaneSlot::Right);
                 header_more(cx, ui, record, false);
                 header_toggles(cx, ui, record, true);
                 header_actions(cx, ui, record, running, true);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    pane_toggle(cx, ui, record, PaneSlot::Left);
                     title_row(cx, ui, record, &state);
                 });
             });
@@ -183,6 +185,39 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     if !matches!(record.kind, SessionKind::Agent(_)) {
         page_meta(cx, ui, record);
     }
+}
+
+/// The header's first row when the actions go below it: the left pane's
+/// toggle, the title, and the right pane's toggle at the right edge.
+fn first_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, state: &CardState) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pane_toggle(cx, ui, record, PaneSlot::Right);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                pane_toggle(cx, ui, record, PaneSlot::Left);
+                title_row(cx, ui, record, state);
+            });
+        });
+    });
+}
+
+/// A session view's toggle for its pane `slot`, at that end of the
+/// header's first row. Drawn only on the session's own view, never for a
+/// card on a carousel (the strip has them) or a session in a pane.
+fn pane_toggle(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, slot: PaneSlot) {
+    let holder = PaneHolder::Session(record.id);
+    if cx.state.pane_holder != Some(holder) || cx.state.in_pane == Some(record.id) {
+        return;
+    }
+    let open = cx
+        .core
+        .holder_panes(holder, &PinTarget::Session(record.id))
+        .is_some_and(|p| p.slot(slot).open);
+    let folded = match slot {
+        PaneSlot::Left => cx.state.pane_folded[0],
+        PaneSlot::Right => cx.state.pane_folded[1],
+    };
+    super::panes::pane_toggle(cx, ui, holder, slot, open, folded);
 }
 
 /// A shell's, command's or service's one meta line: its kind, its
@@ -866,13 +901,19 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
 }
 
 /// A file path clicked in a conversation. On a carousel the link goes
-/// to the set, which may show it in a side pane; elsewhere it opens the
-/// document view.
+/// to the set, and on a session view to its panes, either of which may
+/// show it in a side pane; elsewhere it opens the document view.
 fn open_file_link(cx: &mut DrawCtx<'_>, record: RecordId, path: PathBuf, line: Option<u32>) {
-    match cx.state.carousel_set {
-        Some(set) => cx.dispatch(AppAction::OpenFileLink {
+    match cx.state.pane_holder {
+        Some(PaneHolder::Set(set)) => cx.dispatch(AppAction::OpenFileLink {
             set,
             from: crate::core::PinTarget::Session(record),
+            path,
+            line,
+        }),
+        Some(PaneHolder::Session(holder)) => cx.dispatch(AppAction::OpenSessionFileLink {
+            holder,
+            from: record,
             path,
             line,
         }),

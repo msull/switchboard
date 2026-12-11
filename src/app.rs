@@ -1589,7 +1589,11 @@ impl SwitchboardApp {
                 .map(|s| s.id)
                 .collect(),
             View::Board(p) => self.core.sessions_sorted(p).iter().map(|s| s.id).collect(),
-            View::Session(id) => vec![id],
+            // The sessions the view's open panes show are on screen
+            // too: a conversation refresh, no snapshot.
+            View::Session(id) => std::iter::once(id)
+                .chain(self.core.session_pane_sessions(id))
+                .collect(),
             View::Document(..) | View::Workflow(_) | View::Dispatch | View::Ticket(_) => Vec::new(),
             View::WorkingSet(set) => self.core.working_set_sessions(set),
         };

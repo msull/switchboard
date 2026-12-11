@@ -127,6 +127,8 @@ const EXTRA_LINES: &[&str] = &[
     "set-layout",
     "carousel-pane-document",
     "carousel-pane-edited",
+    "session-pane-document",
+    "session-pane-edited",
     "activate-card",
 ];
 
@@ -533,6 +535,8 @@ const CARD_LINES: &[&str] = &[
     "set-layout",
     "carousel-pane-document",
     "carousel-pane-edited",
+    "session-pane-document",
+    "session-pane-edited",
     "activate-card",
 ];
 
@@ -662,7 +666,8 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
 
 /// The carousel: a set's layout, the shown card, and a side pane of it
 /// opened with a document or the shown session's edited files. The
-/// pane lines work on the set on screen, else the first.
+/// carousel's pane lines work on the set on screen, else the first; the
+/// session lines on the named session's own view.
 fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     let slot = |word: &str| match word {
         "left" => Ok(crate::core::PaneSlot::Left),
@@ -695,6 +700,29 @@ fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         }
         ["carousel-pane-edited", side] => {
             pane_content(app, slot(side)?, crate::core::PaneContent::Edited)?;
+        }
+        // A session view's own pane, whether or not it is on screen.
+        ["session-pane-document", name, side, p, rel] => {
+            let record = session(app, name)?;
+            let (project, root) = project(app, p)?;
+            app.dispatch(AppAction::SetSessionPaneContent {
+                record,
+                slot: slot(side)?,
+                content: Some(crate::core::PaneContent::Document(
+                    crate::core::ActiveDocument {
+                        project,
+                        path: root.join(rel),
+                    },
+                )),
+            });
+        }
+        ["session-pane-edited", name, side] => {
+            let record = session(app, name)?;
+            app.dispatch(AppAction::SetSessionPaneContent {
+                record,
+                slot: slot(side)?,
+                content: Some(crate::core::PaneContent::Edited),
+            });
         }
         // The session named becomes the shown card of the set on screen.
         ["activate-card", name] => {
@@ -747,7 +775,12 @@ fn pane_content(
 fn card_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         [
-            "set-layout" | "carousel-pane-document" | "carousel-pane-edited" | "activate-card",
+            "set-layout"
+            | "carousel-pane-document"
+            | "carousel-pane-edited"
+            | "session-pane-document"
+            | "session-pane-edited"
+            | "activate-card",
             ..,
         ] => carousel_step(app, w),
         ["add-items-to-working-set", agent, set @ ..] => {

@@ -6370,6 +6370,54 @@ Known gaps:
 - The panel's dragged height is not kept across launches (eframe
   persistence is off).
 
+## Side panes on the session view (2026-12-11)
+
+Built (#517): a session's view in the main window has the carousel's
+two side panes, with their bars, chooser, toggles and Cmd+Shift+H and
+Cmd+Shift+L. The drawing is shared: `ui/panes.rs` holds the columns
+`[left | bar | card | bar | right]`, the panes, the chooser, the bars
+and the toggles, and the carousel and the session view both call it.
+`PaneHolder` (a set or a session) is the one name for whose panes they
+are in the core and the UI.
+
+- **Stored.** `views.json` v12 adds `session_panes` (one `CardPanes`
+  per session whose panes were ever touched, its card the session
+  itself), one pair of bar places for every session view, and
+  `Pane.line`, the line a link named for a document pane. A session on
+  a carousel and the same session opened alone keep two states. A v11
+  file reads with none, through serde defaults; the bump keeps an older
+  build from dropping them. A removed session's entry is pruned with
+  the set's stale cards.
+- **The chooser.** A lone session has no strip, so a session pane
+  offers the sessions of the session's project as its board lists them,
+  the session's own edited files as documents, its edited files and its
+  own standing agent's items. The session itself and what the other
+  open pane shows are refused, as on a carousel.
+- **Links.** A file path clicked in the session, or in a session shown
+  in its pane, goes into a pane by the carousel's order (an open
+  document pane, an open chooser, a closed pane; a folded one never),
+  now with its line, which the pane's text marks and scrolls to once
+  per click. With no pane free it opens the document view as before.
+  The carousel's own links keep their line too.
+- **Width.** The measured width is kept per holder, so a set's and a
+  session's do not overwrite each other. With the Files side open the
+  panes fold by the same rule; the side never folds.
+- **Keys.** Only the two pane chords are bound on a session view: the
+  carousel's previous, next and next-waiting keys step a strip a lone
+  session has not got.
+
+Known gaps:
+
+- A session's own window (`popout.rs`) has no panes in this cut. The
+  width is kept per holder, so a later cut can add a holder for it
+  without colliding.
+- The line a pane scrolls to is drawn only for a text file: Markdown,
+  PDF and other bodies ignore it.
+- The remote port and the headset do not show the panes in this cut:
+  the panes are a Mac session-view feature only.
+- The edited-files pane needs a git checkout to show a diff, in the
+  session view as in the carousel.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

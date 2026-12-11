@@ -1,6 +1,7 @@
 //! A working set drawn as a carousel: one card at full size between two
-//! side panes. Here are the panes' widths, the transitions that change
-//! the panes, and the diffs the edited-files pane reads. The layout is
+//! side panes, and a session view with the same two panes. Here are the
+//! panes' widths, the transitions that change the panes of either
+//! holder, and the diffs the edited-files pane reads. The layout is
 //! one pure function, so the drawn widths and a dragged bar agree.
 
 use std::collections::HashSet;
@@ -9,8 +10,8 @@ use std::time::SystemTime;
 
 use super::action::{AppAction, AppCore, Effect, Out, View};
 use super::model::{
-    ActiveDocument, CardPanes, Pane, PaneContent, PaneSlot, PinTarget, ProjectId, RecordId, SetId,
-    SetLayout, WorkingSet,
+    ActiveDocument, CardPanes, Pane, PaneContent, PaneHolder, PaneSlot, PinTarget, ProjectId,
+    RecordId, SetLayout, WorkingSet,
 };
 use crate::ports::changes::FileDiff;
 
@@ -174,8 +175,8 @@ fn clashes(card: &PinTarget, other: &Pane, content: &PaneContent) -> bool {
 
 /// Whether opening the closed pane `slot` of `card` would draw its kept
 /// content a second time beside the other pane.
-fn reopen_clashes(ws: &WorkingSet, card: &PinTarget, slot: PaneSlot) -> bool {
-    ws.panes_of(card).is_some_and(|panes| {
+fn reopen_clashes(panes: Option<&CardPanes>, card: &PinTarget, slot: PaneSlot) -> bool {
+    panes.is_some_and(|panes| {
         let pane = panes.slot(slot);
         !pane.open
             && pane
@@ -185,34 +186,83 @@ fn reopen_clashes(ws: &WorkingSet, card: &PinTarget, slot: PaneSlot) -> bool {
     })
 }
 
+/// Which pane a file link goes into, given the two panes, their bars and
+/// the width the holder was last drawn at (`None`: not yet measured,
+/// read as "fits"): an open document pane (left, then right), else an
+/// open chooser (right, then left), else a closed pane (right, then
+/// left). A pane the view is too narrow to draw is never chosen.
+#[must_use]
+pub fn pane_for_link(
+    left: &Pane,
+    right: &Pane,
+    left_permille: u32,
+    right_permille: u32,
+    width: Option<f32>,
+) -> Option<PaneSlot> {
+    let slot_of = |s: PaneSlot| match s {
+        PaneSlot::Left => left,
+        PaneSlot::Right => right,
+    };
+    let drawn = |slot: PaneSlot| {
+        let Some(total) = width else {
+            return true;
+        };
+        let open = |s: PaneSlot| s == slot || slot_of(s).open;
+        let w = widths(
+            total,
+            open(PaneSlot::Left).then_some(left_permille),
+            open(PaneSlot::Right).then_some(right_permille),
+        );
+        match slot {
+            PaneSlot::Left => !w.left_folded,
+            PaneSlot::Right => !w.right_folded,
+        }
+    };
+    let order: [(PaneSlot, Fits); 6] = [
+        (PaneSlot::Left, holds_document),
+        (PaneSlot::Right, holds_document),
+        (PaneSlot::Right, shows_chooser),
+        (PaneSlot::Left, shows_chooser),
+        (PaneSlot::Right, is_closed),
+        (PaneSlot::Left, is_closed),
+    ];
+    order
+        .iter()
+        .find(|(slot, fits)| fits(slot_of(*slot)) && drawn(*slot))
+        .map(|(slot, _)| *slot)
+}
+
 impl AppCore {
-    /// The carousel's actions, routed from `dispatch`.
+    /// The carousel's and the session view's pane actions, routed from
+    /// `dispatch`.
     pub(super) fn carousel_action(&mut self, action: AppAction, out: &mut Out) {
         match action {
             AppAction::SetSetLayout { set, layout } => {
                 self.update_set(out, set, |s| s.layout = layout);
             }
             AppAction::TogglePane { set, slot } => {
-                if let Some(card) = self.active_card(set) {
-                    // Opening a pane whose kept content the other open
-                    // pane now shows would draw it twice.
-                    let clash = self
-                        .working_set(set)
-                        .is_some_and(|ws| reopen_clashes(ws, &card, slot));
-                    if !clash {
-                        self.update_set(out, set, |s| {
-                            let pane = panes_for(s, &card).slot_mut(slot);
-                            pane.open = !pane.open;
-                        });
-                    }
-                }
+                self.toggle_pane(PaneHolder::Set(set), slot, out);
+            }
+            AppAction::ToggleSessionPane { record, slot } => {
+                self.toggle_pane(PaneHolder::Session(record), slot, out);
             }
             AppAction::SetPaneContent {
                 set,
                 card,
                 slot,
                 content,
-            } => self.set_pane_content(set, &card, slot, content, out),
+            } => self.set_pane_content(PaneHolder::Set(set), &card, slot, content, out),
+            AppAction::SetSessionPaneContent {
+                record,
+                slot,
+                content,
+            } => self.set_pane_content(
+                PaneHolder::Session(record),
+                &PinTarget::Session(record),
+                slot,
+                content,
+                out,
+            ),
             AppAction::SetCarouselBar {
                 set,
                 slot,
@@ -224,7 +274,23 @@ impl AppCore {
                     PaneSlot::Right => s.right_permille = permille,
                 });
             }
-            AppAction::CarouselWidth(total) => self.carousel_width = Some(total),
+            AppAction::SetSessionBar { slot, permille } => {
+                let permille = clamp_bar(permille);
+                self.update_views(out, |v| match slot {
+                    PaneSlot::Left => v.session_left_permille = permille,
+                    PaneSlot::Right => v.session_right_permille = permille,
+                });
+            }
+            AppAction::CarouselWidth(total) => {
+                if let View::WorkingSet(set) = self.view() {
+                    self.pane_widths.insert(PaneHolder::Set(set), total);
+                }
+            }
+            AppAction::SessionPanesWidth(total) => {
+                if let View::Session(record) = self.view() {
+                    self.pane_widths.insert(PaneHolder::Session(record), total);
+                }
+            }
             AppAction::NextWaitingCard => self.next_waiting_card(out),
             AppAction::ReadEditedDiff {
                 record,
@@ -245,50 +311,127 @@ impl AppCore {
         }
     }
 
+    /// The card `holder`'s panes sit beside: a set's shown card, or the
+    /// session itself. `None` when there is none to show.
+    #[must_use]
+    pub fn holder_card(&self, holder: PaneHolder) -> Option<PinTarget> {
+        match holder {
+            PaneHolder::Set(set) => self.active_card(set),
+            PaneHolder::Session(record) => self.session(record).map(|_| PinTarget::Session(record)),
+        }
+    }
+
+    /// `holder`'s panes beside `card`, if any were ever set.
+    #[must_use]
+    pub fn holder_panes(&self, holder: PaneHolder, card: &PinTarget) -> Option<&CardPanes> {
+        match holder {
+            PaneHolder::Set(set) => self.working_set(set)?.panes_of(card),
+            PaneHolder::Session(record) => self.views.session_panes_of(record),
+        }
+    }
+
+    /// `holder`'s two bar places, left then right, in thousandths.
+    #[must_use]
+    pub fn holder_bars(&self, holder: PaneHolder) -> (u32, u32) {
+        match holder {
+            PaneHolder::Set(set) => self.working_set(set).map_or(
+                (
+                    WorkingSet::default_bar_permille(),
+                    WorkingSet::default_bar_permille(),
+                ),
+                |ws| (ws.left_permille, ws.right_permille),
+            ),
+            PaneHolder::Session(_) => (
+                self.views.session_left_permille,
+                self.views.session_right_permille,
+            ),
+        }
+    }
+
+    /// Change `holder`'s panes beside `card`, made empty first if it has
+    /// none yet, and save the views if anything changed.
+    fn update_panes(
+        &mut self,
+        out: &mut Out,
+        holder: PaneHolder,
+        card: &PinTarget,
+        change: impl FnOnce(&mut CardPanes),
+    ) {
+        match holder {
+            PaneHolder::Set(set) => {
+                self.update_set(out, set, |s| change(panes_in(&mut s.panes, card)));
+            }
+            PaneHolder::Session(_) => {
+                self.update_views(out, |v| change(panes_in(&mut v.session_panes, card)));
+            }
+        }
+    }
+
+    /// Open or close `holder`'s pane `slot`, unless opening it would
+    /// draw what it kept a second time.
+    fn toggle_pane(&mut self, holder: PaneHolder, slot: PaneSlot, out: &mut Out) {
+        let Some(card) = self.holder_card(holder) else {
+            return;
+        };
+        // Opening a pane whose kept content the other open pane now
+        // shows would draw it twice.
+        if reopen_clashes(self.holder_panes(holder, &card), &card, slot) {
+            return;
+        }
+        self.update_panes(out, holder, &card, |p| {
+            let pane = p.slot_mut(slot);
+            pane.open = !pane.open;
+        });
+    }
+
     /// Put `content` in `card`'s pane `slot` and open it; `None` empties
     /// it, which shows the chooser. Nothing is drawn twice, so the card's
     /// own session, or a session, the edited files or an agent's items
-    /// the other open pane shows, is refused.
+    /// the other open pane shows, is refused. A line a link named goes.
     fn set_pane_content(
         &mut self,
-        set: SetId,
+        holder: PaneHolder,
         card: &PinTarget,
         slot: PaneSlot,
         content: Option<PaneContent>,
         out: &mut Out,
     ) {
-        let Some(ws) = self.working_set(set) else {
-            return;
+        let shown = match holder {
+            PaneHolder::Set(set) => self.working_set(set).is_some_and(|ws| self.shows(ws, card)),
+            PaneHolder::Session(record) => {
+                self.session(record).is_some() && *card == PinTarget::Session(record)
+            }
         };
-        if !self.shows(ws, card) {
+        if !shown {
             return;
         }
         if let Some(content) = &content
-            && !self.content_fits_pane(ws, card, slot, content)
+            && !self.content_fits_pane(holder, card, slot, content)
         {
             return;
         }
-        self.update_set(out, set, |s| {
-            let pane = panes_for(s, card).slot_mut(slot);
+        self.update_panes(out, holder, card, |p| {
+            let pane = p.slot_mut(slot);
             if content.is_some() {
                 pane.open = true;
             }
             pane.content = content;
+            pane.line = None;
         });
     }
 
-    /// Whether `content` may fill `card`'s pane `slot`: it is not
-    /// already drawn by the card or the other open pane, and a session
-    /// is one of the store.
+    /// Whether `content` may fill `card`'s pane `slot` of `holder`: it is
+    /// not already drawn by the card or the other open pane, and a
+    /// session is one of the store.
     fn content_fits_pane(
         &self,
-        ws: &WorkingSet,
+        holder: PaneHolder,
         card: &PinTarget,
         slot: PaneSlot,
         content: &PaneContent,
     ) -> bool {
-        let beside = ws
-            .panes_of(card)
+        let beside = self
+            .holder_panes(holder, card)
             .map_or_else(Pane::default, |p| p.slot(slot.other()).clone());
         !clashes(card, &beside, content)
             && match content {
@@ -297,51 +440,77 @@ impl AppCore {
             }
     }
 
-    /// The sessions of `set` that `card`'s pane `slot` may show, in
-    /// strip order.
+    /// The sessions `card`'s pane `slot` of `holder` may show: a set's
+    /// session cards in strip order, or for a session view the sessions
+    /// of its project as its board lists them.
     #[must_use]
-    pub fn pane_sessions(&self, set: SetId, card: &PinTarget, slot: PaneSlot) -> Vec<RecordId> {
-        let Some(ws) = self.working_set(set) else {
-            return Vec::new();
+    pub fn pane_sessions(
+        &self,
+        holder: PaneHolder,
+        card: &PinTarget,
+        slot: PaneSlot,
+    ) -> Vec<RecordId> {
+        let candidates: Vec<RecordId> = match holder {
+            PaneHolder::Set(set) => {
+                let Some(ws) = self.working_set(set) else {
+                    return Vec::new();
+                };
+                self.set_cards(ws, self.view_columns())
+                    .iter()
+                    .filter_map(|i| match i.target {
+                        PinTarget::Session(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            PaneHolder::Session(record) => {
+                let Some(project) = self.session(record).map(|s| s.project) else {
+                    return Vec::new();
+                };
+                self.sessions_sorted(project).iter().map(|s| s.id).collect()
+            }
         };
-        self.set_cards(ws, self.view_columns())
-            .iter()
-            .filter_map(|i| match i.target {
-                PinTarget::Session(id)
-                    if self.content_fits_pane(ws, card, slot, &PaneContent::Session(id)) =>
-                {
-                    Some(id)
-                }
-                _ => None,
-            })
+        candidates
+            .into_iter()
+            .filter(|id| self.content_fits_pane(holder, card, slot, &PaneContent::Session(*id)))
             .collect()
     }
 
-    /// The files a document pane of `set` can open: its file cards and
-    /// followed document, then `edited`, the files the shown agent
-    /// edited (with the project it belongs to), each under the deepest
-    /// project root holding it. No dotenv file, no file twice.
+    /// The files a document pane of `holder` can open: a set's file
+    /// cards and followed document, then `edited`, the files the shown
+    /// agent edited (with the project it belongs to), each under the
+    /// deepest project root holding it. A session view offers only its
+    /// own edited files. No dotenv file, no file twice.
     #[must_use]
     pub fn pane_documents(
         &self,
-        set: SetId,
+        holder: PaneHolder,
         edited: Option<(ProjectId, &[PathBuf])>,
     ) -> Vec<ActiveDocument> {
-        let Some(ws) = self.working_set(set) else {
-            return Vec::new();
-        };
         let mut out: Vec<ActiveDocument> = Vec::new();
-        for item in self.set_cards(ws, self.view_columns()).iter() {
-            if let PinTarget::File(project, rel) = &item.target
-                && let Some(w) = self.workspace(*project)
-            {
-                out.push(ActiveDocument {
-                    project: *project,
-                    path: w.project.root.join(rel),
-                });
+        match holder {
+            PaneHolder::Set(set) => {
+                let Some(ws) = self.working_set(set) else {
+                    return Vec::new();
+                };
+                for item in self.set_cards(ws, self.view_columns()).iter() {
+                    if let PinTarget::File(project, rel) = &item.target
+                        && let Some(w) = self.workspace(*project)
+                    {
+                        out.push(ActiveDocument {
+                            project: *project,
+                            path: w.project.root.join(rel),
+                        });
+                    }
+                }
+                out.extend(ws.active_document.clone());
+            }
+            PaneHolder::Session(record) => {
+                if self.session(record).is_none() {
+                    return Vec::new();
+                }
             }
         }
-        out.extend(ws.active_document.clone());
         if let Some((own, files)) = edited {
             for path in files {
                 let project = self
@@ -362,23 +531,32 @@ impl AppCore {
         out
     }
 
-    /// The standing agents whose items a pane of `set` can show: those
-    /// with a card on the set, and the shown session's own, but not the
+    /// The standing agents whose items a pane of `holder` can show: a
+    /// set's items cards, and the shown session's own agent, but not the
     /// agent whose items card is shown or whose items the other open
     /// pane shows, which would draw it twice.
     #[must_use]
-    pub fn pane_item_agents(&self, set: SetId, shown: &PinTarget, slot: PaneSlot) -> Vec<String> {
-        let Some(ws) = self.working_set(set) else {
-            return Vec::new();
+    pub fn pane_item_agents(
+        &self,
+        holder: PaneHolder,
+        shown: &PinTarget,
+        slot: PaneSlot,
+    ) -> Vec<String> {
+        let mut agents: Vec<String> = match holder {
+            PaneHolder::Set(set) => {
+                let Some(ws) = self.working_set(set) else {
+                    return Vec::new();
+                };
+                self.set_cards(ws, self.view_columns())
+                    .iter()
+                    .filter_map(|i| match &i.target {
+                        PinTarget::StandingItems(name) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            PaneHolder::Session(_) => Vec::new(),
         };
-        let mut agents: Vec<String> = self
-            .set_cards(ws, self.view_columns())
-            .iter()
-            .filter_map(|i| match &i.target {
-                PinTarget::StandingItems(name) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
         if let PinTarget::Session(id) = shown
             && let Some(name) = self.standing_agent_name(*id)
             && !agents.contains(&name)
@@ -386,9 +564,26 @@ impl AppCore {
             agents.push(name);
         }
         agents.retain(|name| {
-            self.content_fits_pane(ws, shown, slot, &PaneContent::Items(name.clone()))
+            self.content_fits_pane(holder, shown, slot, &PaneContent::Items(name.clone()))
         });
         agents
+    }
+
+    /// The sessions the open panes of `record`'s session view show, so
+    /// their conversations are kept fresh while it is on screen.
+    #[must_use]
+    pub fn session_pane_sessions(&self, record: RecordId) -> Vec<RecordId> {
+        let Some(panes) = self.views.session_panes_of(record) else {
+            return Vec::new();
+        };
+        [&panes.left, &panes.right]
+            .into_iter()
+            .filter(|p| p.open)
+            .filter_map(|p| match p.content {
+                Some(PaneContent::Session(id)) if self.session(id).is_some() => Some(id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// From the shown card forward in strip order, wrapping, to the
@@ -440,23 +635,34 @@ impl AppCore {
         });
     }
 
-    /// Whether `TogglePane` on `set`'s pane `slot` would be refused: the
-    /// pane is closed and what it kept is already drawn by the shown card
-    /// or the other open pane. False with no shown card.
+    /// Whether toggling `holder`'s pane `slot` would be refused: the pane
+    /// is closed and what it kept is already drawn by the shown card or
+    /// the other open pane. False with no shown card.
     #[must_use]
-    pub fn pane_reopen_refused(&self, set: SetId, slot: PaneSlot) -> bool {
-        let Some(card) = self.active_card(set) else {
+    pub fn pane_reopen_refused(&self, holder: PaneHolder, slot: PaneSlot) -> bool {
+        let Some(card) = self.holder_card(holder) else {
             return false;
         };
-        self.working_set(set)
-            .is_some_and(|ws| reopen_clashes(ws, &card, slot))
+        reopen_clashes(self.holder_panes(holder, &card), &card, slot)
     }
 
-    /// The width the carousel was last drawn at, in points; zero before
-    /// one was, where `link_into_pane` reads no measurement as "fits".
+    /// The width `holder`'s panes were last drawn at, in points; zero
+    /// before they were, where `link_into_pane` reads no measurement as
+    /// "fits".
     #[must_use]
-    pub fn carousel_width(&self) -> f32 {
-        self.carousel_width.unwrap_or(0.0)
+    pub fn pane_width(&self, holder: PaneHolder) -> f32 {
+        self.pane_widths.get(&holder).copied().unwrap_or(0.0)
+    }
+
+    /// How many links have put a file into `holder`'s pane `slot` since
+    /// launch, so a second click on the same path and line is a new
+    /// request to scroll to it. Transient.
+    #[must_use]
+    pub fn pane_link_request(&self, holder: PaneHolder, slot: PaneSlot) -> u64 {
+        self.pane_link_requests
+            .get(&(holder, slot))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The diff held for a file `record` edited, if one was asked for.
@@ -469,76 +675,55 @@ impl AppCore {
             .map(|(_, d)| d)
     }
 
-    /// A file link in a carousel: into the shown card's open document
-    /// pane (left, then right), else an open chooser (right, then
-    /// left), else a closed pane (right, then left), opened with it. A
-    /// pane the view is too narrow to draw is never chosen. Returns
-    /// whether a pane took it.
+    /// A file link into `holder`'s panes beside its shown card, where
+    /// [`pane_for_link`] says, opened with it at `line`. A set takes one
+    /// only as a carousel. Returns whether a pane took it.
     pub(super) fn link_into_pane(
         &mut self,
-        set: SetId,
+        holder: PaneHolder,
         document: ActiveDocument,
+        line: Option<u32>,
         out: &mut Out,
     ) -> bool {
-        let Some(ws) = self.working_set(set) else {
-            return false;
-        };
-        if ws.layout != SetLayout::Carousel {
+        if let PaneHolder::Set(set) = holder
+            && self
+                .working_set(set)
+                .is_none_or(|ws| ws.layout != SetLayout::Carousel)
+        {
             return false;
         }
-        let Some(card) = self.active_card(set) else {
+        let Some(card) = self.holder_card(holder) else {
             return false;
         };
-        let panes = ws.panes_of(&card).cloned().unwrap_or_else(|| CardPanes {
-            card: card.clone(),
-            left: Pane::default(),
-            right: Pane::default(),
-        });
-        let drawn = |slot: PaneSlot| {
-            let Some(total) = self.carousel_width else {
-                return true;
-            };
-            let open = |s: PaneSlot| s == slot || panes.slot(s).open;
-            let w = widths(
-                total,
-                open(PaneSlot::Left).then_some(ws.left_permille),
-                open(PaneSlot::Right).then_some(ws.right_permille),
-            );
-            match slot {
-                PaneSlot::Left => !w.left_folded,
-                PaneSlot::Right => !w.right_folded,
-            }
-        };
-        let order: [(PaneSlot, Fits); 6] = [
-            (PaneSlot::Left, holds_document),
-            (PaneSlot::Right, holds_document),
-            (PaneSlot::Right, shows_chooser),
-            (PaneSlot::Left, shows_chooser),
-            (PaneSlot::Right, is_closed),
-            (PaneSlot::Left, is_closed),
-        ];
-        let Some(slot) = order
-            .iter()
-            .find(|(slot, fits)| fits(panes.slot(*slot)) && drawn(*slot))
-            .map(|(slot, _)| *slot)
-        else {
+        let (left, right) = self
+            .holder_panes(holder, &card)
+            .map(|p| (p.left.clone(), p.right.clone()))
+            .unwrap_or_default();
+        let (left_permille, right_permille) = self.holder_bars(holder);
+        let width = self.pane_widths.get(&holder).copied();
+        let Some(slot) = pane_for_link(&left, &right, left_permille, right_permille, width) else {
             return false;
         };
-        self.update_set(out, set, |s| {
-            let pane = panes_for(s, &card).slot_mut(slot);
+        self.update_panes(out, holder, &card, |p| {
+            let pane = p.slot_mut(slot);
             pane.open = true;
             pane.content = Some(PaneContent::Document(document));
+            pane.line = line;
         });
+        *self.pane_link_requests.entry((holder, slot)).or_insert(0) += 1;
         true
     }
 
-    /// Keep each set's bars in range after a load: a hand-edited file
-    /// could hold any number. Not saved; the next change saves them.
+    /// Keep each set's bars, and the session views' pair, in range after
+    /// a load: a hand-edited file could hold any number. Not saved; the
+    /// next change saves them.
     pub(super) fn clamp_bars(&mut self) {
         for set in &mut self.views.sets {
             set.left_permille = clamp_bar(set.left_permille);
             set.right_permille = clamp_bar(set.right_permille);
         }
+        self.views.session_left_permille = clamp_bar(self.views.session_left_permille);
+        self.views.session_right_permille = clamp_bar(self.views.session_right_permille);
     }
 }
 
@@ -557,17 +742,17 @@ fn is_closed(p: &Pane) -> bool {
     !p.open
 }
 
-/// `card`'s panes on `set`, made empty if it has none yet.
-fn panes_for<'a>(set: &'a mut WorkingSet, card: &PinTarget) -> &'a mut CardPanes {
-    if let Some(i) = set.panes.iter().position(|p| p.card == *card) {
-        return &mut set.panes[i];
+/// `card`'s panes in `panes`, made empty if it has none yet.
+fn panes_in<'a>(panes: &'a mut Vec<CardPanes>, card: &PinTarget) -> &'a mut CardPanes {
+    if let Some(i) = panes.iter().position(|p| p.card == *card) {
+        return &mut panes[i];
     }
-    set.panes.push(CardPanes {
+    panes.push(CardPanes {
         card: card.clone(),
         left: Pane::default(),
         right: Pane::default(),
     });
-    set.panes.last_mut().expect("just pushed")
+    panes.last_mut().expect("just pushed")
 }
 
 #[cfg(test)]

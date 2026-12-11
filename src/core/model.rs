@@ -644,8 +644,13 @@ pub struct WindowFrame {
 /// read the new card, from rewriting a file that holds one. v11 added a
 /// set's carousel view (`layout`, `shown`, `panes` and the two bar
 /// widths); a v10 file reads as a grid with the default bars, and the
-/// bump keeps an older build from dropping them on its next save.
-pub const VIEWS_SCHEMA_VERSION: u32 = 11;
+/// bump keeps an older build from dropping them on its next save. v12
+/// added a session view's own side panes (`session_panes` and the two
+/// session bar widths) and the line a link named in a document pane
+/// (`Pane.line`); a v11 file reads with no session panes and the
+/// default bars, and the bump keeps an older build from dropping them
+/// on its next save.
+pub const VIEWS_SCHEMA_VERSION: u32 = 12;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -748,6 +753,19 @@ pub struct Views {
     /// is put back if a file lists none).
     #[serde(default)]
     pub spaces: Vec<Space>,
+    /// Each session view's side panes, one entry per session whose
+    /// panes were ever touched, its `card` the session itself. Kept
+    /// apart from every set's panes, so a session on a carousel and the
+    /// same session opened alone keep two states.
+    #[serde(default)]
+    pub session_panes: Vec<CardPanes>,
+    /// The left bar's place on every session view, as
+    /// `WorkingSet::left_permille`.
+    #[serde(default = "WorkingSet::default_bar_permille")]
+    pub session_left_permille: u32,
+    /// The right bar's place on every session view.
+    #[serde(default = "WorkingSet::default_bar_permille")]
+    pub session_right_permille: u32,
 }
 
 impl Default for Views {
@@ -756,8 +774,33 @@ impl Default for Views {
             schema_version: VIEWS_SCHEMA_VERSION,
             sets: Vec::new(),
             spaces: vec![Space::default_space()],
+            session_panes: Vec::new(),
+            session_left_permille: WorkingSet::default_bar_permille(),
+            session_right_permille: WorkingSet::default_bar_permille(),
         }
     }
+}
+
+impl Views {
+    /// The side panes of the session view of `record`, if any were ever
+    /// set.
+    #[must_use]
+    pub fn session_panes_of(&self, record: RecordId) -> Option<&CardPanes> {
+        self.session_panes
+            .iter()
+            .find(|p| p.card == PinTarget::Session(record))
+    }
+}
+
+/// Whose side panes: a working set's carousel (the shown card's) or a
+/// session's own view. Never saved; the one name for it in the core and
+/// the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneHolder {
+    /// The carousel of a working set.
+    Set(SetId),
+    /// The view of one session.
+    Session(RecordId),
 }
 
 /// A grid of the things the user is working on right now, across
@@ -873,6 +916,10 @@ pub struct Pane {
     /// What it shows; `None` shows the chooser.
     #[serde(default)]
     pub content: Option<PaneContent>,
+    /// The line a file link named, for a `Document`; `None` for every
+    /// other content and for a document chosen from the chooser.
+    #[serde(default)]
+    pub line: Option<u32>,
 }
 
 /// The two side panes of one card in the carousel.

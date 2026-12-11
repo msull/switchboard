@@ -192,7 +192,13 @@ const LINES_ABOVE: f32 = 3.0;
 /// `line` (counted from one) is marked with a faint band, and scrolled
 /// to when `scroll`; the scroll area around it scrolls sideways for
 /// long lines.
-fn draw_text(ui: &mut Ui, preview: &Preview, text: &str, line: Option<u32>, scroll: bool) {
+pub(super) fn draw_text(
+    ui: &mut Ui,
+    preview: &Preview,
+    text: &str,
+    line: Option<u32>,
+    scroll: bool,
+) {
     let (theme, lang) = highlighting(ui, preview);
     let mut job =
         egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, text, lang);
