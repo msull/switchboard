@@ -675,7 +675,7 @@ fn side_panel(
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::palette(ui).bg)
+                .fill(theme::palette(ui).pane)
                 .inner_margin(egui::Margin {
                     left: left_margin,
                     right: right_margin,
@@ -684,6 +684,7 @@ fn side_panel(
                 }),
         )
         .show(ui, |ui| {
+            theme::on_pane(ui);
             let tab = side_tabs(cx, ui, pid, session);
             match (tab, session) {
                 (SideTab::Notes, Some(id)) => notes::show(cx, ui, id),
@@ -693,8 +694,8 @@ fn side_panel(
                 (SideTab::Run, _) => run::show(cx, ui, pid),
             }
         });
-    // The side shares the page's ground, so a hairline on the edge
-    // facing the content is what marks it off from it.
+    // In dark the side shares the page's ground, so a hairline on the
+    // edge facing the content is what marks it off from it.
     let rect = side.response.rect;
     let edge = if on_left { rect.right() } else { rect.left() };
     ui.painter()

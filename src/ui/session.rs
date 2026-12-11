@@ -610,8 +610,8 @@ fn terminal_panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
                     .max_rect(corner)
                     .layout(egui::Layout::right_to_left(egui::Align::Min)),
                 |ui| {
-                    let hide =
-                        egui::Button::new(RichText::new("Hide").color(p.n700)).fill(p.surface);
+                    let hide = egui::Button::new(RichText::new("Hide").color(p.n700))
+                        .fill(ui.visuals().faint_bg_color);
                     if ui
                         .add(hide)
                         .on_hover_text("Hide the terminal (Cmd+T)")
@@ -839,7 +839,6 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
                             "Reply… Enter to send, Shift+Enter for a line, drop files for paths",
                         )
                         .desired_rows(3)
-                        .background_color(p.surface)
                         .margin(Margin::symmetric(12, 10))
                         .desired_width(f32::INFINITY)
                         .return_key(egui::KeyboardShortcut::new(
@@ -1152,6 +1151,7 @@ fn turn_block(
     // The user's turn: cyan-tinted block, kicker "YOU · time".
     let user_rect = Frame::new()
         .fill(p.accent_fill)
+        .stroke(theme::block_edge(p))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {

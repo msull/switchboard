@@ -671,7 +671,6 @@ pub(super) fn feedback_block(
     meta: &str,
     can_send: bool,
 ) -> bool {
-    let p = theme::palette(ui);
     let mut send = false;
     ui.horizontal_top(|ui| {
         let width = (ui.available_width() - NOTE_BUTTON_WIDTH - GAP).max(120.0);
@@ -694,7 +693,6 @@ pub(super) fn feedback_block(
                                 .hint_text(hint)
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY)
-                                .background_color(p.surface)
                                 .margin(egui::Margin::symmetric(10, 8)),
                         );
                         ui.ctx().accesskit_node_builder(response.id, |node| {
