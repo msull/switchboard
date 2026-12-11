@@ -13,8 +13,8 @@ use super::{DrawCtx, GAP, Renaming, UiState, theme};
 use crate::core::grid::{MIN_HEIGHT, MIN_WIDTH};
 use crate::core::{
     AppAction, AppCore, CardState, Composer, GridRect, KindGroup, MenuKind, PinTarget, PinnedItem,
-    RULE_SCALE, RadialMenu, RecordId, RuleTally, SessionKind, SessionRecord, SetId, SetRule,
-    UiRequest, clamp_scale,
+    RULE_SCALE, RadialMenu, RecordId, RuleTally, SessionKind, SessionRecord, SetId, SetLayout,
+    SetRule, UiRequest, clamp_scale,
 };
 
 /// Arrange mode: while on, cards are moved and resized instead of
@@ -95,18 +95,18 @@ pub fn cell_rect(origin: egui::Pos2, rect: GridRect) -> egui::Rect {
 }
 
 pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
-    let p = theme::palette(ui);
     ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
     // The width `draw_frame` measured from this same `ui`, which the
     // core's steps use too.
     let columns = cx.state.working_set_columns;
-    let Some((name, rule, running_only, card_scale, mut items)) =
+    let Some((name, rule, running_only, card_scale, layout, mut items)) =
         cx.core.working_set(set).map(|s| {
             (
                 s.name.clone(),
                 s.rule,
                 s.running_only,
                 s.card_scale,
+                s.layout,
                 cx.core.set_cards(s, columns).into_owned(),
             )
         })
@@ -114,7 +114,9 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
         ui.label("This working set no longer exists.");
         return;
     };
-    header(cx, ui, set, &name, items.is_empty() || rule.is_some());
+    let carousel = layout == SetLayout::Carousel;
+    let fixed = items.is_empty() || rule.is_some() || carousel;
+    header(cx, ui, set, &name, layout, fixed);
     let tally = cx.core.rule_tally(set);
     if let Some(rule) = rule {
         rule_line(cx, ui, set, rule, running_only, card_scale);
@@ -126,17 +128,15 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
     ));
     if items.is_empty() {
         if rule.is_none() {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "Add a session from its card's menu or its header's Working sets button, and a file from the file tree's menu.",
-                )
-                .color(p.n700),
-            );
+            empty_hint(ui);
         }
         return;
     }
     ui.add_space(8.0);
+    if carousel {
+        super::carousel::show(cx, ui, set, &items);
+        return;
+    }
     // A rule set's cards are laid out by the core, never dragged.
     let arranging = cx.state.arrange.on && rule.is_none();
     // The card being dragged is drawn where it would land, so it snaps
@@ -201,6 +201,18 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
                 }
             }
         });
+}
+
+/// What an empty hand set says about getting cards onto it.
+fn empty_hint(ui: &mut Ui) {
+    let p = theme::palette(ui);
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "Add a session from its card's menu or its header's Working sets button, and a file from the file tree's menu.",
+        )
+        .color(p.n700),
+    );
 }
 
 /// The selected card's border, drawn over the card since it is where
@@ -903,7 +915,7 @@ fn send_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, running:
 /// A file on the working set: its name and project, the file itself
 /// scrolling inside the card (Markdown rendered, or raw; raw text
 /// wrapped or scrolling sideways), and Open in app and Take off.
-fn file_card(
+pub(super) fn file_card(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
     set: SetId,
@@ -926,6 +938,7 @@ fn file_card(
             path,
             menu: Some(target.clone()),
             open_button: false,
+            close: None,
         },
     );
 }
@@ -934,7 +947,7 @@ fn file_card(
 /// the set last named, drawn as a file card is, with an Open button for
 /// the full document view. Empty, or with its project gone, it says how
 /// a file gets here.
-fn active_document_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
+pub(super) fn active_document_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
     let followed = cx
         .core
         .working_set(set)
@@ -972,6 +985,7 @@ fn active_document_card(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
             path,
             menu,
             open_button: true,
+            close: None,
         },
     );
 }
@@ -1012,24 +1026,27 @@ fn take_off_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, target: &PinTa
 }
 
 /// What a card showing one file draws around the file.
-struct FilePane<'a> {
+pub(super) struct FilePane<'a> {
     /// The card's own target: what Take off removes and the held stick
     /// scrolls.
-    card: &'a PinTarget,
-    kicker: String,
+    pub card: &'a PinTarget,
+    pub kicker: String,
     /// The file, absolute.
-    path: PathBuf,
+    pub path: PathBuf,
     /// What a click on the title (and Open) does.
-    show: AppAction,
+    pub show: AppAction,
     /// What the title's working-set menu offers to pin; `None`, no menu.
-    menu: Option<PinTarget>,
+    pub menu: Option<PinTarget>,
     /// An "Open" button for `show` in the actions row.
-    open_button: bool,
+    pub open_button: bool,
+    /// In place of Take off, a Close that does this: a carousel's side
+    /// pane is not a card of the set.
+    pub close: Option<AppAction>,
 }
 
 /// A file inside a card: kicker, Raw/Rendered and Wrap/Sideways, the
 /// file's name, the file scrolling, and Open in app and Take off.
-fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) {
+pub(super) fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) {
     let p = theme::palette(ui);
     let FilePane {
         card,
@@ -1038,6 +1055,7 @@ fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) 
         show,
         menu,
         open_button,
+        close,
     } = pane;
     let mut open = false;
     let mut mode = cx.state.file_modes.get(&path).copied().unwrap_or_default();
@@ -1111,18 +1129,7 @@ fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) 
             ui.advance_cursor_after_rect(body_rect);
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
-                    super::action_spacing(ui);
-                    if open_button
-                        && theme::ghost(ui, "Open")
-                            .on_hover_text("Read it in the full document view")
-                            .clicked()
-                    {
-                        open = true;
-                    }
-                    if theme::ghost(ui, "Open in app").clicked() {
-                        cx.dispatch(AppAction::OpenDocument(path.clone()));
-                    }
-                    take_off_button(cx, ui, set, card);
+                    open |= file_actions(cx, ui, set, card, &path, open_button, close.as_ref());
                 });
             });
         });
@@ -1130,6 +1137,39 @@ fn file_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, pane: FilePane<'_>) 
     if open {
         cx.dispatch(show);
     }
+}
+
+/// A file card's actions row: Open (when asked for), Open in app, and
+/// Take off, or Close in its place. Returns whether Open was clicked.
+fn file_actions(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    card: &PinTarget,
+    path: &Path,
+    open_button: bool,
+    close: Option<&AppAction>,
+) -> bool {
+    super::action_spacing(ui);
+    let open = open_button
+        && theme::ghost(ui, "Open")
+            .on_hover_text("Read it in the full document view")
+            .clicked();
+    if theme::ghost(ui, "Open in app").clicked() {
+        cx.dispatch(AppAction::OpenDocument(path.to_path_buf()));
+    }
+    match close {
+        Some(action) => {
+            if theme::ghost_muted(ui, "Close")
+                .on_hover_text("Close the pane")
+                .clicked()
+            {
+                cx.dispatch(action.clone());
+            }
+        }
+        None => take_off_button(cx, ui, set, card),
+    }
+    open
 }
 
 /// How far the held stick scrolls this card this frame, while C holds
@@ -1302,10 +1342,18 @@ pub fn set_menu(cx: &mut DrawCtx<'_>, ui: &mut Ui, target: &PinTarget) -> bool {
 /// The set's name (or its editor), with Arrange, Rename, Clone, and
 /// Delete on the right. `fixed` hides Arrange: an empty set has nothing
 /// to move, and a rule set's cards are laid out by the core.
-fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str, fixed: bool) {
+fn header(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    set: SetId,
+    name: &str,
+    layout: SetLayout,
+    fixed: bool,
+) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            layout_switch(cx, ui, set, layout);
             if !fixed {
                 let arranging = cx.state.arrange.on;
                 let button = if arranging {
@@ -1372,6 +1420,32 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, name: &str, fixed: bool
             });
         });
     });
+}
+
+/// Grid | Carousel, the one in use lit; drawn right to left, so
+/// Carousel first. Every kind of set has both.
+fn layout_switch(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId, layout: SetLayout) {
+    for (label, option, hint) in [
+        (
+            "Carousel",
+            SetLayout::Carousel,
+            "One card at full size, with a pane on either side",
+        ),
+        ("Grid", SetLayout::Grid, "Every card where it was put"),
+    ] {
+        if ui
+            .selectable_label(layout == option, label)
+            .on_hover_text(hint)
+            .clicked()
+            && layout != option
+        {
+            cx.dispatch(AppAction::SetSetLayout {
+                set,
+                layout: option,
+            });
+        }
+    }
+    ui.separator();
 }
 
 /// Whether the header offers an active document card: on a set the user

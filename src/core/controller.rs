@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::action::{AppCore, Clock, ESCAPE, Effect, Out, View};
 use super::grid;
-use super::model::{PinTarget, RecordId, SessionKind, SetId, WorkingSet};
+use super::model::{PinTarget, RecordId, SessionKind, SetId, SetLayout, WorkingSet};
 use crate::ports::controller::{Button, ControllerEvent, Direction};
 
 /// Two presses of C this close together latch listening on, so it
@@ -216,7 +216,7 @@ impl AppCore {
                     self.controller.hold_listen = None;
                 }
             }
-            ControllerEvent::Flick(direction) => self.flick(direction, now),
+            ControllerEvent::Flick(direction) => self.flick(direction, now, out),
             ControllerEvent::StickCentred => {
                 self.controller.stick = None;
                 self.controller.spent = false;
@@ -258,7 +258,7 @@ impl AppCore {
     /// A flick goes to whatever has the stick: a slice of the open
     /// menu, the file card C holds (scrolled by the UI), a message jump
     /// on a session's page, else the selection on a working set.
-    fn flick(&mut self, direction: Direction, now: Clock) {
+    fn flick(&mut self, direction: Direction, now: Clock, out: &mut Out) {
         if self.controller.spent {
             return;
         }
@@ -281,7 +281,7 @@ impl AppCore {
                     back: direction == Direction::Left,
                 });
             }
-            _ => self.step_card(direction),
+            _ => self.step_card(direction, out),
         }
     }
 
@@ -367,8 +367,10 @@ impl AppCore {
     }
 
     /// Select the card one step `direction` from the selected one, on
-    /// the working set being shown. At the edge nothing moves.
-    pub(super) fn step_card(&mut self, direction: Direction) {
+    /// the working set being shown. At the edge nothing moves. A grid
+    /// steps by the cards' places; a carousel steps along its strip, Left
+    /// and Right only.
+    pub(super) fn step_card(&mut self, direction: Direction, out: &mut Out) {
         let View::WorkingSet(set) = self.view() else {
             return;
         };
@@ -377,27 +379,45 @@ impl AppCore {
         };
         let next = self.working_set(set).and_then(|s| {
             let cards = self.set_cards(s, self.view_columns());
+            if s.layout == SetLayout::Carousel {
+                let at = cards.iter().position(|i| i.target == from)?;
+                let to = match direction {
+                    Direction::Left => at.checked_sub(1)?,
+                    Direction::Right => at + 1,
+                    Direction::Up | Direction::Down => return None,
+                };
+                return cards.get(to).map(|i| i.target.clone());
+            }
             let rect = cards.iter().find(|i| i.target == from)?.rect;
             grid::neighbour(&cards, rect, direction).cloned()
         });
         if let Some(target) = next {
-            self.activate_card(set, target);
+            self.activate_card(set, target, out);
         }
     }
 
-    pub(super) fn activate_card(&mut self, set: SetId, target: PinTarget) {
-        if !self
-            .working_set(set)
-            .is_some_and(|s| self.shows(s, &target))
-        {
+    /// Select `target` on `set`. A carousel's shown card is part of the
+    /// set's record, so a change of it is saved; a grid's selection is
+    /// memory only.
+    pub(super) fn activate_card(&mut self, set: SetId, target: PinTarget, out: &mut Out) {
+        let Some(ws) = self.working_set(set) else {
+            return;
+        };
+        if !self.shows(ws, &target) {
             return;
         }
+        let save = ws.layout == SetLayout::Carousel && ws.shown.as_ref() != Some(&target);
         self.controller.active.retain(|(s, _)| *s != set);
-        self.controller.active.push((set, target));
+        self.controller.active.push((set, target.clone()));
+        if save {
+            self.update_set(out, set, |s| s.shown = Some(target));
+        }
     }
 
     /// The selected card of `set`: the one the stick or a click chose
-    /// while it is still there, else the top-left card.
+    /// while it is still there; on a carousel then the card it showed
+    /// last; else the first card (top-left on a grid, first in the
+    /// strip on a carousel).
     #[must_use]
     pub fn active_card(&self, set: SetId) -> Option<PinTarget> {
         let ws = self.working_set(set)?;
@@ -410,6 +430,15 @@ impl AppCore {
             .filter(|t| self.shows(ws, t));
         if let Some(target) = chosen {
             return Some(target.clone());
+        }
+        if ws.layout == SetLayout::Carousel {
+            if let Some(shown) = ws.shown.as_ref().filter(|t| self.shows(ws, t)) {
+                return Some(shown.clone());
+            }
+            return self
+                .set_cards(ws, self.view_columns())
+                .first()
+                .map(|i| i.target.clone());
         }
         match ws.rule {
             // A rule set's first member is its top-left card at any width.
@@ -427,7 +456,7 @@ impl AppCore {
 
     /// `target` is one of the cards `set` shows: a pin of a hand set, or
     /// a member of a rule set.
-    fn shows(&self, set: &WorkingSet, target: &PinTarget) -> bool {
+    pub(super) fn shows(&self, set: &WorkingSet, target: &PinTarget) -> bool {
         match (&set.rule, target) {
             (None, _) => set.items.iter().any(|i| i.target == *target),
             (Some(_), PinTarget::Session(id)) => self.rule_members(set.id).contains(id),

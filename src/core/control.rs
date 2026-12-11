@@ -521,16 +521,9 @@ impl AppCore {
                     return Vec::new();
                 }
                 let set = WorkingSet {
-                    id: SetId::new(),
-                    name,
-                    items: Vec::new(),
                     space,
                     op: self.quiet_op.clone(),
-                    rule: None,
-                    dismissed: Vec::new(),
-                    running_only: false,
-                    card_scale: WorkingSet::default_card_scale(),
-                    active_document: None,
+                    ..WorkingSet::named(name)
                 };
                 let id = set.id;
                 self.update_views(out, |v| v.sets.push(set));

@@ -350,16 +350,6 @@ struct TicketReply {
     op: Option<String>,
 }
 
-/// A file diff's answer from its thread.
-struct DiffDone {
-    ticket: String,
-    lane: String,
-    path: String,
-    /// The range it was read for.
-    range: crate::core::diff::DiffRange,
-    result: Result<crate::ports::changes::FileDiff, String>,
-}
-
 /// The remote port's refusals counted per cause (the refusal code, or
 /// `rate_limited`) and logged as one line a minute per cause, so a
 /// host on the network that keeps knocking writes a line a minute, not
@@ -398,11 +388,11 @@ impl RefusalSummary {
     }
 }
 
-/// The threads reading file diffs: each sends one answer, and `out`
-/// counts the ones not yet drained.
+/// The threads reading file diffs: each sends one answer, as the
+/// action that delivers it, and `out` counts the ones not yet drained.
 struct DiffReads {
-    tx: std::sync::mpsc::Sender<DiffDone>,
-    rx: std::sync::mpsc::Receiver<DiffDone>,
+    tx: std::sync::mpsc::Sender<AppAction>,
+    rx: std::sync::mpsc::Receiver<AppAction>,
     out: usize,
 }
 
@@ -1003,6 +993,7 @@ impl SwitchboardApp {
                     })
             }
             Effect::ReadFileDiff { .. } => self.read_file_diff(effect),
+            Effect::ReadEditedDiff { .. } => self.read_edited_diff(effect),
             // Windows are the UI's; `logic` raises the one asked for.
             Effect::FocusWindow(id) => {
                 self.ui_state.focus_windows.push(id);
@@ -1837,11 +1828,41 @@ impl SwitchboardApp {
             });
             let result = std::panic::catch_unwind(read)
                 .unwrap_or_else(|_| Err("the diff read panicked".to_owned()));
-            let _ = tx.send(DiffDone {
+            let _ = tx.send(AppAction::FileDiffRead {
                 ticket,
                 lane,
                 path,
                 range,
+                result,
+            });
+        });
+        None
+    }
+
+    /// Read one edited file's diff on a thread of its own, against the
+    /// base of the checkout the session works in; `drain_diffs` takes
+    /// the answer.
+    fn read_edited_diff(&mut self, effect: Effect) -> Option<AppAction> {
+        let Effect::ReadEditedDiff {
+            record,
+            dir,
+            since,
+            path,
+        } = effect
+        else {
+            unreachable!("not an edited diff read")
+        };
+        let working = std::sync::Arc::clone(&self.services.working);
+        let tx = self.diff_reads.tx.clone();
+        self.diff_reads.out += 1;
+        std::thread::spawn(move || {
+            // As `read_file_diff`: a panic still answers.
+            let read = std::panic::AssertUnwindSafe(|| edited_diff(&*working, &dir, since, &path));
+            let result = std::panic::catch_unwind(read)
+                .unwrap_or_else(|_| Err("the diff read panicked".to_owned()));
+            let _ = tx.send(AppAction::EditedDiffRead {
+                record,
+                path,
                 result,
             });
         });
@@ -1952,23 +1973,10 @@ impl SwitchboardApp {
     /// File diffs whose threads answered since the last frame, each one
     /// an action.
     fn drain_diffs(&mut self) {
-        let done: Vec<DiffDone> = self.diff_reads.rx.try_iter().collect();
-        for DiffDone {
-            ticket,
-            lane,
-            path,
-            range,
-            result,
-        } in done
-        {
+        let done: Vec<AppAction> = self.diff_reads.rx.try_iter().collect();
+        for action in done {
             self.diff_reads.out = self.diff_reads.out.saturating_sub(1);
-            self.dispatch(AppAction::FileDiffRead {
-                ticket,
-                lane,
-                path,
-                range,
-                result,
-            });
+            self.dispatch(action);
         }
     }
 
@@ -6585,6 +6593,31 @@ fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
         mask(link);
     }
     mask(&mut item.detail);
+}
+
+/// One edited file's diff: the base of the repository holding `dir` as
+/// of `since`, then `path` (absolute) against it, named relative to the
+/// repository's top.
+fn edited_diff(
+    working: &dyn crate::ports::changes::WorkingChanges,
+    dir: &std::path::Path,
+    since: Option<SystemTime>,
+    path: &std::path::Path,
+) -> Result<crate::ports::changes::FileDiff, String> {
+    let base = working.work_base(dir, since)?;
+    // Both sides resolved, so a symlinked temp or home directory still
+    // puts the file under the top.
+    let canonical =
+        |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let top = canonical(&base.top);
+    let file = match path.parent() {
+        Some(parent) => canonical(parent).join(path.file_name().unwrap_or_default()),
+        None => path.to_path_buf(),
+    };
+    let relative = file
+        .strip_prefix(&top)
+        .map_err(|_| "the file is not in the session's repository".to_owned())?;
+    working.work_diff(&base.top, &base.sha, &relative.to_string_lossy())
 }
 
 #[cfg(test)]

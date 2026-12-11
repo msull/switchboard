@@ -450,6 +450,54 @@ pub enum AppAction {
     /// on a rule set follow the grid as drawn. A measurement, never
     /// saved.
     ViewColumns(u32),
+    /// How wide, in points, the carousel under the strip is drawn, so a
+    /// file link skips a pane too narrow to show. A measurement, never
+    /// saved.
+    CarouselWidth(f32),
+    /// Draw the set as a grid or as a carousel.
+    SetSetLayout {
+        set: SetId,
+        layout: crate::core::model::SetLayout,
+    },
+    /// Open or close a side pane of the carousel's shown card.
+    TogglePane {
+        set: SetId,
+        slot: crate::core::model::PaneSlot,
+    },
+    /// What `card`'s pane `slot` shows; `Some` opens it, `None` empties
+    /// it for the chooser. A session already drawn (the card's own, or
+    /// the other open pane's) is refused.
+    SetPaneContent {
+        set: SetId,
+        card: PinTarget,
+        slot: crate::core::model::PaneSlot,
+        content: Option<crate::core::model::PaneContent>,
+    },
+    /// A carousel bar let go: the pane's width in thousandths of the
+    /// view's, kept in `carousel::BAR_PERMILLE`.
+    SetCarouselBar {
+        set: SetId,
+        slot: crate::core::model::PaneSlot,
+        permille: u32,
+    },
+    /// Show the next session card, in strip order after the shown one
+    /// and wrapping, that waits on the user.
+    NextWaitingCard,
+    /// Read the diff of `path` (absolute), a file the session `record`
+    /// edited, against the base of the checkout at `dir` as of `since`
+    /// (the conversation's start), unless a read is on its way.
+    ReadEditedDiff {
+        record: RecordId,
+        dir: PathBuf,
+        since: Option<SystemTime>,
+        path: PathBuf,
+    },
+    /// An edited file's diff as read on the app's thread.
+    EditedDiffRead {
+        record: RecordId,
+        path: PathBuf,
+        result: Result<crate::ports::changes::FileDiff, String>,
+    },
     /// Work in this space: the rail shows it, and the screen goes to
     /// its switchboard unless what was showing is in it.
     ShowSpace(SpaceId),
@@ -1167,6 +1215,15 @@ pub enum Effect {
     /// One request to Dispatch's port; the reply returns as
     /// `AppAction::DispatchReplied`.
     DispatchCall(crate::ports::dispatch::Body),
+    /// Read one edited file's diff on a thread, over
+    /// `WorkingChanges`; the answer returns as
+    /// `AppAction::EditedDiffRead`.
+    ReadEditedDiff {
+        record: RecordId,
+        dir: PathBuf,
+        since: Option<SystemTime>,
+        path: PathBuf,
+    },
     /// Read one file's diff on a thread; the answer returns as
     /// `AppAction::FileDiffRead`.
     ReadFileDiff {
@@ -1520,6 +1577,12 @@ pub struct AppCore {
     /// How many grid units the working-set view last said it fits
     /// across; `None` until the first frame. Transient.
     pub(super) view_columns: Option<u32>,
+    /// Diffs of files sessions edited, for the carousel's edited-files
+    /// pane. Never saved.
+    pub(super) edited_diffs: super::carousel::EditedDiffs,
+    /// The width the carousel was last drawn at; `None` before one was.
+    /// Transient.
+    pub(super) carousel_width: Option<f32>,
     /// Until when, on the clock's `mono`, `switchboard-env`'s setup
     /// commands are accepted. Transient: a restart closes it.
     pub(super) env_setup_until: Option<Duration>,
@@ -1730,8 +1793,16 @@ impl AppCore {
                 self.edit_session(id, &mut out, |s| s.token_hash = Some(hash));
             }
             AppAction::Controller(event) => self.controller_event(event, now, &mut out),
-            AppAction::ActivateCard { set, target } => self.activate_card(set, target),
-            AppAction::StepCard(direction) => self.step_card(direction),
+            AppAction::ActivateCard { set, target } => self.activate_card(set, target, &mut out),
+            AppAction::StepCard(direction) => self.step_card(direction, &mut out),
+            AppAction::SetSetLayout { .. }
+            | AppAction::TogglePane { .. }
+            | AppAction::SetPaneContent { .. }
+            | AppAction::SetCarouselBar { .. }
+            | AppAction::CarouselWidth(_)
+            | AppAction::NextWaitingCard
+            | AppAction::ReadEditedDiff { .. }
+            | AppAction::EditedDiffRead { .. } => self.carousel_action(action, &mut out),
             AppAction::ViewColumns(columns) => self.view_columns = Some(columns),
             AppAction::CheckForUpdate
             | AppAction::UpdateChecked(_)
@@ -2377,6 +2448,7 @@ impl AppCore {
         let stale = self.views.sets.iter().any(|s| {
             s.items.iter().any(|i| !self.target_in(&i.target, s.space))
                 || s.dismissed.iter().any(|d| self.session(d.record).is_none())
+                || s.panes.iter().any(|p| !self.keeps_panes(s, &p.card))
         });
         if !stale {
             return;
@@ -2386,8 +2458,27 @@ impl AppCore {
             let space = set.space;
             set.items.retain(|i| self.target_in(&i.target, space));
             set.dismissed.retain(|d| self.session(d.record).is_some());
+            let keep: Vec<bool> = set
+                .panes
+                .iter()
+                .map(|p| self.keeps_panes(set, &p.card))
+                .collect();
+            let mut keep = keep.into_iter();
+            set.panes.retain(|_| keep.next().unwrap_or(true));
         }
         self.update_views(out, |v| *v = next);
+    }
+
+    /// Whether `set` keeps the carousel panes of `card`: not once its
+    /// session is gone, nor on a hand set once the card is off it. A rule
+    /// set keeps a member's panes while it is merely out of the window.
+    fn keeps_panes(&self, set: &WorkingSet, card: &PinTarget) -> bool {
+        if let PinTarget::Session(id) = card
+            && self.session(*id).is_none()
+        {
+            return false;
+        }
+        set.rule.is_some() || set.items.iter().any(|i| i.target == *card)
     }
 
     /// Hand `old`'s pins to `new` in place, at the same rect, on every
@@ -2666,6 +2757,13 @@ impl AppCore {
         let Some(project) = self.project_holding(&path).or(own) else {
             return;
         };
+        let document = super::model::ActiveDocument {
+            project,
+            path: path.clone(),
+        };
+        if self.link_into_pane(set, document, out) {
+            return;
+        }
         let has_card = self.working_set(set).is_some_and(|s| {
             s.items
                 .iter()

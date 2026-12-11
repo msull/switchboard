@@ -95,6 +95,7 @@ impl AppCore {
                 self.settings = loaded.settings;
                 self.views = loaded.views;
                 self.ensure_spaces(out);
+                self.clamp_bars();
                 self.prune_popouts(out);
                 self.restore_view();
                 self.restore_update_offer();

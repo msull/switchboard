@@ -4711,6 +4711,7 @@ fn working_set_loads_and_is_pruned_and_the_view_is_restored() {
         running_only: false,
         card_scale: crate::core::WorkingSet::default_card_scale(),
         active_document: None,
+        ..crate::core::WorkingSet::default()
     });
     let load = |last_view: SavedView| {
         let mut core = AppCore::new();
@@ -22177,5 +22178,826 @@ mod active_document {
         assert!(f.core.workspace(f.nested).is_none());
         assert!(has_card(&f.core, f.set));
         assert_eq!(followed(&f.core, f.set), kept);
+    }
+}
+
+mod carousel {
+    use super::*;
+    use crate::core::control::ControlAction;
+    use crate::core::{
+        ActiveDocument, Pane, PaneContent, PaneSlot, PinnedItem, SetLayout, WorkingSet,
+    };
+
+    /// Three agents in one project at `/work/p`, running, on a hand set
+    /// in strip order 0, 1, 2 laid out in one row; the set shown as a
+    /// carousel.
+    fn three() -> (AppCore, SetId, Vec<RecordId>) {
+        let mut p = project("p");
+        p.root = PathBuf::from("/work/p");
+        let pid = p.id;
+        let mut w = Workspace::new(p);
+        for i in 0..3 {
+            w.sessions.push(record(pid, agent(), i));
+        }
+        let ids: Vec<RecordId> = w.sessions.iter().map(|s| s.id).collect();
+        let host = ids.iter().map(|id| running(*id)).collect();
+        let (mut core, _) = loaded(vec![w], host);
+        let set = new_set(&mut core, 2);
+        for (n, id) in ids.iter().enumerate() {
+            core.dispatch(
+                AppAction::AddToWorkingSet {
+                    set,
+                    target: PinTarget::Session(*id),
+                    columns: 40,
+                },
+                Clock::at(3 + n as u64),
+            );
+        }
+        core.dispatch(AppAction::ShowWorkingSet(set), Clock::at(10));
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Carousel,
+            },
+            Clock::at(11),
+        );
+        (core, set, ids)
+    }
+
+    fn ws(core: &AppCore, set: SetId) -> &WorkingSet {
+        core.working_set(set).unwrap()
+    }
+
+    fn saved(effects: &[Effect]) -> bool {
+        effects.iter().any(|e| matches!(e, Effect::SaveViews(_)))
+    }
+
+    fn shown(core: &AppCore, set: SetId) -> Option<PinTarget> {
+        core.active_card(set)
+    }
+
+    #[allow(clippy::unnecessary_wraps)] // compared with `active_card`
+    fn s(id: RecordId) -> Option<PinTarget> {
+        Some(PinTarget::Session(id))
+    }
+
+    fn ask(core: &mut AppCore, id: RecordId, at: u64) {
+        core.dispatch(
+            hook(
+                id,
+                EventKind::PermissionRequested {
+                    tool: Some("Bash".into()),
+                },
+                at,
+            ),
+            Clock::at(at),
+        );
+        assert!(core.counts_as_waiting(id));
+    }
+
+    #[test]
+    fn a_set_reads_as_a_grid_and_the_layout_switch_saves() {
+        let (mut core, set, _) = three();
+        assert_eq!(ws(&core, set).layout, SetLayout::Carousel);
+        let e = core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Grid,
+            },
+            Clock::at(20),
+        );
+        assert!(saved(&e));
+        assert_eq!(WorkingSet::default().layout, SetLayout::Grid);
+        assert_eq!(WorkingSet::default().left_permille, 250);
+    }
+
+    #[test]
+    fn a_carousel_steps_along_its_strip_and_a_grid_by_its_places() {
+        let (mut core, set, ids) = three();
+        // Put card 2 on a second row: the grid's Right from card 0 is
+        // card 1 and its Down card 2; the strip's order is unchanged.
+        core.dispatch(
+            AppAction::PlacePin {
+                set,
+                target: PinTarget::Session(ids[2]),
+                rect: GridRect {
+                    x: 0,
+                    y: 20,
+                    w: 10,
+                    h: 10,
+                },
+            },
+            Clock::at(12),
+        );
+        assert_eq!(shown(&core, set), s(ids[0]));
+        for columns in [24, 60] {
+            core.dispatch(AppAction::ViewColumns(columns), Clock::at(13));
+            core.dispatch(
+                AppAction::ActivateCard {
+                    set,
+                    target: PinTarget::Session(ids[0]),
+                },
+                Clock::at(14),
+            );
+            step(&mut core, Direction::Left);
+            assert_eq!(shown(&core, set), s(ids[0]), "at the edge nothing moves");
+            step(&mut core, Direction::Down);
+            assert_eq!(shown(&core, set), s(ids[0]), "Up and Down do nothing");
+            step(&mut core, Direction::Right);
+            assert_eq!(shown(&core, set), s(ids[1]));
+            step(&mut core, Direction::Right);
+            assert_eq!(shown(&core, set), s(ids[2]));
+            step(&mut core, Direction::Right);
+            assert_eq!(shown(&core, set), s(ids[2]));
+        }
+        // The grid still steps by geometry.
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Grid,
+            },
+            Clock::at(20),
+        );
+        core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[0]),
+            },
+            Clock::at(21),
+        );
+        step(&mut core, Direction::Down);
+        assert_eq!(shown(&core, set), s(ids[2]));
+    }
+
+    #[test]
+    fn a_rule_set_carousel_steps_in_member_order() {
+        let (mut core, set, cards) = six_on_a_grid();
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Carousel,
+            },
+            Clock::at(9_500),
+        );
+        core.dispatch(AppAction::ShowWorkingSet(set), Clock::at(9_500));
+        for columns in [24, 60] {
+            core.dispatch(AppAction::ViewColumns(columns), Clock::at(9_600));
+            core.dispatch(
+                AppAction::ActivateCard {
+                    set,
+                    target: PinTarget::Session(cards[2]),
+                },
+                Clock::at(9_700),
+            );
+            step(&mut core, Direction::Right);
+            assert_eq!(core.active_card(set), s(cards[3]));
+            step(&mut core, Direction::Left);
+            step(&mut core, Direction::Left);
+            assert_eq!(core.active_card(set), s(cards[1]));
+        }
+    }
+
+    #[test]
+    fn the_shown_card_is_saved_by_every_way_of_moving_and_never_on_a_grid() {
+        let (mut core, set, ids) = three();
+        let e = core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[1]),
+            },
+            Clock::at(20),
+        );
+        assert!(saved(&e));
+        assert_eq!(ws(&core, set).shown, s(ids[1]));
+        let e = core.dispatch(AppAction::StepCard(Direction::Right), Clock::at(21));
+        assert!(saved(&e));
+        assert_eq!(ws(&core, set).shown, s(ids[2]));
+        let e = core.dispatch(
+            AppAction::Controller(ControllerEvent::Flick(Direction::Left)),
+            Clock::at(22),
+        );
+        assert!(saved(&e));
+        assert_eq!(ws(&core, set).shown, s(ids[1]));
+        core.dispatch(
+            AppAction::Controller(ControllerEvent::StickCentred),
+            Clock::at(23),
+        );
+        ask(&mut core, ids[0], 24);
+        let e = core.dispatch(AppAction::NextWaitingCard, Clock::at(25));
+        assert!(saved(&e));
+        assert_eq!(ws(&core, set).shown, s(ids[0]));
+        // The same card again saves nothing.
+        let e = core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[0]),
+            },
+            Clock::at(26),
+        );
+        assert!(!saved(&e));
+        // A grid's selection is memory only.
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Grid,
+            },
+            Clock::at(27),
+        );
+        let e = core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[2]),
+            },
+            Clock::at(28),
+        );
+        assert!(!saved(&e));
+        assert_eq!(ws(&core, set).shown, s(ids[0]));
+    }
+
+    #[test]
+    fn the_shown_card_reloads_and_falls_back_to_the_first_when_it_leaves() {
+        let (mut core, set, ids) = three();
+        core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[2]),
+            },
+            Clock::at(20),
+        );
+        // A fresh core over the same records and views shows it again.
+        let views = Views {
+            sets: core.working_sets().to_vec(),
+            ..Views::default()
+        };
+        let mut fresh = AppCore::new();
+        fresh.dispatch(
+            AppAction::StoreLoaded(Ok(Loaded {
+                workspaces: core.workspaces().to_vec(),
+                views: views.clone(),
+                ..Loaded::default()
+            })),
+            Clock::at(0),
+        );
+        assert_eq!(fresh.active_card(set), s(ids[2]));
+        // A sync that drops the card: the first card stands in.
+        let keep: Vec<PinnedItem> = ws(&core, set).items[..2].to_vec();
+        core.dispatch(
+            AppAction::Control {
+                op: "sync".into(),
+                action: ControlAction::SyncSet { set, items: keep },
+            },
+            Clock::at(30),
+        );
+        assert_eq!(core.take_control_outcome("sync").unwrap().error, None);
+        assert_eq!(shown(&core, set), s(ids[0]));
+    }
+
+    #[test]
+    fn a_sync_leaves_the_view_fields_alone() {
+        let (mut core, set, ids) = three();
+        core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[1]),
+            },
+            Clock::at(20),
+        );
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Left,
+            },
+            Clock::at(21),
+        );
+        core.dispatch(
+            AppAction::SetCarouselBar {
+                set,
+                slot: PaneSlot::Right,
+                permille: 400,
+            },
+            Clock::at(22),
+        );
+        let before = ws(&core, set).clone();
+        let mut items = before.items.clone();
+        items.reverse();
+        let items: Vec<PinnedItem> = items
+            .into_iter()
+            .zip(0u32..)
+            .map(|(i, n)| PinnedItem {
+                rect: GridRect {
+                    x: 0,
+                    y: n * 8,
+                    w: 10,
+                    h: 8,
+                },
+                ..i
+            })
+            .collect();
+        core.dispatch(
+            AppAction::Control {
+                op: "sync".into(),
+                action: ControlAction::SyncSet { set, items },
+            },
+            Clock::at(23),
+        );
+        assert_eq!(core.take_control_outcome("sync").unwrap().error, None);
+        let after = ws(&core, set);
+        assert_ne!(after.items, before.items);
+        assert_eq!(after.layout, before.layout);
+        assert_eq!(after.shown, before.shown);
+        assert_eq!(after.panes, before.panes);
+        assert_eq!(after.left_permille, before.left_permille);
+        assert_eq!(after.right_permille, 400);
+    }
+
+    #[test]
+    fn next_waiting_wraps_and_skips_the_shown_card() {
+        let (mut core, set, ids) = three();
+        ask(&mut core, ids[0], 20);
+        ask(&mut core, ids[1], 21);
+        core.dispatch(
+            AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(ids[1]),
+            },
+            Clock::at(22),
+        );
+        core.dispatch(AppAction::NextWaitingCard, Clock::at(23));
+        assert_eq!(shown(&core, set), s(ids[0]), "past the end it wraps");
+        core.dispatch(AppAction::NextWaitingCard, Clock::at(24));
+        assert_eq!(shown(&core, set), s(ids[1]));
+        // Only the shown card waits: nothing moves.
+        let (mut core, set, ids) = three();
+        ask(&mut core, ids[0], 20);
+        core.dispatch(AppAction::NextWaitingCard, Clock::at(23));
+        assert_eq!(shown(&core, set), s(ids[0]));
+    }
+
+    #[test]
+    fn panes_toggle_take_content_and_refuse_a_session_drawn_already() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        let panes = |core: &AppCore| ws(core, set).panes_of(&card).cloned().unwrap();
+        let e = core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Right,
+            },
+            Clock::at(20),
+        );
+        assert!(saved(&e));
+        assert_eq!(
+            panes(&core).right,
+            Pane {
+                open: true,
+                content: None
+            }
+        );
+        let content = |core: &mut AppCore, slot, c| {
+            core.dispatch(
+                AppAction::SetPaneContent {
+                    set,
+                    card: card.clone(),
+                    slot,
+                    content: Some(c),
+                },
+                Clock::at(21),
+            )
+        };
+        // The card's own session is refused.
+        let e = content(&mut core, PaneSlot::Right, PaneContent::Session(ids[0]));
+        assert!(!saved(&e));
+        assert_eq!(panes(&core).right.content, None);
+        let e = content(&mut core, PaneSlot::Right, PaneContent::Session(ids[1]));
+        assert!(saved(&e));
+        // The other open pane's session is refused; a third is taken and
+        // opens its pane.
+        let e = content(&mut core, PaneSlot::Left, PaneContent::Session(ids[1]));
+        assert!(!saved(&e));
+        content(&mut core, PaneSlot::Left, PaneContent::Session(ids[2]));
+        assert_eq!(
+            panes(&core).left,
+            Pane {
+                open: true,
+                content: Some(PaneContent::Session(ids[2]))
+            }
+        );
+        // Closing keeps the content.
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Left,
+            },
+            Clock::at(22),
+        );
+        assert!(!panes(&core).left.open);
+        assert_eq!(
+            panes(&core).left.content,
+            Some(PaneContent::Session(ids[2]))
+        );
+        // Another card's panes are its own.
+        assert!(
+            ws(&core, set)
+                .panes_of(&PinTarget::Session(ids[1]))
+                .is_none()
+        );
+        // Bars are clamped.
+        for (asked, kept) in [(0, 0), (10_000, 1000), (333, 333)] {
+            core.dispatch(
+                AppAction::SetCarouselBar {
+                    set,
+                    slot: PaneSlot::Left,
+                    permille: asked,
+                },
+                Clock::at(23),
+            );
+            assert_eq!(ws(&core, set).left_permille, kept);
+        }
+    }
+
+    fn link(core: &mut AppCore, set: SetId, from: PinTarget, path: &str) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::OpenFileLink {
+                set,
+                from,
+                path: PathBuf::from(path),
+                line: None,
+            },
+            Clock::at(40),
+        )
+    }
+
+    fn document(core: &AppCore, path: &str) -> PaneContent {
+        PaneContent::Document(ActiveDocument {
+            project: core.workspaces()[0].project.id,
+            path: PathBuf::from(path),
+        })
+    }
+
+    #[test]
+    fn a_link_goes_to_a_document_pane_then_a_free_one_then_the_document_view() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        let from = PinTarget::Session(ids[0]);
+        let panes = |core: &AppCore| ws(core, set).panes_of(&card).cloned().unwrap();
+        // Both closed: the right one opens with the file.
+        link(&mut core, set, from.clone(), "/work/p/a.md");
+        assert_eq!(
+            panes(&core).right,
+            Pane {
+                open: true,
+                content: Some(document(&core, "/work/p/a.md"))
+            }
+        );
+        assert_eq!(core.view(), View::WorkingSet(set));
+        // An open document pane takes the next one in its place.
+        link(&mut core, set, from.clone(), "/work/p/b.md");
+        assert_eq!(
+            panes(&core).right.content,
+            Some(document(&core, "/work/p/b.md"))
+        );
+        assert!(!panes(&core).left.open);
+        // Both showing something else: the document view, as on a grid.
+        for (slot, other) in [(PaneSlot::Right, ids[1]), (PaneSlot::Left, ids[2])] {
+            core.dispatch(
+                AppAction::SetPaneContent {
+                    set,
+                    card: card.clone(),
+                    slot,
+                    content: Some(PaneContent::Session(other)),
+                },
+                Clock::at(41),
+            );
+        }
+        link(&mut core, set, from.clone(), "/work/p/c.md");
+        assert!(
+            matches!(core.view(), View::Document(_, p) if p == std::path::Path::new("/work/p/c.md"))
+        );
+        // A dotenv file and a link from a file card are refused.
+        core.dispatch(AppAction::ShowWorkingSet(set), Clock::at(42));
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Left,
+            },
+            Clock::at(43),
+        );
+        let e = link(&mut core, set, from, "/work/p/.env");
+        assert!(!saved(&e));
+        let file = PinTarget::File(core.workspaces()[0].project.id, "x.md".into());
+        let e = link(&mut core, set, file, "/work/p/d.md");
+        assert!(!saved(&e));
+        assert_eq!(core.view(), View::WorkingSet(set));
+        // On a grid nothing of this applies.
+        core.dispatch(
+            AppAction::SetSetLayout {
+                set,
+                layout: SetLayout::Grid,
+            },
+            Clock::at(44),
+        );
+        let before = ws(&core, set).panes.clone();
+        link(&mut core, set, PinTarget::Session(ids[0]), "/work/p/e.md");
+        assert_eq!(ws(&core, set).panes, before);
+    }
+
+    #[test]
+    fn a_link_skips_a_pane_too_narrow_to_draw() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        let panes = |core: &AppCore| ws(core, set).panes_of(&card).cloned().unwrap();
+        // At 700 points a right pane folds (320 + 206 fits one pane
+        // only), so the left takes the file.
+        core.dispatch(AppAction::CarouselWidth(700.0), Clock::at(30));
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Left,
+            },
+            Clock::at(31),
+        );
+        link(&mut core, set, card.clone(), "/work/p/a.md");
+        let p = panes(&core);
+        assert_eq!(p.left.content, Some(document(&core, "/work/p/a.md")));
+        assert_eq!(p.right, Pane::default());
+        // Left open on another session and the right too narrow: the
+        // document view, not a pane nobody sees.
+        core.dispatch(
+            AppAction::SetPaneContent {
+                set,
+                card: card.clone(),
+                slot: PaneSlot::Left,
+                content: Some(PaneContent::Session(ids[1])),
+            },
+            Clock::at(32),
+        );
+        link(&mut core, set, card.clone(), "/work/p/b.md");
+        assert_eq!(panes(&core).right, Pane::default());
+        assert!(matches!(core.view(), View::Document(..)));
+    }
+
+    #[test]
+    fn a_closed_pane_cannot_reopen_beside_the_same_content() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        let panes = |core: &AppCore| ws(core, set).panes_of(&card).cloned().unwrap();
+        let put = |core: &mut AppCore, slot, content| {
+            core.dispatch(
+                AppAction::SetPaneContent {
+                    set,
+                    card: card.clone(),
+                    slot,
+                    content: Some(content),
+                },
+                Clock::at(40),
+            );
+        };
+        put(&mut core, PaneSlot::Left, PaneContent::Session(ids[1]));
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Left,
+            },
+            Clock::at(41),
+        );
+        put(&mut core, PaneSlot::Right, PaneContent::Session(ids[1]));
+        core.dispatch(
+            AppAction::TogglePane {
+                set,
+                slot: PaneSlot::Left,
+            },
+            Clock::at(42),
+        );
+        assert!(!panes(&core).left.open);
+        put(&mut core, PaneSlot::Left, PaneContent::Edited);
+        put(&mut core, PaneSlot::Right, PaneContent::Edited);
+        assert_eq!(
+            panes(&core).right.content,
+            Some(PaneContent::Session(ids[1]))
+        );
+        put(&mut core, PaneSlot::Right, PaneContent::Items("a".into()));
+        put(&mut core, PaneSlot::Left, PaneContent::Items("a".into()));
+        assert_eq!(panes(&core).left.content, Some(PaneContent::Edited));
+        // An items card's own agent is refused by the rule itself.
+        core.views
+            .sets
+            .iter_mut()
+            .find(|s| s.id == set)
+            .unwrap()
+            .items
+            .push(crate::core::PinnedItem {
+                target: PinTarget::StandingItems("a".into()),
+                rect: GridRect {
+                    x: 0,
+                    y: 20,
+                    w: 10,
+                    h: 8,
+                },
+            });
+        let items = PinTarget::StandingItems("a".into());
+        core.dispatch(
+            AppAction::SetPaneContent {
+                set,
+                card: items.clone(),
+                slot: PaneSlot::Left,
+                content: Some(PaneContent::Items("a".into())),
+            },
+            Clock::at(43),
+        );
+        assert_eq!(ws(&core, set).panes_of(&items), None);
+    }
+
+    #[test]
+    fn a_pane_is_offered_only_what_it_may_show() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        assert_eq!(
+            core.pane_sessions(set, &card, PaneSlot::Left),
+            vec![ids[1], ids[2]]
+        );
+        core.dispatch(
+            AppAction::SetPaneContent {
+                set,
+                card: card.clone(),
+                slot: PaneSlot::Right,
+                content: Some(PaneContent::Session(ids[1])),
+            },
+            Clock::at(30),
+        );
+        assert_eq!(core.pane_sessions(set, &card, PaneSlot::Left), vec![ids[2]]);
+        assert_eq!(
+            core.pane_sessions(set, &card, PaneSlot::Right),
+            vec![ids[1], ids[2]]
+        );
+        // The standing agent whose items card is shown is not offered.
+        core.views
+            .sets
+            .iter_mut()
+            .find(|s| s.id == set)
+            .unwrap()
+            .items
+            .push(crate::core::PinnedItem {
+                target: PinTarget::StandingItems("a".into()),
+                rect: GridRect {
+                    x: 0,
+                    y: 20,
+                    w: 10,
+                    h: 8,
+                },
+            });
+        let items = PinTarget::StandingItems("a".into());
+        assert_eq!(
+            core.pane_item_agents(set, &card, PaneSlot::Left),
+            vec!["a".to_owned()]
+        );
+        assert!(
+            core.pane_item_agents(set, &items, PaneSlot::Left)
+                .is_empty()
+        );
+        // Documents: the edited files, once each, never a dotenv file.
+        let project = core.workspaces()[0].project.id;
+        let files = [
+            PathBuf::from("/work/p/x.rs"),
+            PathBuf::from("/work/p/x.rs"),
+            PathBuf::from("/work/p/.env"),
+        ];
+        let docs = core.pane_documents(set, Some((project, &files)));
+        assert_eq!(
+            docs,
+            vec![ActiveDocument {
+                project,
+                path: PathBuf::from("/work/p/x.rs")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_removed_sessions_panes_go_and_a_rule_set_keeps_an_absent_members() {
+        let (mut core, set, ids) = three();
+        for id in [ids[1], ids[2]] {
+            core.dispatch(
+                AppAction::ActivateCard {
+                    set,
+                    target: PinTarget::Session(id),
+                },
+                Clock::at(20),
+            );
+            core.dispatch(
+                AppAction::TogglePane {
+                    set,
+                    slot: PaneSlot::Left,
+                },
+                Clock::at(21),
+            );
+        }
+        assert_eq!(ws(&core, set).panes.len(), 2);
+        core.dispatch(
+            AppAction::RemoveFromWorkingSet {
+                set,
+                target: PinTarget::Session(ids[1]),
+            },
+            Clock::at(22),
+        );
+        let cards: Vec<PinTarget> = ws(&core, set)
+            .panes
+            .iter()
+            .map(|p| p.card.clone())
+            .collect();
+        assert_eq!(cards, vec![PinTarget::Session(ids[2])]);
+        // A rule set keeps a member's panes while it is out of the window.
+        let (mut core, set, cards) = six_on_a_grid();
+        let gone = cards[0];
+        let mut views = Views {
+            sets: core.working_sets().to_vec(),
+            ..Views::default()
+        };
+        let rule = views.sets.iter_mut().find(|s| s.id == set).unwrap();
+        rule.panes.push(crate::core::CardPanes {
+            card: PinTarget::Session(RecordId::new()),
+            left: Pane::default(),
+            right: Pane::default(),
+        });
+        rule.panes.push(crate::core::CardPanes {
+            card: PinTarget::Session(gone),
+            left: Pane::default(),
+            right: Pane::default(),
+        });
+        core.seed_views(views);
+        tick(&mut core, 9_500);
+        let kept: Vec<PinTarget> = ws(&core, set)
+            .panes
+            .iter()
+            .map(|p| p.card.clone())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![PinTarget::Session(gone)],
+            "the unknown record's went"
+        );
+        core.dispatch(AppAction::SetRuleHours { set, hours: 1 }, Clock::at(9_600));
+        tick(&mut core, 60 * 60 * 1000 + 20_000);
+        assert!(!members(&core, set).contains(&gone));
+        assert_eq!(ws(&core, set).panes.len(), 1);
+    }
+
+    #[test]
+    fn an_edited_files_diff_is_read_once_and_kept() {
+        let (mut core, _, ids) = three();
+        let read = AppAction::ReadEditedDiff {
+            record: ids[0],
+            dir: PathBuf::from("/work/p"),
+            since: Some(Clock::at(0).wall),
+            path: PathBuf::from("/work/p/a.rs"),
+        };
+        let e = core.dispatch(read.clone(), Clock::at(20));
+        assert_eq!(
+            e.iter()
+                .filter(|e| matches!(e, Effect::ReadEditedDiff { .. }))
+                .count(),
+            1
+        );
+        let path = std::path::Path::new("/work/p/a.rs");
+        assert!(core.edited_diff(ids[0], path).unwrap().in_flight);
+        let e = core.dispatch(read.clone(), Clock::at(21));
+        assert!(!e.iter().any(|e| matches!(e, Effect::ReadEditedDiff { .. })));
+        let diff = FileDiff {
+            status: FileStatus::Added,
+            body: DiffBody::Empty,
+        };
+        core.dispatch(
+            AppAction::EditedDiffRead {
+                record: ids[0],
+                path: PathBuf::from("/work/p/a.rs"),
+                result: Ok(diff.clone()),
+            },
+            Clock::at(22),
+        );
+        let held = core.edited_diff(ids[0], path).unwrap();
+        assert!(!held.in_flight);
+        assert_eq!(held.last, Some(Ok(diff)));
+        // A refresh asks again.
+        let e = core.dispatch(read, Clock::at(23));
+        assert!(e.iter().any(|e| matches!(e, Effect::ReadEditedDiff { .. })));
+    }
+
+    #[test]
+    fn bars_from_a_hand_edited_file_are_clamped_at_load() {
+        let mut set = WorkingSet::named("Hand");
+        set.left_permille = 0;
+        set.right_permille = 7_000;
+        let id = set.id;
+        let mut core = AppCore::new();
+        core.dispatch(
+            AppAction::StoreLoaded(Ok(Loaded {
+                views: Views {
+                    sets: vec![set],
+                    ..Views::default()
+                },
+                ..Loaded::default()
+            })),
+            Clock::at(0),
+        );
+        let ws = core.working_set(id).unwrap();
+        assert_eq!((ws.left_permille, ws.right_permille), (0, 1000));
     }
 }

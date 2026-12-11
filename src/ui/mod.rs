@@ -12,6 +12,7 @@
 mod board;
 mod card_links;
 mod cards;
+mod carousel;
 pub mod config;
 pub mod dialogs;
 mod diff;
@@ -67,6 +68,10 @@ pub enum Surface {
     /// The Dispatch page's own window.
     DispatchWindow,
 }
+
+/// What the conversation looked like when an edited file's diff was last
+/// asked for: its end and its turn count.
+type EditedRead = (Option<SystemTime>, usize);
 
 /// State the UI owns between frames: dialog drafts, text being edited,
 /// embedded terminals. Nothing here is persisted or read by the core.
@@ -222,6 +227,21 @@ pub struct UiState {
     pub working_set_columns: u32,
     /// Arrange mode of the working set and the drag under way.
     pub arrange: working_set::Arrange,
+    /// The working set whose carousel is being drawn right now, so a
+    /// file link in a session view on it goes to the set.
+    pub carousel_set: Option<SetId>,
+    /// The session being drawn in a carousel side pane right now: it
+    /// never shows the raw pane, which is one flag for every session
+    /// view, and its message box is never the I key's target.
+    pub in_pane: Option<RecordId>,
+    /// The session whose message box takes focus when it is next drawn
+    /// as a carousel's card (the I and Enter keys).
+    pub focus_message: Option<RecordId>,
+    /// The edited file each session's edited-files pane has open.
+    pub edited_selected: HashMap<RecordId, PathBuf>,
+    /// What the conversation looked like when each edited file's diff
+    /// was last asked for: its end and its turn count.
+    pub edited_read: HashMap<(RecordId, PathBuf), EditedRead>,
     /// The selected card the working set grid last scrolled to, so it
     /// follows a change of selection and leaves a manual scroll alone.
     pub followed_card: Option<(SetId, PinTarget)>,
@@ -409,6 +429,11 @@ impl Default for UiState {
             message_view: dialogs::MessageView::Rendered,
             working_set_columns: 24,
             arrange: working_set::Arrange::default(),
+            carousel_set: None,
+            in_pane: None,
+            focus_message: None,
+            edited_selected: HashMap::new(),
+            edited_read: HashMap::new(),
             followed_card: None,
             rail_followed: None,
             requests: Vec::new(),
@@ -793,7 +818,8 @@ fn side_tab_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, session: bool) {
 /// the session's terminal. On a working set, h, j, k, l (or the
 /// arrows) move the selected card, i or Enter puts the cursor in its
 /// "Send a line" field (Esc leaves it), v starts and stops listening
-/// into it, and o opens it.
+/// into it, and o opens it. A carousel has its own keys
+/// (`CAROUSEL_KEYS`), whose chords work with a field focused too.
 /// Esc is left alone while a text field, a dialog, or the terminal has
 /// focus.
 fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
@@ -888,10 +914,116 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
         cx.dispatch(AppAction::Back);
     }
     if let View::WorkingSet(set) = view
+        && !has_dialog
+        && is_carousel(cx.core, *set)
+    {
+        carousel_chords(cx, ctx, *set);
+    }
+    if let View::WorkingSet(set) = view
         && nothing_focused
         && !has_dialog
     {
         working_set_keys(cx, ctx, *set);
+    }
+}
+
+/// What a carousel key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarouselKey {
+    /// Show the card before the shown one.
+    Previous,
+    /// Show the card after the shown one.
+    Next,
+    /// Open or close the left pane.
+    ToggleLeft,
+    /// Open or close the right pane.
+    ToggleRight,
+    /// Show the next session waiting on the user.
+    NextWaiting,
+}
+
+/// One carousel key: what it does, the bare keys that work while
+/// nothing has focus, and the chord that works with a text field or a
+/// terminal focused too.
+pub struct CarouselBinding {
+    /// What the key does.
+    pub key: CarouselKey,
+    /// Keys with no modifier, taken only while nothing has focus.
+    pub bare: &'static [Key],
+    /// The chord's modifiers.
+    pub chord_modifiers: Modifiers,
+    /// The chord's key.
+    pub chord_key: Key,
+}
+
+/// The carousel's keys, one row each. Bare keys and Cmd+Arrow are taken
+/// by a focused field or terminal, Ctrl and Alt chords by a terminal, so
+/// the chords are Cmd and Cmd+Shift. The README's key list follows this
+/// table.
+pub const CAROUSEL_KEYS: [CarouselBinding; 5] = [
+    CarouselBinding {
+        key: CarouselKey::Previous,
+        bare: &[Key::H, Key::ArrowLeft],
+        chord_modifiers: Modifiers::COMMAND,
+        chord_key: Key::OpenBracket,
+    },
+    CarouselBinding {
+        key: CarouselKey::Next,
+        bare: &[Key::L, Key::ArrowRight],
+        chord_modifiers: Modifiers::COMMAND,
+        chord_key: Key::CloseBracket,
+    },
+    CarouselBinding {
+        key: CarouselKey::ToggleLeft,
+        bare: &[],
+        chord_modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        chord_key: Key::H,
+    },
+    CarouselBinding {
+        key: CarouselKey::ToggleRight,
+        bare: &[],
+        chord_modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        chord_key: Key::L,
+    },
+    CarouselBinding {
+        key: CarouselKey::NextWaiting,
+        bare: &[Key::Y],
+        chord_modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        chord_key: Key::Y,
+    },
+];
+
+fn is_carousel(core: &crate::core::AppCore, set: SetId) -> bool {
+    core.working_set(set)
+        .is_some_and(|s| s.layout == crate::core::SetLayout::Carousel)
+}
+
+/// The action a carousel key asks for on `set`.
+fn carousel_action(key: CarouselKey, set: SetId) -> AppAction {
+    use crate::core::PaneSlot;
+    use crate::ports::controller::Direction;
+    match key {
+        CarouselKey::Previous => AppAction::StepCard(Direction::Left),
+        CarouselKey::Next => AppAction::StepCard(Direction::Right),
+        CarouselKey::ToggleLeft => AppAction::TogglePane {
+            set,
+            slot: PaneSlot::Left,
+        },
+        CarouselKey::ToggleRight => AppAction::TogglePane {
+            set,
+            slot: PaneSlot::Right,
+        },
+        CarouselKey::NextWaiting => AppAction::NextWaitingCard,
+    }
+}
+
+/// The carousel's chords, consumed before any widget sees them, so they
+/// work with the message box or a terminal focused.
+fn carousel_chords(cx: &mut DrawCtx<'_>, ctx: &egui::Context, set: SetId) {
+    for binding in &CAROUSEL_KEYS {
+        if ctx.input_mut(|i| i.consume_key(binding.chord_modifiers, binding.chord_key)) {
+            cx.dispatch(carousel_action(binding.key, set));
+        }
     }
 }
 
@@ -905,6 +1037,10 @@ fn working_set_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, set: SetId) {
         (Key::K, Key::ArrowUp, Direction::Up),
         (Key::L, Key::ArrowRight, Direction::Right),
     ];
+    if is_carousel(cx.core, set) {
+        carousel_keys(cx, ctx, set);
+        return;
+    }
     for (letter, arrow, direction) in STEPS {
         if ctx.input_mut(|i| {
             i.consume_key(Modifiers::NONE, letter) || i.consume_key(Modifiers::NONE, arrow)
@@ -915,10 +1051,51 @@ fn working_set_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, set: SetId) {
     let Some(PinTarget::Session(id)) = cx.core.active_card(set) else {
         return;
     };
+    session_card_keys(cx, ctx, id, |_, ctx, id| {
+        ctx.memory_mut(|m| m.request_focus(working_set::send_field_id(id)));
+    });
+}
+
+/// A carousel's bare keys, while nothing has focus: the table's, then
+/// the shown session's keys as on a grid, except that I or Enter asks
+/// for the message box to be focused as it is next drawn.
+fn carousel_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, set: SetId) {
+    for binding in &CAROUSEL_KEYS {
+        if ctx.input_mut(|i| {
+            binding
+                .bare
+                .iter()
+                .any(|k| i.consume_key(Modifiers::NONE, *k))
+        }) {
+            cx.dispatch(carousel_action(binding.key, set));
+        }
+    }
+    let Some(PinTarget::Session(id)) = cx.core.active_card(set) else {
+        return;
+    };
+    session_card_keys(cx, ctx, id, |cx, _, id| {
+        if cx
+            .core
+            .session(id)
+            .is_some_and(|s| matches!(s.kind, SessionKind::Agent(_)))
+        {
+            cx.state.focus_message = Some(id);
+        }
+    });
+}
+
+/// The keys of a selected session card, grid or carousel: i or Enter
+/// calls `focus`, o opens the session, v starts and stops listening.
+fn session_card_keys(
+    cx: &mut DrawCtx<'_>,
+    ctx: &egui::Context,
+    id: RecordId,
+    focus: impl FnOnce(&mut DrawCtx<'_>, &egui::Context, RecordId),
+) {
     if ctx.input_mut(|i| {
         i.consume_key(Modifiers::NONE, Key::I) || i.consume_key(Modifiers::NONE, Key::Enter)
     }) {
-        ctx.memory_mut(|m| m.request_focus(working_set::send_field_id(id)));
+        focus(cx, ctx, id);
     }
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O)) {
         cx.dispatch(AppAction::ShowSession(id));

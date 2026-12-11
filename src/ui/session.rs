@@ -181,7 +181,7 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             }
             // The conversation's toggles sit on this line rather than
             // on one of their own, so the conversation starts higher.
-            if matches!(record.kind, SessionKind::Agent(_)) {
+            if matches!(record.kind, SessionKind::Agent(_)) && cx.state.in_pane != Some(record.id) {
                 let terminal = if cx.state.terminal_open {
                     theme::ghost(ui, "Terminal")
                 } else {
@@ -525,7 +525,9 @@ fn name_or_editor(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
 /// lowest; the message box is a panel docked above it, and the
 /// conversation fills what is left.
 fn agent_body(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
-    if cx.state.terminal_open {
+    // The raw pane's flag is one for every session view; a carousel's
+    // side pane leaves it to the card.
+    if cx.state.terminal_open && cx.state.in_pane != Some(record.id) {
         terminal_panel(cx, ui, record);
     }
     let p = theme::palette(ui);
@@ -724,11 +726,22 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
         });
     }
     if let Some((path, line)) = open_file {
-        cx.dispatch(AppAction::ShowFileRef {
-            record: record.id,
+        open_file_link(cx, record.id, path, line);
+    }
+}
+
+/// A file path clicked in a conversation. On a carousel the link goes
+/// to the set, which may show it in a side pane; elsewhere it opens the
+/// document view.
+fn open_file_link(cx: &mut DrawCtx<'_>, record: RecordId, path: PathBuf, line: Option<u32>) {
+    match cx.state.carousel_set {
+        Some(set) => cx.dispatch(AppAction::OpenFileLink {
+            set,
+            from: crate::core::PinTarget::Session(record),
             path,
             line,
-        });
+        }),
+        None => cx.dispatch(AppAction::ShowFileRef { record, path, line }),
     }
 }
 
@@ -796,6 +809,10 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             .collect()
     });
     let sending = cx.state.sending.contains(&record.id);
+    if take_focus_request(cx, record.id) {
+        let field_id = ui.scope_id().with(("message", record.id));
+        ui.memory_mut(|m| m.request_focus(field_id));
+    }
     let draft = cx.state.input_drafts.entry(record.id).or_default();
     for path in dropped {
         append_path(draft, &path);
@@ -885,6 +902,16 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     if interrupt {
         cx.dispatch(AppAction::Interrupt(record.id));
     }
+}
+
+/// Whether the I key asked for `id`'s message box, taking the ask. A
+/// session drawn in a carousel's side pane is never the target.
+pub(super) fn take_focus_request(cx: &mut DrawCtx<'_>, id: RecordId) -> bool {
+    if cx.state.focus_message != Some(id) || cx.state.in_pane == Some(id) {
+        return false;
+    }
+    cx.state.focus_message = None;
+    true
 }
 
 /// Add a dropped file's path to a draft as its own word, quoted when

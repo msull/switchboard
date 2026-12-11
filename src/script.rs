@@ -122,6 +122,10 @@ const EXTRA_LINES: &[&str] = &[
     "item-unfold",
     "item-closed",
     "add-items-to-working-set",
+    "set-layout",
+    "carousel-pane-document",
+    "carousel-pane-edited",
+    "activate-card",
 ];
 
 /// The lines `review_step` handles.
@@ -520,6 +524,16 @@ fn lan_refused(app: &mut SwitchboardApp, target: &str, control: &str) -> Result<
     Ok(())
 }
 
+/// The lines `card_step` takes.
+const CARD_LINES: &[&str] = &[
+    "add-items-to-working-set",
+    "add-document-to-working-set",
+    "set-layout",
+    "carousel-pane-document",
+    "carousel-pane-edited",
+    "activate-card",
+];
+
 /// The working-set lines (show it, put a session on it by name, put a
 /// file on it by project and relative path), the message dialog, the
 /// theme, and sleep: what did not fit in `step`.
@@ -621,12 +635,91 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
         }
         ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
         [word, ..] if word.starts_with("item-") => item_step(app, w)?,
-        [
-            "add-items-to-working-set" | "add-document-to-working-set",
-            ..,
-        ] => card_step(app, w)?,
+        [word, ..] if CARD_LINES.contains(word) => card_step(app, w)?,
         _ => return Err(format!("unknown line: {}", w.join(" "))),
     }
+    Ok(())
+}
+
+/// The carousel: a set's layout, the shown card, and a side pane of it
+/// opened with a document or the shown session's edited files. The
+/// pane lines work on the set on screen, else the first.
+fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    let slot = |word: &str| match word {
+        "left" => Ok(crate::core::PaneSlot::Left),
+        "right" => Ok(crate::core::PaneSlot::Right),
+        other => Err(format!("left or right, got {other}")),
+    };
+    match w {
+        ["set-layout", layout, name @ ..] => {
+            let layout = match *layout {
+                "grid" => crate::core::SetLayout::Grid,
+                "carousel" => crate::core::SetLayout::Carousel,
+                other => return Err(format!("grid or carousel, got {other}")),
+            };
+            let set = match name.first() {
+                Some(_) => working_set(app, &name.join(" "))?,
+                None => shown_set(app)?,
+            };
+            app.dispatch(AppAction::SetSetLayout { set, layout });
+        }
+        ["carousel-pane-document", side, p, rel] => {
+            let (project, root) = project(app, p)?;
+            pane_content(
+                app,
+                slot(side)?,
+                crate::core::PaneContent::Document(crate::core::ActiveDocument {
+                    project,
+                    path: root.join(rel),
+                }),
+            )?;
+        }
+        ["carousel-pane-edited", side] => {
+            pane_content(app, slot(side)?, crate::core::PaneContent::Edited)?;
+        }
+        // The session named becomes the shown card of the set on screen.
+        ["activate-card", name] => {
+            let id = session(app, name)?;
+            let set = shown_set(app)?;
+            app.dispatch(AppAction::ActivateCard {
+                set,
+                target: PinTarget::Session(id),
+            });
+        }
+        _ => return Err(format!("unknown line: {}", w.join(" "))),
+    }
+    Ok(())
+}
+
+/// The working set on screen, else the first.
+fn shown_set(app: &SwitchboardApp) -> Result<SetId, String> {
+    if let crate::core::View::WorkingSet(set) = app.core().view() {
+        return Ok(set);
+    }
+    app.core()
+        .working_sets()
+        .first()
+        .map(|s| s.id)
+        .ok_or_else(|| "no working set".to_owned())
+}
+
+/// Open the shown card's pane `slot` with `content`.
+fn pane_content(
+    app: &mut SwitchboardApp,
+    slot: crate::core::PaneSlot,
+    content: crate::core::PaneContent,
+) -> Result<(), String> {
+    let set = shown_set(app)?;
+    let card = app
+        .core()
+        .active_card(set)
+        .ok_or_else(|| "the set has no card".to_owned())?;
+    app.dispatch(AppAction::SetPaneContent {
+        set,
+        card,
+        slot,
+        content: Some(content),
+    });
     Ok(())
 }
 
@@ -634,6 +727,10 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
 /// the first: a standing agent's items, or the set's active document.
 fn card_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
+        [
+            "set-layout" | "carousel-pane-document" | "carousel-pane-edited" | "activate-card",
+            ..,
+        ] => carousel_step(app, w),
         ["add-items-to-working-set", agent, set @ ..] => {
             let name = crate::core::items::agent_key(agent);
             add_to_set(app, set.first().copied(), PinTarget::StandingItems(name))

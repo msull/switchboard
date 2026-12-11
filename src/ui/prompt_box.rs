@@ -481,7 +481,12 @@ pub fn panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             }
         });
     });
+    let focus = super::session::take_focus_request(cx, record.id);
     let editor = editor_for(cx, record);
+    if focus {
+        let field = editor.id("prompt-editor");
+        ui.memory_mut(|m| m.request_focus(field));
+    }
     for path in dropped {
         let mut text = editor.core().doc().rendered();
         super::session::append_path(&mut text, &path);
