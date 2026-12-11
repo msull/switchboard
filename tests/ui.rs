@@ -10256,3 +10256,36 @@ fn a_popped_out_card_in_a_carousel_points_to_its_window() {
     harness.get_by_label("This session is open in its own window.");
     harness.get_by_label("Show its window");
 }
+
+/// The main window is told once, on its first frame, to make its
+/// `NSWindow` opaque, so newer macOS does not draw its title bar
+/// see-through; later frames send nothing. The harness runs its first
+/// frames while it is built, so that frame's output is gone by now and
+/// the flag stands for it; the harness has no `NSWindow`, so the command
+/// does nothing here.
+#[test]
+fn main_window_is_made_opaque_once_on_the_first_frame() {
+    let (mut harness, _) = harness();
+    let sent = |harness: &Harness<'static, SwitchboardApp>| {
+        harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(0, |out| {
+                out.commands
+                    .iter()
+                    .filter(|c| **c == egui::ViewportCommand::Transparent(false))
+                    .count()
+            })
+    };
+    assert!(harness.state().ui_state.opaque_sent);
+    for _ in 0..2 {
+        harness.step();
+        assert_eq!(sent(&harness), 0, "sent again on a later frame");
+    }
+    // Cleared, as on a fresh launch, the next frame sends it to the root.
+    harness.state_mut().ui_state.opaque_sent = false;
+    harness.step();
+    assert_eq!(sent(&harness), 1);
+    assert!(harness.state().ui_state.opaque_sent);
+}

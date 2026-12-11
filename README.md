@@ -573,7 +573,7 @@ src/content.rs           the app's content caches and the port's content worker:
 src/script.rs            SWITCHBOARD_SCRIPT dev aid
 src/sync.rs              `lock_recover`: takes a mutex poisoned by another thread's panic back, logs the site once and clears the poison
 src/ui/
-  mod.rs                 UiState, draw loop (collect actions, then dispatch), keyboard, side panel tabs
+  mod.rs                 UiState, draw loop (collect actions, then dispatch; the first frame makes the main window opaque so its title bar is not see-through), keyboard, side panel tabs
   prompt_box.rs          the Prompt Box editor per agent session, one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
   theme.rs               the look: color tokens per theme, Source Serif 4, type scale, shared widgets (dot, kicker, buttons)
   rail.rs                left project rail (brand, All sessions, Dispatch with its pending decisions, projects with dots, Go to, Settings); a session's neighbours beside it; its list scrolls between a fixed head and Go to / Settings

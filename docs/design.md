@@ -6218,6 +6218,43 @@ destination branch is deleted, and GitHub's closing of dependent pull
 requests, are unverified; a base that merges while a ticket waits at a
 human gate is noticed at the next refresh stage, not at once.
 
+## The title bar is opaque (2026-12-11)
+
+Built (#518): on macOS 27.2.1 the main window's title bar was
+see-through (window alpha 0.00 in the bar, the desktop showing
+through). Spike: `spikes/20261211-1505-titlebar-opaque`.
+
+- **The cause.** The root viewport is created with
+  `with_transparent(true)` (`native_options` in `src/main.rs`), which
+  winit turns into a non-opaque `NSWindow` with a clear background, and
+  macOS 27 draws such a window's title bar see-through. Other projects
+  report and fix the same on 27; none names 26.
+- **The fix.** `draw_frame` sends `ViewportCommand::Transparent(false)`
+  to the root once, on its first frame (`UiState::opaque_sent`).
+  winit's `set_transparent(false)` makes the window opaque with
+  `windowBackgroundColor`; the bar measured alpha 1.00 in light and dark
+  in the spike, and it recolours and stays opaque across a theme switch.
+  No native code and no OS gate.
+- **Why the root flag stays.** eframe builds every viewport's painter
+  from the root's transparency flag and egui-wgpu picks the surface
+  alpha mode from it once, so the caption and preview overlays of the
+  Prompt Box are transparent only while the root is created
+  transparent. The command changes the window, not the surface, and the
+  spike's overlay stayed clear after it.
+- **The bar's colour** is the system title-bar colour (255,254,255
+  light, 51,50,49 dark), not the palette `bg`, even with the window's
+  background set to `bg`. Only a full-size content view could paint
+  `bg` there.
+- **Pop-out and Dispatch windows** set no transparency and were opaque
+  in the spike, so they get no command.
+
+Known gaps: macOS 15 and 26 are unverified (on 15 the command is
+expected to change nothing visible); the bar may show see-through for a
+frame or two at launch before the command lands; the real caption and
+preview overlays and the real pop-outs were checked only through the
+spike's builder flags; a `bg`-coloured bar (full-size content view) is
+not done.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

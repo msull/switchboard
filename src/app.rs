@@ -2123,7 +2123,10 @@ impl eframe::App for SwitchboardApp {
 
     /// Fully transparent: the rail, side, and central panels paint their
     /// own opaque fills, and the caption overlay viewport needs a
-    /// transparent backbuffer, which eframe enables from the root's.
+    /// transparent backbuffer, which eframe enables from the root's. The
+    /// main window's `NSWindow` is still opaque (`draw_frame` sends
+    /// `Transparent(false)`), so this clear colour never shows through
+    /// its title bar.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
