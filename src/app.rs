@@ -49,7 +49,7 @@ use crate::ports::opener::Opener;
 use crate::ports::project_config::ProjectConfigReader;
 use crate::ports::remote::{Advertisement, Advertiser, Listen, PairedDevice, RemoteStore, Scope};
 use crate::ports::round_files::RoundFiles;
-use crate::ports::secrets::SecretStore;
+use crate::ports::secrets::{KEYCHAIN_SERVICE, SecretStore};
 use crate::ports::store::{Store, StoreError};
 use crate::ports::transcript::TranscriptReader;
 use crate::ports::updates::CheckOutcome;
@@ -4521,6 +4521,15 @@ impl SwitchboardApp {
                 Vec::new()
             }
         };
+        // The read can wait on a macOS password prompt before any window
+        // exists, so say what is being read first.
+        if let Some(identity) = &loaded {
+            log::info!(
+                "reading the remote port's key from the Keychain (service {KEYCHAIN_SERVICE}, account {}); \
+                 if the log stops here, look for a password prompt on this Mac's screen",
+                identity.key_account()
+            );
+        }
         let (identity, rotated) = match loaded {
             Some(identity) => match self.services.secrets.get(&identity.key_account()) {
                 Ok(Some(key))

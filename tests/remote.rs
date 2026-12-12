@@ -6970,3 +6970,70 @@ fn every_file_an_owner_is_asked_about_reads_through_the_port() {
     read.sort();
     assert_eq!(read, want, "every text, once");
 }
+
+thread_local! {
+    /// Log lines and secret-store reads on this test's thread, in order.
+    static TRAIL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A logger that appends to this thread's `TRAIL`, so parallel tests
+/// never see each other's lines.
+struct TrailLogger;
+
+impl log::Log for TrailLogger {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record) {
+        TRAIL.with(|t| t.borrow_mut().push(format!("{}", record.args())));
+    }
+    fn flush(&self) {}
+}
+
+/// A secret store that records each read in `TRAIL` and finds nothing.
+struct TrailSecrets;
+
+impl switchboard::ports::secrets::SecretStore for TrailSecrets {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        TRAIL.with(|t| t.borrow_mut().push(format!("GET {account}")));
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_keychain_item_is_logged_before_the_key_is_read() {
+    use switchboard::ports::secrets::KEYCHAIN_SERVICE;
+    static LOGGER: TrailLogger = TrailLogger;
+    // Nothing else in this binary sets a logger.
+    log::set_logger(&LOGGER).expect("no other logger");
+    log::set_max_level(log::LevelFilter::Info);
+
+    let (identity, _key) = remote::make_identity(None, "Here", Listen::default()).unwrap();
+    let account = identity.key_account();
+    let store = FakeRemoteStore::default();
+    store.state().identity = Some(identity);
+    let services = Services {
+        secrets: Arc::new(TrailSecrets),
+        remote: Box::new(store),
+        ..fakes::services()
+    };
+    let mut app = SwitchboardApp::with_services(services);
+    app.start();
+
+    let trail = TRAIL.with(|t| t.borrow().clone());
+    let named = trail
+        .iter()
+        .position(|l| l.contains(KEYCHAIN_SERVICE) && l.contains(&account))
+        .unwrap_or_else(|| panic!("no line names the item: {trail:#?}"));
+    let read = trail
+        .iter()
+        .position(|l| *l == format!("GET {account}"))
+        .unwrap_or_else(|| panic!("the key was never read: {trail:#?}"));
+    assert!(named < read, "named after the read: {trail:#?}");
+}

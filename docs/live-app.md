@@ -171,11 +171,46 @@ move the bundle to `.previous`, `ditto -x -k` the new one in, `open`,
 restart the runner.
 
 A `cargo run` binary can check for updates but never install one (it
-is not a bundle). A debug binary is unsigned, so the login Keychain
-asks on its first read of an item; the prompt blocks the main thread
-and the remote port drops every TLS handshake while it is up, which a
-device shows as the host offline. Click Always Allow; it recurs after
-the next build.
+is not a bundle). A debug binary is signed ad hoc by the linker, and
+that signature names one build alone, so every build is a stranger to
+a Keychain item another build made.
+
+**A dev build on another build's data directory.** At startup, on a
+data directory another build made, the read of the item
+`remote-key:<server id>` may block on a password prompt before any
+window is shown. The remote port is not listening yet, so a paired
+device shows the host offline. The last relevant log line is
+`reading the remote port's key from the Keychain`, which names the
+item's service and account. The prompt is the owner's to answer.
+"Always Allow" covers that build; "Allow Once" covers one read, so the
+port's own read asks again, after `control port at`. A rebuild asks
+again either way.
+
+For a throwaway data directory only, never the owner's: deleting its
+`identity.json` makes the next start create its own key. It drops the
+paired devices and leaves the old item behind. The item is named by
+`server_id` alone, under one service for every data directory, so a
+copied `identity.json` names the same item as the directory it came
+from. Delete the old item only if it was made for this throwaway
+directory (note `server_id` first), never when the `identity.json` was
+copied from another directory: deleting it then takes that instance's
+key, and its next start remakes the identity and drops its paired
+devices.
+
+The identity's key is not the only read that can prompt: a paired
+host's token or a service's env secret can too, and no line names
+those. What a prompt holds up depends on where the read runs:
+
+- A paired host's token is read on a spawned thread. Its prompt holds up
+  that host's link; the window and the port keep running.
+- An autostarted service's env secret is read on the main thread during
+  startup, before the first frame and before the port listens. With the
+  identity's read already allowed, the log can then stop after
+  `reading the remote port's key` too, so that line being last does not
+  by itself show that the identity's item is the one waiting.
+- An env secret read after startup is on the main thread with the port
+  bound: the window stops and the port drops every TLS handshake while
+  the prompt is up, which a device also shows as the host offline.
 
 ## Releases
 
@@ -274,21 +309,36 @@ screencapture -l "${WIN:?no window}" "$T/shot.png"
 **Prompts.** A Keychain or Local Network prompt on the box's screen is
 the owner's to answer. A launchd job, unlike a command run over ssh, is
 subject to Local Network privacy, which matters once a script says
-`remote-listen lan`.
+`remote-listen lan`. A Keychain prompt at startup, before
+any window, is explained under "A dev build on another build's data
+directory" above.
 
 **Afterwards**, all four, in this order: stop the job, stop its tmux
 server (it outlives the job), delete its Keychain item while
-`identity.json` still names it, remove the files.
+`identity.json` still names it, remove the files. Stop first:
 
 ```sh
 NAME=a; T=/tmp/sbt-${NAME:?}
 launchctl bootout gui/$(id -u)/local.switchboard-test.$NAME
 while lsof -t "$T/data/lock" >/dev/null; do sleep 1; done
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" tmux -L switchboard-test-$NAME kill-server
+```
+
+Then, if this test directory made its identity, delete the item and the
+files:
+
+```sh
 ID=$(plutil -extract server_id raw -o - "$T/data/identity.json") &&
   security delete-generic-password -s com.sadburger.switchboard -a "remote-key:$ID" \
     "$HOME/Library/Keychains/login.keychain-db" >/dev/null &&
   rm -rf "$T"
+```
+
+If its `identity.json` was copied from another data directory, the item
+is that instance's key: leave it, and remove only the files:
+
+```sh
+rm -rf "${T:?}"
 ```
 
 On the agent box the delete was seen working from a plain ssh shell:
@@ -313,8 +363,11 @@ has the recipe. What they leave behind and what goes wrong:
   `sample <pid> 2` showing a thread in `__open` is the sign.
 - Each throwaway data directory puts a `remote-key:<id>` item in the
   login Keychain: `security delete-generic-password -s
-  com.sadburger.switchboard -a remote-key:<id>`. The Swift CLI's registry
-  goes to `~/Library/Application Support/switchboard-remote` unless
+  com.sadburger.switchboard -a remote-key:<id>`. Run it only for an item
+  that directory made: a copied `identity.json` names another instance's
+  item ("A dev build on another build's data directory", above). The
+  Swift CLI's registry goes to
+  `~/Library/Application Support/switchboard-remote` unless
   `SWITCHBOARD_REMOTE_DIR` is set.
 - Kill instances by the pid from `lsof -nP -iTCP:<port> -sTCP:LISTEN -t`,
   and the `switchboard-test-*` tmux servers.

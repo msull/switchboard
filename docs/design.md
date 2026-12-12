@@ -3656,11 +3656,14 @@ Built so far:
   item under `remote-key:<server id>`. A certificate whose key is gone
   is remade over a new key under the same id, `devices.json` is cleared
   and the dialog says so; a Keychain error keeps the identity and the
-  port does not listen. `adapters/remote.rs` is the TLS listener in the
-  control socket's shape, with the pools, deadlines, body cap and rate
-  limits of the spec's §4.1, handing at most eight requests per pass
-  to the frame; `app.rs` authenticates the bearer, routes the
-  allowlist (`/info`, `/pair`, projects, spaces, sets, one set,
+  port does not listen. The item's service and account are logged
+  before the startup read, because that read can block on a password
+  prompt before the first frame; there is no switch to keep a dev
+  instance's key out of the Keychain. `adapters/remote.rs` is the TLS
+  listener in the control socket's shape, with the pools, deadlines,
+  body cap and rate limits of the spec's §4.1, handing at most eight
+  requests per pass to the frame; `app.rs` authenticates the bearer,
+  routes the allowlist (`/info`, `/pair`, projects, spaces, sets, one set,
   sessions, one session, waiting, screen) onto the control port's
   `answer`, bounds every string in a reply (4 KiB, notes 64 KiB alone,
   each cut named in `truncated`), caps the body at 1 MiB and wraps it

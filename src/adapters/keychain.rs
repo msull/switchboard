@@ -6,10 +6,7 @@
 use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
 use security_framework::passwords;
 
-use crate::ports::secrets::SecretStore;
-
-/// The Keychain service every Switchboard item is filed under.
-const SERVICE: &str = "com.sadburger.switchboard";
+use crate::ports::secrets::{KEYCHAIN_SERVICE as SERVICE, SecretStore};
 
 pub struct KeychainStore {
     /// `None` means the user's default (login) keychain.
