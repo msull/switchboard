@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Pos2, RichText, Sense, Ui, UiBuilder, vec2};
 
-use super::cards::{actions, file_name, kicker_text, kind_label};
+use super::cards::{action_buttons, file_name, kicker_text, kind_label};
 use super::document::{self, Body};
 use super::{DrawCtx, GAP, Renaming, UiState, theme};
 use crate::core::grid::{MIN_HEIGHT, MIN_WIDTH};
@@ -393,6 +393,46 @@ fn capped(text: &str) -> String {
 /// Height kept under the body for the send line and the action row.
 const FOOTER: f32 = 62.0;
 
+/// The part of [`FOOTER`] that holds one row of actions. A card whose
+/// row wraps takes the extra rows' height from its body.
+const ACTION_ROW: f32 = 29.0;
+
+/// Where a card keeps the height its action row measured, and the band
+/// that height gives the row this pass.
+#[derive(Clone, Copy)]
+struct ActionRow {
+    id: egui::Id,
+    band: f32,
+}
+
+impl ActionRow {
+    /// The row of `record`'s card. `ui` must be the card's own `Ui`: an id
+    /// taken inside the footer's layouts would differ, and a height stored
+    /// under it would never reach the body.
+    fn of(ui: &Ui, record: RecordId) -> Self {
+        let id = ui.scope_id().with(("card-actions", record));
+        // Immediate-mode drawing keeps nothing between frames, so the
+        // measured height lives in egui's temporary store.
+        let measured = ui.data(|d| d.get_temp::<f32>(id));
+        Self {
+            id,
+            band: measured.unwrap_or(ACTION_ROW).max(ACTION_ROW),
+        }
+    }
+
+    /// Shares what `ui` has left under the card's header between the body,
+    /// whose height this returns, and the band. Wrapped rows take their
+    /// height from the body, all of it if they must, and no more: on a
+    /// short card they are cut at the bottom instead of pushing the send
+    /// box up over the header.
+    fn fit(&mut self, ui: &Ui) -> f32 {
+        let room = ui.available_height() - (FOOTER - ACTION_ROW);
+        self.band = self.band.min(room.max(ui.spacing().interact_size.y));
+        let floor = if self.band > ACTION_ROW { 0.0 } else { 20.0 };
+        (room - self.band).max(floor)
+    }
+}
+
 /// What an agent or shell card says, gathered before drawing.
 struct SetCardText {
     kicker: String,
@@ -535,6 +575,7 @@ fn set_card(
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            let mut row = ActionRow::of(ui, record.id);
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
             ui.style_mut().interaction.selectable_labels = false;
             if set_card_top(cx, ui, record, &kicker, &state, agent, rule_set) {
@@ -572,7 +613,7 @@ fn set_card(
             }
             // The body takes what is left above the footer and is cut
             // there; the card's clip rectangle does the cutting.
-            let body_height = (ui.available_height() - FOOTER).max(20.0);
+            let body_height = row.fit(ui);
             let body_rect =
                 egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), body_height));
             // A child that allocates nothing in the card: text taller
@@ -613,7 +654,7 @@ fn set_card(
                 }
             }
             let view = answer.as_deref().filter(|_| rendered);
-            set_footer(cx, ui, record, running, agent, view, rule_set);
+            set_footer(cx, ui, record, running, view, rule_set, row);
         });
     if let Some(text) = show_raw {
         cx.state.raw_message = Some(text);
@@ -665,50 +706,98 @@ fn set_card_answer(
     }
 }
 
-/// The card's bottom: the actions row (then "View" for a rendered
-/// answer, and the terminal peek at its right for agents) above the
-/// send box, laid out from the bottom so they stay put whatever the
-/// body holds.
+/// The card's bottom: the send box, and under it the actions row (then
+/// "View" for a rendered answer, and the terminal peek at its right for
+/// agents), laid out from the bottom so they stay put whatever the body
+/// holds. On a narrow card the row wraps, its rows growing upward.
 fn set_footer(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
     record: &SessionRecord,
     running: bool,
-    agent: bool,
     view: Option<&str>,
     rule_set: Option<SetId>,
+    row: ActionRow,
 ) {
+    let agent = matches!(record.kind, SessionKind::Agent(_));
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            actions(cx, ui, record, running);
-            // A stopped session on a rule set has nothing to send to;
-            // taking it off is the likelier next step.
-            if let Some(set) = rule_set
-                && !running
-                && theme::ghost_muted(ui, "Dismiss")
-                    .on_hover_text(DISMISS_HINT)
-                    .clicked()
-            {
-                cx.dispatch(AppAction::DismissFromSet {
-                    set,
-                    record: record.id,
-                });
-            }
-            if let Some(answer) = view
-                && theme::ghost_muted(ui, "View")
-                    .on_hover_text("Open the answer in a dialog, rendered or raw")
-                    .clicked()
-            {
-                cx.state.raw_message = Some(answer.to_owned());
-            }
-            if agent {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pane_peek(ui, cx.state.snapshots.get(&record.id));
-                });
-            }
-        });
+        // Rows wrapped in a bottom-up layout would grow downward, off the
+        // card, so the band is reserved first and filled top-down.
+        let (_, band) = ui.allocate_space(vec2(ui.available_width(), row.band));
+        let mut rows = ui.new_child(
+            UiBuilder::new()
+                .max_rect(band)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut clip = rows.clip_rect();
+        clip.max.y = clip.max.y.min(band.bottom());
+        rows.set_clip_rect(clip);
+        let height = rows
+            .horizontal_wrapped(|ui| {
+                // A button moves to the next row whole; a wrapping layout
+                // would otherwise break its label in two.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                action_buttons(cx, ui, record, running);
+                // A stopped session on a rule set has nothing to send to;
+                // taking it off is the likelier next step.
+                if let Some(set) = rule_set
+                    && !running
+                    && theme::ghost_muted(ui, "Dismiss")
+                        .on_hover_text(DISMISS_HINT)
+                        .clicked()
+                {
+                    cx.dispatch(AppAction::DismissFromSet {
+                        set,
+                        record: record.id,
+                    });
+                }
+                if let Some(answer) = view
+                    && theme::ghost_muted(ui, "View")
+                        .on_hover_text("Open the answer in a dialog, rendered or raw")
+                        .clicked()
+                {
+                    cx.state.raw_message = Some(answer.to_owned());
+                }
+                if agent {
+                    let snapshot = cx.state.snapshots.get(&record.id);
+                    // A right-to-left child takes only what is left of the
+                    // row and never wraps, so a "Terminal" wider than that
+                    // would be drawn over the buttons before it.
+                    if ui.available_size_before_wrap().x >= peek_width(ui) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            pane_peek(ui, snapshot);
+                        });
+                    } else {
+                        pane_peek(ui, snapshot);
+                    }
+                }
+            })
+            .response
+            .rect
+            .height();
+        // The raw height, not the band: a one-row card would otherwise
+        // differ from its floor on every pass.
+        let stored = ui.data(|d| d.get_temp::<f32>(row.id));
+        if stored.is_none_or(|h| (h - height).abs() > 0.5) {
+            ui.data_mut(|d| d.insert_temp(row.id, height));
+            // The pass that measured a new height drew the body and the
+            // band at the old one; the next pass is the one shown.
+            ui.ctx()
+                .request_discard("a card's action row changed its height");
+        }
         send_line(cx, ui, record, running);
     });
+}
+
+/// The width [`PEEK_LABEL`] takes as a button in `ui`.
+fn peek_width(ui: &Ui) -> f32 {
+    let galley = egui::WidgetText::from(PEEK_LABEL).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    galley.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
 /// What the dismiss controls of a rule-set card promise.
@@ -751,7 +840,7 @@ const PEEK_LINES: usize = 40;
 /// pane's tail, so an agent's raw output is a glance away without
 /// opening the session. The snapshot is the one the captions refresh.
 fn pane_peek(ui: &mut Ui, snapshot: Option<&String>) {
-    let response = theme::ghost_muted(ui, "Terminal");
+    let response = theme::ghost_muted(ui, PEEK_LABEL);
     match snapshot.map(|s| pane_tail(s, PEEK_LINES)) {
         Some(tail) if !tail.is_empty() => {
             response.on_hover_ui(|ui| {
@@ -767,6 +856,9 @@ fn pane_peek(ui: &mut Ui, snapshot: Option<&String>) {
 
 /// How wide the terminal peek is when the window allows it.
 const PEEK_WIDTH: f32 = 720.0;
+
+/// The terminal peek's button, measured by [`peek_width`].
+const PEEK_LABEL: &str = "Terminal";
 
 /// The last `lines` lines of a pane with something on them.
 pub(super) fn pane_tail(snapshot: &str, lines: usize) -> String {

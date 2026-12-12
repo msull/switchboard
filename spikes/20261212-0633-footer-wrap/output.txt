@@ -1,0 +1,125 @@
+== variant A
+units=board window=900 row_w=190
+units=board window=1100 row_w=190
+units=board window=1300 row_w=190
+units=board window=1512 row_w=190
+units=7 frame below Open.top 41 width 281; clip below 38
+units=7 frame below Open.top 27 width 34; clip below 38
+units=7 frame below Open.top 38 width 230; clip below 485
+.units=7 card_w=230 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 190..267 y 0..29; Line to send: x 14..267 y -37..-8;
+units=8 card_w=264 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 190..267 y 0..29; Line to send: x 14..267 y -37..-8;
+units=9 card_w=298 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 207..284 y 0..29; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 241..318 y 0..29; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 275..352 y 0..29; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 309..386 y 0..29; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 343..420 y 0..29; Line to send: x 14..420 y -37..-8;
+units=7 card_w=230 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 139..216 y 0..29; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 173..250 y 0..29; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 207..284 y 0..29; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 241..318 y 0..29; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 275..352 y 0..29; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 309..386 y 0..29; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 343..420 y 0..29; Line to send: x 14..420 y -37..-8;
+.units=rule scale=90 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 128..197; View: x 203..254; Terminal: x 207..284; Line to send: x 14..284;
+units=rule scale=100 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 128..197; View: x 203..254; Terminal: x 241..318; Line to send: x 14..318;
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 291 filtered out; finished in 0.17s
+== variant B
+units=board window=900 row_w=190
+units=board window=1100 row_w=190
+units=board window=1300 row_w=190
+units=board window=1512 row_w=190
+units=7 frame below Open.top 72 width 230; clip below 38
+units=7 frame below Open.top 27 width 34; clip below 38
+units=7 frame below Open.top 38 width 230; clip below 485
+.units=7 card_w=230 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 14..65 y 31..60; Terminal: x 139..216 y 31..60; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 14..65 y 31..60; Terminal: x 173..250 y 31..60; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 207..284 y 0..29; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 241..318 y 0..29; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 275..352 y 0..29; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 309..386 y 0..29; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 343..420 y 0..29; Line to send: x 14..420 y -37..-8;
+units=7 card_w=230 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 139..216 y 0..29; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 173..250 y 0..29; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 207..284 y 0..29; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 241..318 y 0..29; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 275..352 y 0..29; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 309..386 y 0..29; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 343..420 y 0..29; Line to send: x 14..420 y -37..-8;
+.units=rule scale=90 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 128..197; View: x 203..254; Terminal: x 207..284; Line to send: x 14..284;
+units=rule scale=100 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 128..197; View: x 203..254; Terminal: x 241..318; Line to send: x 14..318;
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 291 filtered out; finished in 0.17s
+== variant C
+units=board window=900 row_w=190
+units=board window=1100 row_w=190
+units=board window=1300 row_w=190
+units=board window=1512 row_w=190
+units=7 frame below Open.top 72 width 230; clip below 38
+units=7 frame below Open.top 27 width 34; clip below 38
+units=7 frame below Open.top 38 width 230; clip below 485
+.units=7 card_w=230 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 14..65 y 31..60; Terminal: x 139..216 y 31..60; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 14..65 y 31..60; Terminal: x 173..250 y 31..60; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 207..284 y 0..29; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 241..318 y 0..29; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 275..352 y 0..29; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 309..386 y 0..29; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 210..261 y 0..29; Terminal: x 343..420 y 0..29; Line to send: x 14..420 y -37..-8;
+units=7 card_w=230 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 139..216 y 0..29; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 173..250 y 0..29; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 207..284 y 0..29; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 241..318 y 0..29; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 275..352 y 0..29; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 309..386 y 0..29; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 343..420 y 0..29; Line to send: x 14..420 y -37..-8;
+.units=rule scale=90 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 128..197; View: x 203..254; Terminal: x 207..284; Line to send: x 14..284;
+units=rule scale=100 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 128..197; View: x 203..254; Terminal: x 241..318; Line to send: x 14..318;
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 291 filtered out; finished in 0.16s
+== variant D
+units=board window=900 row_w=106
+units=board window=1100 row_w=106
+units=board window=1300 row_w=106
+units=board window=1512 row_w=106
+units=7 frame below Open.top 70 width 230; clip below 38
+units=7 frame below Open.top 27 width 34; clip below 38
+units=7 frame below Open.top 38 width 230; clip below 485
+.units=7 card_w=230 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 14..45 y 31..58; Terminal: x 159..216 y 31..58; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 206..263 y 0..27; Line to send: x 14..263 y -37..-8;
+units=9 card_w=298 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 227..284 y 0..27; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 261..318 y 0..27; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 295..352 y 0..27; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 329..386 y 0..27; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 363..420 y 0..27; Line to send: x 14..420 y -37..-8;
+units=7 card_w=230 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 161..218 y 0..27; Line to send: x 14..218 y -37..-8;
+units=8 card_w=264 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 193..250 y 0..27; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 227..284 y 0..27; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 261..318 y 0..27; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 295..352 y 0..27; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 329..386 y 0..27; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 363..420 y 0..27; Line to send: x 14..420 y -37..-8;
+.units=rule scale=90 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 136..185; View: x 199..230; Terminal: x 227..284; Line to send: x 14..284;
+units=rule scale=100 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 136..185; View: x 199..230; Terminal: x 261..318; Line to send: x 14..318;
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 291 filtered out; finished in 0.15s
+== variant E
+units=board window=900 row_w=106
+units=board window=1100 row_w=106
+units=board window=1300 row_w=106
+units=board window=1512 row_w=106
+units=7 frame below Open.top 70 width 230; clip below 38
+units=7 frame below Open.top 27 width 34; clip below 38
+units=7 frame below Open.top 38 width 230; clip below 485
+.units=7 card_w=230 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 14..45 y 31..58; Terminal: x 59..116 y 31..58; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 14..71 y 31..58; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 14..71 y 31..58; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 14..71 y 31..58; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 263..320 y 0..27; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 263..320 y 0..27; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=true | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; View: x 218..249 y 0..27; Terminal: x 263..320 y 0..27; Line to send: x 14..420 y -37..-8;
+units=7 card_w=230 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 14..71 y 31..58; Line to send: x 14..216 y -37..-8;
+units=8 card_w=264 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 14..71 y 31..58; Line to send: x 14..250 y -37..-8;
+units=9 card_w=298 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 218..275 y 0..27; Line to send: x 14..284 y -37..-8;
+units=10 card_w=332 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 218..275 y 0..27; Line to send: x 14..318 y -37..-8;
+units=11 card_w=366 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 218..275 y 0..27; Line to send: x 14..352 y -37..-8;
+units=12 card_w=400 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 218..275 y 0..27; Line to send: x 14..386 y -37..-8;
+units=13 card_w=434 answered=false | Open: x 14..48 y 0..27; Kill: x 62..84 y 0..27; Dismiss question: x 98..204 y 0..27; Terminal: x 218..275 y 0..27; Line to send: x 14..420 y -37..-8;
+.units=rule scale=90 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 136..185; View: x 199..230; Terminal: x 14..71; Line to send: x 14..284;
+units=rule scale=100 members=1 | Return: x 14..57; Remove: x 71..122; Dismiss: x 136..185; View: x 199..230; Terminal: x 244..301; Line to send: x 14..318;
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 291 filtered out; finished in 0.16s

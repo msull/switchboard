@@ -894,7 +894,11 @@ shows up to a screenful on hover, and opens the raw message dialog on
 click. An agent card has "Terminal" at the bottom
 right of its actions row: hovering it shows the pane's last 40 lines
 in a code block, so the raw output is a glance away without opening the
-session. Enter in the send box dispatches `SendMessage`, which
+session. On a narrow card the actions row wraps, each button moving to
+the next row whole, and the extra rows take their height from the body,
+so the send box and the row stay inside the card; "Terminal" sits at the
+right edge when it fits on the row and otherwise wraps with the rest.
+Enter in the send box dispatches `SendMessage`, which
 clears the line only once the pane has it; the box is off while the
 session is not running. Commands and services keep the board card. A file card shows the file inside the card,
 scrolling: Markdown rendered with a Raw toggle, raw and plain text with
