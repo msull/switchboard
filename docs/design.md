@@ -3755,6 +3755,10 @@ Built so far:
   the queue inside that window dropped every subscriber), writes with
   the 10 s deadline, drops a subscriber that fell 256 events behind
   with `resync_required` and the close, and closes on Revoke. The
+  bound counts events, not time, so a device that is reading is
+  dropped too if its writer thread falls that far behind; one that
+  takes nothing for the 10 s write deadline is closed with no
+  `resync_required`. The
   control port's `serve` logs a non-replayable command's request line
   before it runs and refuses to append nothing; an op with a request
   line and no reply is answered `interrupted` and never run again;
