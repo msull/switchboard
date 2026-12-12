@@ -337,7 +337,7 @@ may = ["restart"]
 [policy]
 slots = 4                    # tickets in flight; my-dev (count 1) serializes deploy and try
 waiting_on_me = 10
-trust_folders = true      # every lane worktree asks once; answered for Orchard's agents
+trust_folders = true      # asked once per clone; answered for agent stages' agents
 rebaser = "rebaser"        # a lane behind its integration branch whose rebase conflicts: continued from the lane's last agent
 max_rebases = 2
 fixer = "ci-fixer"           # red PR checks at the branch head: cloned from the lane's last agent, told to fix, run the checks and push

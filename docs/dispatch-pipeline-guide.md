@@ -1492,6 +1492,13 @@ decisions = { merge = "ask" }
 `[policy]` holds the project-wide knobs. This is the main Orchard file
 with step 7 merged in and every policy key below set.
 
+A project's `.pr.toml` has a `[policy]` table of its own. `slots`,
+`waiting_on_me`, `min_free_gb` and `rates` are read live from
+`<project>.toml` for both files' tickets (a ticket's copy stands in
+only if that file cannot be read); every other `[policy]` key comes
+from the ticket's copy of the file it was taken from, so a `.pr.toml`
+states its own `trust_folders`, `decisions`, `ports` and so on.
+
 - **`slots`** (default 1) is the number of tickets with a running
   attempt or a held resource. A ticket waiting at a human gate with
   no hold costs no slot. More slots run more tickets at once, and
@@ -1528,9 +1535,18 @@ with step 7 merged in and every policy key below set.
   code. A clean rebase is mechanical, and a conflict goes to the
   `rebaser`. Turning it off saves the rebases but merges conflicts
   later.
-- **`trust_folders`** answers Claude Code's folder trust question,
-  which every fresh worktree asks once. Without it, each new tree's
-  first agent waits on that question.
+- **`trust_folders`** answers Claude Code's folder trust question.
+  The question is asked once per clone (the project's, and one for
+  each lane with its own `repo`; a pipeline with no `repo` works in
+  `root` itself), and Claude Code remembers a yes. Without the key,
+  the agent in a clone nobody has trusted waits; the question is
+  answered in Switchboard, and `dispatch` does not show it. With it,
+  agent stages' agents are answered (held, rebaser and fixer
+  included). A review stage's sessions are not: in a clone
+  nobody has trusted they wait either way, and are answered on the
+  session's card, unless a yes from another ticket of the project or
+  by hand has already covered the clone. A `.pr.toml` states its own.
+  Measured on Claude Code 2.1.346.
 - **`confine`** runs `setup`, command gates, review checks and command
   reviewers sandboxed to the ticket's trees, the attempt directory and
   each lane's `writable` paths, the caches its tools fill. `network`
@@ -1764,7 +1780,7 @@ resolution_reviewer = "code-reviewer"
 
 | Key | Read from | An edit reaches |
 |---|---|---|
-| `[policy] slots`, `waiting_on_me`, `min_free_gb` | the live `<project>.toml`, for the whole project, on every pass | every ticket, at the next pass |
+| `[policy] slots`, `waiting_on_me`, `min_free_gb`, `rates` | the live `<project>.toml`, for the whole project and for its `.pr.toml` tickets too, on every pass (`rates` when a ticket's cost is read) | every ticket, at the next pass |
 | `[supervisor] decides`, `may` | only the live `<project>.toml`, on every supervisor command | the running supervisor, at its next command |
 | the rest of `[supervisor]` | only the live `<project>.toml`, when the seed and settings are written | the supervisor, when it is next started fresh |
 | a code review stage's `style_rounds` | the live file (`<project>.pr.toml` for a ticket from a pull request), every round | a running review, at its next round |
@@ -1941,7 +1957,7 @@ gate = { kind = "external", check = "pr-merged", decision = "merge" }
 [policy]
 slots = 2
 waiting_on_me = 3
-trust_folders = true      # every fresh worktree asks once; answered for the project's agents
+trust_folders = true      # asked once per clone; answered for agent stages' agents
 rates = { "claude-sonnet-5-5" = [2.0, 10.0, 2.50, 4.0, 0.10], "claude-opus-5-5" = [4.0, 20.0, 5.0, 8.0, 0.20] }
 decisions = { lanes = "auto", review-code = "auto" }
 ```
@@ -1958,8 +1974,8 @@ decisions = { lanes = "auto", review-code = "auto" }
   says to open each cited source, since a plausible claim with a wrong
   line number is the usual failure. A reviewer named `style` counts as
   wording for `style_rounds`, as in step 2.
-- **`trust_folders`** is not optional here in practice: every ticket
-  is a fresh worktree, and without it the investigator waits on the
+- **`trust_folders`** is not optional here in practice: without it,
+  the first investigator in a clone nobody has trusted waits on the
   folder trust question before it reads a line.
 - **The date in the name and the Provenance paragraph** are what let
   a document age: the directory sorts in the order questions were
@@ -2017,7 +2033,7 @@ Each row is a key from the steps above, and what goes wrong without it.
 | `on_dirty` | one nudge, then a question |
 | `min_free_gb` | nothing new starts below 10 GB free |
 | `refresh` | (default on) turning it off implements plans on stale branches |
-| `trust_folders` | each fresh tree's first agent waits on the folder trust question |
+| `trust_folders` | in a clone nobody has trusted, the agent waits on the folder trust question, and no decision is raised |
 | `confine`, `network` | setup and gates can write anywhere the runner can and reach anything |
 | `rates` | the built-in default table prices the current Haiku, Sonnet and Opus; any other model is named as unpriced |
 | `[supervisor] decides` | every decision is the owner's |

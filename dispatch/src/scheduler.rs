@@ -9263,9 +9263,10 @@ impl Runner {
         }
     }
 
-    /// Claude's folder trust question, which a fresh worktree asks
-    /// before any hook: answered for the project when its policy says
-    /// so, else left to the user.
+    /// Claude's folder trust question, asked before any hook in the
+    /// first session of a clone nobody has trusted: answered for an
+    /// agent stage's attempt when the policy says so, else left to the
+    /// user.
     fn answer_trust(
         &mut self,
         t: &mut Ticket,

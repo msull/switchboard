@@ -221,7 +221,7 @@ may = ["runner", "restart"]
 [policy]
 slots = 4                     # each ticket tree builds its own target directory, 5 to 7 GB
 waiting_on_me = 5
-trust_folders = true          # every fresh worktree asks Claude Code's folder-trust question once; answered for this project's agents
+trust_folders = true          # Claude Code's folder-trust question, asked once per clone; answered for agent stages' agents
 rebaser = "rebaser"           # a conflicting refresh or PR: continued from the lane's last agent
 max_rebases = 2
 min_free_gb = 30              # a full workspace build fills a disk the trial filled once; read live

@@ -1,0 +1,1 @@
+Changed: The pipeline guide and examples say which `[policy]` keys a `.pr.toml` reads for itself, and what `trust_folders` does: Claude Code asks once per clone, and after a yes a pull request's own hooks run unasked.

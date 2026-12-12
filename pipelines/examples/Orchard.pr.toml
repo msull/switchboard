@@ -169,7 +169,22 @@ context = "each"
 gate = { kind = "external", check = "pr-merged", provider = "bitbucket", decision = "merge" }   # pending on you until Bitbucket says merged; the merge itself is yours, by hand, on the author's pull request
 
 [policy]
-# slots and waiting_on_me are the project's, read from Orchard.toml for
-# both files' tickets; the counts here are not read.
+# Two files, one project. slots, waiting_on_me, min_free_gb and rates are
+# read live from Orchard.toml, for this file's tickets too. Every other
+# key in this table is this file's own, from the copy made at take:
+# Orchard.toml's value does not carry over.
+#
+# trust_folders is a security choice for each machine. False: in a clone
+# nobody has trusted yet, the agent waits at Claude Code's folder trust
+# question; Dispatch raises no decision and `dispatch` shows nothing
+# waiting, so answer it in Switchboard ("Trust this folder"). True:
+# Dispatch answers it for agent stages' agents, not for a review stage's
+# reviewers, which wait either way in a clone nobody has trusted (here
+# review-code, the first stage in each lane's clone): answer those on the
+# session's card. Claude Code remembers a yes for the whole clone, and
+# Orchard.toml's tickets use the same clones, so after any yes a pull
+# request's own hooks run unasked: false guards a pull-request head only
+# until then.
+trust_folders = false
 ports = [3100, 3199]         # for services; one per service per ticket, tested free before use
 decisions = { lanes = "auto", inspect = "ask", review-code = "ask", merge = "ask" }   # lanes are named at take; inspect is the queue decision and stays yours
