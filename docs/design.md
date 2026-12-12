@@ -2396,6 +2396,10 @@ after its take returns, so a take that waited would leave the gate shut
 and fail the test without a speed cap (#310). The `shell running` waits
 in `tests/gate.rs` report the pane's status and the notices when they
 time out, which tells a failed spawn from a pane tmux does not list.
+Dispatch's tests read a check's group with `ps`, and a failed read
+reports `ps`'s exit status, stdout and stderr; the one #565 failure at
+the orphan test's `pgid` read was not reproduced under load
+(`spikes/20261212-1111-ps-under-load`).
 
 Known gap: tmux 3.4 on the Linux runner can leave a pane dead without
 a status. The exit-code test accepts that on a tmux older than 3.5,
