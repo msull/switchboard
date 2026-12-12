@@ -73,8 +73,9 @@ compile.
   `osascript` typing. Sending keys into the app's own test tmux panes
   with `tmux -L <test socket> send-keys` is fine.
 - tmux experiments only on the `switchboard` socket or a
-  `switchboard-test-*` socket. Tests create their own
-  `switchboard-test-<pid>-<n>` server and kill it in a drop guard.
+  `switchboard-test-*` socket. Tests create their own server on a
+  `switchboard-test-s` socket inside their temp folder and kill it in a
+  drop guard.
 - Never write into a project directory's `.claude/` or `.switchboard/`,
   with one exception: the board's Config editor replaces
   `<root>/.switchboard/project.json` with what the user typed, on their

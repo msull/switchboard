@@ -3,7 +3,8 @@
 //! the real adapters the item needs and no egui at all.
 //!
 //! Real: `JsonStore` on a temp data dir, `TmuxHost` on a private
-//! `switchboard-test-gate-<pid>-<n>` socket (killed by a drop guard),
+//! `switchboard-test-s` socket inside the temp dir (the server is killed
+//! by a drop guard, and the socket file goes with the folder),
 //! `HookLog` on the same data dir, `Agents::detect` with hook settings
 //! pointing at the freshly built `switchboard-hook`. Fake: `FakeOpener`
 //! stands in for Ghostty so "attach" is observable without windows.
@@ -85,9 +86,8 @@ impl Drop for Gate {
 impl Gate {
     /// `None` when tmux is unusable here, so CI without tmux stays green.
     fn new() -> Option<Self> {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let socket = format!("switchboard-test-gate-{}-{n}", std::process::id());
         let tmp = tempfile::tempdir().expect("temp dir");
+        let socket = switchboard::adapters::fakes::test_tmux_socket(tmp.path());
         let data_dir = tmp.path().join("data");
         let tmux_conf = data_dir.join("tmux.conf");
         TmuxHost::write_default_config(&tmux_conf).expect("tmux config");
@@ -196,7 +196,7 @@ impl Gate {
     /// Sessions with a client attached, straight from tmux.
     fn attached_sessions(&self) -> Vec<String> {
         let out = Command::new("tmux")
-            .args(["-L", &self.socket, "-f"])
+            .args(["-S", &self.socket, "-f"])
             .arg(&self.tmux_conf)
             .args(["list-clients", "-F", "#{session_name}"])
             .output()
@@ -1587,7 +1587,7 @@ fn autostart_service_starts_and_agent_does_not() {
 /// The tmux server's pid, straight from tmux.
 fn server_pid(gate: &Gate) -> Option<u32> {
     let out = Command::new("tmux")
-        .args(["-L", &gate.socket, "-f"])
+        .args(["-S", &gate.socket, "-f"])
         .arg(&gate.tmux_conf)
         .args(["display-message", "-p", "#{pid}"])
         .output()

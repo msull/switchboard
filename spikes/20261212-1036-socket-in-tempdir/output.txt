@@ -1,0 +1,40 @@
+tmux 3.8
+## 1 socket left after each exit path (-L under private TMUX_TMPDIR)
+kill-server: socket-present
+last session killed: socket-present
+SIGTERM: socket-present
+SIGKILL: socket-present
+## 2 client messages
+stale file:
+no server running on T/priv/tmux-501/a
+exit 1; after probe socket-present
+no file:
+error connecting to T/priv/tmux-501/zz (No such file or directory)
+after probe absent
+regular file:
+error connecting to T/priv/tmux-501/plain (Socket operation on non-socket)
+stopped server: probe still waiting after 2 s
+## 3 -S inside a temp dir
+TMPDIR bytes: 49
+path bytes 61, server up 87574, socket-present
+priv
+s
+folder removed right after kill-server: server 87584 exited, folder absent
+100 runs of kill-server then rm -rf: 0 failures
+## 4 length limit
+103 bytes: rc=0 
+104 bytes: rc=1 error connecting to T/x... (File name too long)
+## 5 -L with a slash in the name
+socket-present
+## 6 cost (100 servers each)
+kill: median 8.8 ms, p95 11.0 ms, max 11.8 ms
+kill+wait: median 10.3 ms, p95 12.4 ms, max 14.7 ms
+## 7 TMUX_TMPDIR = a tempfile-shaped folder, gate-shaped name
+error connecting to /private<G>/tmux-501/switchboard-test-gate-99999-10 (File name too long)
+-S G/s: started, 59+2 bytes
+## 8 live server with a full accept queue
+connect 129 failed: errno 61 Connection refused
+tmux probe: no server running on T/priv/tmux-501/f exit 1
+after CONT: s: 1 windows (create
+## 9 probe cost on 1000 stale sockets
+1000 of 1000 answered no server running, 8.3 s
