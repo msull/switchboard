@@ -488,9 +488,9 @@ table's `may` lists `runner`, refused while a deploy runs).
   machine, but under another build's load
   `a_lost_unmark_is_sent_again_until_it_lands` went from 0.95 s to
   13.4 s. Parallel `cargo test --workspace` is about 61 s, against the
-  README's two-minute local budget. Refresh the table when the suite
-  is next touched, and consider a budget line for the whole serial
-  run.
+  README's two-minute local budget. The table has since been removed
+  from the README (the budget and `scripts/test-times.sh` stay);
+  consider a budget line for the whole serial run.
 - **A subscription delivery drops a stage the ticket has already left.**
   On #154 the first delivery carried only `3708 lanes → plan`; the line
   a second earlier, `3707 investigate → lanes`, never reached the

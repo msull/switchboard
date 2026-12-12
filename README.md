@@ -1,165 +1,194 @@
 # Switchboard
 
-A desktop app for organizing, managing, and automating agent coding
-sessions. Built in Rust with [egui](https://docs.rs/egui) /
-[eframe](https://docs.rs/eframe) from
-[egui-app-template](../egui-app-template); design notes live in `docs/`.
+**A macOS console for agent coding sessions.** Switchboard keeps every
+Claude Code and Codex session, shell, dev server and command you start
+as a durable record per project, hosts the processes on a private tmux
+server, and shows on one board which agents are waiting on you.
 
-Requires Rust 1.95 or newer.
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/grid-dark.png"><img src="assets/readme/grid-light.png" alt="A working set as a grid of eight cards from three projects: one agent waiting on you with its question shown, two working, one idle, a plan document, two shells and a running service."></picture>
 
-## Development
+Quit the app, update it, or reboot the Mac: every project comes back
+with its sessions by name, their scrollback, your notes, and a one-click
+resume of the agent's conversation. Workspaces are data; running
+processes are a cache of them.
+
+## What it does
+
+- **Sessions that come back.** Each agent session, shell, command and
+  service is a JSON record: directory, command line, environment,
+  resume handle, scrollback, notes. Launching Switchboard reconciles the
+  records with what is still alive in tmux and reattaches; nothing is
+  started on its own except approved services, and no agent is ever
+  resumed without your click.
+- **A board of who is waiting.** Claude Code hooks mark a session the
+  moment it stops for a permission, a question or a rate limit, and the
+  board sorts those to the top across every project; a session that
+  finished its turn reads as idle. A session can also ask you a
+  structured question with `switchboard-ask` and get the answer back as
+  its next prompt.
+- **Working sets, as a grid or a carousel.** Pin sessions, files and a
+  live document card from any project onto a grid for the task at hand,
+  or step through them one at full size with a document, a second
+  session or the files the session edited in the panes beside it. A
+  rule set fills itself, such as "active in the last 24 hours".
+- **Files beside the sessions.** A file browser and preview for the
+  project tree, with git status, Markdown and PDF rendering, diffs of
+  what a session changed, and links from the conversation to the files
+  the agent wrote about.
+- **Standing agents.** Long-lived Claude Code or Codex sessions with
+  instructions, notes and a hand-off in a directory of their own. Each
+  keeps what waits on you as items: questions you answer by picking an
+  option, to-dos, and waits on a Dispatch ticket, on this Mac or a
+  paired one.
+- **Commands and services with a trust boundary.** A project's
+  `.switchboard/project.json` declares its commands and services, so an
+  agent can write them, but nothing runs until you approve each entry,
+  and any change drops the approval.
+- **Environment sets and secrets.** Variables and AWS profiles grouped
+  into sets, secrets kept in the Keychain, and values delivered to
+  processes through tmux's environment or `switchboard-env`, never on a
+  command line or in a record.
+- **Dispatch.** A separate scheduler that runs GitHub, Bitbucket or
+  hand-typed tickets through pipelines of agent stages, plan and code
+  review rounds, human gates, served lanes and deploys, using
+  Switchboard as its process host. Example pipelines are in
+  `pipelines/examples/`, and `dispatch check` validates one before a
+  ticket runs (`docs/dispatch.md`).
+- **Remote clients.** A visionOS app and a dependency-free web page
+  browse the sessions of several hosts over a pinned-TLS port and send
+  prompts; the headset also opens the files an agent names and pins
+  live tiles onto boards. The Swift client core is built to be reused
+  by an iPadOS app, which does not exist yet
+  (`docs/remote-client.md`, `client/`, `web/`).
+- **An MCP server.** `switchboard-mcp`, in the bundle, lets an agent
+  session watch and drive paired hosts: a project brief, a channel to a
+  project's supervisor, decisions, and runs of approved commands.
+- **Voice and keyboard.** Prompt Box is embedded for dictating into the
+  focused session, and every view is driven from the keyboard (the full
+  table is under [Keys](#keys)).
+- **Notarized, self-updating releases.** A signed and notarized bundle
+  on GitHub Releases; a running app checks once a day, shows the notes
+  under "What's new", and swaps itself in.
+
+## A look around
+
+**A working set as a carousel.** One session at full size, with the diff of
+what it edited on one side and its plan document on the other.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/carousel-dark.png"><img src="assets/readme/carousel-light.png" alt="A working set as a carousel: the strip of cards along the top, one agent session at full size, the diff of the file it edited in the left pane and its plan document in the right."></picture>
+
+**A project's board.** Its agents, shells and services, with the file
+browser and a preview beside them.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-dark.png"><img src="assets/readme/board-light.png" alt="A project board: three agent sessions, two shells and three services as cards, with the file tree and a preview of a source file on the right."></picture>
+
+## How it works
+
+Every feature asks "what is the on-disk record and how is it
+rehydrated?" before "what does the pane look like?". Records live in
+`~/Library/Application Support/Switchboard/`, one file per project,
+written atomically with a `.bak`. Processes run in tmux sessions on a
+private server (`tmux -L switchboard`), never your default one, and the
+app embeds a terminal over each pane or hands it to Ghostty. Startup is
+a reconcile, never a launch.
+
+The Rust core is deterministic: no egui, no threads, no I/O, no wall
+clock. Everything enters as an action and leaves as an effect, which
+makes the timing-sensitive parts testable without sleeping. Outside
+capabilities are ports with a real adapter and a fake each. The design
+record is `docs/design.md`; why it is shaped this way is
+`docs/lessons.md`.
+
+## Install
+
+Switchboard runs on macOS and needs `tmux` 3.2 or newer, Ghostty for
+agent windows, and `claude` and/or `codex` on `PATH`.
 
 ```sh
-cargo run --locked                                   # launch the app
-cargo test --locked --workspace                      # unit + headless UI + tmux integration tests, every crate
+brew install tmux
+dir=$(mktemp -d)             # an empty folder, so the next line's pattern matches one zip
+gh release download -R msull/switchboard -p 'Switchboard-*.zip' -D "$dir"
+ditto -x -k "$dir"/Switchboard-*.zip ~/Applications
+open ~/Applications/Switchboard.app
+```
+
+The bundle is signed and notarized, so a copy downloaded in a browser
+opens as well. The app tells you at the bottom of the window when tmux
+is missing. From then on the app updates itself from GitHub
+Releases. Each Mac makes its own identity and key on first launch, so a
+second Mac is a second host to the remote clients, never a copy of the
+first.
+
+## Build from source
+
+Needs Rust 1.95 or newer and `cmake` (the embedded Prompt Box builds
+whisper.cpp).
+
+```sh
+cargo run --locked          # launch a dev build
+./scripts/bundle.sh         # a signed bundle in ~/Applications/Switchboard.app
+```
+
+Prompt Box is a git dependency pinned by revision. If cargo cannot
+fetch it because a git `insteadOf` rule turns the URL into ssh, run
+with `CARGO_NET_GIT_FETCH_WITH_CLI=true` (or set
+`net.git-fetch-with-cli` in `~/.cargo/config.toml`). A bare `cargo run`
+binary has no `Info.plist`, so macOS shows no usage text for the
+microphone, the local network or Automation; the bundle carries all
+three.
+
+## Develop
+
+```sh
+cargo test --locked --workspace                      # unit, headless UI and tmux tests, every crate
 cargo test --locked -p egui_term --lib               # the vendored terminal widget (outside the workspace)
-cargo clippy --locked --workspace --all-targets -- -D warnings   # lint
-cargo fmt --all                                      # format
-(cd client && swift test)                            # the Swift client's packages, 81 tests (Xcode; not in the hook or CI)
-(cd client && scripts/sim.sh run)                    # the visionOS app on the simulator (xcodegen; see client/README.md)
-./scripts/test-times.sh                              # every test timed serially, the slowest ten, the budget checked
-(cd tests/browser && npm ci && npx playwright install chromium)   # once, for the browser test
-cargo test --locked --test remote -- --ignored the_page_works_in_a_real_browser --nocapture   # the web page in headless Chromium (not in the hook)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --all
+git config core.hooksPath .githooks                  # once: the pre-commit hook runs the four above
 ```
 
-Test times. The budget is no test over 5 s and the whole workspace
-under two minutes locally; `scripts/test-times.sh` checks the first and
-exits non-zero past it. Measured on an M-series Mac with the script
-(serial):
+CI runs the same four on Linux and on macOS, plus `cargo deny` and the
+web page's browser test. Further suites, not in the hook:
 
-```
-slowest ten:
-  2.26 s  gate  project_config_is_listed_but_never_run_until_approved
-  2.19 s  gate  killing_the_attached_client_keeps_the_session
-  1.52 s  switchboard (lib)  ui::session::tests::a_dropped_terminal_releases_its_descriptors
-  1.51 s  dispatch/dispatch (lib)  health::tests::a_socket_that_never_answers_times_out_and_one_that_does_is_timed
-  0.88 s  dispatch/first_slice  a_lost_unmark_is_sent_again_until_it_lands
-  0.74 s  dispatch/first_slice  keep_or_no_key_leaves_history_alone
-  0.70 s  dispatch/first_slice  a_rebase_that_changes_nothing_or_past_the_cap_is_a_question
-  0.66 s  gate  restart_reattaches_to_live_sessions
-  0.62 s  dispatch/first_slice  a_branch_pushed_by_an_agent_is_not_rewritten_after_a_send_back
-  0.60 s  switchboard (lib)  adapters::tmux::tests::shell_session_with_env_cwd_and_scrollback
-each binary, serially:
- 40.07 s  dispatch/first_slice
-  5.54 s  dispatch/dispatch (lib)
-  5.44 s  gate
-  3.48 s  switchboard (lib)
-  1.11 s  ui
-  0.28 s  control
- 55.92 s  in all
+```sh
+(cd client && swift test)                            # the Swift client's packages (the hook runs this alone for a client-only commit)
+(cd client && scripts/sim.sh run)                    # the visionOS app on the simulator (see client/README.md)
+./scripts/test-times.sh                              # every test timed serially; fails past the 5 s per-test budget
+cargo deny check                                     # licences and advisories (cargo install --locked cargo-deny)
+cargo test --test live -- --ignored --nocapture      # one cheap claude, codex and Ghostty run each (spends money)
+cargo test --test gate -- --ignored --nocapture      # the Milestone 1 gate items that need real agents
+(cd tests/browser && npm ci && npx playwright install chromium)   # once, then:
+cargo test --locked --test remote -- --ignored the_page_works_in_a_real_browser --nocapture
 ```
 
-`cargo test --locked --workspace` took 37 s of wall time in parallel on
-the same machine, built. The two gate tests at the top spend most of
-their time holding still on purpose (half-second and two-second windows
-in which nothing may happen). Measure on a quiet machine: another
-checkout running its tests at the same time makes every file operation
-wait behind its device flushes, and the same script then reads ten
-times slower.
+The test budget is no test over 5 s and the workspace under two minutes
+locally. The slowest tests hold still on purpose (windows in which
+nothing may happen). Measure on a quiet machine: another checkout
+running its tests makes every file operation wait behind its device
+flushes.
 
-Requirements: macOS, `tmux` 3.2 or newer (`brew install tmux`), Ghostty
-for agent sessions, `cmake` (`brew install cmake`; the embedded Prompt Box
-builds whisper.cpp), and `claude` and/or `codex` on `PATH`. The app tells
-you at the bottom of the window when tmux is missing. Prompt Box is a git
-dependency pinned by revision; if cargo cannot fetch it because a git
-`insteadOf` rule turns the URL into ssh, run with
-`CARGO_NET_GIT_FETCH_WITH_CLI=true` (or set `net.git-fetch-with-cli` in
-`~/.cargo/config.toml`) so the git CLI's credentials are used. The
-bundle declares microphone use (`NSMicrophoneUsageDescription`): a
-bundled app without it gets silence from the microphone, no prompt and
-no error, so listening looks dead.
+Working in this repo is described in `CLAUDE.md` (layering, hard rules,
+how to add a feature) and `docs/live-app.md` (the running app and the
+headset). The sections below are the reference: configuring a project,
+releases, the dev-aid environment variables, the keys, the data
+directory, and the source layout.
 
-Data lives in `~/Library/Application Support/Switchboard/`: one JSON file
-per project under `projects/` (with a `.bak` of the previous version;
-approvals of defined commands live inside these records),
-`launch.log` (what the last launch loaded and chose for the main
-window's frame, for a launch with no terminal to log to),
-`operations.log` and `control.sock` (the control port: every command
-another process sent, its reply, and the socket it came in on; see
-`docs/dispatch.md`; its `host.restart` restarts the tmux server only
-within five minutes of the owner choosing Allow from the control port in
-the Restart tmux server confirmation, and once),
-`identity.json` (the remote port's identity: the server id, its display
-name, the self-signed certificate and its key hash, and whether the
-port listens on the local network and on which port; the certificate's
-private key is in the Keychain) and `devices.json` (the devices paired
-with this host: name, scope, when paired and last seen, and the SHA-256
-of each bearer token, never the token; see `docs/remote-client.md`),
-`paired-hosts.json` (the hosts this Mac paired with as a read device,
-for ticket waits on them: id, name, addresses, scope, and whether the
-pairing broke; each pairing's token and the key it is pinned to are one
-Keychain item, `remote-host-token:<token_id>`, never in the file),
-`settings.json` (theme, the active workspace, editor, global variables, file
-side shown next to sessions and its tab, the directory each project's
-file side starts at when narrowed, the screen to reopen on, the
-Prompt Box switch and its trigger word, model, captions, the screen
-its caption bar and preview panel appear on, whether updates are
-checked for on a schedule and when the last check was answered with the
-`ETag` and the release it described, the sessions open in
-windows of their own and where each window sits, where the main
-window sits, the zoom of each display, the workflow round cap and the
-user's workflow definitions, and the environment sets: each set's
-variables, which of them are secret, and its AWS method),
-`views.json` (schema v12: the workspaces, and the working sets: each
-one's name, workspace, which sessions, files, items cards and active
-document card are on it, the file that active document card follows
-(kept while the card is off), and where each card sits on its grid;
-whether it is drawn as a grid or a carousel, the card the carousel
-shows, each card's two side panes (open or closed, and what each
-shows: a document, another session, the shown session's edited files
-or a standing agent's items, and for a document the line a link
-named) and the two bars' places as thousandths of the view's width;
-each session view's own two side panes, kept apart from any set's, and
-one pair of bar places for every session view,
-with a `.bak`; a set made in the global
-workspace, "Everywhere", is in no real workspace and may hold cards
-from all of them; a rule set stores its rule, such as "active in the
-last 24 hours", with its filters (whether it hides Dispatch's
-unattended sessions, and which session kinds it hides), the sessions
-dismissed from it, whether it shows only running sessions, and its
-card size instead of cards),
-the
-`tmux.conf`, `claude-hooks.json` (passed to Claude Code
-with `--settings`), `events.log` (the hook event log; a
-`UserPromptSubmit` line carries `injected`, never the prompt; a `Stop`
-line carries `tasks` and `crons`, kinds and schedules only; a
-`SessionStart` line carries `source`, what began it),
-`crons/` (one file per Claude Code session: a hash of each cron prompt
-the last `Stop` listed, never the text; removed when the session starts
-or ends, and swept after a day),
-`wake.sock`, and
-`scrollback/` (one `<host>-r<n>.vt` per run of a command or service,
-the last 20 runs kept), `renders/` (first pages of PDFs shown on cards,
-rasterized by Quick Look), `workflows/<run>/round-<n>/` (copies of
-the plan, feedback, and response at the end of each review round), and
-`standing/<name>/` (a standing agent's directory: its `CLAUDE.md` or
-`AGENTS.md`, Switchboard's base text above a marker line and the owner's
-instructions below it, with a `.bak` of the last save or of the
-base text's rewrite at a Restart; and the
-`notes.md`, `ledger.md` and `handoff.md` the agent keeps, which
-Switchboard never reads; removing the agent leaves the directory), and
-`standing-items/<name>.json` (a standing agent's items, by its
-lower-case name, with a `.bak` of the last save: what waits on the owner
-or on a time, an event or a Dispatch ticket (with the line a ticket
-wait fired with and when it was typed), each with its history and an optional long
-detail of up to 16,000 characters, written only through
-`switchboard-item`'s calls, a tap on the board, a ticket wait firing and
-the owner opening an amended item on the card, which records how much of
-its history they have seen; done and dropped
-items stay in it; removing the agent keeps it, and an agent
-made again under the name finds it). Sessions run
-on a private tmux server (`tmux -L switchboard`), never on your default
-one. The server outlives the app; a server left from an earlier run
-may have lost local network access for the programs under it (macOS
-charges it to the app that started the server), so the app says so at
-start, with what restarting the server would end and a button that opens
-the restart's confirmation. Nothing is written into a project directory except what the Config
-editor saves on your click. Secret values live in the login Keychain,
-never in these files, under the accounts `global/<VAR>`,
-`project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
-`remote-key:<server id>` (the remote port's private key, as PEM).
+## Documentation
 
-### Defining commands and services
+| Document | What it holds |
+| --- | --- |
+| `docs/design.md` | The spec: durable store, trust boundary, milestones and their status |
+| `docs/lessons.md` | Why the architecture is shaped this way |
+| `docs/live-app.md` | Working on the running app and the headset: relaunching, releases, throwaway hosts, lessons |
+| `docs/dispatch.md` | Dispatch's design and the pipeline file reference |
+| `docs/dispatch-pipeline-guide.md` | Writing a pipeline file, step by step, with `pipelines/examples/` |
+| `docs/dispatch-agent-guide.md` | The command-line guide for agents that take tickets |
+| `docs/remote-client.md` | The remote port, the web page and the visionOS and iPadOS client |
+| `client/README.md` | Building and driving the Swift client |
+| `spikes/*/README.md` | A question and its answer for each risky mechanism (`scripts/spikes.sh` lists them) |
+| `CHANGELOG.md` | Every released user-visible change, also shown in the app under "What's new" |
+
+## Configuring a project
 
 A project can declare its commands and services in
 `<root>/.switchboard/project.json`, so an agent working in the project
@@ -205,7 +234,7 @@ for editing, with the options listed beside it and the parse result shown
 as you type; Save is the only time Switchboard writes into
 `.switchboard/`.
 
-## App bundle
+## Releases and updates
 
 ```sh
 ./scripts/bundle.sh          # installs ~/Applications/Switchboard.app
@@ -218,7 +247,8 @@ The bundle carries the binaries side by side in `Contents/MacOS`:
 `switchboard`, `switchboard-hook` and `switchboard-item` (which the app
 locates next to its own executable; a standing agent is taught and
 allowed the latter only when it is there), `switchboard-env` and
-`switchboard-ask` (which Dispatch locates next to its own) and
+`switchboard-ask` (which Dispatch locates next to its own),
+`switchboard-mcp` (the MCP server an agent session runs) and
 `dispatch`. Raising a Ghostty
 window needs Accessibility, and macOS ties that grant to the code
 signature, and the Keychain ties its per-item "always allow" to the
@@ -295,23 +325,7 @@ release is on offer, its notes come first, marked not installed, read
 from the release body with the install footer dropped; the sections
 between the running version and that one appear after the update.
 
-Another Mac installs a release by hand, with `tmux`, Ghostty and `gh`
-installed:
-
-```sh
-gh release download v0.2.0 -R msull/switchboard -p 'Switchboard-*.zip' -D ~/Downloads
-ditto -x -k ~/Downloads/Switchboard-0.2.0.zip ~/Applications
-open ~/Applications/Switchboard.app
-```
-
-`gh` and `curl` set no quarantine flag, so Gatekeeper asks nothing of
-the bundle, which is signed but not notarized; a browser download
-carries the flag, and `xattr -dr com.apple.quarantine <app>` clears
-it. From then on the app updates itself. That Mac makes its own
-identity and key on first launch, so it is a second host to the remote
-client, never a copy of this one.
-
-Dev aids, all environment variables:
+## Dev aids
 
 - `SWITCHBOARD_DATA_DIR=<dir>`: use another data directory (keep the path
   short; the wake socket path has a 104-byte limit). The app sets it in
@@ -471,14 +485,7 @@ Dev aids, all environment variables:
 - `SWITCHBOARD_TMUX=<path>`: tmux binary to use.
 - `RUST_LOG=switchboard=debug`: verbose logging.
 
-Live tests that spend money or open windows are `#[ignore]`d:
-
-```sh
-cargo test --test live -- --ignored --nocapture     # one cheap claude, codex, and Ghostty run each
-cargo test --test gate -- --ignored --nocapture     # the Milestone 1 gate items that need real agents
-```
-
-### Keys
+## Keys
 
 Every binding in the main window, the pop-out windows and the
 carousel:
@@ -510,7 +517,99 @@ carousel:
 - Dialogs: Escape closes, Enter confirms (Cmd+Enter in the plan review
   dialog).
 
-### Layout
+## Data directory
+
+Data lives in `~/Library/Application Support/Switchboard/`: one JSON file
+per project under `projects/` (with a `.bak` of the previous version;
+approvals of defined commands live inside these records),
+`launch.log` (what the last launch loaded and chose for the main
+window's frame, for a launch with no terminal to log to),
+`operations.log` and `control.sock` (the control port: every command
+another process sent, its reply, and the socket it came in on; see
+`docs/dispatch.md`; its `host.restart` restarts the tmux server only
+within five minutes of the owner choosing Allow from the control port in
+the Restart tmux server confirmation, and once),
+`identity.json` (the remote port's identity: the server id, its display
+name, the self-signed certificate and its key hash, and whether the
+port listens on the local network and on which port; the certificate's
+private key is in the Keychain) and `devices.json` (the devices paired
+with this host: name, scope, when paired and last seen, and the SHA-256
+of each bearer token, never the token; see `docs/remote-client.md`),
+`paired-hosts.json` (the hosts this Mac paired with as a read device,
+for ticket waits on them: id, name, addresses, scope, and whether the
+pairing broke; each pairing's token and the key it is pinned to are one
+Keychain item, `remote-host-token:<token_id>`, never in the file),
+`settings.json` (theme, the active workspace, editor, global variables, file
+side shown next to sessions and its tab, the directory each project's
+file side starts at when narrowed, the screen to reopen on, the
+Prompt Box switch and its trigger word, model, captions, the screen
+its caption bar and preview panel appear on, whether updates are
+checked for on a schedule and when the last check was answered with the
+`ETag` and the release it described, the sessions open in
+windows of their own and where each window sits, where the main
+window sits, the zoom of each display, the workflow round cap and the
+user's workflow definitions, and the environment sets: each set's
+variables, which of them are secret, and its AWS method),
+`views.json` (schema v12: the workspaces, and the working sets: each
+one's name, workspace, which sessions, files, items cards and active
+document card are on it, the file that active document card follows
+(kept while the card is off), and where each card sits on its grid;
+whether it is drawn as a grid or a carousel, the card the carousel
+shows, each card's two side panes (open or closed, and what each
+shows: a document, another session, the shown session's edited files
+or a standing agent's items, and for a document the line a link
+named) and the two bars' places as thousandths of the view's width;
+each session view's own two side panes, kept apart from any set's, and
+one pair of bar places for every session view,
+with a `.bak`; a set made in the global
+workspace, "Everywhere", is in no real workspace and may hold cards
+from all of them; a rule set stores its rule, such as "active in the
+last 24 hours", with its filters (whether it hides Dispatch's
+unattended sessions, and which session kinds it hides), the sessions
+dismissed from it, whether it shows only running sessions, and its
+card size instead of cards),
+the
+`tmux.conf`, `claude-hooks.json` (passed to Claude Code
+with `--settings`), `events.log` (the hook event log; a
+`UserPromptSubmit` line carries `injected`, never the prompt; a `Stop`
+line carries `tasks` and `crons`, kinds and schedules only; a
+`SessionStart` line carries `source`, what began it),
+`crons/` (one file per Claude Code session: a hash of each cron prompt
+the last `Stop` listed, never the text; removed when the session starts
+or ends, and swept after a day),
+`wake.sock`, and
+`scrollback/` (one `<host>-r<n>.vt` per run of a command or service,
+the last 20 runs kept), `renders/` (first pages of PDFs shown on cards,
+rasterized by Quick Look), `workflows/<run>/round-<n>/` (copies of
+the plan, feedback, and response at the end of each review round), and
+`standing/<name>/` (a standing agent's directory: its `CLAUDE.md` or
+`AGENTS.md`, Switchboard's base text above a marker line and the owner's
+instructions below it, with a `.bak` of the last save or of the
+base text's rewrite at a Restart; and the
+`notes.md`, `ledger.md` and `handoff.md` the agent keeps, which
+Switchboard never reads; removing the agent leaves the directory), and
+`standing-items/<name>.json` (a standing agent's items, by its
+lower-case name, with a `.bak` of the last save: what waits on the owner
+or on a time, an event or a Dispatch ticket (with the line a ticket
+wait fired with and when it was typed), each with its history and an optional long
+detail of up to 16,000 characters, written only through
+`switchboard-item`'s calls, a tap on the board, a ticket wait firing and
+the owner opening an amended item on the card, which records how much of
+its history they have seen; done and dropped
+items stay in it; removing the agent keeps it, and an agent
+made again under the name finds it). Sessions run
+on a private tmux server (`tmux -L switchboard`), never on your default
+one. The server outlives the app; a server left from an earlier run
+may have lost local network access for the programs under it (macOS
+charges it to the app that started the server), so the app says so at
+start, with what restarting the server would end and a button that opens
+the restart's confirmation. Nothing is written into a project directory except what the Config
+editor saves on your click. Secret values live in the login Keychain,
+never in these files, under the accounts `global/<VAR>`,
+`project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
+`remote-key:<server id>` (the remote port's private key, as PEM).
+
+## Layout
 
 ```
 src/main.rs              launcher: wires real adapters, opens the window
@@ -703,13 +802,13 @@ docs/research/           answers to one research question each, every claim cite
 spikes/                  Spike 0 evidence and later spikes, one directory each (named by UTC date, time and slug; the older ones numbered); spikes/README.md says how, scripts/spikes.sh lists them
 ```
 
+## Architecture and testing
+
 The flow for any feature: the UI dispatches an `AppAction`; the core
 updates its state and returns `Effect`s; the app runs each effect through
 an adapter and dispatches the result as another action. Add a capability by
 adding a port trait, a real adapter, a fake, and an `Effect` variant. The
 core never touches egui, threads, files, or the network.
-
-### Testing approach
 
 Everything enters `AppCore::dispatch(action, clock)` and leaves as effects,
 so core tests are plain state-transition tests with an explicit clock and
@@ -732,31 +831,6 @@ than stepping through it.
 Tests that hit real services (a model, a paid API) go in their own
 `tests/*.rs` file, marked `#[ignore]`, with the command to run them
 documented here.
-
-### Pre-commit hook
-
-`.githooks/pre-commit` checks formatting, runs Clippy, and runs the tests
-before each commit, including the vendored terminal widget's tests, which
-`--workspace` does not reach because `vendor/egui_term` is excluded. A
-commit whose staged files all lie under `client/` runs `swift test`
-instead and none of cargo (the Rust checks still run on the pull
-request), so client work on a Mac without a warm Rust build costs
-seconds. It never modifies or stages files. Enable it once per clone:
-
-```sh
-git config core.hooksPath .githooks
-```
-
-### CI
-
-`.github/workflows/ci.yml` runs the hook's checks on Linux and on macOS,
-plus `cargo deny`; the full account is in `docs/design.md`, "CI on
-macOS". To run the dependency check locally:
-
-```sh
-cargo install --locked cargo-deny
-cargo deny check
-```
 
 ### Secrets
 
