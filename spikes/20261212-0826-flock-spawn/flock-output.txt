@@ -1,0 +1,5 @@
+no-spawner                   spawners=0 unlock=false busy=0/20000
+posix_spawn-close-only       spawners=4 unlock=false busy=73/20000
+posix_spawn-unlock-first     spawners=4 unlock=true busy=0/20000
+fork-close-only              spawners=4 unlock=false busy=16/20000
+fork-unlock-first            spawners=4 unlock=true busy=0/20000

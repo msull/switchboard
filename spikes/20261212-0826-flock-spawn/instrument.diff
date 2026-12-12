@@ -1,0 +1,12 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -517,6 +517,9 @@
+             Ok(false) => Err(StoreError::Locked),
+             Err(e) => Err(e),
+         };
++        if let Err(e) = &loaded {
++            eprintln!("SPIKE load failed: {e:?}");
++        }
+         self.dispatch(AppAction::StoreLoaded(loaded));
+         self.ask_for_an_outlived_server();
+         self.load_identity();
