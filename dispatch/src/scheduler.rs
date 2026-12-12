@@ -16,7 +16,7 @@ use crate::UsageError;
 use crate::base::{Lookup, Verdict};
 use crate::bitbucket::{Bitbucket, bitbucket_repo};
 use crate::clone::CloneState;
-use crate::git::{Adopted, Confine, Network, Push, Repo, is_clean_beside, yyyymmdd};
+use crate::git::{Adopted, Confine, Network, Push, Rebased, Repo, is_clean_beside, yyyymmdd};
 use crate::github::{CheckReading, Checks, Gh, PullRequests, github_repo};
 use crate::health::Health;
 use crate::pipeline::{
@@ -1600,8 +1600,9 @@ impl Runner {
     /// its chosen lanes lives on the tree's branch (such a lane's own
     /// refresh moves the tree, and keeps its `base_sha` with it). It
     /// never holds the stage: a tree with changes is left alone, and a
-    /// rebase that conflicts is aborted and left with a warning, since
-    /// the rebaser and its question are about lanes. A git error is
+    /// rebase that stops, on a conflict or for another reason, is
+    /// aborted and left with a warning, since the rebaser and its
+    /// question are about lanes. A git error is
     /// logged rather than returned, so a tree that cannot be fetched
     /// does not stop a stage whose lanes are fine; only the record's
     /// write is returned. A bring-up moves the `base_sha` of every
@@ -1726,9 +1727,16 @@ impl Runner {
         let from = self.git.merge_base(tree, "HEAD", &onto).unwrap_or_default();
         let commits = self.git.branch_ahead(&clone, &branch, &onto)? > 0;
         let from_old = old.as_deref().unwrap_or_default();
-        if !self.rebase_lane(tree, &onto, from_old, recorded)? {
+        let stopped = match self.rebase_lane(tree, &onto, from_old, recorded)? {
+            Rebased::Done => None,
+            Rebased::Conflict => Some(format!("a rebase onto {onto} conflicts")),
+            Rebased::Failed(git) => Some(format!(
+                "the tree could not be rebased onto {onto}, and not for a conflict (git: {git})"
+            )),
+        };
+        if let Some(why) = stopped {
             log::warn!(
-                "ticket {} root: a rebase onto {onto} conflicts; the tree is left{}",
+                "ticket {} root: {why}; the tree is left{}",
                 t.id,
                 self.at_head(tree)
             );
@@ -1852,8 +1860,20 @@ impl Runner {
         let from = t.lanes[i].base_sha.clone().unwrap_or_default();
         let sat_on = if from.is_empty() { &onto_sha } else { &from };
         let commits = head_before != *sat_on;
-        let brought_up = up || self.rebase_lane(&worktree, &onto, &from, recorded)?;
-        if brought_up {
+        let outcome = if up {
+            Rebased::Done
+        } else {
+            self.rebase_lane(&worktree, &onto, &from, recorded)?
+        };
+        // Not a conflict, so no rebaser: what git said is the owner's to
+        // put right, and a `recheck` runs the rebase again.
+        if let Rebased::Failed(git) = outcome {
+            let why = format!(
+                "could not be rebased onto {onto}, and not for a conflict (git: {git}); put that right"
+            );
+            return self.hold_lane(t, ps, stage, i, &why, now_ms);
+        }
+        if outcome == Rebased::Done {
             log::info!(
                 "ticket {} lane {}: base moved {from} -> {onto_sha}; branch brought up ({behind} behind)",
                 t.id,
@@ -1945,9 +1965,10 @@ impl Runner {
             })
     }
 
-    /// Lane `i`'s worktree is in a state only its owner can put right
-    /// (`why` says which and how): the stage waits on a `refresh`
-    /// question. Always true.
+    /// Lane `i` cannot be refreshed until its owner puts something
+    /// right, in the worktree or in what git needs to rebase it (`why`
+    /// says which and how): the stage waits on a `refresh` question.
+    /// Always true.
     fn hold_lane(
         &mut self,
         t: &mut Ticket,
@@ -2203,7 +2224,7 @@ impl Runner {
         onto: &str,
         from: &str,
         recorded: bool,
-    ) -> Result<bool> {
+    ) -> Result<Rebased> {
         if recorded && !from.is_empty() && self.git.is_ancestor(worktree, from, "HEAD")? {
             return self.git.rebase_from(worktree, onto, from);
         }

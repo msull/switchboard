@@ -2621,8 +2621,10 @@ later), after the rebase or the rebaser, at whatever stage the refresh
 runs; a lane without one pushes nothing, and a refused lease is left
 to the `pr` question about the head. `ready` trusts the recorded push
 while the provider catches up, as described under "PR checks and
-merges". A rebase that stops on a conflict is aborted, and the
-policy's `rebaser` is continued from the lane's last finished agent,
+merges". A rebase is made as Dispatch (`dispatch@localhost`, the
+author kept) when git has no committer identity. One that stops on a
+conflict is aborted, and the policy's `rebaser` is continued from the
+lane's last finished agent,
 told the base and the stage's checks, and asked to resolve without
 pushing or, when a conflict's intent is unclear, to leave the branch
 as it was and say why; the stage waits for it, reads the branch again
@@ -2633,7 +2635,11 @@ pseudo-stage `refresh`, so no stage mistakes them for its own; the
 `refresh` question carries the real stage, is named `refresh`, and
 names the files the rebase conflicts in (`Repo::conflicting_files`,
 `git merge-tree --name-only`) when they can be read.
-Either holds the stage. A worktree with a rebase stopped part way
+Either holds the stage. A rebase that stops for another reason (no
+unmerged files: a signing failure, say) is aborted too, but starts no
+rebaser and records no conflict: the stage waits on a `refresh`
+question carrying git's message, and `recheck` runs the rebase again.
+A worktree with a rebase stopped part way
 (`Repo::rebase_in_progress`, either backend), or whose `HEAD` is not
 the lane's branch (`Repo::branch_head`), is not read at all, since
 nothing read from `HEAD` there is the branch's: the stage waits on a
@@ -2673,7 +2679,8 @@ where the tree sits. A tree with uncommitted changes outside its nested
 lanes is left alone with a log line; changes inside a nested lane's own
 worktree are that lane's. A tree with no commits of its own moves;
 one with commits is rebased, and when that rebase conflicts git aborts
-it, the tree stays where it was, a warning is logged, and the stage
+it (as it does a rebase that stops for another reason), the tree
+stays where it was, a warning is logged, and the stage
 runs: no rebaser and no question, since both are about lanes. A
 bring-up is recorded as the ticket's `tree_refreshed` and logged as a
 `refreshed` event naming `root`. A ranged restart puts the tree back at
@@ -2700,7 +2707,7 @@ branch (with an empty `from`, the additions the rebase brought in,
 naming no range), with the rebaser's notes when there are some. A
 later round or a rerun that already read that base is not told again.
 
-A rebase that stops is recorded on the lane (`LaneRecord.conflict`)
+A rebase that conflicts is recorded on the lane (`LaneRecord.conflict`)
 before the rebaser starts or the question is asked: the head the branch
 was at, which is the last head a review read, its base, the base it
 would not rebase onto, the stage, and the branch's commits whose
@@ -2710,7 +2717,7 @@ empty when it cannot be read). A conflict seen again keeps its head and
 base, since the stage is held and nothing has read the branch since, and
 updates the rest. A stage that goes ahead without a bring-up (a tree
 left alone) drops the record: the stage reads
-and moves the branch, and a later rebase that stops records its own.
+and moves the branch, and a later rebase that conflicts records its own.
 The bring-up moves it to `refreshed.conflict` when the branch was
 rewritten since the rebase stopped (by the rebaser or by hand), with the
 bring-up's stage, and records the head it reached as `refreshed.after`;

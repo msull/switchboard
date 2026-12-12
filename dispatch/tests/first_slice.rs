@@ -12090,6 +12090,68 @@ fn a_conflicting_refresh_without_a_rebaser_is_a_question() {
     );
 }
 
+/// A rebase that stops for another reason than a conflict (no identity,
+/// a signing error) starts no rebaser, though the policy names one:
+/// the `refresh` question carries git's message, nothing is recorded as
+/// a conflict, and once it is put right a `recheck` brings the lane up.
+#[test]
+fn a_refresh_that_fails_without_a_conflict_asks_and_starts_no_rebaser() {
+    let mut env = Env::new();
+    let id = at_finalize(&mut env);
+    let t = env.ticket(&id);
+    let tree = t.lanes[0].worktree.clone();
+    let clone = env.runner.data.repo_dir(PROJECT);
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.bases.insert(clone, "main0002".into());
+        repo.behind.insert(tree.clone(), 2);
+        repo.rebase_failures.insert(
+            tree.clone(),
+            "error: gpg failed to sign the data; fatal: failed to write commit object".into(),
+        );
+    }
+    let decision = env.pending(&id)[0].id.clone();
+    let now = env.tick();
+    env.runner
+        .decide(&id, &decision, "finalize", None, now)
+        .unwrap();
+    env.steps_until(&id, "the refresh question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|d| d.name == dispatch::scheduler::REFRESH)
+    });
+    let d = env.pending(&id)[0].clone();
+    assert_eq!(d.options, vec!["recheck", "park"]);
+    assert!(
+        d.question.contains("not for a conflict")
+            && d.question.contains("gpg failed to sign the data"),
+        "{}",
+        d.question
+    );
+    let t = env.ticket(&id);
+    assert!(!rebaser_launched(&env));
+    assert!(t.attempts_of(dispatch::scheduler::REFRESH).next().is_none());
+    assert_eq!(t.lanes[0].conflict, None);
+    assert!(t.attempts_of("implement").next().is_none());
+    env.repo.lock().unwrap().rebase_failures.clear();
+    let now = env.tick();
+    env.runner.decide(&id, &d.id, "recheck", None, now).unwrap();
+    env.steps_until(&id, "the implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(Attempt::is_open)
+    });
+    assert_eq!(
+        env.ticket(&id).lanes[0].base_sha.as_deref(),
+        Some("main0002")
+    );
+    let repo = env.repo.lock().unwrap();
+    let rebases = repo.rebased.iter().filter(|(dir, _)| *dir == tree);
+    assert_eq!(rebases.count(), 2, "the recheck rebased again");
+    drop(repo);
+    assert!(!rebaser_launched(&env));
+}
+
 /// Work in the tree, a rebase by hand say, is never rebased over: the
 /// refresh leaves that lane alone and the stage goes on.
 #[test]
@@ -21688,6 +21750,37 @@ fn a_tree_with_commits_of_its_own_that_conflicts_is_left_and_the_stage_runs() {
             assert!(t.tree_refreshed.unwrap().commits);
         }
     }
+}
+
+/// A tree whose rebase stops for another reason than a conflict is
+/// left where it was, as a conflicting one is: no question, no rebaser,
+/// no lane's base moved, and the tester still runs.
+#[test]
+fn a_tree_whose_rebase_fails_without_a_conflict_is_left_and_the_stage_runs() {
+    let (mut env, id) = back_half_env(BOTH);
+    deploying(&mut env, &id);
+    let tree = move_orchard_base(&env, &id);
+    env.repo
+        .lock()
+        .unwrap()
+        .rebase_failures
+        .insert(tree.clone(), "fatal: empty ident name not allowed".into());
+    let bases: Vec<Option<String>> = env
+        .ticket(&id)
+        .lanes
+        .iter()
+        .map(|l| l.base_sha.clone())
+        .collect();
+    exits(&env, &deploy_key(&id, 1), 0);
+    at_stage(&mut env, &id, "try");
+    served(&mut env, &id);
+    let t = env.ticket(&id);
+    assert_eq!(env_rebased(&env), vec![(tree, "origin/main".to_owned())]);
+    assert!(t.pending_decisions().is_empty(), "{t:#?}");
+    assert!(t.attempts_of(dispatch::scheduler::REFRESH).next().is_none());
+    assert_eq!(t.tree_refreshed, None);
+    let after: Vec<Option<String>> = t.lanes.iter().map(|l| l.base_sha.clone()).collect();
+    assert_eq!(after, bases);
 }
 
 /// A restart to the tester puts the tree back at the head it entered

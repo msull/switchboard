@@ -102,14 +102,16 @@ pub trait Repo: Send {
     /// `HEAD`, so it is the branch's count only when `branch_head`
     /// returned `Some`.
     fn behind(&self, dir: &Path, onto: &str) -> Result<u64>;
-    /// `git rebase <onto>` at `dir`; `false` when it stopped on a
-    /// conflict, in which case it is aborted and the tree is as it was.
-    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool>;
+    /// `git rebase <onto>` at `dir`, made as Dispatch when git has no
+    /// committer identity. A stop, on a conflict or for another reason,
+    /// is aborted and leaves the tree as it was; `Err` is a rebase
+    /// already in progress or git not running at all.
+    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<Rebased>;
     /// `git rebase --onto <onto> <from>` at `dir`: only the commits of
     /// `from..HEAD` are replayed, so a base's own commits stay behind
-    /// after it was squashed, rebased or force-pushed. `false` when it
-    /// stopped on a conflict, aborted as `rebase_onto` is.
-    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool>;
+    /// after it was squashed, rebased or force-pushed. A stop is aborted
+    /// as `rebase_onto`'s is.
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<Rebased>;
     /// Whether `a` is an ancestor of `b` (or the same commit) in `dir`:
     /// `git merge-base --is-ancestor`.
     fn is_ancestor(&self, dir: &Path, a: &str, b: &str) -> Result<bool>;
@@ -771,27 +773,95 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// How a rebase Dispatch ran ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rebased {
+    /// The branch sits on the new base.
+    Done,
+    /// It stopped with unmerged files; it was aborted.
+    Conflict,
+    /// Git stopped for another reason (a commit it could not write, a
+    /// file in the way): the last lines it printed. It was aborted.
+    Failed(String),
+}
+
+/// The identity a commit Dispatch writes itself carries, and a rebase's
+/// committer when git has none of its own.
+const DISPATCH_NAME: &str = "dispatch";
+/// The email beside `DISPATCH_NAME`.
+const DISPATCH_EMAIL: &str = "dispatch@localhost";
+
+/// What a failed `git rebase` printed, for a log line or a question:
+/// the last few lines that are not blank and not a `hint:`. Under the
+/// merge backend a failed pick ends in hints that push git's own error
+/// out of any tail, and they advise continuing a rebase Dispatch aborts.
+fn rebase_message(stderr: &str, status: std::process::ExitStatus) -> String {
+    let lines: Vec<&str> = stderr
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
+        .collect();
+    if lines.is_empty() {
+        return format!("git rebase exited {status}");
+    }
+    lines[lines.len().saturating_sub(10)..].join("; ")
+}
+
 impl GitCli {
-    /// `git rebase <args>` at `dir`; `false` when it stopped on a
-    /// conflict, in which case it is aborted.
-    fn rebase(&self, dir: &Path, args: &[&str]) -> Result<bool> {
+    /// `git rebase <args>` at `dir`, aborted when it stops.
+    fn rebase(&self, dir: &Path, args: &[&str]) -> Result<Rebased> {
         // A rebase someone else began is theirs: starting another would
         // fail, and aborting on that failure would throw their work away.
         if self.rebase_in_progress(dir)? {
             bail!("a rebase is already in progress at {}", dir.display());
         }
-        let status = git_in(dir)
-            .arg("rebase")
-            .args(args)
+        let mut cmd = git_in(dir);
+        // A replayed pick is written as the committer, and a machine with
+        // no identity (a bare CI runner, `user.useConfigOnly`) cannot
+        // write one. A machine that has one keeps it: the env pair would
+        // override `user.*` and `committer.*` alike.
+        let ident = git_in(dir)
+            .args(["var", "GIT_COMMITTER_IDENT"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .context("git rebase")?;
-        if status.success() {
-            return Ok(true);
+            .context("git var GIT_COMMITTER_IDENT")?;
+        if !ident.success() {
+            log::info!(
+                "{}: git has no committer identity; the rebase commits as {DISPATCH_NAME} <{DISPATCH_EMAIL}>",
+                dir.display()
+            );
+            cmd.env("GIT_COMMITTER_NAME", DISPATCH_NAME)
+                .env("GIT_COMMITTER_EMAIL", DISPATCH_EMAIL);
         }
-        let _ = git_in(dir).args(["rebase", "--abort"]).status();
-        Ok(false)
+        // `--merge` over a clone's own `rebase.backend=apply`, which stops
+        // on an intentionally empty commit and leaves `HEAD` detached when
+        // a pick cannot be written. `--no-rerere-autoupdate` keeps a
+        // replayed resolution's unmerged entries, which tell a conflict
+        // from any other stop.
+        let out = cmd
+            .args(["rebase", "--merge", "--no-rerere-autoupdate"])
+            .args(args)
+            .output()
+            .context("git rebase")?;
+        if out.status.success() {
+            return Ok(Rebased::Done);
+        }
+        // Read before the abort, which clears the index.
+        let unmerged = git_in(dir)
+            .args(["ls-files", "-u"])
+            .output()
+            .is_ok_and(|o| !o.stdout.is_empty());
+        // `output`, not `status`: a rebase that never started makes the
+        // abort print "no rebase in progress" into the runner's pane.
+        let _ = git_in(dir).args(["rebase", "--abort"]).output();
+        if unmerged {
+            return Ok(Rebased::Conflict);
+        }
+        Ok(Rebased::Failed(rebase_message(
+            &String::from_utf8_lossy(&out.stderr),
+            out.status,
+        )))
     }
 }
 
@@ -1088,11 +1158,11 @@ impl Repo for GitCli {
             .with_context(|| format!("rev-list printed {out:?}"))
     }
 
-    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool> {
+    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<Rebased> {
         self.rebase(dir, &[onto])
     }
 
-    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool> {
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<Rebased> {
         self.rebase(dir, &["--onto", onto, from])
     }
 
@@ -1125,10 +1195,10 @@ impl Repo for GitCli {
         // A fixed identity, so a clone with no `user.name` can still
         // write the throwaway commits; no ref ever names them.
         let env = [
-            ("GIT_AUTHOR_NAME", "dispatch"),
-            ("GIT_AUTHOR_EMAIL", "dispatch@localhost"),
-            ("GIT_COMMITTER_NAME", "dispatch"),
-            ("GIT_COMMITTER_EMAIL", "dispatch@localhost"),
+            ("GIT_AUTHOR_NAME", DISPATCH_NAME),
+            ("GIT_AUTHOR_EMAIL", DISPATCH_EMAIL),
+            ("GIT_COMMITTER_NAME", DISPATCH_NAME),
+            ("GIT_COMMITTER_EMAIL", DISPATCH_EMAIL),
         ];
         let mut tip = onto.to_owned();
         let mut conflicting = Vec::new();
@@ -2427,6 +2497,9 @@ pub struct FakeRepo {
     pub behind: std::collections::BTreeMap<PathBuf, u64>,
     /// Trees whose rebase stops on a conflict.
     pub rebase_conflicts: Vec<PathBuf>,
+    /// Trees whose rebase stops for another reason, with what git
+    /// printed; checked after `rebase_conflicts`.
+    pub rebase_failures: std::collections::BTreeMap<PathBuf, String>,
     /// What `conflicting_commits` lists for a tree; absent, nothing.
     pub conflicting: std::collections::BTreeMap<PathBuf, Vec<String>>,
     /// What `conflicting_files` lists for a tree; absent, nothing.
@@ -2539,6 +2612,22 @@ pub struct FakeRepo {
 }
 
 impl FakeRepo {
+    /// A rebase of `dir` once it was recorded: a conflict or a failure as
+    /// the test set, else the head and behind count of a done one.
+    fn fake_rebase(&mut self, dir: &Path) -> Rebased {
+        if self.rebase_conflicts.iter().any(|d| d == dir) {
+            return Rebased::Conflict;
+        }
+        if let Some(git) = self.rebase_failures.get(dir) {
+            return Rebased::Failed(git.clone());
+        }
+        self.behind.remove(dir);
+        if let Some(head) = self.rebase_heads.get(dir) {
+            self.heads.insert(dir.to_path_buf(), head.clone());
+        }
+        Rebased::Done
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_check(
         &mut self,
@@ -2840,34 +2929,20 @@ impl Repo for FakeRepo {
     fn behind(&self, dir: &Path, _onto: &str) -> Result<u64> {
         Ok(self.behind.get(dir).copied().unwrap_or(0))
     }
-    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool> {
+    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<Rebased> {
         if self.mid_rebase.iter().any(|d| d == dir) {
             bail!("a rebase is already in progress at {}", dir.display());
         }
         self.rebased.push((dir.to_path_buf(), onto.to_owned()));
-        if self.rebase_conflicts.iter().any(|d| d == dir) {
-            return Ok(false);
-        }
-        self.behind.remove(dir);
-        if let Some(head) = self.rebase_heads.get(dir) {
-            self.heads.insert(dir.to_path_buf(), head.clone());
-        }
-        Ok(true)
+        Ok(self.fake_rebase(dir))
     }
-    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool> {
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<Rebased> {
         if self.mid_rebase.iter().any(|d| d == dir) {
             bail!("a rebase is already in progress at {}", dir.display());
         }
         self.rebased_from
             .push((dir.to_path_buf(), onto.to_owned(), from.to_owned()));
-        if self.rebase_conflicts.iter().any(|d| d == dir) {
-            return Ok(false);
-        }
-        self.behind.remove(dir);
-        if let Some(head) = self.rebase_heads.get(dir) {
-            self.heads.insert(dir.to_path_buf(), head.clone());
-        }
-        Ok(true)
+        Ok(self.fake_rebase(dir))
     }
     fn is_ancestor(&self, _dir: &Path, a: &str, b: &str) -> Result<bool> {
         Ok(!self.not_ancestors.iter().any(|(x, y)| x == a && y == b))
@@ -3366,10 +3441,10 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     fn behind(&self, dir: &Path, onto: &str) -> Result<u64> {
         self.lock().unwrap().behind(dir, onto)
     }
-    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<bool> {
+    fn rebase_onto(&mut self, dir: &Path, onto: &str) -> Result<Rebased> {
         self.lock().unwrap().rebase_onto(dir, onto)
     }
-    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<bool> {
+    fn rebase_from(&mut self, dir: &Path, onto: &str, from: &str) -> Result<Rebased> {
         self.lock().unwrap().rebase_from(dir, onto, from)
     }
     fn is_ancestor(&self, dir: &Path, a: &str, b: &str) -> Result<bool> {
@@ -4187,10 +4262,6 @@ mod tests {
         sh(&origin, &["commit", "-q", "-m", "hooks"]);
         let clone = root.join("h-clone");
         clone_now(&mut GitCli::default(), origin.to_str().unwrap(), &clone).unwrap();
-        // `rebase_onto` replays a pick as the committer and sets no
-        // identity of its own; a CI runner has none to auto-detect.
-        sh(&clone, &["config", "--local", "user.name", "t"]);
-        sh(&clone, &["config", "--local", "user.email", "t@t"]);
         clone
     }
 
@@ -4338,7 +4409,10 @@ mod tests {
         sh(&lane, &["commit", "-q", "--allow-empty", "-m", "work"]);
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "moved"]);
         cli.fetch(&lane, "origin").unwrap();
-        assert!(cli.rebase_onto(&lane, "origin/main").unwrap());
+        assert_eq!(
+            cli.rebase_onto(&lane, "origin/main").unwrap(),
+            Rebased::Done
+        );
 
         let head = cli.head(&lane).unwrap();
         let onto = cli.rev_parse(&lane, "origin/main").unwrap();
@@ -5157,6 +5231,140 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success(), "{args:?} stopped");
+    }
+
+    /// A worktree whose branch has a commit adding `lane`, behind a base
+    /// that changed another file: a rebase replays a pick with no
+    /// conflict. The base's new commit.
+    fn moved(root: &Path) -> (PathBuf, String) {
+        let (wt, base) = cut(root);
+        commit(&wt, "lane", "lane\n", &["-m", "lane"]);
+        sh(&wt, &["checkout", "-q", "--detach", &base]);
+        let onto = commit(&wt, "main", "main\n", &["-m", "moved"]);
+        sh(&wt, &["checkout", "-q", "dispatch/1-x"]);
+        (wt, onto)
+    }
+
+    /// The author and committer of `dir`'s `HEAD`, as `name <email>`.
+    fn idents(dir: &Path) -> (String, String) {
+        let out = sh(dir, &["log", "-1", "--format=%an <%ae>%n%cn <%ce>"]);
+        let mut lines = out.lines().map(str::to_owned);
+        (lines.next().unwrap(), lines.next().unwrap())
+    }
+
+    #[test]
+    fn the_real_git_rebases_as_dispatch_when_git_has_no_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, onto) = moved(dir.path());
+        // Empty values over whatever the machine has: `git var` and a
+        // replayed pick both refuse an empty name.
+        for key in [
+            "user.name",
+            "user.email",
+            "committer.name",
+            "committer.email",
+        ] {
+            sh(&wt, &["config", "--local", key, ""]);
+        }
+        let mut cli = GitCli::default();
+        assert_eq!(cli.rebase_onto(&wt, &onto).unwrap(), Rebased::Done);
+        assert!(cli.is_ancestor(&wt, &onto, "HEAD").unwrap());
+        assert_eq!(
+            idents(&wt),
+            (
+                "t <t@t>".to_owned(),
+                "dispatch <dispatch@localhost>".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn the_real_git_keeps_a_configured_committer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, onto) = moved(dir.path());
+        sh(&wt, &["config", "--local", "committer.name", "c"]);
+        sh(&wt, &["config", "--local", "committer.email", "c@c"]);
+        let mut cli = GitCli::default();
+        assert_eq!(cli.rebase_onto(&wt, &onto).unwrap(), Rebased::Done);
+        assert_eq!(idents(&wt), ("t <t@t>".to_owned(), "c <c@c>".to_owned()));
+    }
+
+    #[test]
+    fn a_rebase_that_fails_without_a_conflict_says_why_and_is_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, onto) = moved(dir.path());
+        let before = sh(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+        // The format too: a global `ssh` or `x509` one signs with another
+        // program than `gpg.program`.
+        sh(&wt, &["config", "--local", "commit.gpgsign", "true"]);
+        sh(&wt, &["config", "--local", "gpg.format", "openpgp"]);
+        sh(&wt, &["config", "--local", "gpg.program", "false"]);
+        let mut cli = GitCli::default();
+        let Rebased::Failed(git) = cli.rebase_onto(&wt, &onto).unwrap() else {
+            panic!("not a failure");
+        };
+        assert!(git.contains("sign"), "{git}");
+        assert!(!git.contains("hint:"), "{git}");
+        assert_eq!(
+            cli.branch_head(&wt, "dispatch/1-x").unwrap(),
+            Some(before),
+            "checked out at its old head"
+        );
+        assert!(!cli.rebase_in_progress(&wt).unwrap());
+    }
+
+    #[test]
+    fn a_rebase_keeps_an_empty_commit_under_the_apply_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, onto) = moved(dir.path());
+        sh(&wt, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        sh(&wt, &["config", "--local", "rebase.backend", "apply"]);
+        let mut cli = GitCli::default();
+        assert_eq!(cli.rebase_onto(&wt, &onto).unwrap(), Rebased::Done);
+        let count = sh(&wt, &["rev-list", "--count", &format!("{onto}..HEAD")]);
+        assert_eq!(count.trim(), "2", "both commits kept");
+    }
+
+    #[test]
+    fn a_conflict_is_told_apart_even_when_rerere_resolves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, onto) = diverged(dir.path());
+        let before = sh(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+        let mut cli = GitCli::default();
+        assert_eq!(cli.rebase_onto(&wt, &onto).unwrap(), Rebased::Conflict);
+        assert_eq!(
+            cli.branch_head(&wt, "dispatch/1-x").unwrap(),
+            Some(before.clone())
+        );
+        assert!(!cli.rebase_in_progress(&wt).unwrap());
+
+        // A resolution recorded by hand, then replayed by rerere.
+        sh(&wt, &["config", "--local", "rerere.enabled", "true"]);
+        sh(&wt, &["config", "--local", "rerere.autoupdate", "true"]);
+        rebase_stops(&wt, &[&onto]);
+        std::fs::write(wt.join("shared"), "resolved\n").unwrap();
+        sh(&wt, &["add", "shared"]);
+        sh(&wt, &["rerere"]);
+        sh(&wt, &["rebase", "--abort"]);
+        assert_eq!(cli.rebase_onto(&wt, &onto).unwrap(), Rebased::Conflict);
+        assert_eq!(cli.branch_head(&wt, "dispatch/1-x").unwrap(), Some(before));
+        assert!(!cli.rebase_in_progress(&wt).unwrap());
+    }
+
+    #[test]
+    fn a_rebase_message_drops_hints_and_keeps_the_last_lines() {
+        let status = std::process::Command::new("false").status().unwrap();
+        let err = "error: one\r\nhint: do this\n\nfatal: two\n";
+        assert_eq!(rebase_message(err, status), "error: one; fatal: two");
+        let many = (0..12)
+            .map(|n| format!("e{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            rebase_message(&many, status),
+            "e2; e3; e4; e5; e6; e7; e8; e9; e10; e11"
+        );
+        assert!(rebase_message("hint: x\n", status).starts_with("git rebase exited"));
     }
 
     #[test]

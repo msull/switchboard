@@ -1970,6 +1970,14 @@ A refresh holds a lane whose worktree is mid-rebase or off its branch
 with a `refresh` question instead of reading it, and a failed
 rebaser's `rerun` question holds the stage and reads the lane again
 (no record change).
+A rebase is made as Dispatch (`dispatch <dispatch@localhost>`) when git
+has no committer identity of its own (`git var GIT_COMMITTER_IDENT`
+fails); the author is kept and a configured committer is never
+replaced. A rebase that stops with no unmerged files is not a conflict:
+it is aborted, no rebaser starts and nothing is recorded as a conflict,
+and the lane's `refresh` question carries git's message and asks
+`recheck` once it is put right. The ticket's tree is left with a
+warning, as for a conflict.
 The `refreshed` event and `show` say who brought a lane up (git, the
 rebaser, or a hand rebase adopted by a `recheck` or `rerun` answer) and
 how many commits conflicted, derived from the ticket's attempts and
