@@ -1,0 +1,44 @@
+== run 968 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the owner reports it
+at ./dispatch/src/git.rs:6081:9
+== run 2112 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 2180 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 2257 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 3505 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the owner reports it
+at ./dispatch/src/git.rs:6081:9
+== run 3731 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 4128 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 4201 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 4468 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+at ./dispatch/src/git.rs:6068:9
+== run 4503 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the owner reports it
+at ./dispatch/src/git.rs:6081:9
+== run 4530 (unpatched)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6010:13:
+never: the owner reports it
+at ./dispatch/src/git.rs:6081:9

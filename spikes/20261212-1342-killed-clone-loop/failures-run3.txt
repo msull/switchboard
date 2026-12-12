@@ -1,0 +1,123 @@
+== run 113 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 52133, asked=true
+RACE group 52277, asked=true
+RACE member 52309     1 52277 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 68200 52309 52277 S          00:00 (sleep)
+== run 511 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 93538, asked=true
+RACE group 93704, asked=true
+RACE member  8469 93750 93704 S          00:00 sleep 0.05
+RACE member 93750     1 93704 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+== run 1119 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 68131, asked=true
+RACE group 68275, asked=true
+RACE member 68328     1 68275 S          01:01 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 82648 68328 68275 S          00:01 sleep 0.05
+== run 1867 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 63224, asked=true
+RACE group 63407, asked=true
+RACE member 63435     1 63407 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 83499 63435 63407 S          00:00 (sleep)
+== run 4319 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 56845, asked=true
+RACE group 57048, asked=true
+RACE member 57094     1 57048 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 60290 57094 57048 S          00:00 (sleep)
+== run 4321 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the group is gone
+RACE group 57069, asked=true
+RACE member 57107     1 57069 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 60315 57107 57069 S          00:00 sleep 0.05
+== run 4483 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 76571, asked=true
+RACE group 76765, asked=true
+RACE member 76795     1 76765 S          01:01 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 84251 76795 76765 S          00:01 sleep 0.05
+== run 4509 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 80221, asked=true
+RACE group 80380, asked=true
+RACE member 80418     1 80380 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 88723 80418 80380 S          00:00 (sleep)
+== run 4517 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the group is gone
+RACE group 81528, asked=true
+RACE member 81567     1 81528 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 90234 81567 81528 S          00:00 sleep 0.05
+== run 5013 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 84180, asked=true
+RACE group 84332, asked=true
+RACE member 78286 84374 84332 S          00:00 (sleep)
+RACE member 84374     1 84332 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+== run 12699 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 74613, asked=true
+RACE group 74805, asked=true
+RACE member 65335 74853 74805 S          00:01 (sleep)
+RACE member 74853     1 74805 S          01:01 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+== run 12727 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 78756, asked=true
+RACE group 79087, asked=true
+RACE member 69620 79163 79087 R          00:00 sleep 0.05
+RACE member 79163     1 79087 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+== run 13559 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 24218, asked=true
+RACE group 24377, asked=true
+RACE member 24412     1 24377 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 36597 24412 24377 S          00:00 sleep 0.05
+== run 13629 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 32046, asked=true
+RACE group 32236, asked=true
+RACE member 32297     1 32236 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 50492 32297 32236 S          00:00 (sleep)
+== run 13977 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 77268, asked=true
+RACE group 77453, asked=true
+RACE member 77497     1 77453 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 95843 77497 77453 S          00:00 sleep 0.05
+== run 14009 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 81809, asked=true
+RACE group 82015, asked=true
+RACE member 82060     1 82015 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+RACE member 97855 82060 82015 S          00:00 sleep 0.05
+== run 15607 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the owner reports it
+RACE group 56370, asked=true
+RACE group 56566, asked=true
+RACE member 16051 56602 56566 S          00:00 sleep 0.05
+RACE member 56602     1 56566 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin
+== run 15617 (RACE_WAIT=0)
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' panicked at dispatch/src/git.rs:6025:13:
+never: the group is gone
+RACE group 57334, asked=true
+RACE member 16133 57376 57334 S          00:00 (sleep)
+RACE member 57376     1 57334 S          01:00 /bin/sh <tmp>/upload-pack.sh <tmp>/origin

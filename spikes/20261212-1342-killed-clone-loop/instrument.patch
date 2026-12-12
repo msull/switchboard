@@ -1,0 +1,51 @@
+--- a/dispatch/src/git.rs
++++ b/dispatch/src/git.rs
+@@ -5996,6 +5996,21 @@
+ 
+     impl Drop for Gated {
+         fn drop(&mut self) {
++            if std::thread::panicking() {
++                // What is still in each group, before the gate opens.
++                let out = command("ps")
++                    .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,state=,etime=,command="])
++                    .output()
++                    .unwrap();
++                for pgid in &self.groups {
++                    eprintln!("RACE group {pgid}, asked={}", self.asked.exists());
++                    for l in String::from_utf8_lossy(&out.stdout).lines() {
++                        if l.split_whitespace().nth(2) == Some(&pgid.to_string()) {
++                            eprintln!("RACE member {l}");
++                        }
++                    }
++                }
++            }
+             let _ = std::fs::write(&self.gate, "");
+             for pgid in &self.groups {
+                 kill_group(*pgid);
+@@ -6063,6 +6078,10 @@
+         let mut first = g.cli();
+         assert_eq!(g.ensure(&mut first).unwrap(), CloneState::Waiting);
+         let pid = clone::read_job(&g.job).unwrap().pid;
++        let wait = std::env::var("RACE_WAIT").as_deref() == Ok("1");
++        if wait {
++            until("git reaches the upload-pack", || g.asked.exists());
++        }
+         kill_term(pid);
+         first.reap(&g.dir);
+         until("the group is gone", || !group_alive(pid));
+@@ -6071,11 +6090,15 @@
+             "TERM takes the wrapper too"
+         );
+         // Under a runner that did not spawn it: cleaned and started again.
++        let _ = std::fs::remove_file(&g.asked);
+         let mut second = g.cli();
+         assert_eq!(g.ensure(&mut second).unwrap(), CloneState::Waiting);
+         let again = clone::read_job(&g.job).unwrap().pid;
+         assert_ne!(again, pid);
+         // Under the runner that spawned it: an error, not a loop.
++        if wait {
++            until("git reaches the upload-pack again", || g.asked.exists());
++        }
+         kill_term(again);
+         let mut answer = Ok(CloneState::Waiting);
+         until("the owner reports it", || {
