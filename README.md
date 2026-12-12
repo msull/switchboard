@@ -425,7 +425,13 @@ between the running version and that one appear after the update.
   run` finds a runner to start only once `cargo build -p dispatch` has
   put `dispatch` beside the app binary; otherwise Start is refused.
 - `SWITCHBOARD_SCRIPT=<file>`: run actions at startup, one per line, so
-  the app can be put into a known state without clicking. See
+  the app can be put into a known state without clicking. A name, path
+  or value with spaces goes in double quotes (`new-working-set
+  "Seasonal prices"`): a word that starts with `"` runs to the next `"`
+  followed by a space or the line's end, with no escape, and any other
+  `"` is an ordinary character. A line's free-text tail (`send`'s text,
+  `new-service`'s command, `review-object`, `review-file`,
+  `show-message` and the `item-*` texts) keeps its quotes as typed. See
   `src/script.rs` for the lines (`add-project`, `new-shell`, `new-claude`,
   `new-codex`, `new-service`, `show-board`, `show-session`, `show-document`,
   `show-file`, `files`, `side-position`, `terminal`, `select-file`,
@@ -453,6 +459,11 @@ between the running version and that one appear after the update.
   and `session-pane-edited <session> left|right` (that session view's
   own pane opened with that),
   `activate-card <session>` (that session becomes the shown card),
+  `place-file-card <set> <project> <path> <left> <top> <width> <height>`
+  (a file's card on the set, added if it is not there, at that rect in
+  grid units; an error when the rect is taken),
+  `set-pane-widths <set> <left> <right>` (the set's carousel pane
+  widths, in thousandths of the view's width, kept to 0 to 1000),
   `arrange`, `show-message`, `clone-session`,
   `discard-to`, `undo-discard`, `review-plan`, `show-review`,
   `show-dispatch`, `dispatch-runner-start`, `dispatch-runner-stop`, `dispatch-runner-restart`,
@@ -464,6 +475,8 @@ between the running version and that one appear after the update.
   `move-project`, `move-working-set`, `controller`,
   `open-terminal`, `update-check on|off`, `lan-refused <host:port>
   reached|failed` (a refused connect as `switchboard-mcp` reports it),
+  `dismiss-lan-notice` (the local network notice's toast, for this run;
+  Settings keeps the finding),
   `prompt-box`, `prompt-ai-row <session> on|off` (the session's Prompt
   Box shows or hides its AI row, as More's "Ask the AI" does),
   `prompt-toast <session>` (the session's Prompt Box runs Copy, which

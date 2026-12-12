@@ -11758,3 +11758,206 @@ fn with_the_files_side_open_a_narrow_session_view_folds_a_pane_and_keeps_the_sid
         harness.get_by_label("Find");
     }
 }
+
+// ---- quoted names and the card, pane and notice script lines -------------
+
+/// The set called `name`.
+fn set_named<'a>(
+    harness: &'a Harness<'static, SwitchboardApp>,
+    name: &str,
+) -> Option<&'a switchboard::core::WorkingSet> {
+    harness
+        .state()
+        .core()
+        .working_sets()
+        .iter()
+        .find(|s| s.name == name)
+}
+
+#[test]
+fn script_lines_take_quoted_project_session_and_set_names() {
+    let (mut harness, _) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        r#"add-project "my proj" /tmp/my-proj
+new-shell "my proj" "my shell"
+new-working-set "Seasonal prices"
+working-set "Seasonal prices"
+add-to-working-set "my shell" "Seasonal prices"
+place-card "Seasonal prices" "my shell" 30 2 10 7"#,
+    );
+    let core = harness.state().core();
+    let proj = core
+        .workspaces()
+        .iter()
+        .find(|w| w.project.name == "my proj")
+        .expect("the project");
+    let shell = proj
+        .sessions
+        .iter()
+        .find(|s| s.name == "my shell")
+        .expect("the session")
+        .id;
+    let set = set_named(&harness, "Seasonal prices").expect("the set");
+    assert_eq!(core.view(), View::WorkingSet(set.id));
+    let rect = switchboard::core::grid::clamp(switchboard::core::GridRect {
+        x: 30,
+        y: 2,
+        w: 10,
+        h: 7,
+    });
+    assert!(
+        set.items
+            .iter()
+            .any(|i| i.target == PinTarget::Session(shell) && i.rect == rect),
+        "{:?}",
+        set.items
+    );
+
+    switchboard::script::run(
+        harness.state_mut(),
+        r#"rename-working-set "Seasonal prices" "Winter prices"
+clone-working-set "Winter prices""#,
+    );
+    assert!(set_named(&harness, "Seasonal prices").is_none());
+    assert!(set_named(&harness, "Winter prices").is_some());
+    let count = harness.state().core().working_sets().len();
+    assert_eq!(count, 2, "the clone is made");
+    switchboard::script::run(harness.state_mut(), r#"delete-working-set "Winter prices""#);
+    assert_eq!(harness.state().core().working_sets().len(), 1);
+    assert!(set_named(&harness, "Winter prices").is_none());
+}
+
+/// `add-to-working-set` takes the rest of the line as the set's name,
+/// bare or quoted, and no set called by its first word is touched.
+#[test]
+fn add_to_working_set_takes_a_set_name_with_spaces() {
+    let (mut harness, ids) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        "new-working-set Seasonal\nnew-working-set \"Seasonal prices\"\nadd-to-working-set build Seasonal prices\nadd-to-working-set server \"Seasonal prices\"",
+    );
+    let set = set_named(&harness, "Seasonal prices").expect("the set");
+    let targets: Vec<_> = set.items.iter().map(|i| i.target.clone()).collect();
+    assert_eq!(
+        targets,
+        [
+            PinTarget::Session(ids.build),
+            PinTarget::Session(ids.server)
+        ]
+    );
+    assert!(set_named(&harness, "Seasonal").unwrap().items.is_empty());
+}
+
+/// `item-open` takes a quoted agent with a space in its name.
+#[test]
+fn item_open_takes_a_quoted_agent() {
+    let (mut harness, _) = harness();
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops team".into(),
+        result: Ok(Some(switchboard::core::items::ItemStore::default())),
+    });
+    switchboard::script::run(
+        harness.state_mut(),
+        r#"item-open "ops team" Ship it | yes=go"#,
+    );
+    let store = harness
+        .state()
+        .core()
+        .standing_items("ops team")
+        .expect("the agent's items");
+    let titles: Vec<_> = store.items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Ship it"]);
+}
+
+#[test]
+fn place_file_card_adds_moves_and_refuses_an_occupied_rect() {
+    use switchboard::core::{GridRect, grid};
+    let (mut harness, ids) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        "new-working-set Desk\nadd-to-working-set build Desk",
+    );
+    let file = PinTarget::File(ids.alpha, PathBuf::from("notes/plan one.md"));
+    let rect_of = |harness: &Harness<'static, SwitchboardApp>, target: &PinTarget| {
+        let set = set_named(harness, "Desk").unwrap();
+        let found: Vec<_> = set.items.iter().filter(|i| i.target == *target).collect();
+        assert!(found.len() <= 1, "a card twice: {:?}", set.items);
+        found.first().map(|i| i.rect)
+    };
+    let build = rect_of(&harness, &PinTarget::Session(ids.build)).expect("the build card");
+
+    switchboard::script::run(
+        harness.state_mut(),
+        r#"place-file-card Desk alpha "notes/plan one.md" 40 0 10 8"#,
+    );
+    let first = grid::clamp(GridRect {
+        x: 40,
+        y: 0,
+        w: 10,
+        h: 8,
+    });
+    assert_eq!(rect_of(&harness, &file), Some(first));
+
+    switchboard::script::run(
+        harness.state_mut(),
+        r#"place-file-card Desk alpha "notes/plan one.md" 40 20 10 8"#,
+    );
+    let moved = grid::clamp(GridRect {
+        x: 40,
+        y: 20,
+        w: 10,
+        h: 8,
+    });
+    assert_eq!(rect_of(&harness, &file), Some(moved));
+
+    let line = format!(
+        r#"place-file-card Desk alpha "notes/plan one.md" {} {} {} {}"#,
+        build.x, build.y, build.w, build.h
+    );
+    switchboard::script::run(harness.state_mut(), &line);
+    assert_eq!(rect_of(&harness, &file), Some(moved));
+    assert_eq!(
+        rect_of(&harness, &PinTarget::Session(ids.build)),
+        Some(build)
+    );
+}
+
+#[test]
+fn set_pane_widths_sets_both_bars_and_refuses_a_bad_number() {
+    let (mut harness, _) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        "new-working-set \"Seasonal prices\"\nset-pane-widths \"Seasonal prices\" 150 300",
+    );
+    let bars = |harness: &Harness<'static, SwitchboardApp>| {
+        let set = set_named(harness, "Seasonal prices").unwrap();
+        (set.left_permille, set.right_permille)
+    };
+    assert_eq!(bars(&harness), (150, 300));
+    switchboard::script::run(
+        harness.state_mut(),
+        "set-pane-widths \"Seasonal prices\" 2000 250",
+    );
+    assert_eq!(bars(&harness), (1000, 250));
+    switchboard::script::run(
+        harness.state_mut(),
+        "set-pane-widths \"Seasonal prices\" 100 wide",
+    );
+    assert_eq!(bars(&harness), (1000, 250));
+}
+
+#[test]
+fn dismiss_lan_notice_hides_the_toast_and_keeps_the_finding() {
+    let (mut harness, _) = harness();
+    harness
+        .state_mut()
+        .watch_local_network("switchboard-test-444");
+    harness
+        .state_mut()
+        .dispatch(AppAction::HostServerOutlived(7));
+    assert!(harness.state().core().lan_toast().is_some());
+    switchboard::script::run(harness.state_mut(), "dismiss-lan-notice");
+    assert!(harness.state().core().lan_toast().is_none());
+    assert_eq!(harness.state().core().lan_outlived(), Some(7));
+}
