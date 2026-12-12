@@ -1620,6 +1620,94 @@ fn session_view_renames_on_enter() {
 }
 
 #[test]
+fn escape_cancels_a_session_rename() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    showing(&mut harness, View::Session(claude));
+    click(&mut harness, "Rename");
+    type_into(&mut harness, "Session name", " v2");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Session name").is_none());
+    assert!(harness.state().ui_state.rename_draft.is_none());
+    let core = harness.state().core();
+    assert_eq!(core.view(), View::Session(claude));
+    assert_eq!(core.session(claude).unwrap().name, "claude-agent");
+    let acts = actions(&harness);
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, AppAction::RenameSession(..) | AppAction::Back)),
+        "{acts:?}"
+    );
+}
+
+#[test]
+fn escape_cancels_a_working_set_rename() {
+    let (mut harness, ids) = harness();
+    working_set_of_two(&mut harness, &ids);
+    let set = first_set(&harness);
+    let name = harness.state().core().working_sets()[0].name.clone();
+    click(&mut harness, "Rename");
+    type_into(&mut harness, "Working set name", " (hotfix)");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Working set name").is_none());
+    assert!(harness.state().ui_state.set_rename.is_none());
+    let core = harness.state().core();
+    assert_eq!(core.view(), View::WorkingSet(set));
+    assert_eq!(core.working_sets()[0].name, name);
+    let acts = actions(&harness);
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, AppAction::RenameWorkingSet { .. } | AppAction::Back)),
+        "{acts:?}"
+    );
+}
+
+/// With no terminal pane to take the focus, the frame that cancels a
+/// rename leaves nothing focused, so an Escape in the very next frame is
+/// Back rather than a second blur.
+#[test]
+fn the_escape_after_a_cancelled_rename_goes_back() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    showing(&mut harness, View::Session(claude));
+    click(&mut harness, "Rename");
+    harness.get_by_label("Session name").focus();
+    harness.run_steps(2);
+    // kittest runs one frame per queued event: the second press lands
+    // in the frame right after the cancel.
+    harness.key_down(egui::Key::Escape);
+    harness.key_down(egui::Key::Escape);
+    harness.step();
+    harness.key_up(egui::Key::Escape);
+    harness.run_steps(2);
+    let backs = actions(&harness)
+        .into_iter()
+        .filter(|a| *a == AppAction::Back)
+        .count();
+    assert_eq!(backs, 1, "{:?}", actions(&harness));
+}
+
+/// The gate spends the Escape before anything is drawn, so a live pane
+/// beside the field never sees it. The harness has no live pane; the
+/// key being gone from the frame's input stands in for one.
+#[test]
+fn the_escape_that_cancels_a_rename_reaches_nothing_else() {
+    let (mut harness, ids) = harness();
+    showing(&mut harness, View::Session(ids.server));
+    click(&mut harness, "Rename");
+    harness.get_by_label("Session name").focus();
+    harness.run_steps(2);
+    harness.key_down(egui::Key::Escape);
+    harness.step();
+    assert!(harness.state().ui_state.rename_draft.is_none());
+    assert!(!harness.ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+}
+
+#[test]
 fn session_view_header_buttons_dispatch() {
     let (mut harness, ids) = harness();
     showing(&mut harness, View::Session(ids.server));
@@ -11369,9 +11457,7 @@ fn renaming_near_the_threshold_takes_two_rows_until_it_ends() {
     );
     let back = header_node(&harness, "Back");
     assert!(back.top() >= field.bottom(), "{back:?} under {field:?}");
-    // Enter with the name unchanged ends the rename. (Esc is taken by
-    // the window's "left a field" check before the field sees it.)
-    harness.key_press(egui::Key::Enter);
+    harness.key_press(egui::Key::Escape);
     harness.run_steps(2);
     assert!(harness.query_by_label("Session name").is_none());
     assert!(back_beside_title(&harness, "claude-agent"));

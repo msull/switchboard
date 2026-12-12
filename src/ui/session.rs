@@ -746,10 +746,11 @@ fn name_or_editor(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
         ui.add(egui::Label::new(name).truncate());
         return;
     }
+    let cancel = cx.state.cancel_rename;
     let Some((_, draft)) = cx.state.rename_draft.as_mut() else {
         return;
     };
-    match super::rename_field(ui, "Session name", draft, 220.0) {
+    match super::rename_field(ui, "Session name", draft, 220.0, cancel) {
         Renaming::Done(name) => {
             cx.state.rename_draft = None;
             if !name.is_empty() && name != record.name {

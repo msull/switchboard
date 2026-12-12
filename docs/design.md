@@ -6597,6 +6597,25 @@ Known gaps:
   gets no `rerun` question: a conflict resolved in that bring-up is
   reviewed unasked, and a clean bring-up gets no resolution review.
 
+## Escape cancels a rename (2026-12-12)
+
+Escape in a session's or a working set's name field ends the rename
+and keeps the old name. egui blurs the field on Escape before anything
+is drawn, and the main window's key gate spends that key as "left a
+field"; the gate now also notes which field it left
+(`UiState::cancel_rename`, set every frame), and `rename_field`
+returns `Cancelled` when that is its id, without taking focus back.
+The same press is not also Back. The next Escape is, unless a
+terminal pane is on screen: it takes the free focus, and that Escape
+is spent leaving it. Escape in a card's "Send a line" field still only
+leaves the field.
+
+Known gaps:
+
+- The controller's Escape (`UiRequest::Escape`) is not a key press: it
+  drops focus, the rename field takes it back, and the rename stays
+  open.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
