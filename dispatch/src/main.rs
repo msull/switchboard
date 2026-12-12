@@ -1464,6 +1464,9 @@ fn print_attempts(view: &dispatch_control::TicketView) -> Result<()> {
                 );
                 say!("      {line}");
             }
+            for line in &r.fix_skipped {
+                say!("      skipped by the fixer: {line}");
+            }
         }
     }
     Ok(())

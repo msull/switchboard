@@ -11400,6 +11400,53 @@ fn resolution_fixed(env: &mut Env, id: &str, tree: &std::path::Path) {
     env.repo.lock().unwrap().check_exits.insert(key, 0);
 }
 
+/// A resolution review's fixer skips a point under an unnumbered note:
+/// the review is one pass, so its summary is where the skip is listed.
+#[test]
+fn a_resolution_fixers_skip_reaches_its_summary() {
+    let mut env = Env::new();
+    let (id, tree, rebase) = rebaser_at_pr(&mut env);
+    resolution_review_started(&mut env, &id, &tree, &rebase);
+    resolver_says(
+        &mut env,
+        &id,
+        "- src/queue.rs: the base's guard on an empty queue was dropped\n- src/queue.rs: a name reads oddly\n",
+    );
+    env.steps_until(&id, "the resolution question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == RESOLUTION)
+    });
+    answer_noted(&mut env, &id, RESOLUTION, "fix", Some("only the guard"));
+    env.steps_until(&id, "the fixer", |t, _| {
+        resolution_attempt(t).rounds[0].implementer.is_some()
+    });
+    let round = resolution_attempt(&env.ticket(&id)).rounds[0].clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "fix00001".into());
+    env.finish(
+        &round.implementer.unwrap(),
+        &round.response.unwrap(),
+        "- r1/resolver-1: fixed restored the guard\n- r1/resolver-2: skipped \"only the guard\" leaves names out\n",
+    );
+    env.steps_until(&id, "the checks", |t, _| {
+        resolution_attempt(t).gate.is_some()
+    });
+    let t = env.ticket(&id);
+    let key = format!("{id}/{RESOLUTION}/{}/r1/checks", resolution_attempt(&t).n);
+    env.repo.lock().unwrap().check_exits.insert(key, 0);
+    pr_started(&mut env, &id);
+    let a = resolution_attempt(&env.ticket(&id));
+    let summary = std::fs::read_to_string(&a.artifacts["summary"]).unwrap();
+    assert!(
+        summary.contains(
+            "- r1/resolver-2: src/queue.rs: a name reads oddly (\"only the guard\" leaves names out)"
+        ),
+        "{summary}"
+    );
+}
+
 /// A resolution answer for a head that moved since the question is
 /// refused at `decide`; `park` and `resume` bring a `rerun` question
 /// about the resolution attempt, as the refusal says.
@@ -28791,6 +28838,426 @@ fn the_points_a_fix_note_left_out_are_listed_apart_and_not_carried() {
     }
 }
 
+/// A fix note that names no point number; it leaves the naming points
+/// out in words.
+const UNNUMBERED: &str = "only the error handling points";
+
+/// The reason the fixer gives for a skip.
+const SKIP_REASON: &str = "\"only the error handling points\" leaves naming out";
+
+/// What round 2's reviewers are told of the points fix notes closed.
+const CLOSED_TOLD: &str = "The owner's fix note closed these points; do not raise them again:";
+
+/// A fixer's response over the five points: `fixed` for those in
+/// `fixed`, a skip with a reason for 2, and a skip without one for 4
+/// unless 4 is in `fixed`.
+fn skip_response(points: &[String], fixed: &[usize]) -> String {
+    points
+        .iter()
+        .enumerate()
+        .map(|(k, line)| {
+            let n = k + 1;
+            let id = id_of(line);
+            if fixed.contains(&n) {
+                format!("- {id}: fixed it\n")
+            } else if n == 2 {
+                format!("- {id}: skipped {SKIP_REASON}\n")
+            } else {
+                format!("- {id}: skipped\n")
+            }
+        })
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// The text of round 2's reviewer prompt from `CLOSED_TOLD` to the end
+/// of its paragraph; empty when it has none.
+fn closed_told(prompt: &str) -> String {
+    prompt.find(CLOSED_TOLD).map_or_else(String::new, |at| {
+        let rest = &prompt[at..];
+        rest[..rest.find("\n\n").unwrap_or(rest.len())].to_owned()
+    })
+}
+
+/// A pending question by name answered `answer` with `note`.
+fn answer_noted(env: &mut Env, id: &str, name: &str, answer: &str, note: Option<&str>) {
+    let d = env
+        .pending(id)
+        .into_iter()
+        .find(|d| d.name == name)
+        .unwrap();
+    let now = env.tick();
+    env.runner.decide(id, &d.id, answer, note, now).unwrap();
+}
+
+/// The acceptance: under a note that names no number, the fixer fixes
+/// 1, 3 and 5, skips 2 with a reason and 4 without one. Point 2 is
+/// closed: round 2's file lists it apart, its reviewers are told not to
+/// raise it, and the cap question names it with its reason, unnumbered,
+/// saying `more --note` and nowhere `fix --note`. Point 4 is carried.
+#[test]
+fn a_point_the_fixer_skips_under_an_unnumbered_note_is_closed_and_listed() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(prompt.starts_with(UNNUMBERED), "{prompt}");
+    assert!(
+        prompt.contains("you may answer it `- <id>: skipped"),
+        "{prompt}"
+    );
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        &skip_response(&points, &[1, 3, 5]),
+        0,
+    );
+    round_started(&mut env, &id, 2);
+    let (id2, text2, id4) = (id_of(&points[1]), text_of(&points[1]), id_of(&points[3]));
+    let told = closed_told(&last_prompt_of(&env, "style"));
+    assert!(told.contains(&format!("- {id2}: {text2}")), "{told}");
+    assert!(!told.contains(id4), "{told}");
+    lint_exits(&mut env, &id, 2, 0, "");
+    style_says(&mut env, &id, 2, "No findings.");
+    env.steps_until(&id, "the cap question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "review-cap")
+    });
+    let t = env.ticket(&id);
+    let round2 = &review_attempt(&t).rounds[1];
+    assert_eq!(round2.open_points, 1);
+    let text = std::fs::read_to_string(round2.feedback.clone().unwrap()).unwrap();
+    let heading = text.find("## Left out by the fix note").unwrap();
+    assert!(heading < text.find(id2).unwrap(), "{text}");
+    assert!(text.find(id4).unwrap() < heading, "{text}");
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "review-cap")
+        .unwrap();
+    let q = &d.question;
+    assert!(
+        q.contains("Skipped by the fixer under the fix note (closed, not numbered):"),
+        "{q}"
+    );
+    assert!(q.contains(&format!("\n{id2}: {text2}")), "{q}");
+    assert!(q.contains(&format!("because: {SKIP_REASON}")), "{q}");
+    assert!(!q.contains(&format!(" {id2} (")), "not numbered: {q}");
+    assert!(q.contains(&format!("\n1 {id4} (")), "{q}");
+    assert!(
+        q.contains(&format!("more --note \"also fix {id2}\"")),
+        "{q}"
+    );
+    assert!(q.contains("more --note \"take points"), "{q}");
+    assert!(!q.contains("fix --note"), "{q}");
+}
+
+/// With no note, a numbered note, or a note naming a number in words a
+/// selection does not read, a `skipped` line closes nothing: 2 and 4
+/// are carried, and the fixer is not told it may skip.
+#[test]
+fn a_skip_without_an_unnumbered_note_leaves_the_point_open() {
+    for note in [
+        None,
+        Some("take points 1, 2, 3 and 4"),
+        Some("skip 2, it is wrong"),
+    ] {
+        let mut env = Env::new();
+        let (id, points) = five_points_asked(&mut env);
+        fix_noted(&mut env, &id, note);
+        env.steps_until(&id, "the implementer", |t, _| {
+            review_attempt(t).rounds[0].implementer.is_some()
+        });
+        let prompt = last_prompt_of(&env, "implementer");
+        assert!(!prompt.contains("you may answer it"), "{note:?}: {prompt}");
+        fix_pass(
+            &mut env,
+            &id,
+            1,
+            "fix00001",
+            &skip_response(&points, &[1, 3, 5]),
+            0,
+        );
+        round_started(&mut env, &id, 2);
+        lint_exits(&mut env, &id, 2, 0, "");
+        style_says(&mut env, &id, 2, "No findings.");
+        env.steps_until(&id, "round two gathered", |t, _| {
+            review_attempt(t).rounds[1].feedback.is_some()
+        });
+        let t = env.ticket(&id);
+        let round2 = &review_attempt(&t).rounds[1];
+        assert_eq!(round2.open_points, 2, "{note:?}");
+        let text = std::fs::read_to_string(round2.feedback.clone().unwrap()).unwrap();
+        let heading = text.find("## Left out by the fix note");
+        for n in [2, 4] {
+            let at = text.find(id_of(&points[n - 1])).unwrap();
+            assert!(heading.is_none_or(|h| at < h), "{note:?}: {text}");
+        }
+        let shown = show_text(&env, &id);
+        assert!(!shown.contains("skipped by the fixer"), "{shown}");
+    }
+}
+
+/// Every point fixed or skipped: round 2 converges with no question, and
+/// the summary and `show` list the skip with its reason.
+#[test]
+fn a_converged_review_lists_the_fixers_skips_in_its_summary_and_show() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        &skip_response(&points, &[1, 3, 4, 5]),
+        0,
+    );
+    round_started(&mut env, &id, 2);
+    lint_exits(&mut env, &id, 2, 0, "");
+    style_says(&mut env, &id, 2, "No findings.");
+    env.steps_until(&id, "round two converged", |t, _| {
+        review_attempt(t).rounds[1].state == RoundState::Converged
+    });
+    let t = env.ticket(&id);
+    assert!(
+        !t.pending_decisions()
+            .iter()
+            .any(|d| d.name.starts_with("review")),
+        "no question"
+    );
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(checks_key(&t, 2), 0);
+    env.steps_until(&id, "the stage completing", |t, _| {
+        review_attempt(t).state == AttemptState::Complete
+    });
+    let a = review_attempt(&env.ticket(&id));
+    let summary = std::fs::read_to_string(&a.artifacts["summary"]).unwrap();
+    let (id2, text2) = (id_of(&points[1]), text_of(&points[1]));
+    let heading = summary
+        .find("## Skipped by the fixer under the fix note")
+        .unwrap();
+    let line = summary
+        .find(&format!("- {id2}: {text2} ({SKIP_REASON})"))
+        .unwrap();
+    assert!(heading < line, "{summary}");
+    let shown = show_text(&env, &id);
+    assert!(
+        shown.contains(&format!("skipped by the fixer: {id2}: {SKIP_REASON}")),
+        "{shown}"
+    );
+}
+
+/// A skip, then failed checks: the `rerun` question names it with its
+/// reason and says it cannot send it back, also when asked again after
+/// a park; after `rerun` the new attempt's summary still lists it.
+#[test]
+fn a_skip_before_failed_checks_is_named_by_the_rerun_question_and_kept() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        &skip_response(&points, &[1, 3, 5]),
+        1,
+    );
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let (id2, text2) = (id_of(&points[1]), text_of(&points[1]));
+    let first = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    answer_noted(&mut env, &id, "rerun", "park", None);
+    env.steps_until(&id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(&id, now).unwrap();
+    env.steps_until(&id, "the rerun question again", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let again = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    assert_ne!(again.id, first.id);
+    for q in [&first.question, &again.question] {
+        assert!(q.contains(&format!("\n{id2}: {text2}")), "{q}");
+        assert!(q.contains(&format!("because: {SKIP_REASON}")), "{q}");
+        assert!(
+            q.contains("`check` and `rerun` do not send one back"),
+            "{q}"
+        );
+        assert!(!q.contains(&format!("{} (", id_of(&points[3]))), "{q}");
+    }
+    rerun_with(&mut env, &id, None);
+    let withdraw = [1, 3, 4, 5]
+        .iter()
+        .map(|n| format!("- withdraw a1/{}\n", id_of(&points[n - 1])))
+        .collect::<Vec<_>>()
+        .concat();
+    lint_exits(&mut env, &id, 1, 0, "");
+    style_says(&mut env, &id, 1, &withdraw);
+    env.steps_until(&id, "the final checks", |t, _| {
+        review_attempt(t).gate.is_some()
+    });
+    let t = env.ticket(&id);
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(checks_key(&t, 1), 0);
+    env.steps_until(&id, "the attempt ending", |t, _| {
+        !review_attempt(t).is_open()
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.state, AttemptState::Complete, "{:?}", a.state);
+    assert_eq!(a.n, 2);
+    let summary = std::fs::read_to_string(&a.artifacts["summary"]).unwrap();
+    assert!(
+        summary.contains(&format!("- a1/{id2}: {text2} ({SKIP_REASON})")),
+        "{summary}"
+    );
+}
+
+/// A sent-back point the fixer disputes or leaves out is open again:
+/// round 3 lists it with the earlier open points and its reviewers are
+/// not told to drop it.
+#[test]
+fn a_sent_back_point_the_fixer_does_not_fix_is_open_again() {
+    for disputed in [true, false] {
+        let mut env = Env::new();
+        let (id, points) = five_points_asked(&mut env);
+        fix_noted(&mut env, &id, Some(UNNUMBERED));
+        // A lint point: a reopened style one would be left to the merge.
+        let line = points.iter().find(|p| id_of(p) == "r1/lint-2").unwrap();
+        let (id2, text2) = (id_of(line), text_of(line));
+        let first = points
+            .iter()
+            .map(|p| match id_of(p) {
+                id if id == id2 => format!("- {id}: skipped {SKIP_REASON}\n"),
+                id => format!("- {id}: fixed it\n"),
+            })
+            .collect::<String>();
+        fix_pass(&mut env, &id, 1, "fix00001", &first, 0);
+        round_started(&mut env, &id, 2);
+        lint_exits(&mut env, &id, 2, 1, "- src/b.rs:1: foxtrot\n");
+        style_says(&mut env, &id, 2, "No findings.");
+        env.steps_until(&id, "the cap question", |t, _| {
+            t.pending_decisions().iter().any(|d| d.name == "review-cap")
+        });
+        let note = format!("also fix {id2}");
+        answer_noted(&mut env, &id, "review-cap", "more", Some(&note));
+        let response = if disputed {
+            format!("- r2/lint-1: fixed it\n- {id2}: disputed it is fine\n")
+        } else {
+            "- r2/lint-1: fixed it\n".to_owned()
+        };
+        fix_pass(&mut env, &id, 2, "fix00002", &response, 0);
+        round_started(&mut env, &id, 3);
+        let told = closed_told(&last_prompt_of(&env, "style"));
+        assert!(!told.contains(id2), "{told}");
+        lint_exits(&mut env, &id, 3, 0, "");
+        style_says(&mut env, &id, 3, "No findings.");
+        env.steps_until(&id, "round three gathered", |t, _| {
+            review_attempt(t)
+                .rounds
+                .get(2)
+                .is_some_and(|r| r.feedback.is_some())
+        });
+        let round3 = &review_attempt(&env.ticket(&id)).rounds[2];
+        assert_eq!(round3.open_points, 1, "disputed: {disputed}");
+        let text = std::fs::read_to_string(round3.feedback.clone().unwrap()).unwrap();
+        let heading = text.find("## Still open from earlier rounds").unwrap();
+        let line = text.find(&format!("{id2}: {text2}")).unwrap();
+        assert!(heading < line, "{text}");
+    }
+}
+
+/// A skip sent back: round 2's cap question answered `more` with a note
+/// asking for its id. The fixer is handed its text, round 3's reviewers
+/// are not told to drop it, and its `fixed` answer takes it off the
+/// summary.
+#[test]
+fn a_skipped_point_named_in_a_later_note_is_sent_back_to_the_fixer() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        &skip_response(&points, &[1, 3, 5]),
+        0,
+    );
+    round_started(&mut env, &id, 2);
+    lint_exits(&mut env, &id, 2, 0, "");
+    style_says(&mut env, &id, 2, "No findings.");
+    env.steps_until(&id, "the cap question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "review-cap")
+    });
+    let (id2, text2, id4) = (id_of(&points[1]), text_of(&points[1]), id_of(&points[3]));
+    let note = format!("also fix {id2}");
+    answer_noted(&mut env, &id, "review-cap", "more", Some(&note));
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t)
+            .rounds
+            .get(1)
+            .is_some_and(|r| r.implementer.is_some())
+    });
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(
+        prompt.contains(&format!("The owner sends these back; fix each and answer it `- <id>: fixed <what>`:\n- {id2}: {text2}")),
+        "{prompt}"
+    );
+    fix_pass(
+        &mut env,
+        &id,
+        2,
+        "fix00002",
+        &format!("- {id2}: fixed it\n- {id4}: fixed it\n"),
+        0,
+    );
+    round_started(&mut env, &id, 3);
+    let told = closed_told(&last_prompt_of(&env, "style"));
+    assert!(!told.contains(id2), "{told}");
+    lint_exits(&mut env, &id, 3, 0, "");
+    style_says(&mut env, &id, 3, "No findings.");
+    env.steps_until(&id, "the final checks", |t, _| {
+        review_attempt(t)
+            .rounds
+            .get(2)
+            .is_some_and(|r| r.state == RoundState::Converged)
+    });
+    let t = env.ticket(&id);
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(checks_key(&t, 3), 0);
+    env.steps_until(&id, "the stage completing", |t, _| {
+        review_attempt(t).state == AttemptState::Complete
+    });
+    let a = review_attempt(&env.ticket(&id));
+    let summary = std::fs::read_to_string(&a.artifacts["summary"]).unwrap();
+    assert!(!summary.contains("Skipped by the fixer"), "{summary}");
+}
+
 /// The ticket's source made a pull request's, as one taken with
 /// `take_pull_requests` reads.
 fn as_pull_request(env: &mut Env, id: &str) {
@@ -28908,6 +29375,11 @@ fn an_accept_note_says_no_selection() {
 /// fix commit `fix00001` touches `a.rs` and `c.rs` (when `lists`). The
 /// implementer commits and answers.
 fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
+    pull_request_answered(note, lists, "- r1/lint-1: fixed it\n")
+}
+
+/// `pull_request_fixed` with the implementer answering `response`.
+fn pull_request_answered(note: Option<&str>, lists: bool, response: &str) -> (Env, String) {
     let (mut env, id) = pull_request_asked();
     fix_noted(&mut env, &id, note);
     env.steps_until(&id, "the implementer", |t, _| {
@@ -28936,7 +29408,7 @@ fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
     env.finish(
         &round.implementer.unwrap(),
         &round.response.unwrap(),
-        "- r1/lint-1: fixed it\n",
+        response,
     );
     (env, id)
 }
@@ -29011,6 +29483,47 @@ fn a_fix_note_naming_the_extra_file_lets_it_through() {
     });
     let a = review_attempt(&env.ticket(&id));
     assert_eq!(a.rounds[0].out_of_scope, vec!["c.rs".to_owned()]);
+}
+
+/// A fix commit outside a pull request's reviewed files fails the
+/// round, so the fixer's skip in it closes nothing: `show` does not list
+/// it, and `rerun` carries the point open. `accept` makes the pass good
+/// and closes it.
+#[test]
+fn a_skip_in_a_fix_outside_the_reviewed_files_counts_only_once_accepted() {
+    let response = format!("- r1/lint-1: fixed it\n- r1/lint-2: skipped {SKIP_REASON}\n");
+    for answer in ["rerun", "accept"] {
+        let (mut env, id) = pull_request_answered(Some(UNNUMBERED), true, &response);
+        env.steps_until(&id, "the rerun question", |t, _| {
+            t.pending_decisions().iter().any(|d| d.name == "rerun")
+        });
+        let shown = show_text(&env, &id);
+        assert!(!shown.contains("skipped by the fixer"), "{shown}");
+        let d = env
+            .pending(&id)
+            .into_iter()
+            .find(|d| d.name == "rerun")
+            .unwrap();
+        assert!(
+            !d.question.contains("Skipped by the fixer"),
+            "{}",
+            d.question
+        );
+        if answer == "rerun" {
+            rerun_with(&mut env, &id, None);
+            let prompt = last_prompt_of(&env, "style");
+            let open = prompt.find("These are still open:").unwrap();
+            assert!(prompt[open..].contains("a1/r1/lint-2"), "{prompt}");
+        } else {
+            answer_noted(&mut env, &id, "rerun", "accept", None);
+            env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+            let shown = show_text(&env, &id);
+            assert!(
+                shown.contains(&format!("skipped by the fixer: r1/lint-2: {SKIP_REASON}")),
+                "{shown}"
+            );
+        }
+    }
 }
 
 /// `accept` keeps the commit outside the reviewed files: the attempt

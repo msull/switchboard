@@ -116,8 +116,19 @@ const OWNER_NOTES_INTRO: &str =
 /// owner's fix note kept from the fix pass: closed, not open.
 pub(crate) const SKIPPED_HEADING: &str = "Left out by the fix note";
 
+/// The summary's section of the points the fixer skipped under a fix
+/// note that names no number.
+pub(crate) const FIXER_SKIPPED_HEADING: &str = "Skipped by the fixer under the fix note";
+
 /// What the skipped section says of its points.
 const SKIPPED_INTRO: &str = "The owner's note kept the fix pass from these; they are not open.";
+
+/// What reviewers from round 2 are told of the points the owner's fix
+/// notes closed.
+const REVIEW_CLOSED: &str = "The owner's fix note closed these points; do not raise them again:";
+
+/// The fixer's leave to skip, under a fix note that names no number.
+const FIX_MAY_SKIP: &str = "If the note leaves a point out of this pass, you may answer it `- <id>: skipped <the words of the note you relied on, and why they cover it>` and leave it alone. This is a third answer beside those asked for below. Skip only what the note leaves out; dispute a point you think is wrong. A skip with no reason leaves the point open.";
 
 /// The most numbered points a question lists before pointing at the
 /// file for the rest.
@@ -595,6 +606,10 @@ impl Runner {
             prompt.push_str("\n\n");
             prompt.push_str(&vars.render(REVIEW_CARRY));
         }
+        if let Some(closed) = closed_text(t, a, round) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&closed);
+        }
         if let Some(moved) = rebase_to_check(t, a, round, lane) {
             prompt.push_str("\n\n");
             prompt.push_str(&rebased_text(moved));
@@ -888,7 +903,16 @@ impl Runner {
         let carry = carry_of(t, a, &no_feedback_of(stage));
         let (earlier, skipped) = if round.n > 1 {
             let previous = a.rounds.iter().rev().find(|x| x.n < round.n);
-            (carried_points(previous), skipped_points(previous))
+            let mut earlier = carried_points(previous);
+            if let Some(previous) = previous {
+                earlier.extend(
+                    answered_reopened(t, a, previous)
+                        .into_iter()
+                        .filter(|(_, _, answer)| *answer == Answer::Open)
+                        .map(|(id, text, _)| (id, text)),
+                );
+            }
+            (earlier, skipped_points(previous))
         } else {
             (
                 carry.as_ref().map(|c| c.open.clone()).unwrap_or_default(),
@@ -1012,12 +1036,13 @@ impl Runner {
         }
         if passes >= cap {
             let question = format!(
-                "{} ({}): round {} of {cap} left {open} point(s) open at {short} (findings at {}). accept takes the reviewed head as it is; more is one fix pass, the checks, then one more review pass; park stops.{}",
+                "{} ({}): round {} of {cap} left {open} point(s) open at {short} (findings at {}). accept takes the reviewed head as it is; more is one fix pass, the checks, then one more review pass; park stops.{}{}",
                 key.0,
                 a.context,
                 round.n,
                 path.display(),
-                numbered_listing(path)
+                numbered_listing(path, "more"),
+                skipped_listing(&skips_of(t, a, round.n), Some("more"))
             );
             return self.ensure_decision(
                 t,
@@ -1044,12 +1069,13 @@ impl Runner {
             return self.save_ticket(t, now_ms);
         }
         let question = format!(
-            "{} ({}): round {} found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them; accept takes the head as it is; park stops.{}",
+            "{} ({}): round {} found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them; accept takes the head as it is; park stops.{}{}",
             key.0,
             a.context,
             round.n,
             path.display(),
-            numbered_listing(path)
+            numbered_listing(path, "fix"),
+            skipped_listing(&skips_of(t, a, round.n), Some("fix"))
         );
         self.ensure_decision(
             t,
@@ -1090,11 +1116,12 @@ impl Runner {
         }
         let short: String = round.head.chars().take(8).collect();
         let question = format!(
-            "{} ({}): the review of the conflict's resolution found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them, then the checks, and the stage goes on; accept takes the head as it is; park stops.{}",
+            "{} ({}): the review of the conflict's resolution found {open} point(s) at {short} (findings at {}). fix starts a fresh implementer on them, then the checks, and the stage goes on; accept takes the head as it is; park stops.{}{}",
             key.0,
             a.context,
             path.display(),
-            numbered_listing(path)
+            numbered_listing(path, "fix"),
+            skipped_listing(&skips_of(t, a, round.n), Some("fix"))
         );
         self.ensure_decision(
             t,
@@ -1516,6 +1543,8 @@ impl Runner {
             rework.as_deref(),
             files.chosen,
             t.source.is_pull_request(),
+            takes_skips(round),
+            &reopened(t, a, round),
         );
         prompt.push_str(&guidance);
         prompt.push_str(&body);
@@ -2006,7 +2035,8 @@ impl Runner {
             .attempt_dir(t, &key.0, key.1, &a.context)?
             .join("summary.md");
         let carry = carry_of(t, &a, &stage_no_feedback(t, key));
-        std::fs::write(&path, summary_of(&a, carry.as_ref(), head))
+        let skips = skips_of(t, &a, u32::MAX);
+        std::fs::write(&path, summary_of(&a, carry.as_ref(), head, &skips))
             .with_context(|| format!("write {}", path.display()))?;
         let attempt = record_of(t, &key.0, key.1);
         attempt.artifacts.insert("summary".into(), path);
@@ -3455,19 +3485,35 @@ fn numbers_text(ns: &[u32]) -> String {
 }
 
 /// What opens a fix prompt, ahead of everything else: the owner's fix
-/// note and a send-back note verbatim, what the selection means, and on
-/// a pull request which files a commit may touch. Empty when there is
-/// none of these.
+/// note and a send-back note verbatim, the leave to skip points when
+/// the note names no number (`may_skip`), the closed points the note
+/// sends back, what the selection means, and on a pull request which
+/// files a commit may touch. Empty when there is none of these.
 fn scope_block(
     fix_note: Option<&str>,
     rework: Option<&str>,
     chosen: Option<&[u32]>,
     pull_request: bool,
+    may_skip: bool,
+    sent_back: &[FixSkip],
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(note) = fix_note {
         parts.push(format!(
             "{note}\n\nThat is the owner's note on the review's findings, and it is the scope of this fix pass: where anything below disagrees with it, the note wins."
+        ));
+    }
+    if may_skip {
+        parts.push(FIX_MAY_SKIP.to_owned());
+    }
+    if !sent_back.is_empty() {
+        let lines: Vec<String> = sent_back
+            .iter()
+            .map(|s| format!("- {}: {}", s.id, s.text))
+            .collect();
+        parts.push(format!(
+            "The owner sends these back; fix each and answer it `- <id>: fixed <what>`:\n{}",
+            lines.join("\n")
         ));
     }
     if let Some(note) = rework {
@@ -3913,7 +3959,9 @@ fn points_answered(previous: Option<&ReviewRound>, want: Answer) -> Vec<(String,
 enum Answer {
     /// The response answers it as fixed.
     Fixed,
-    /// The owner's fix note kept it from the fix pass.
+    /// Closed by the owner's fix note: a numbered selection kept it
+    /// from the fix pass, or, under a note that names no number, the
+    /// fixer answered it `skipped` with a reason (`fixer_skip`).
     Skipped,
     /// Disputed, unanswered, or no fix pass yet.
     Open,
@@ -4079,9 +4127,10 @@ pub fn round_fix(t: &Ticket, a: &Attempt, round: &ReviewRound) -> Option<(String
 }
 
 /// A gathered round's open points, each with how its fix pass left it.
-/// A point is skipped when it is not answered fixed and the round's fix
-/// note, read again over the round's numbered points, selected others.
-/// Empty for a round with no feedback.
+/// A point is skipped when it is not answered fixed and either the
+/// round's fix note, read again over the round's numbered points,
+/// selected others, or the fixer skipped it under a note that names no
+/// number (`fixer_skip`). Empty for a round with no feedback.
 fn answered_points(round: &ReviewRound) -> Vec<(String, String, Answer)> {
     let Some(feedback) = &round.feedback else {
         return Vec::new();
@@ -4098,7 +4147,9 @@ fn answered_points(round: &ReviewRound) -> Vec<(String, String, Answer)> {
         .map(|p| {
             let answer = if claims_fixed(&answered, &p.id) {
                 Answer::Fixed
-            } else if chosen.as_ref().is_some_and(|ns| !ns.contains(&p.n)) {
+            } else if chosen.as_ref().is_some_and(|ns| !ns.contains(&p.n))
+                || fixer_skip(round, &answered, &p.id).is_some()
+            {
                 Answer::Skipped
             } else {
                 Answer::Open
@@ -4106,6 +4157,265 @@ fn answered_points(round: &ReviewRound) -> Vec<(String, String, Answer)> {
             (p.id, p.text, answer)
         })
         .collect()
+}
+
+/// Whether a round's fixer may skip points: the owner's fix note names
+/// no number at all (`scope::names_no_number`), so it leaves points out
+/// in words Dispatch cannot read as a selection. A note naming a number
+/// selects, or is in doubt, and a fixer under it skips nothing. The
+/// fixer's prompt and the reader of its answers both ask this, so they
+/// cannot disagree.
+fn takes_skips(round: &ReviewRound) -> bool {
+    round
+        .fix_note
+        .as_deref()
+        .is_some_and(scope::names_no_number)
+}
+
+/// The reason the fixer gave for skipping point `id` in `response`,
+/// when the skip counts: the round takes skips, its fix pass finished
+/// (`head_after`) and did not fail at the file check. A pass that
+/// failed closes nothing.
+fn fixer_skip(round: &ReviewRound, response: &str, id: &str) -> Option<String> {
+    if !takes_skips(round) || round.head_after.is_none() || round.failed_at_scope() {
+        return None;
+    }
+    response.lines().find_map(|l| skip_reason(l, id))
+}
+
+/// The reason on a response line `- <id>: skipped <reason>`: what
+/// follows `skipped` (a whole word) and any `:`, `-`, dash or `,`. `None`
+/// for a line about another point, or with no letter or digit left,
+/// since a skip with no reason leaves the point open.
+fn skip_reason(line: &str, id: &str) -> Option<String> {
+    let l = line.trim().trim_start_matches("- ");
+    let rest = l.strip_prefix(id)?.trim_start_matches(':').trim();
+    let after = rest.strip_prefix("skipped")?;
+    if after.starts_with(char::is_alphanumeric) {
+        return None;
+    }
+    let reason = after
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '-' | ',' | '\u{2013}' | '\u{2014}')
+        })
+        .trim();
+    reason
+        .chars()
+        .any(char::is_alphanumeric)
+        .then(|| reason.to_owned())
+}
+
+/// A point a fix note closed: the fixer skipped it, with its reason, or
+/// a numbered selection left it out, with an empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixSkip {
+    pub id: String,
+    pub text: String,
+    pub reason: String,
+}
+
+/// The numbered points of a round the fixer skipped and did not also
+/// answer `fixed`, as `answered_points` reads them.
+fn round_skips(round: &ReviewRound) -> Vec<FixSkip> {
+    if !takes_skips(round) {
+        return Vec::new();
+    }
+    let Some(feedback) = &round.feedback else {
+        return Vec::new();
+    };
+    let response = read_or_empty(round.response.as_deref());
+    numbered_points(&std::fs::read_to_string(feedback).unwrap_or_default())
+        .into_iter()
+        .filter(|p| !claims_fixed(&response, &p.id))
+        .filter_map(|p| {
+            fixer_skip(round, &response, &p.id).map(|reason| FixSkip {
+                id: p.id,
+                text: p.text,
+                reason,
+            })
+        })
+        .collect()
+}
+
+/// A round's skips for `dispatch show`: `<id>: <reason>` each.
+#[must_use]
+pub fn skipped_lines(round: &ReviewRound) -> Vec<String> {
+    round_skips(round)
+        .into_iter()
+        .map(|s| format!("{}: {}", s.id, s.reason))
+        .collect()
+}
+
+/// A file's text, or empty when there is none or it cannot be read.
+fn read_or_empty(path: Option<&Path>) -> String {
+    path.map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+/// The points the fixer skipped in attempt `a` before round `before`,
+/// and in the attempts it carries, their ids qualified: a skip the
+/// next attempt closed is still the owner's to see. Rounds are walked
+/// in order, and a point a later round's note sends back, or its
+/// response answers `fixed`, is dropped before that round's own are
+/// added.
+pub(crate) fn skips_of(t: &Ticket, a: &Attempt, before: u32) -> Vec<FixSkip> {
+    closed_of(t, a, before, false)
+}
+
+/// `skips_of`, and with `numbered` also the points of `a`'s own
+/// earlier rounds a numbered selection left out (with no reason).
+fn closed_of(t: &Ticket, a: &Attempt, before: u32, numbered: bool) -> Vec<FixSkip> {
+    let mut out: Vec<FixSkip> = a
+        .carried_from
+        .as_ref()
+        .and_then(|(stage, m)| find_attempt(t, stage, *m).map(|src| (src, *m)))
+        .map(|(src, m)| {
+            skips_of(t, src, u32::MAX)
+                .into_iter()
+                .map(|s| FixSkip {
+                    id: qualify(m, &s.id),
+                    ..s
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for r in a.rounds.iter().filter(|r| r.n < before) {
+        let response = read_or_empty(r.response.as_deref());
+        out.retain(|s| !claims_fixed(&response, &s.id) && !asked_back(r, &s.id));
+        let left_out = numbered
+            .then(|| answered_points(r))
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, answer)| *answer == Answer::Skipped)
+            .map(|(id, text, _)| FixSkip {
+                id,
+                text,
+                reason: String::new(),
+            });
+        // The fixer's own entry comes first, so its reason is kept.
+        for s in round_skips(r).into_iter().chain(left_out) {
+            if !out.iter().any(|o| o.id == s.id) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the round's fix note sends the closed point `id` back.
+fn asked_back(round: &ReviewRound, id: &str) -> bool {
+    round
+        .fix_note
+        .as_deref()
+        .is_some_and(|note| scope::sends_back(note, id))
+}
+
+/// The fixer's earlier skips the round's fix note sends back: open
+/// again, and the round's fixer is handed them.
+fn reopened(t: &Ticket, a: &Attempt, round: &ReviewRound) -> Vec<FixSkip> {
+    skips_of(t, a, round.n)
+        .into_iter()
+        .filter(|s| asked_back(round, &s.id))
+        .collect()
+}
+
+/// The round's reopened points, each with how its fix pass left it. Only
+/// `fixed` settles one: the note asked for it, so a skip does not.
+fn answered_reopened(
+    t: &Ticket,
+    a: &Attempt,
+    round: &ReviewRound,
+) -> Vec<(String, String, Answer)> {
+    let response = read_or_empty(round.response.as_deref());
+    reopened(t, a, round)
+        .into_iter()
+        .map(|s| {
+            let answer = if claims_fixed(&response, &s.id) {
+                Answer::Fixed
+            } else {
+                Answer::Open
+            };
+            (s.id, s.text, answer)
+        })
+        .collect()
+}
+
+/// What a round's reviewers are told is closed by the owner's fix
+/// notes: the fixer's skips so far (`skips_of`) and the points of the
+/// attempt's earlier rounds a numbered selection left out. `None` for
+/// round 1: a carried attempt's round 1 hears of settled points through
+/// the carry text.
+fn closed_text(t: &Ticket, a: &Attempt, round: &ReviewRound) -> Option<String> {
+    if round.n <= 1 {
+        return None;
+    }
+    let closed: Vec<String> = closed_of(t, a, round.n, true)
+        .into_iter()
+        .map(|s| format!("- {}: {}", s.id, s.text))
+        .collect();
+    (!closed.is_empty()).then(|| format!("{REVIEW_CLOSED}\n{}", closed.join("\n")))
+}
+
+/// The fixer's skips for a question, after its numbered points: each
+/// with its reason, at most `LISTED_POINTS`, then how to send one back:
+/// in the note of `answer` when the question offers a fix, else that
+/// this question cannot. Empty when there are none.
+pub(crate) fn skipped_listing(skips: &[FixSkip], answer: Option<&str>) -> String {
+    let Some(first) = skips.first() else {
+        return String::new();
+    };
+    let cut = |s: &str| {
+        let head: String = s.chars().take(100).collect();
+        if s.chars().count() > 100 {
+            format!("{head}…")
+        } else {
+            head
+        }
+    };
+    let mut out =
+        String::from("\n\nSkipped by the fixer under the fix note (closed, not numbered):");
+    for s in skips.iter().take(LISTED_POINTS) {
+        let _ = write!(
+            out,
+            "\n{}: {}\n  because: {}",
+            s.id,
+            cut(&s.text),
+            cut(&s.reason)
+        );
+    }
+    if skips.len() > LISTED_POINTS {
+        let _ = write!(
+            out,
+            "\nand {} more in `dispatch show`",
+            skips.len() - LISTED_POINTS
+        );
+    }
+    match answer {
+        Some(answer) => {
+            let _ = write!(
+                out,
+                "\n\nTo send one back, ask for it by id in the note (naming it is not enough): {answer} --note \"also fix {}\".",
+                first.id
+            );
+        }
+        None => {
+            let _ = write!(
+                out,
+                "\n\n`check` and `rerun` do not send one back; ask for it by id (\"also fix {}\") in the note of a later `fix` or `more`, if a review question comes.",
+                first.id
+            );
+        }
+    }
+    out
+}
+
+/// What a `rerun` question about a review attempt adds: every skip of
+/// it and of the attempts it carries. Empty for any other attempt.
+pub(crate) fn rerun_skips(t: &Ticket, stage: &str, n: u32) -> String {
+    find_attempt(t, stage, n)
+        .filter(|a| a.kind == AttemptKind::Review)
+        .map(|a| skipped_listing(&skips_of(t, a, u32::MAX), None))
+        .unwrap_or_default()
 }
 
 /// Whether a response answers point `id` as fixed.
@@ -4174,8 +4484,9 @@ pub(crate) fn numbered_points(text: &str) -> Vec<Numbered> {
 
 /// The numbered open points of the round file at `path`, for a
 /// question: one line each, at most `LISTED_POINTS`, then the way a
-/// fix note limits the pass. Empty when the file lists none.
-fn numbered_listing(path: &Path) -> String {
+/// fix note limits the pass, in the note of `answer`, the answer the
+/// question offers for a fix pass. Empty when the file lists none.
+fn numbered_listing(path: &Path, answer: &str) -> String {
     let points = numbered_points(&std::fs::read_to_string(path).unwrap_or_default());
     if points.is_empty() {
         return String::new();
@@ -4203,7 +4514,10 @@ fn numbered_listing(path: &Path) -> String {
             points.len() - LISTED_POINTS
         );
     }
-    out.push_str("\n\nfix --note \"take points 1 and 3; skip the rest\" limits the pass; the note is the fixer's scope.");
+    let _ = write!(
+        out,
+        "\n\n{answer} --note \"take points 1 and 3; skip the rest\" limits the pass; the note is the fixer's scope."
+    );
     out
 }
 
@@ -4409,6 +4723,7 @@ fn carry_of(t: &Ticket, a: &Attempt, no_feedback: &str) -> Option<Carry> {
     // A point the fix note left out is closed, not carried.
     let open: Vec<(String, String)> = answered_points(last)
         .into_iter()
+        .chain(answered_reopened(t, src, last))
         .filter(|(id, _, answer)| !withdrawn.contains(id) && *answer != Answer::Skipped)
         .map(|(id, text, answer)| {
             let text = if answer == Answer::Fixed {
@@ -4962,8 +5277,9 @@ fn count(n: usize) -> u32 {
 
 /// The summary a completed code review attempt leaves: how it ended,
 /// what it carried, the style points left to the merge, the points open
-/// when it was accepted, and the points that contest the plan.
-fn summary_of(a: &Attempt, carry: Option<&Carry>, head: &str) -> String {
+/// when it was accepted, the points that contest the plan, and the
+/// points the fixer skipped under a fix note (`skips`).
+fn summary_of(a: &Attempt, carry: Option<&Carry>, head: &str, skips: &[FixSkip]) -> String {
     let read = |r: &ReviewRound| {
         r.feedback
             .as_ref()
@@ -5062,8 +5378,22 @@ fn summary_of(a: &Attempt, carry: Option<&Carry>, head: &str) -> String {
         .map(|(_, line)| line)
         .collect();
     summary_section(&mut out, DECIDED_HEADING, &decided);
+    skips_summary(&mut out, skips);
     owner_summary(&mut out, &last_text);
     out
+}
+
+/// The points the fixer skipped under a fix note, each with its text
+/// and reason; written only when there are some, so other summaries
+/// read as before.
+fn skips_summary(out: &mut String, skips: &[FixSkip]) {
+    if !skips.is_empty() {
+        let lines: Vec<String> = skips
+            .iter()
+            .map(|s| format!("{}: {} ({})", s.id, s.text, s.reason))
+            .collect();
+        summary_section(out, FIXER_SKIPPED_HEADING, &lines);
+    }
 }
 
 /// Informational: the reviewers' report on the owner's notes, all three
@@ -5419,7 +5749,7 @@ mod tests {
             let _ = writeln!(text, "- r1/lint-{k} (lint): point {k} {}", "x".repeat(150));
         }
         std::fs::write(&path, text).unwrap();
-        let listing = numbered_listing(&path);
+        let listing = numbered_listing(&path, "fix");
         assert!(
             listing.contains("\n1 r1/lint-1 (lint): point 1 "),
             "{listing}"
@@ -5431,17 +5761,19 @@ mod tests {
         let longest = listing.lines().map(|l| l.chars().count()).max().unwrap();
         assert!(longest < 160, "{listing}");
         std::fs::write(&path, "No findings.\n").unwrap();
-        assert_eq!(numbered_listing(&path), "");
+        assert_eq!(numbered_listing(&path, "fix"), "");
     }
 
     #[test]
     fn the_scope_block_opens_with_the_notes_and_says_what_is_given() {
-        assert_eq!(scope_block(None, None, None, false), "");
+        assert_eq!(scope_block(None, None, None, false, false, &[]), "");
         let block = scope_block(
             Some("take points 1 and 3"),
             Some("start over"),
             Some(&[1, 3]),
             true,
+            false,
+            &[],
         );
         assert!(block.starts_with("take points 1 and 3\n\n"), "{block}");
         let rework = block.find("sent it back: start over").unwrap();
@@ -5450,10 +5782,147 @@ mod tests {
         assert!(rework < only && only < branch, "{block}");
         assert!(block.ends_with("\n\n"), "{block}");
         assert!(
-            scope_block(None, Some("rename tmp"), None, false).starts_with(
+            scope_block(None, Some("rename tmp"), None, false, false, &[]).starts_with(
                 "The user looked at the previous attempt and sent it back: rename tmp"
             ),
         );
+    }
+
+    #[test]
+    fn the_scope_block_gives_leave_to_skip_and_sends_closed_points_back() {
+        let back = [FixSkip {
+            id: "r1/lint-2".into(),
+            text: "src/a.rs:2: bravo".into(),
+            reason: "the note keeps to error handling".into(),
+        }];
+        let block = scope_block(
+            Some("only the error handling points; also fix r1/lint-2"),
+            None,
+            None,
+            false,
+            true,
+            &back,
+        );
+        let leave = block.find("you may answer it `- <id>: skipped").unwrap();
+        let sent = block
+            .find("The owner sends these back; fix each and answer it `- <id>: fixed <what>`:\n- r1/lint-2: src/a.rs:2: bravo")
+            .unwrap();
+        assert!(leave < sent, "{block}");
+        let plain = scope_block(Some("take points 1 and 3"), None, None, false, false, &[]);
+        assert!(!plain.contains("skipped"), "{plain}");
+        assert!(!plain.contains("sends these back"), "{plain}");
+    }
+
+    #[test]
+    fn a_skip_counts_only_with_a_reason_and_its_own_id() {
+        let id = "r1/lint-2";
+        for (line, want) in [
+            (
+                "- r1/lint-2: skipped the note keeps to errors",
+                Some("the note keeps to errors"),
+            ),
+            (
+                "- r1/lint-2: skipped: \"only errors\" covers it",
+                Some("\"only errors\" covers it"),
+            ),
+            (
+                "- r1/lint-2: skipped \u{2014} naming is out",
+                Some("naming is out"),
+            ),
+            ("- r1/lint-2: skipped", None),
+            ("- r1/lint-2: skipped:", None),
+            ("- r1/lint-2: skipped - ", None),
+            ("- r1/lint-2: skippedx because", None),
+            ("- r1/lint-20: skipped the note keeps to errors", None),
+            ("- r1/lint-2: fixed it", None),
+        ] {
+            assert_eq!(skip_reason(line, id).as_deref(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_skip_needs_an_unnumbered_note_and_a_finished_fix_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let feedback = dir.path().join("feedback.md");
+        std::fs::write(
+            &feedback,
+            "## Points\n\n- r1/lint-1 (lint): src/a.rs:1: alpha\n- r1/lint-2 (lint): src/a.rs:2: bravo\n",
+        )
+        .unwrap();
+        let response = dir.path().join("response.md");
+        std::fs::write(
+            &response,
+            "- r1/lint-1: skipped\n- r1/lint-2: skipped the note keeps to errors\n",
+        )
+        .unwrap();
+        let mut round = ReviewRound {
+            n: 1,
+            base: "b".into(),
+            head: "h".into(),
+            reviewers: Vec::new(),
+            state: RoundState::Fixed,
+            feedback: Some(feedback),
+            open_points: 2,
+            fix_authorised: true,
+            implementer: None,
+            response: Some(response),
+            head_after: Some("h2".into()),
+            stop_at_ms: None,
+            polls_since_stop: 0,
+            settle: None,
+            dirty_polls: 0,
+            dirty_since_ms: None,
+            nudges: Vec::new(),
+            fix_note: Some("only the error handling points".into()),
+            out_of_scope: Vec::new(),
+            started_ms: 0,
+            ended_ms: None,
+        };
+        assert_eq!(
+            skipped_lines(&round),
+            vec!["r1/lint-2: the note keeps to errors".to_owned()]
+        );
+        let answers: Vec<Answer> = answered_points(&round).into_iter().map(|x| x.2).collect();
+        assert_eq!(answers, vec![Answer::Open, Answer::Skipped]);
+        for note in [None, Some("skip 2, it is wrong"), Some("take points 1")] {
+            round.fix_note = note.map(str::to_owned);
+            assert!(skipped_lines(&round).is_empty(), "{note:?}");
+        }
+        round.fix_note = Some("only the error handling points".into());
+        round.head_after = None;
+        assert!(skipped_lines(&round).is_empty());
+        round.head_after = Some("h2".into());
+        round.out_of_scope = vec!["c.rs".into()];
+        round.state = RoundState::Failed {
+            reason: format!("c.rs is {}", ReviewRound::SCOPE_REASON),
+        };
+        assert!(skipped_lines(&round).is_empty());
+    }
+
+    #[test]
+    fn a_skip_listing_says_how_to_send_one_back_in_the_offered_answer() {
+        let skips = [FixSkip {
+            id: "r1/lint-2".into(),
+            text: "src/a.rs:2: bravo".into(),
+            reason: "the note keeps to errors".into(),
+        }];
+        assert_eq!(skipped_listing(&[], Some("fix")), "");
+        let more = skipped_listing(&skips, Some("more"));
+        assert!(
+            more.contains("\nr1/lint-2: src/a.rs:2: bravo\n  because: the note keeps to errors"),
+            "{more}"
+        );
+        assert!(
+            more.contains("more --note \"also fix r1/lint-2\""),
+            "{more}"
+        );
+        assert!(!more.contains("fix --note"), "{more}");
+        let rerun = skipped_listing(&skips, None);
+        assert!(
+            rerun.contains("`check` and `rerun` do not send one back"),
+            "{rerun}"
+        );
+        assert!(rerun.contains("\"also fix r1/lint-2\""), "{rerun}");
     }
 
     #[test]
@@ -5809,7 +6278,7 @@ gate = { kind = "command", argv = ["true"] }
             0,
         );
         a.rounds.push(round);
-        let summary = summary_of(&a, None, "h");
+        let summary = summary_of(&a, None, "h", &[]);
         assert_eq!(note_lines(&summary), lines, "{summary}");
         let path = dir.path().join("summary.md");
         std::fs::write(&path, &summary).unwrap();

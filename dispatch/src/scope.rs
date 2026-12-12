@@ -42,6 +42,21 @@ const NEGATIVE: &[&str] = &[
     "never",
 ];
 
+/// The words of `NEGATIVE` that set an object aside, as in "skip the
+/// naming ones": `sends_back` lets a plain ask past one.
+const SETS_ASIDE: &[&str] = &[
+    "skip",
+    "skipping",
+    "ignore",
+    "ignoring",
+    "leave",
+    "leaving",
+    "exclude",
+    "excluding",
+    "drop",
+    "dropping",
+];
+
 /// Words that make a clause's numbers doubtful.
 const DOUBT: &[&str] = &["maybe", "or", "perhaps", "possibly"];
 
@@ -53,7 +68,11 @@ const VERBS: &[&str] = &[
     "take", "fix", "address", "handle", "only", "skip", "ignore", "leave", "exclude", "drop",
 ];
 
-/// Words that may sit between the numbers of a verb-opened clause.
+/// Words that ask for a closed point, named by id, to be fixed.
+const ASKS: &[&str] = &["address", "fix", "handle", "take"];
+
+/// Words that may sit between the numbers of a verb-opened clause, or
+/// between a verb from `ASKS` and a point id.
 const JOINERS: &[&str] = &["and", "also", "just", "&"];
 
 /// The points `note` selects of a round with `count` open points,
@@ -130,6 +149,86 @@ pub fn beyond(note: &str, count: u32) -> Vec<u32> {
         }
     }
     out.into_iter().collect()
+}
+
+/// Whether `note` names no number at all: no word of it, split at
+/// whitespace, `,` and `;`, holds an ASCII digit unless it is a point id
+/// such as `r1/lint-2`. Stricter than `selected` and `beyond`, which
+/// read numbers only in clauses about points: "skip 2, it is wrong",
+/// "only point no.2" and "fix point(2)" name numbers a person reads as
+/// points, though neither function sees them.
+#[must_use]
+pub fn names_no_number(note: &str) -> bool {
+    note.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .all(|w| is_point_id(bare(w)) || !w.contains(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether `note` asks for the closed point `id` to be fixed after all:
+/// in one clause, `id` follows a verb from `ASKS` with only point ids
+/// and `JOINERS` between, and no negative word reaches the verb. `but`,
+/// or `also` after a comma, ends any negative's reach. A word of
+/// `SETS_ASIDE` reaches only past what it sets aside, so a `,` or `and`
+/// after that ends it too; "do not", "no" and the rest reach on, as in
+/// "do not, under any circumstances, fix". A clause with a `?` asks
+/// nothing. Naming an id is not enough, since "leave r1/lint-2
+/// skipped" confirms the skip.
+#[must_use]
+pub fn sends_back(note: &str, id: &str) -> bool {
+    clauses(note).iter().any(|clause| {
+        if clause.contains('?') {
+            return false;
+        }
+        let (mut barred, mut asking, mut comma) = (false, false, false);
+        // A `SETS_ASIDE` word in reach, and whether its object was read.
+        let mut aside: Option<bool> = None;
+        for token in clause.split_whitespace() {
+            let word = bare(token);
+            let lower = word.to_lowercase();
+            if lower == "but" || (lower == "also" && comma) {
+                (barred, asking, aside) = (false, false, None);
+            } else if SETS_ASIDE.contains(&lower.as_str()) {
+                (asking, aside) = (false, Some(false));
+            } else if lower == "no" || NEGATIVE.contains(&lower.as_str()) {
+                (barred, asking) = (true, false);
+            } else {
+                if aside == Some(true) && (comma || lower == "and") {
+                    aside = None;
+                }
+                if ASKS.contains(&lower.as_str()) {
+                    asking = !barred && aside.is_none();
+                } else if asking && word == id {
+                    return true;
+                } else if !is_point_id(word) && !JOINERS.contains(&lower.as_str()) {
+                    asking = false;
+                }
+                if let Some(object) = &mut aside {
+                    *object |= !JOINERS.contains(&lower.as_str());
+                }
+            }
+            comma = token.ends_with(',');
+        }
+        false
+    })
+}
+
+/// A word without the punctuation around it.
+fn bare(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// Whether a word is a point id: `r1/lint-2`, or `a1/r2/style-1` for a
+/// carried one.
+fn is_point_id(word: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((rounds, point)) = word.rsplit_once('/') else {
+        return false;
+    };
+    rounds
+        .split('/')
+        .all(|r| r.strip_prefix(['r', 'a']).is_some_and(digits))
+        && point
+            .rsplit_once('-')
+            .is_some_and(|(name, n)| !name.is_empty() && digits(n))
 }
 
 /// The words of `note` shaped like a file or directory, from clauses
@@ -285,6 +384,67 @@ mod tests {
 
     fn sel(ns: &[u32]) -> Selection {
         Selection::Selected(ns.to_vec())
+    }
+
+    #[test]
+    fn a_note_names_no_number_only_with_digits_in_point_ids_alone() {
+        for note in [
+            "only the error handling points",
+            "leave the naming ones",
+            "skip the two about tests",
+            "also fix r1/lint-2",
+            "also fix (a1/r2/style-1).",
+        ] {
+            assert!(names_no_number(note), "{note}");
+        }
+        for note in [
+            "skip 2, it is wrong",
+            "1 and 3 only",
+            "points 1-5",
+            "#3",
+            "take 1 and 3 or maybe 2",
+            "skip the 2 flaky tests",
+            "only point no.2",
+            "only points:2",
+            "fix point(2) only",
+            "not the utf8 one",
+        ] {
+            assert!(!names_no_number(note), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_note_sends_a_point_back_only_when_it_asks_for_its_fix() {
+        let id = "r1/lint-2";
+        for note in [
+            "also fix r1/lint-2",
+            "only the error handling points; also fix r1/lint-2.",
+            "Fix r1/style-1 and r1/lint-2",
+            "address r1/style-1, r1/lint-2",
+            "leave the naming ones, but fix r1/lint-2",
+            "skip the naming ones, also fix r1/lint-2",
+            "skip the naming ones, fix r1/lint-2",
+            "leave the naming ones and fix r1/lint-2",
+            "drop r1/style-1 and fix r1/lint-2",
+        ] {
+            assert!(sends_back(note, id), "{note}");
+        }
+        for note in [
+            "only the error handling points; leave r1/lint-2 skipped",
+            "r1/lint-2 is rightly skipped",
+            "do not fix r1/lint-2",
+            "do not, under any circumstances, fix r1/lint-2",
+            "no need to fix r1/lint-2",
+            "do not skip anything and fix r1/lint-2",
+            "skip trying to fix r1/lint-2",
+            "leave the naming ones and don't fix r1/lint-2",
+            "the fix for r1/lint-2 is not needed",
+            "should we fix r1/lint-2?",
+            "also fix r1/lint-20",
+            "r1/lint-2",
+        ] {
+            assert!(!sends_back(note, id), "{note}");
+        }
     }
 
     #[test]

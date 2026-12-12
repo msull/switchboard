@@ -7016,6 +7016,44 @@ signalled and is left running past the limit. There is no `dispatch`
 verb that runs an `[after]` command again, and a failure raises no event of its
 own: it shows in `dispatch show` and the ticket view.
 
+## Points the fixer skips under a fix note (2026-12-12)
+
+A note on `fix` or `more` that names no number ("only the error
+handling points") passed every point, so the fixer had to fix or
+dispute the points the owner meant to leave out, and those it left
+alone stayed open. Now the fixer may answer such a point `- <id>:
+skipped <reason>`, quoting the note. With a reason, in a fix pass that
+finished and did not fail at the file check, the point is closed as a
+numbered selection's left-outs are.
+
+- **Derived, never stored.** A skip and its reason are read again from
+  the round's note, `head_after`, `out_of_scope`, `state`,
+  `feedback.md` and `response.md`; `RECORD_VERSION` is unchanged.
+- **Strict reading.** `scope::names_no_number` refuses skips under any
+  digit outside a point id, so "skip 2, it is wrong" and "only point
+  no.2", which `scope::selected` reads as the whole file, leave every
+  point open; so does "skip the 2 flaky tests".
+- **Sending back takes an ask.** `scope::sends_back` wants a fix verb
+  before the id, so a note confirming a skip does not undo it. A
+  reopened point the fixer does not fix is open again.
+- **Where it is said.** The next review question (with how to send one
+  back), the `rerun` question, `summary.md`, `dispatch show`, and the
+  next rounds' reviewers, who are told not to raise it.
+
+Known gaps:
+
+- A send-back in other words ("r1/lint-2 does matter") is not read; the
+  point stays in the next question's skipped list.
+- "do not", "no", "without" and "except" reach the end of their clause,
+  so "not the naming ones, fix r1/lint-2" asks nothing; "but fix" or
+  ", also fix" does.
+- A converged review has no question to send one back from.
+- The `rerun` question cannot send one back: `check` takes no note, and
+  a `rerun` note is the new attempt's, not a fix note.
+- A number written as a word ("points one and three") accepts skips.
+- A reviewer can raise a skipped matter again under a new id.
+- No real fixer run has shown the line is written.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
