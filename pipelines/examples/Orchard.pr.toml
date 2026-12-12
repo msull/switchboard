@@ -188,3 +188,8 @@ gate = { kind = "external", check = "pr-merged", provider = "bitbucket", decisio
 trust_folders = false
 ports = [3100, 3199]         # for services; one per service per ticket, tested free before use
 decisions = { lanes = "auto", inspect = "ask", review-code = "ask", merge = "ask" }   # lanes are named at take; inspect is the queue decision and stays yours
+
+# A pull-request ticket's copy states its own [after]; see Orchard.toml.
+# [after]
+# park = ["./scripts/park.sh"]
+# close = ["./scripts/close.sh"]

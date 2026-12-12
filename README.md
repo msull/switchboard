@@ -406,6 +406,8 @@ between the running version and that one appear after the update.
   `<dir>/tickets/<id>/<stage>/<n>/<context>/<name>/` (mode 0700) holds a
   stage's evidence files. It is removed `evidence_keep_days` after the
   ticket closes, or at close with `--drop-evidence`.
+  `<dir>/tickets/<id>/after/<park|close>-<ms>/command.log` is the
+  output of a pipeline's `[after]` command, one directory per run.
   `<dir>/tickets/<id>/usage.json` caches the token counts, model names
   and timestamps read from the ticket's sessions' transcripts, never
   their content, so `report` and the Usage tab keep them after Claude
@@ -842,6 +844,7 @@ dispatch/                the `dispatch` binary (docs/dispatch.md; docs/dispatch-
   src/github.rs          issues and pull requests through gh, with fakes; a pull request's checks read with its head's workflow runs (`judge_checks`); a merged pull request's merge commit and the check runs on it (the base pipeline)
   src/bitbucket.rs       pull requests on Bitbucket Cloud through curl (remotes on `bitbucket.org` or `ssh.bitbucket.org`), conflicts read from the pull request's diffstat, the merge commit and the base pipeline's statuses or a named step on it; credentials from the environment or <data>/env (NAME=value lines, mode 0600, never logged)
   src/port.rs            the Port trait over the control socket client; the connection remade after any error, a timeout included; `path()` names the socket for `health`
+  src/after.rs           a pipeline's `[after]` commands: `park` before a park reads parked and `close` before a close removes the trees, started and polled only by the stepping runner, recorded before the spawn, killed at 10 minutes, a lost one recorded and never run again
   src/base.rs            a ticket on a base of its own (`take --base`): the spellings parsed into `Ticket.bases`, where a context's base is read, and the pure verdict on a recorded branch that moved, merged or went away, with its `base` questions
   src/branch.rs          a ticket's branch name from the pipeline's template (`{number}`, `{slug}`, `{key}`, `{type}`): rendered at take, which it refuses when a field has no value, sanitised, and checked against git's branch-name rules; the default `dispatch/<number>-<slug>` without one
   src/template.rs        `{a.b}` substitution for prompts; `render_checked` refuses a pipeline template naming a `{decisions.*}` the runner did not set, which fails the attempt rather than reach the agent as written

@@ -1,0 +1,6 @@
+connect: hello-from-socket rc=0
+touch: /private/tmp/sbx.uYlt7N/out/f: Operation not permitted
+write outside: rc=1
+curl: (7) Failed to connect to 1.1.1.1 port 443 after 1 ms: Couldn't connect to server
+off-machine IP: rc=7
+27.2.1

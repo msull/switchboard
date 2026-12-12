@@ -269,7 +269,8 @@ reply on the thread that answers it. Every pass runs the rest from the
 flags on the record until it is done: unanswered requests resolved (a launch Switchboard is still
 working on holds the close until it answers, and recovery parking the
 ticket does not undo the intent to close), every process read back as gone,
-pending decisions cancelled, the session unmarked once Switchboard
+the pipeline's `[after] close` command run and waited for, when it has
+one, pending decisions cancelled, the session unmarked once Switchboard
 answers, each lane with a repository of its own removed from its clone
 with `git worktree remove` and then the ticket's tree, never forced,
 the card taken off the set by a `set.sync` on the project's record,
@@ -491,6 +492,10 @@ in older records, which every context reads as its pipeline's base.
 Version 40 adds a rewrite's `author`, the commit a `one` rewrite left;
 it is absent in older records, whose folds a later `one` fold does not
 recognise.
+Version 43 adds a ticket's `park_command` and `park_held` and its close
+progress's `command`, the runs of the pipeline's `[after]` commands;
+they are absent in older records, which ran none. A build that would
+drop them refuses the record, or it would start a command again.
 
 A runner cannot read a record that a newer build wrote at a higher
 record version, and one record it cannot read takes its whole `status`
@@ -930,12 +935,54 @@ run (`workflow.pause`) so its tick cannot start a round; kill
 everything on the ticket's process list that is still alive, including
 a service started for an earlier stage; read each back until
 Switchboard reports it gone; for an in-place lane, confirm the tree is
-clean; and only then release the holds and move the ticket to
-`parked`, where you can requeue or close it. Releasing a hold at the
+clean; run the pipeline's `[after] park` command, when it has one,
+and wait for it to end (see "Commands after a park and a close"); and
+only then release the holds and move the ticket to `parked`, where you
+can requeue or close it. Releasing a hold at the
 end of a stage runs the same check over the ticket's whole process
 list, not the current attempt's. If any writer cannot be confirmed
 gone or the tree cannot be made clean, the holds stay and a decision
 says why.
+
+### Commands after a park and a close
+
+A pipeline's `[after]` table names a `park` and a `close` command
+(guide §8). Each runs as the ticket's own command, as a root-context
+check does: in its tree, or the project's `root` for a pipeline that
+works in place, else in its log directory; with `DISPATCH_TICKET`,
+`DISPATCH_BRANCH` when every lane is on one branch, `DISPATCH_TREE`,
+and `DISPATCH_WORKTREES` (`<lane>=<path>` lines), the last two set even
+when empty; confined, when `confine` is on, to the ticket's trees, its
+log directory and the `writable` of each lane at `.` or with a tree cut
+for the ticket. In place no tree is cut, so there is no
+`DISPATCH_BRANCH` and `DISPATCH_WORKTREES` is empty. Its log is
+`tickets/<id>/after/<park|close>-<ms>/command.log`.
+
+`park` runs once a park has stopped everything, before `parked`;
+`parking_intent` clears the record, so each park runs it once. A
+restart that applies runs none. A restart held (a reset git refuses,
+say) writes `parking` with `park_held` instead of `parked` when there
+is a `park` command, and the next pass runs it and writes `parked`
+with the holds kept; a second restart is refused meanwhile. `close`
+runs after a close's processes and services are stopped and before
+its secrets are forgotten, its holds released and its trees removed.
+`worktrees --migrate` skips a ticket whose `park` command has not
+ended.
+
+Only the stepping runner starts or polls one, since only the process
+that spawned a check can read its exit: `dispatch close` and `dispatch
+restart` run the finishers inline, and with a command to run they come
+back `closing` or `parking` for the runner's next pass. The record is
+saved before the spawn and its process group after it, so a command is
+never started twice. A non-zero exit or a spawn error is recorded as
+`failed` and the park or close completes. At 10 minutes the group is
+sent SIGKILL and waited for (`timed out after 10 minutes`). A command
+whose runner restarted is `lost with a runner restart; it may have
+run`; one whose recorded group still runs is waited for as a lost
+deploy is, and killed at the limit, except a group whose leader has
+exited, which cannot be proved ours and is left. `dispatch show` prints
+`park command:` and `close command:` lines, and the port's ticket view
+carries both as `park_command` and `close_command`.
 
 A cancelled decision cannot be answered, and a parked ticket counts
 nothing against `waiting_on_me`. A `parking` record whose decisions
@@ -3988,6 +4035,17 @@ and one against the real one:
 | A frontend-only ticket parked at `tried` is resumed | It goes back to `try`, serves the frontend again and asks before the tester runs again (`a_resume_with_the_deploy_skipped_serves_again_and_asks_before_the_tester`) |
 | The runner restarts while the deploy runs | The attempt fails "it may have run" and asks; nothing runs again; the hold stays (`a_deploy_lost_to_a_runner_restart_is_a_question_not_a_rerun`) |
 | A ticket parks while its deploy runs | `parking` until the command exits, never killed; then `parked` with no hold (`parking_during_a_deploy_waits_for_it_to_exit_then_releases_the_hold`) |
+| A park under a pipeline with `[after] park` | The command starts once, in the tree with `DISPATCH_TREE` and `DISPATCH_WORKTREES`, no lane; `parking` until it exits, then `parked` (`a_park_runs_its_command_once_in_the_tree_before_the_ticket_reads_parked`) |
+| The park command under `confine` | It may write its log directory and the tree (`a_park_command_under_confine_may_write_its_log_directory`) |
+| The park command exits 1 | `parked`, `exited 1` on the record and in the ticket view (`a_failed_park_command_is_recorded_and_the_ticket_parks`) |
+| The park command runs past 10 minutes | Its group is killed, `timed out after 10 minutes`, `parked` (`a_park_command_past_the_limit_is_killed_and_the_park_completes`) |
+| The runner restarts while the park command runs | Recorded lost and never started again; one whose group still runs is waited for, then adopted and killed at the limit (`a_park_command_lost_with_the_runner_is_recorded_and_not_started_again`, `a_lost_park_command_still_running_is_waited_for_then_killed_at_the_limit`) |
+| `worktrees --migrate` while the park command runs | The ticket is skipped as running; once the command ends its tree moves (`a_tree_move_skips_a_ticket_whose_park_command_runs`) |
+| `dispatch close` with an `[after] close` | Comes back `closing` with nothing started; the runner's pass starts it, the trees stay until it exits, then `closed` and removed (`a_hand_close_leaves_its_command_to_the_runner_and_keeps_the_trees_until_it_ends`) |
+| The close command exits 3 | `closed`, the trees removed, `exited 3` recorded (`a_failed_close_command_is_recorded_and_the_close_completes`) |
+| A close of a ticket with no tree | The command runs in its log directory, `DISPATCH_TREE` and `DISPATCH_WORKTREES` empty (`a_close_with_no_tree_runs_its_command_in_its_log_directory_with_empty_paths`) |
+| A pipeline that works in place | Both commands run in the root (`an_in_place_pipeline_runs_its_commands_in_the_root`) |
+| A restart that applies, and one that is held | Straight through runs no park command; held, `parking` until the command exits with the holds kept and a second restart refused (`a_restart_straight_through_runs_no_park_command`, `a_held_restart_runs_its_park_command_and_keeps_its_holds`) |
 | A ticket parks after a runner restart lost its deploy, whose group still runs | `parking` with `my-dev` held until the group empties, and nothing is ever signalled; a restart while parking keeps waiting (`parking_after_a_restart_waits_for_a_lost_deploy_and_never_signals_it`, `a_restart_while_parking_on_a_deploy_keeps_waiting`) |
 | The lost deploy still runs at the stop limit | One `stuck` question; `wait` gives it another limit, `released` ends the wait, and still nothing is signalled; a group that empties withdraws the question (`a_lost_deploy_still_running_at_the_stop_limit_asks_stuck`, `a_lost_deploy_that_exits_withdraws_its_stuck`) |
 | `rerun`, a park or a close at the "it may have run" question while the lost deploy still runs | No second deploy, no park and no close until the group empties: the trees, the secrets and the hold stay (`a_failed_lost_deploy_still_running_holds_the_park_and_the_rerun`, `a_close_at_the_rerun_question_waits_for_a_lost_deploy_still_running`, `a_close_from_parked_waits_for_a_lost_deploy_still_running`) |

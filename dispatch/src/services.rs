@@ -1064,6 +1064,23 @@ impl Runner {
         self.save_ticket(t, now_ms)
     }
 
+    /// Every service of the ticket not yet stopped stepped towards
+    /// `Stopped`, as a park and a close do; true once all are.
+    pub(crate) fn stop_services(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let mut stopped = true;
+        for i in 0..t.services.len() {
+            if t.services[i].state != ServiceState::Stopped {
+                stopped &= self.stop_service(t, ps, i, now_ms)?;
+            }
+        }
+        Ok(stopped)
+    }
+
     /// One service stopped: its `before` waited for (not killed: it may
     /// have descendants a kill would not reach), its session killed and
     /// read back gone, its port binding again, then the session removed

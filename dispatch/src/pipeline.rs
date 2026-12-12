@@ -86,6 +86,34 @@ pub struct Pipeline {
     /// the live `pipelines/<project>.toml`, never from a ticket's copy.
     #[serde(default)]
     pub supervisor: Option<Supervisor>,
+    /// `[after]`: commands run when a ticket is parked and before a
+    /// close removes its trees. Read from the ticket's copy. Not written
+    /// when empty, so a pipeline without it hashes as it did before.
+    #[serde(default, skip_serializing_if = "After::is_empty")]
+    pub after: After,
+}
+
+/// `[after]`: one argv for each, run as the ticket's own command (no
+/// lane) in its primary tree. A table, because a bare top-level key must
+/// come before every table in TOML.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct After {
+    /// Run once a park has stopped everything, before the ticket reads
+    /// `parked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park: Option<Vec<String>>,
+    /// Run once a close has stopped everything, before its trees are
+    /// removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<Vec<String>>,
+}
+
+impl After {
+    /// Whether neither command is named.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.park.is_none() && self.close.is_none()
+    }
 }
 
 /// `[supervisor]`: one long-lived agent per project that watches its
@@ -2684,6 +2712,11 @@ impl Pipeline {
             out.push(anyhow!("a pipeline needs at least one lane"));
         }
         out.extend(self.validate_operator_env().err());
+        for (key, argv) in [("park", &self.after.park), ("close", &self.after.close)] {
+            if argv.as_ref().is_some_and(Vec::is_empty) {
+                out.push(anyhow!("after.{key} is an empty argv"));
+            }
+        }
         out.extend(self.policy_problems());
         match (&self.project.repo, &self.project.root) {
             (Some(_), None) | (None, Some(_)) => {}
@@ -4561,7 +4594,33 @@ ports = [3100, 3199]
             );
             checked += 1;
         }
-        assert_eq!(checked, 17, "toml blocks in the guide");
+        assert_eq!(checked, 18, "toml blocks in the guide");
+    }
+
+    #[test]
+    fn after_commands_parse_round_trip_and_refuse_an_empty_argv() {
+        let text = format!(
+            "{SWITCHBOARD}\n[after]\npark = [\"./park.sh\"]\nclose = [\"./close.sh\", \"-v\"]\n"
+        );
+        let p = Pipeline::parse(&text).unwrap();
+        assert_eq!(p.after.park, Some(vec!["./park.sh".to_owned()]));
+        assert_eq!(
+            p.after.close,
+            Some(vec!["./close.sh".to_owned(), "-v".to_owned()])
+        );
+        let source: toml::Table = toml::from_str(&text).unwrap();
+        let parsed = toml::Table::try_from(&p).unwrap();
+        assert_eq!(unknown_keys(&source, &parsed), Vec::<String>::new());
+        assert_eq!(Pipeline::parse(&toml::to_string(&p).unwrap()).unwrap(), p);
+        // Absent, nothing is written, so the copy hashes as before.
+        let plain = Pipeline::parse(SWITCHBOARD).unwrap();
+        assert!(plain.after.is_empty());
+        assert!(!toml::to_string(&plain).unwrap().contains("[after]"));
+        let err = Pipeline::parse(&format!("{SWITCHBOARD}\n[after]\nclose = []\n")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("after.close is an empty argv"),
+            "{err:#}"
+        );
     }
 
     /// The repository's own pipeline file is installed by copying it into

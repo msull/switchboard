@@ -985,6 +985,18 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
         updated_ms: t.updated_ms,
         paths: PathsView::default(),
         restarts: t.restarts.iter().map(restart_view).collect(),
+        park_command: t.park_command.as_ref().map(command_view),
+        close_command: t.close.command.as_ref().map(command_view),
+    }
+}
+
+/// An `[after]` command's run as the port shows it.
+fn command_view(c: &crate::ticket::CommandRun) -> dispatch_control::CommandView {
+    dispatch_control::CommandView {
+        log: c.log.clone(),
+        started_ms: c.started_ms,
+        ended_ms: c.ended_ms,
+        failed: c.failed.clone(),
     }
 }
 

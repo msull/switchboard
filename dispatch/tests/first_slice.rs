@@ -13,6 +13,7 @@ mod support;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use dispatch::after::{AfterKind, COMMAND_LIMIT_MS, LOST, command_key};
 use dispatch::git::{FakeRepo, Gate, Network};
 use dispatch::github::{CheckRow, Checks, FakePullRequests, PullRequest, WorkflowRun};
 use dispatch::history::{Commit, Commits, Group};
@@ -30928,4 +30929,435 @@ fn without_refresh_the_merge_watch_does_not_read_the_base() {
     env.wait(PR_POLL_MS);
     env.step();
     assert!(env.ticket(&id).decisions.iter().all(|d| d.name != "base"));
+}
+
+// --- `[after]` commands
+
+const AFTER: &str = r#"
+[after]
+park = ["./park.sh", "--quiet"]
+close = ["./close.sh"]
+"#;
+
+/// The workspace ticket under a pipeline with `[after]`, `policy` added
+/// to its `[policy]` table.
+fn after_workspace(policy: &str) -> (Env, String) {
+    let text = WORKSPACE.replace(
+        "trust_folders = true",
+        &format!("trust_folders = true\n{policy}"),
+    );
+    workspace_env_with(&format!("{text}{AFTER}"), &["area:backend"])
+}
+
+/// Every `[after]` check of `kind` the fake still holds.
+fn after_checks(env: &Env, kind: AfterKind) -> Vec<dispatch::git::StartedCheck> {
+    let infix = format!(":{}:", kind.word());
+    env.repo
+        .lock()
+        .unwrap()
+        .checks
+        .iter()
+        .filter(|c| c.key.starts_with("after:") && c.key.contains(&infix))
+        .cloned()
+        .collect()
+}
+
+fn after_run(t: &Ticket, kind: AfterKind) -> Option<dispatch::ticket::CommandRun> {
+    match kind {
+        AfterKind::Park => t.park_command.clone(),
+        AfterKind::Close => t.close.command.clone(),
+    }
+}
+
+/// The check key of the ticket's `kind` command.
+fn after_key(env: &Env, id: &str, kind: AfterKind) -> String {
+    let t = env.ticket(id);
+    let run = after_run(&t, kind).unwrap_or_else(|| panic!("no {kind:?} command: {t:#?}"));
+    command_key(&t, kind, run.started_ms)
+}
+
+fn after_exits(env: &Env, id: &str, kind: AfterKind, code: i32) {
+    let key = after_key(env, id, kind);
+    env.repo.lock().unwrap().check_exits.insert(key, code);
+}
+
+fn env_value<'a>(c: &'a dispatch::git::StartedCheck, name: &str) -> Option<&'a str> {
+    c.env
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// The workspace ticket parked from its `rerun` question, its park
+/// command started and still running.
+fn parking_on_its_command(policy: &str) -> (Env, String) {
+    let (mut env, id) = after_workspace(policy);
+    at_rerun(&mut env, &id);
+    let d = env.pending(&id)[0].id.clone();
+    let now = env.tick();
+    env.runner.decide(&id, &d, "park", None, now).unwrap();
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parking { .. }), "{t:#?}");
+    let run = t.park_command.clone().expect("the park command started");
+    assert!(run.ended_ms.is_none() && run.group.is_some(), "{run:?}");
+    (env, id)
+}
+
+/// The same ticket parked, its park command ended with 0.
+fn parked_after_its_command() -> (Env, String) {
+    let (mut env, id) = parking_on_its_command("");
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    assert!(matches!(env.ticket(&id).state, TicketState::Parked { .. }));
+    (env, id)
+}
+
+/// A runner of the same records that has never stepped, as `dispatch
+/// close` or `dispatch restart` makes.
+fn cli_runner(env: &Env) -> Runner {
+    Runner::new(
+        env.data.clone(),
+        Box::new(SharedPort(Arc::clone(&env.sb))),
+        Box::new(Arc::clone(&env.repo)),
+    )
+}
+
+#[test]
+fn a_park_runs_its_command_once_in_the_tree_before_the_ticket_reads_parked() {
+    let (mut env, id) = parking_on_its_command("");
+    let t = env.ticket(&id);
+    let started = after_checks(&env, AfterKind::Park);
+    assert_eq!(started.len(), 1, "{started:#?}");
+    let c = &started[0];
+    let tree = env.worktrees.join(&id);
+    assert_eq!(c.dir, tree);
+    assert_eq!(c.argv, vec!["./park.sh", "--quiet"]);
+    assert!(c.confine.is_none(), "confine is off");
+    assert_eq!(env_value(c, "DISPATCH_TICKET"), Some(id.as_str()));
+    assert_eq!(env_value(c, "DISPATCH_LANE"), None, "the ticket's command");
+    assert_eq!(
+        env_value(c, "DISPATCH_TREE"),
+        Some(tree.display().to_string().as_str())
+    );
+    let lanes: Vec<String> = t
+        .lanes
+        .iter()
+        .filter(|l| !l.removed)
+        .map(|l| format!("{}={}", l.name, l.worktree.display()))
+        .collect();
+    assert!(!lanes.is_empty());
+    assert_eq!(
+        env_value(c, "DISPATCH_WORKTREES"),
+        Some(lanes.join("\n").as_str())
+    );
+    let log = t.park_command.as_ref().unwrap().log.clone();
+    assert!(
+        log.starts_with(env.data.ticket_dir(&id).join("after")),
+        "{log:?}"
+    );
+    assert!(log.ends_with("command.log"));
+    // It runs: the ticket stays parking, and nothing starts it again.
+    env.step();
+    env.step();
+    assert!(matches!(env.ticket(&id).state, TicketState::Parking { .. }));
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    let run = t.park_command.unwrap();
+    assert!(run.ended_ms.is_some() && run.failed.is_none(), "{run:?}");
+    env.step();
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    assert_in_order(&events_of(&env.data, &id), &["parking", "parked"]);
+}
+
+#[test]
+fn a_park_command_under_confine_may_write_its_log_directory() {
+    let (env, id) = parking_on_its_command("confine = true");
+    let started = after_checks(&env, AfterKind::Park);
+    let confine = started[0].confine.clone().expect("confined");
+    let log = env.ticket(&id).park_command.unwrap().log;
+    assert!(
+        confine
+            .writable
+            .contains(&log.parent().unwrap().to_path_buf())
+    );
+    assert!(confine.writable.contains(&env.worktrees.join(&id)));
+}
+
+#[test]
+fn a_failed_park_command_is_recorded_and_the_ticket_parks() {
+    let (mut env, id) = parking_on_its_command("");
+    after_exits(&env, &id, AfterKind::Park, 1);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    assert_eq!(
+        t.park_command.as_ref().unwrap().failed.as_deref(),
+        Some("exited 1")
+    );
+    let view = dispatch::serve::ticket_view(&t, None);
+    let c = view.park_command.expect("in the view");
+    assert_eq!(c.failed.as_deref(), Some("exited 1"));
+    assert!(
+        c.line("park command", "now")
+            .starts_with("park command failed: exited 1; "),
+        "{c:?}"
+    );
+    assert!(view.close_command.is_none());
+}
+
+#[test]
+fn a_park_command_past_the_limit_is_killed_and_the_park_completes() {
+    let (mut env, id) = parking_on_its_command("");
+    let key = after_key(&env, &id, AfterKind::Park);
+    env.wait(COMMAND_LIMIT_MS);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    assert_eq!(
+        t.park_command.unwrap().failed.as_deref(),
+        Some("timed out after 10 minutes")
+    );
+    assert!(env.repo.lock().unwrap().killed_checks.contains(&key));
+}
+
+#[test]
+fn a_park_command_lost_with_the_runner_is_recorded_and_not_started_again() {
+    let (mut env, id) = parking_on_its_command("");
+    env.repo.lock().unwrap().checks.clear();
+    env.restart();
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    assert_eq!(t.park_command.unwrap().failed.as_deref(), Some(LOST));
+    assert!(after_checks(&env, AfterKind::Park).is_empty());
+}
+
+#[test]
+fn a_lost_park_command_still_running_is_waited_for_then_killed_at_the_limit() {
+    let (mut env, id) = parking_on_its_command("");
+    let key = after_key(&env, &id, AfterKind::Park);
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.checks.clear();
+        repo.orphans.insert(key.clone());
+    }
+    env.restart();
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parking { .. }), "{t:#?}");
+    assert!(t.park_command.unwrap().ended_ms.is_none());
+    env.wait(COMMAND_LIMIT_MS);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    assert_eq!(t.park_command.unwrap().failed.as_deref(), Some(LOST));
+    let repo = env.repo.lock().unwrap();
+    assert!(repo.adopted.contains(&key) && repo.killed_checks.contains(&key));
+    assert!(!repo.orphans.contains(&key));
+}
+
+#[test]
+fn a_tree_move_skips_a_ticket_whose_park_command_runs() {
+    let (mut env, id) = parking_on_its_command("");
+    // The copy defers to the setting.
+    let file = env.ticket(&id).pipeline_file;
+    let text = std::fs::read_to_string(&file).unwrap().replace(
+        &format!("worktrees = \"{}\"\n", env.worktrees.display()),
+        "",
+    );
+    std::fs::write(&file, text).unwrap();
+    let elsewhere = env.worktrees.parent().unwrap().join("elsewhere");
+    let now = env.tick();
+    let view = env
+        .runner
+        .set_worktrees(Some(elsewhere.clone()), true, now)
+        .unwrap();
+    assert!(
+        view.skipped
+            .iter()
+            .any(|(t, why)| t == &id && why == "something is running in it"),
+        "{view:?}"
+    );
+    assert_eq!(env.ticket(&id).tree, Some(env.worktrees.join(&id)));
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    let now = env.tick();
+    let view = env.runner.set_worktrees(None, true, now).unwrap();
+    assert!(view.moved.contains(&id), "{view:?}");
+    assert_eq!(env.ticket(&id).tree, Some(elsewhere.join(&id)));
+}
+
+#[test]
+fn a_hand_close_leaves_its_command_to_the_runner_and_keeps_the_trees_until_it_ends() {
+    let (mut env, id) = parked_after_its_command();
+    let mut cli = cli_runner(&env);
+    let now = env.tick();
+    let t = cli.close_by_hand(&id, None, false, now).unwrap();
+    assert!(matches!(t.state, TicketState::Closing { .. }), "{t:#?}");
+    assert!(after_checks(&env, AfterKind::Close).is_empty());
+    assert!(t.close.command.is_none());
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closing { .. }), "{t:#?}");
+    let started = after_checks(&env, AfterKind::Close);
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].argv, vec!["./close.sh"]);
+    assert_eq!(started[0].dir, env.worktrees.join(&id));
+    env.step();
+    assert!(env.repo.lock().unwrap().removed.is_empty(), "trees kept");
+    assert!(env.worktrees.join(&id).exists());
+    assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+    after_exits(&env, &id, AfterKind::Close, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    let run = t.close.command.unwrap();
+    assert!(run.ended_ms.is_some() && run.failed.is_none());
+    assert_eq!(env.repo.lock().unwrap().removed, workspace_trees(&env, &id));
+}
+
+#[test]
+fn a_failed_close_command_is_recorded_and_the_close_completes() {
+    let (mut env, id) = parked_after_its_command();
+    let now = env.tick();
+    env.runner.request_close(&id, None, false, now).unwrap();
+    env.step();
+    assert!(matches!(env.ticket(&id).state, TicketState::Closing { .. }));
+    after_exits(&env, &id, AfterKind::Close, 3);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    assert_eq!(t.close.command.unwrap().failed.as_deref(), Some("exited 3"));
+    assert_eq!(env.repo.lock().unwrap().removed.len(), 3);
+}
+
+/// The `Switchboard` pipeline with `[after]`, `edit` applied to it.
+fn after_main(env: &mut Env, edit: impl FnOnce(String) -> String) -> String {
+    let text = std::fs::read_to_string(env.data.pipeline(PROJECT)).unwrap();
+    std::fs::write(env.data.pipeline(PROJECT), edit(format!("{text}{AFTER}"))).unwrap();
+    env.take(7).id
+}
+
+#[test]
+fn a_close_with_no_tree_runs_its_command_in_its_log_directory_with_empty_paths() {
+    let mut env = Env::new();
+    let id = after_main(&mut env, |t| t);
+    let now = env.tick();
+    let t = env.runner.close_by_hand(&id, None, false, now).unwrap();
+    assert!(matches!(t.state, TicketState::Closing { .. }), "{t:#?}");
+    env.step();
+    let started = after_checks(&env, AfterKind::Close);
+    assert_eq!(started.len(), 1);
+    let log = env.ticket(&id).close.command.unwrap().log;
+    assert_eq!(started[0].dir, log.parent().unwrap());
+    assert_eq!(env_value(&started[0], "DISPATCH_TREE"), Some(""));
+    assert_eq!(env_value(&started[0], "DISPATCH_WORKTREES"), Some(""));
+    after_exits(&env, &id, AfterKind::Close, 0);
+    env.step();
+    assert!(matches!(env.ticket(&id).state, TicketState::Closed { .. }));
+}
+
+#[test]
+fn an_in_place_pipeline_runs_its_commands_in_the_root() {
+    let mut env = Env::new();
+    let root = env.worktrees.join("checkout");
+    std::fs::create_dir_all(&root).unwrap();
+    let id = after_main(&mut env, |t| {
+        t.replace(
+            "repo = \"git@github.com:msull/switchboard.git\"",
+            &format!("root = \"{}\"", root.display()),
+        )
+    });
+    let now = env.tick();
+    env.runner.request_park(&id, None, now).unwrap();
+    env.step();
+    let park = after_checks(&env, AfterKind::Park);
+    assert_eq!(park.len(), 1, "{:#?}", env.ticket(&id));
+    assert_eq!(park[0].dir, root);
+    assert_eq!(
+        env_value(&park[0], "DISPATCH_TREE"),
+        Some(root.display().to_string().as_str())
+    );
+    assert_eq!(env_value(&park[0], "DISPATCH_WORKTREES"), Some(""));
+    assert_eq!(env_value(&park[0], "DISPATCH_BRANCH"), None);
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    assert!(matches!(env.ticket(&id).state, TicketState::Parked { .. }));
+    let now = env.tick();
+    env.runner.close_by_hand(&id, None, false, now).unwrap();
+    let close = after_checks(&env, AfterKind::Close);
+    assert_eq!(close.len(), 1);
+    assert_eq!(close[0].dir, root);
+    after_exits(&env, &id, AfterKind::Close, 0);
+    env.step();
+    assert!(matches!(env.ticket(&id).state, TicketState::Closed { .. }));
+}
+
+/// The ticket at inspect with work, the `Switchboard` pipeline's copy
+/// given `[after]`.
+fn at_inspect_with_after(env: &mut Env) -> String {
+    let id = at_inspect_with_work(env);
+    let file = env.ticket(&id).pipeline_file;
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{text}{AFTER}")).unwrap();
+    id
+}
+
+#[test]
+fn a_restart_straight_through_runs_no_park_command() {
+    let mut env = Env::new();
+    let id = at_inspect_with_after(&mut env);
+    let t = restart_at(&mut env, &id, Some("implement"));
+    assert!(t.active(), "{:?}", t.state);
+    assert!(t.park_command.is_none());
+    env.step();
+    env.step();
+    assert!(after_checks(&env, AfterKind::Park).is_empty());
+}
+
+#[test]
+fn a_held_restart_runs_its_park_command_and_keeps_its_holds() {
+    let mut env = Env::new();
+    let id = at_inspect_with_after(&mut env);
+    let mut t = env.ticket(&id);
+    t.holds.push(dispatch::ticket::Hold {
+        resource: "my-dev".into(),
+        stage: "implement".into(),
+        taken_ms: env.now,
+    });
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+    env.repo.lock().unwrap().fail_reset = Some("error: not uptodate".into());
+    let t = restart_at(&mut env, &id, Some("implement"));
+    assert!(
+        matches!(&t.state, TicketState::Parking { reason } if reason.starts_with("restart at implement held: ")),
+        "{:?}",
+        t.state
+    );
+    assert!(t.park_held && t.restart.is_some());
+    assert!(
+        restart_refused(&mut env, &id, Some("implement")).contains("still parking"),
+        "a second restart waits"
+    );
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parking { .. }), "{t:#?}");
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    assert_eq!(t.holds.len(), 1);
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(
+        matches!(&t.state, TicketState::Parked { reason } if reason.starts_with("restart at implement held: ")),
+        "{:?}",
+        t.state
+    );
+    assert!(!t.park_held && t.restart.is_some());
+    assert_eq!(t.holds.len(), 1, "a held restart keeps its holds");
+    env.step();
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
 }

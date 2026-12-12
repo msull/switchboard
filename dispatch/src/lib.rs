@@ -48,6 +48,7 @@
 // crate is held to the lint.
 #![cfg_attr(test, allow(clippy::assert_is_empty))]
 
+pub mod after;
 pub mod base;
 pub mod bitbucket;
 pub mod branch;
