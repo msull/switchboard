@@ -4225,10 +4225,8 @@ Built so far:
   runs and their output (artifacts by name only, having no content
   route); the draft as a text area with `replace` and `send` (after
   the owner decides whether the draft read is masked or refused to
-  `read` scope, since it is sent as typed today); pinned files
-  (through `spaces/{space}/sets` and `sets/{id}`, as no route lists
-  pins); and dictation last, behind `isSecureContext` and the
-  recognizer check on each device.
+  `read` scope, since it is sent as typed today); and dictation last,
+  behind `isSecureContext` and the recognizer check on each device.
 - **The web page's sessions list (2026-10-25).** The list opens on
   the live sessions (liveness `running`, whatever the card says) as one
   flat list, waiting first and then by recency, each row naming its
@@ -7162,6 +7160,51 @@ Known gaps:
   way to get them, with its own screen and grant needs.
 - Only a debug build on a 1x display was run; on a 2x display the
   picture is expected in physical pixels.
+
+## Pinned files on the web page (2026-12-12)
+
+The web page lists the files pinned in the host's working sets. No
+route was needed: `GET spaces/{space}/sets` already carries each set's
+pins inline, so the page walks `spaces` and then each space's `sets`,
+the global view among them. Nothing on the host changed.
+
+- **Where.** A Pins button at the right of the header opens a
+  read-only section from any view, closing an open session first (an
+  unsent reply goes, as with Back). Per set, a heading with the set's
+  name and its space, then a row per file pin with its path and its
+  project. Session pins are left out, as are projects the page does
+  not list (the sets are not filtered as the projects are for worker
+  projects), rule sets and sets left with no file. Rows go top to
+  bottom, then left to right, as the Mac places the cards.
+- **When it is read.** Opening the section walks once, 1 + S requests
+  for S spaces. After that the poll walks again, after any list
+  reload and at most once per poll, when the list's epoch or revision
+  differs from the one the last walk filtered by, and only while the
+  section is open. A list reload that failed leaves the walk to the
+  poll whose reload succeeds. A socket frame adds no request for the
+  pins.
+  A walk that got no answer is repeated at the next answered poll; a
+  refusal is not retried until something moves.
+- **Errors.** A space whose `sets` is refused (`too_large` past 1 MiB,
+  or a space removed mid-walk) adds a line naming the space and the
+  message, and the other spaces still draw; a refused `spaces` says its
+  message in the section's status line. A 401 is handled as everywhere.
+- **Untrusted text.** Names, paths and messages are set as text, and a
+  long path breaks anywhere instead of widening the page.
+
+Known gaps:
+
+- A pinned file's contents are not shown. That needs
+  `GET projects/{id}/files/{path}`, which the host serves to paired
+  devices but the page does not call; the owner decides whether it may.
+  Even then, the host does not percent-decode the path, so a name with a
+  space, non-ASCII or one of `" # < > ? \ ^ { } |` and the backtick
+  cannot be served to a browser without a host change
+  (`spikes/20261212-1558-path-bytes/`).
+- With the events socket up the poll runs every 20 s, so a new pin can
+  take that long to show.
+- A space whose sets pass 1 MiB in one reply is refused whole and named
+  in a line; its pins are not listed.
 
 ## Open questions
 

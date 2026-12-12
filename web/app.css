@@ -204,6 +204,14 @@ h3 { font-size: 16px; margin: 12px 0 4px; }
 
 .run .artifacts { word-break: break-word; }
 
+/* The pinned files. A row is not a control; a long path breaks
+   anywhere rather than widening the page. */
+#pins-open { margin-left: auto; }
+
+#pins > * { min-width: 0; max-width: 100%; }
+
+.path { overflow-wrap: anywhere; }
+
 /* A tablet reads the one column at a readable width, centred. */
 @media (min-width: 700px) {
   body { max-width: 760px; margin: 0 auto; }

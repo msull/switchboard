@@ -331,6 +331,59 @@ try {
   assert.ok(screen.includes('live screen') && !screen.includes('log text'), screen);
   await fitsWidth(page);
 
+  // 6c. The header's Pins opens the pinned files from any view: every
+  //     space's sets, global among them, a row per file with its
+  //     project, host text as text, and no file read. A pin added later
+  //     shows without a reload; once the section is closed, a poll that
+  //     sees a change walks no sets.
+  {
+    const sets = [];
+    const files = [];
+    page.on('request', (r) => {
+      const path = new URL(r.url()).pathname;
+      if (path.endsWith('/sets')) sets.push(path);
+      if (path.includes('/files/')) files.push(path);
+    });
+    await step('pins');
+    await page.click('#pins-open');
+    await page.locator('#pin-groups', { hasText: 'global.md' }).waitFor({ timeout: 15000 });
+    await page.locator('#pin-groups', { hasText: '<i>note.md' }).waitFor({ timeout: 15000 });
+    const pins = await text(page, '#pin-groups');
+    for (const word of ['Notes', 'Global desk', 'Everywhere', 'docs/plan.md', 'x'.repeat(150), '#1']) assert.ok(pins.includes(word), `${word} in ${pins}`);
+    assert.ok(!pins.includes('Sessions only'), 'a set with no file is left out');
+    const paths = await page.$$eval('#pin-groups .path', (rows) => rows.map((r) => r.textContent));
+    assert.deepEqual(paths.slice(0, 3), ['docs/plan.md', `docs/${'x'.repeat(150)}.md`, '<i>note.md'], 'top to bottom');
+    assert.equal(await page.locator('#pins i').count(), 0, 'no markup from the host');
+    await fitsWidth(page);
+    await step('pin-later');
+    await until(async () => (await text(page, '#pin-groups')).includes('later.md'), 'the later pin shows', 30000);
+    let refused = 0;
+    const refuse = (route) => {
+      refused += 1;
+      return route.fulfill({ status: 429, json: { error: { code: 'rate_limited', message: 'slow down' } } });
+    };
+    const projectsRoute = '**/api/v1/projects';
+    await page.route(projectsRoute, refuse);
+    await step('rename-project');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await until(async () => refused > 0, 'the list reload is refused');
+    await page.waitForTimeout(500);
+    await page.unroute(projectsRoute, refuse);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await until(async () => (await text(page, '#pin-groups')).includes('renamed project'), 'the pins follow the list once it loads');
+    await page.click('#pins-back');
+    await page.locator('#list').waitFor({ state: 'visible', timeout: 15000 });
+    await page.waitForTimeout(500);
+    const before = sets.length;
+    await step('rename-after-pins');
+    await until(async () => (await text(page, '#sessions')).includes('helper build'), 'the list shows the rename');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForTimeout(1500);
+    assert.equal(sets.length, before, 'a closed section walks no sets');
+    assert.ok(await page.isHidden('#session') && await page.isVisible('#list'), 'opening Pins closed the session');
+    assert.deepEqual(files, [], 'no file is read');
+  }
+
   // 7. A 401 from a host under another identity says so; from the
   //    same host, that the device was removed.
   const real = await page.evaluate(() => localStorage.getItem('switchboard-host'));

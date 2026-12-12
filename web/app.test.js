@@ -294,3 +294,22 @@ test('a run is read until it has been read since it closed', () => {
   assert.ok(page.needsOutput({ n: 2, ended_ms: null }, closed), 'closed since the read');
   assert.ok(!page.needsOutput({ n: 2, ended_ms: 50 }, closed), 'finished and read');
 });
+
+test('the pins list the files of listed projects, as the Mac places them', () => {
+  const spaces = [{ id: 's1', name: 'Work' }, { id: 'g', name: 'Everywhere', view: true }];
+  const file = (project, path, x, y) => ({ target: { file: { project, path } }, rect: { x, y, w: 2, h: 2 } });
+  const session = { target: { session: { session: 'r1' } }, rect: { x: 0, y: 0, w: 2, h: 2 } };
+  const setsBySpace = {
+    s1: [
+      { id: 'a', name: 'Desk', items: [file('p1', 'low.md', 0, 4), session, file('p1', 'right.md', 3, 0), file('p1', 'left.md', 0, 0), file('p1', 'tie.md', 0, 4), file('worker', 'hidden.md', 0, 1)] },
+      { id: 'b', name: 'Sessions', items: [session] },
+      { id: 'c', name: 'Recent', rule: { recent: { hours: 24 } }, items: [file('p1', 'ruled.md', 0, 0)] },
+    ],
+    g: [{ id: 'd', name: 'Global', items: [file('p2', 'global.md', 0, 0)] }],
+  };
+  const groups = page.pinGroups(spaces, setsBySpace, projects);
+  assert.deepStrictEqual(groups.map((g) => [g.set.id, g.space.name]), [['a', 'Work'], ['d', 'Everywhere']]);
+  assert.deepStrictEqual(groups[0].rows.map((r) => r.path), ['left.md', 'right.md', 'low.md', 'tie.md'], 'by y, then x, ties in stored order');
+  assert.deepStrictEqual(groups[1].rows, [{ path: 'global.md', project: { id: 'p2', name: 'alpha' } }]);
+  assert.deepStrictEqual(page.pinGroups(spaces, {}, projects), [], 'a space whose sets failed');
+});
