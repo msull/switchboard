@@ -5549,14 +5549,16 @@ turns it into where the note goes, read off the ticket's frozen copy
 alone, so nothing is stored and no record changed.
 
 A forward note is accepted when a later stage's templates name
-`{decisions.<name>.note}`, when a code review stage follows the gate,
-or, for `proceed` and `done`, when a later agent stage exists; it goes
-to the naming stages, the code reviews, and the first later agent stage
-when that stage does not name it. A `proceed` or `done` with no code
-review after the gate says so in its route, `(no review holds the
-branch to it)` after the last stage. A `finalize` or `continue` is not
-accepted by an agent stage alone: the next agent there reads the work
-the answer approved, and nobody would hold it to the note. A refused
+`{decisions.<name>.note}`, when a code review or plan review stage
+follows the gate, or, for `proceed` and `done`, when a later agent
+stage exists; it goes to the naming stages, the code and plan reviews,
+and the first later agent stage when that stage does not name it. A
+`proceed` or `done` with no code review after the gate says so in its
+route, after the last stage: `(no review holds the branch to it)`, or
+`(no code review holds the branch to it)` when a plan review follows. A
+`finalize` or `continue` is not accepted by an agent stage alone: the
+next agent there reads the work the answer approved, and nobody would
+hold it to the note. A refused
 note is refused with the alternative the decision offers (`revise
 --note`, `rerun --note` naming the stage it sends back to, or no note).
 An unread answer's note is refused; a `pr` `recheck`'s refusal names
@@ -5618,12 +5620,11 @@ is sent. `dispatch check` warns of each human gate whose forward note
 would be refused.
 
 Departures from the issue: the spike sits at its time-stamped path with
-no index row (the `spikes/README.md` rule); the plan reviewer is not
-given the notes, because its workflow definition is named by a hash of
-its text and the only per-start channel opens a run as the owner's
-objection; a forward note is also accepted when a later stage names it
-without a code review, which keeps the `decisions` gate's note working
-in a pipeline with no review.
+no index row (the `spikes/README.md` rule); a forward note is also
+accepted when a later stage names it without a code review, which keeps
+the `decisions` gate's note working in a pipeline with no review. The
+plan reviewer is given the notes since #460 ("The plan reviewer holds
+the plan to the owner's notes" below).
 
 Status: built and tested with fakes and invented pipelines. Not run
 against a real review: whether a reviewer, or an implementer under a
@@ -5634,10 +5635,6 @@ what is promised is delivery, not that either acts on it.
 
 Known gaps:
 
-- The plan reviewer reads a note only where its own `review_first`
-  names it. A per-start `owner_notes` field on `WorkflowStart` would give
-  it the notes without a per-ticket definition; it changes the app's
-  `src/core/control.rs` and is left to the owner.
 - A note given before this build with an answer now refused stays
   saved; `show` and the event print no route clause for it.
 - The delivery reaches attempts not yet launched; the decide-time parts
@@ -6773,7 +6770,7 @@ copy on the files beside it, for every `n` with a `feedback-n` or a
 | At round `n` | Meaning |
 |---|---|
 | `response-n` exists | answered; go on |
-| no response; `feedback-n`'s first line is the "nothing further" line | planner not asked; go on |
+| no response; `feedback-n`'s first line is the "nothing further" line and it reports no owner's note `not done` | planner not asked; go on |
 | no response; any other `feedback-n` | cut short at `n` |
 
 The copy is carried when at least one round is answered and none is cut
@@ -6895,6 +6892,89 @@ Known gaps:
   file check may still allow it.
 - The device client does not draw the line; adding it needs a signed
   build.
+
+## The plan reviewer holds the plan to the owner's notes (2026-12-12)
+
+Built (#460, spike `20261212-1333-long-prompt-tmux`): a plan review's
+reviewer gets the owner's forward notes the way a code reviewer does,
+reports each point, and a point it finds `not done` keeps the review
+from converging.
+
+The record. `workflow.start` gains `owner_notes: { first, round }`
+(`switchboard_control::OwnerNotes`, optional and skipped when absent),
+two texts because a template that already quotes
+`{decisions.<name>.note}` must not get the note twice, and the shipped
+`review_first` quotes it while `review_round` does not. The app keeps
+them on `WorkflowRun.owner_notes` (`SCHEMA_VERSION` 22), since it
+renders every later prompt itself; the ticket keeps them in its ledger's
+`run` operation body (`RECORD_VERSION` 42), and a build that would drop
+the field refuses the record, or a held round would read as answered to
+its `cut_round`. The definition never sees the notes: it is rendered
+from the templates alone, so its name and hash are what they were.
+
+The text. `review::forward_notes` is the one filter both kinds of review
+use (newest answers, non-blank, `Forward`, from a gate before the stage,
+not the code review's own decisions). `plan_owner_notes` builds the
+texts from the pipeline's unrendered `review_first` and `review_round`:
+an intro that says to hold the plan to the notes as requirements, each
+note with its question and the files that question names, then the
+report instructions, which say they override "write exactly this line
+alone" and "raise nothing new". A note the template quotes is replaced
+by a pointer to the quoted text; its question and report stay. The app
+appends `first` after a rendered `review_first` and `round` after any
+other reviewer prompt (start, the next round, the first prompt after an
+owner round, continue), after rendering, so braces in a note reach the
+reviewer as typed. The spike measured no size cap on either tmux path.
+
+The hold. The parser moved from `dispatch` to `switchboard_control::
+owner_notes`, which both crates read: items marked `- `, `* ` or `1. `
+under an owner's-notes heading of any level and case, up to the next
+heading. `Probed.notes_not_done` carries `any_not_done` of the round
+file; on a run with notes a round whose first line is the no-feedback
+line but which reports a `not done` is `Changes`, goes to the planner
+with one more sentence (`not done` points are to be answered whatever
+the first line says), and ends `AtCap` at the cap like any other. A run
+without notes is judged on its first line alone. `cut_round` reads a
+held, unanswered round as cut short, so a rerun does not carry it as
+converged.
+
+The report. When the attempt's ledger `run` request carried notes,
+`review_done` reads the last round the reviewer wrote (an owner's
+objection is not one) and appends its `not done` and `not checked`
+points to the `finalize` question, saying first that the planner
+answered afterwards when that round has a response; a round with no
+parsable report is named instead. With `finalize = auto` nothing is
+asked and the runner logs a warning naming the copy.
+
+Routing. `note_readers` and `note_accepted` count a plan review as they
+count a code review. A `proceed` or `done` note with a plan review but
+no code review after the gate reads `(no code review holds the branch
+to it)`. A `finalize` or `continue` note with a plan review after it is
+now accepted, and also tops the first later agent stage's prompt, though
+nothing holds that agent's work to it: a plan review holds only the
+plan.
+
+Departures from the issue: the code reviewers' path is unchanged (the
+runner builds their prompts itself); the `finalize = auto` dial stands
+and the report goes to the log, not a question; the notes are stored on
+the run and the ticket record, which the facts said was not needed.
+
+Status: built and tested with fakes. Not run against a real reviewer:
+whether a plan reviewer writes the section over "write exactly this
+line alone" is unresolved, which is why a missing report is named in
+`finalize` and a `not done` holds the round whatever the first line
+says.
+
+Known gaps:
+
+- With `finalize = auto` a plan can be finalized with points `not done`
+  or no report, seen only in the runner's log. Whether the report should
+  override the dial is the owner's choice.
+- An app older than the runner drops `owner_notes` silently: the review
+  runs without notes or a hold, and the only sign is the missing-report
+  line in `finalize`.
+- A review already started when the runner updates gets no notes; a
+  `rerun` is a new start and does.
 
 ## Open questions
 

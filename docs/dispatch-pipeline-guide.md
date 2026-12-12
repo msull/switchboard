@@ -694,11 +694,20 @@ checked. A stage that names `{decisions.<name>.note}` gets it where it
 names it, not twice. With no code review after the gate the note is
 still accepted, and the route the answer reports ends in `(no review
 holds the branch to it)`. It is refused, with what to answer instead,
-only where no later stage is an agent stage, a code review or names it
-(a `try` gate at the end, or one followed only by a stage that pushes
-the branch), and `dispatch check` warns of such a gate. A plan's
-`finalize` note goes to the same places but is refused unless a later
-stage names it or a code review follows.
+only where no later stage is an agent stage, a code or plan review, or
+names it (a `try` gate at the end, or one followed only by a stage that
+pushes the branch), and `dispatch check` warns of such a gate. A gate
+followed only by a plan review is neither refused nor warned of. A
+plan's `finalize` note goes to the same places but is refused unless a later
+stage names it or a code or plan review follows. A forward note also
+goes to every plan review stage after the gate: Dispatch appends it to
+the reviewer's prompts on the run's start, not to the definition, and
+the reviewer reports each point under `## Owner's notes`. Where
+`review_first` or `review_round` already names
+`{decisions.<name>.note}`, that template's text points at the quote
+instead of repeating the note. With a plan review but no code review
+after the gate, the route ends in `(no code review holds the branch to
+it)`.
 Every `{decisions.<name>}` must name a decision some gate of the file
 or Dispatch itself asks, or a take of the file is refused. A ticket
 taken before the stage was added gets it only through `dispatch

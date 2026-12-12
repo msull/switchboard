@@ -10,6 +10,7 @@
 //! `find` and `op.status` answer for a reply that was lost.
 
 pub mod client;
+pub mod owner_notes;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -157,6 +158,17 @@ pub enum Class {
     Query,
 }
 
+/// The owner's notes a plan review's reviewer is given: appended,
+/// unrendered, after the definition's rendered prompt, so braces in a
+/// note are never expanded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerNotes {
+    /// After the first-round prompt (`review_first`).
+    pub first: String,
+    /// After every later round's prompt (`review_round`).
+    pub round: String,
+}
+
 /// Every command and query the port accepts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -271,6 +283,11 @@ pub enum Body {
         /// The mark for the reviewer and the planner the run makes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch_role: Option<DispatchRole>,
+        /// The owner's notes the reviewer holds the plan to, appended
+        /// to each of its prompts. Absent, its prompts are the
+        /// definition's alone and the round's verdict is its first line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_notes: Option<OwnerNotes>,
     },
 
     // --- commands: idempotent state
@@ -1427,6 +1444,10 @@ mod tests {
                 reviewer_args: vec!["--model".into(), "haiku".into()],
                 owner_round: None,
                 dispatch_role: Some(DispatchRole::Attended),
+                owner_notes: Some(OwnerNotes {
+                    first: "Hold {plan} to N1.".into(),
+                    round: "Still N1.".into(),
+                }),
             },
             Body::WorkflowStart {
                 source: "s".into(),
@@ -1436,6 +1457,7 @@ mod tests {
                 reviewer_args: Vec::new(),
                 owner_round: Some("objection".into()),
                 dispatch_role: None,
+                owner_notes: None,
             },
             Body::ProjectRemove {
                 project: "p".into(),
@@ -1852,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_start_line_without_an_owner_round_still_reads() {
+    fn a_workflow_start_line_without_an_owner_round_or_notes_still_reads() {
         let req = Request::parse(
             r#"{"op":"r","kind":"workflow.start","source":"s","plan":"/p.md","definition":"d"}"#,
         )
@@ -1861,11 +1883,13 @@ mod tests {
             req.body,
             Body::WorkflowStart {
                 owner_round: None,
+                owner_notes: None,
                 ..
             }
         ));
         let line = serde_json::to_string(&req).unwrap();
         assert!(!line.contains("owner_round"), "{line}");
+        assert!(!line.contains("owner_notes"), "{line}");
     }
 
     #[test]

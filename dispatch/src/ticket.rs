@@ -2170,9 +2170,11 @@ fn cancelled_by_restart(a: &Attempt) -> bool {
 /// The first round of the plan review `a` that was cut short: its
 /// feedback asked for changes and the planner wrote no response. A
 /// round whose feedback opens with the attempt's "nothing further"
-/// line never asked the planner, so it is not one. Rounds are listed,
-/// not counted, so a round the notes box opened, with no feedback
-/// file, leaves the later ones seen; one of those cut short is not.
+/// line never asked the planner, so it is not one, unless it reports
+/// an owner's note `not done`, which the app holds open as asking.
+/// Rounds are listed, not counted, so a round the notes box opened,
+/// with no feedback file, leaves the later ones seen; one of those cut
+/// short is not.
 #[must_use]
 pub fn cut_round(a: &Attempt, files: &dyn ReviewFiles) -> Option<u32> {
     let copy = a.artifacts.values().next()?;
@@ -2183,7 +2185,9 @@ pub fn cut_round(a: &Attempt, files: &dyn ReviewFiles) -> Option<u32> {
         }
         files
             .read(&crate::report::round_file(copy, n))
-            .is_some_and(|body| first_line(&body) != line)
+            .is_some_and(|body| {
+                first_line(&body) != line || switchboard_control::owner_notes::any_not_done(&body)
+            })
     })
 }
 
@@ -3074,6 +3078,29 @@ mod tests {
         ]);
         assert_eq!(cut_round(&a, &gap), Some(3));
         assert_eq!(t.revised_copy(&a, &gap), None);
+        // A round the app held on an owner's note `not done`, whatever
+        // its first line, left unanswered: cut short, not converged.
+        let held = Files(vec![
+            ("/r/1/plan.md", "plan"),
+            ("/r/1/plan.feedback-1.md", "Change this."),
+            ("/r/1/plan.response-1.md", "Done."),
+            (
+                "/r/1/plan.feedback-2.md",
+                "No further feedback.\n\n## Owner's notes\n\n- N1 (reviewer): not done: step 3\n",
+            ),
+        ]);
+        assert_eq!(cut_round(&a, &held), Some(2));
+        assert_eq!(t.revised_copy(&a, &held), None);
+        let done = Files(vec![
+            ("/r/1/plan.md", "plan"),
+            ("/r/1/plan.feedback-1.md", "Change this."),
+            ("/r/1/plan.response-1.md", "Done."),
+            (
+                "/r/1/plan.feedback-2.md",
+                "No further feedback.\n\n## Owner's notes\n\n- N1 (reviewer): done: step 3\n",
+            ),
+        ]);
+        assert_eq!(cut_round(&a, &done), None);
     }
 
     #[test]

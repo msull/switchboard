@@ -680,7 +680,8 @@ interrupted attempt.
   round the planner answered (a `response-n` file) with no round cut
   short: a feedback file asking for changes with no response to it. A
   feedback file opening with the review's "nothing further" line asked
-  the planner nothing and is not cut short. With none, the plan stage's
+  the planner nothing and is not cut short, unless it reports an
+  owner's note `not done`. With none, the plan stage's
   output is copied; a plan stage rerun since the failure is newer and
   wins. A review a restart discarded or superseded (a reason starting
   `discarded by restart at` or `superseded by`), and every review
@@ -3355,10 +3356,12 @@ Commands:
   Idempotent, so it is also how the queue view is redrawn.
 - `workflow.definitions.install [definition]`;
   `workflow.start {source, plan, definition, owner_round?,
-  dispatch_role?}` → `run`
+  dispatch_role?, owner_notes?}` → `run`
   with its reviewer session, and the planner clone once made; with
   `owner_round`, round 1 is that owner's objection, which the planner
-  answers before the reviewer is first asked;
+  answers before the reviewer is first asked; `owner_notes`
+  (`{first, round}`) is appended to the reviewer's first and later
+  prompts, and a round reporting a note `not done` is held open;
   `workflow.pause {run}`; `workflow.continue {run}`;
   `workflow.object {run, round, text}` (the owner's objection to a
   converged or capped run, as round `round`, which must be the run's

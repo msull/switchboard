@@ -1029,6 +1029,12 @@ fn moves_on(answer: &str) -> bool {
     matches!(answer, "proceed" | "done")
 }
 
+/// Whether `stage` holds work to a forward note: a code review holds
+/// the branch, a plan review the plan.
+fn holds_to_note(stage: &Stage) -> bool {
+    matches!(stage.kind(), StageKind::Review | StageKind::Workflow)
+}
+
 /// What a stage is, from which fields it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageKind {
@@ -3012,13 +3018,23 @@ impl Pipeline {
                         self.note_alternative(stage, options)
                     ))
                 } else {
+                    let plan_review = self
+                        .later_stages(stage)
+                        .any(|s| s.kind() == StageKind::Workflow);
                     if moves_on(answer)
                         && !self
                             .later_stages(stage)
                             .any(|s| s.kind() == StageKind::Review)
                         && let Some(last) = goes.last_mut()
                     {
-                        last.push_str(" (no review holds the branch to it)");
+                        // A plan review holds the plan, not the branch,
+                        // and "review (no review …)" would read as a
+                        // contradiction.
+                        last.push_str(if plan_review {
+                            " (no code review holds the branch to it)"
+                        } else {
+                            " (no review holds the branch to it)"
+                        });
                     }
                     NoteRoute::Goes(goes)
                 }
@@ -3095,8 +3111,8 @@ impl Pipeline {
 
     /// The stages after `stage` that read a forward answer's note on
     /// `name`, in file order: those whose templates name it, the
-    /// default stage, and every code review stage. Empty, so the note is
-    /// refused, when `note_accepted` says so.
+    /// default stage, and every code review and plan review stage.
+    /// Empty, so the note is refused, when `note_accepted` says so.
     fn note_readers(&self, stage: &str, name: &str, answer: &str) -> Vec<String> {
         if !self.note_accepted(stage, name, answer) {
             return Vec::new();
@@ -3109,7 +3125,7 @@ impl Pipeline {
             .filter(|s| {
                 naming.contains(&s.name.as_str())
                     || Some(s.name.as_str()) == default
-                    || s.kind() == StageKind::Review
+                    || holds_to_note(s)
             })
             .map(|s| s.name.clone())
             .collect()
@@ -3180,17 +3196,19 @@ impl Pipeline {
     }
 
     /// Whether a forward answer's note on `name`, asked at `stage`, is
-    /// accepted: a later stage's templates name it, or a code review
-    /// stage follows to hold the branch to it, or the answer moves the
-    /// ticket on (`proceed`, `done`) and a later agent stage reads it at
-    /// the top of its prompt. A `finalize` or `continue` needs a naming
-    /// stage or a review: the next agent there is the one that reads
-    /// the finalized work, and nothing would hold it to the note.
+    /// accepted: a later stage's templates name it, or a code review or
+    /// plan review stage follows to hold the work to it, or the answer
+    /// moves the ticket on (`proceed`, `done`) and a later agent stage
+    /// reads it at the top of its prompt. A `finalize` or `continue`
+    /// needs a naming stage or a review. Once accepted it also tops the
+    /// first later agent stage's prompt (`default_note_stage`), though
+    /// with only a plan review after the gate nothing holds that
+    /// agent's work to it: a plan review holds only the plan.
     fn note_accepted(&self, stage: &str, name: &str, answer: &str) -> bool {
         !self.stages_naming_note(stage, name).is_empty()
-            || self.later_stages(stage).any(|s| {
-                s.kind() == StageKind::Review || (moves_on(answer) && s.kind() == StageKind::Agent)
-            })
+            || self
+                .later_stages(stage)
+                .any(|s| holds_to_note(s) || (moves_on(answer) && s.kind() == StageKind::Agent))
     }
 
     /// The stage a forward answer's note on `name`, given with `answer`,
@@ -3209,8 +3227,8 @@ impl Pipeline {
     }
 
     /// A warning for each human gate whose forward answer would refuse
-    /// a note: no later stage is an agent stage, a code review or names
-    /// it.
+    /// a note: no later stage is an agent stage, a code or plan review,
+    /// or names it.
     #[must_use]
     pub fn note_warnings(&self) -> Vec<String> {
         self.stages
@@ -5881,6 +5899,52 @@ gate = { kind = "human", decision = "tried", confirm = true TRY_EXTRA }
                 "{name} {answer}"
             );
         }
+    }
+
+    /// `NOTED` with no code review and a plan review of the plan
+    /// between `plan` and `implement`.
+    fn noted_with_plan_review() -> String {
+        noted("", "", "")
+            .replace(
+                "[operators.agent]\nkind = \"claude\"\n",
+                "[operators.agent]\nkind = \"claude\"\n\n[operators.reviewer]\nkind = \"claude\"\n[operators.reviewer.review]\nreviewer = \"claude\"\nreview_first = \"Review {plan}; write to {feedback}; else {no_feedback}\"\nreview_round = \"Again {response} {plan} {feedback} {no_feedback}\"\nrespond = \"Feedback at {feedback}; edit {plan}; answer at {response}.\"\nrespond_to_user = \"{text} {plan} {response}\"\nhandoff = \"The plan at {plan} is final.\"\nno_feedback = \"No further feedback.\"\n",
+            )
+            .replace(
+                "[[stages]]\nname = \"implement\"",
+                "[[stages]]\nname = \"review\"\nreview = \"reviewer\"\nsubject = \"plan\"\ngate = { kind = \"external\", check = \"review-finalized\" }\n\n[[stages]]\nname = \"implement\"",
+            )
+    }
+
+    /// A plan review reads a forward note too: it joins the route, the
+    /// suffix says no code review holds the branch, and a `finalize`
+    /// note with a plan review and an agent stage after it is accepted
+    /// and tops that agent's prompt.
+    #[test]
+    fn a_plan_review_reads_a_forward_note() {
+        let p = Pipeline::parse(&noted_with_plan_review()).unwrap();
+        assert_eq!(
+            p.stages.iter().find(|s| s.name == "review").unwrap().kind(),
+            StageKind::Workflow
+        );
+        assert_eq!(
+            p.note_route("lead", "decisions", "proceed", &opts(&["proceed", "park"])),
+            goes(&["plan", "review (no code review holds the branch to it)"])
+        );
+        assert_eq!(
+            p.note_route("plan", "finalize", "finalize", &opts(&["finalize", "park"])),
+            goes(&["review", "implement"])
+        );
+        assert_eq!(
+            p.default_note_stage("plan", "finalize", "finalize")
+                .unwrap()
+                .name,
+            "implement"
+        );
+        // Only the try gate at the end still warns.
+        let report = check(&noted_with_plan_review());
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.warnings.len(), 1, "{report:?}");
+        assert!(report.warnings[0].starts_with("stage try:"), "{report:?}");
     }
 
     #[test]

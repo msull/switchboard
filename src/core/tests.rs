@@ -4773,6 +4773,7 @@ mod workflow {
                 len: version,
             },
             first_line: first_line.into(),
+            notes_not_done: false,
         })
     }
 
@@ -4803,19 +4804,82 @@ mod workflow {
     /// Settle the awaited file with `first_line`; returns the effects of
     /// the probe that settled it.
     fn settle(core: &mut AppCore, run: WorkflowId, first_line: &str, at: u64) -> Vec<Effect> {
+        settle_notes(core, run, first_line, false, at)
+    }
+
+    /// `settle`, the file's owner's-notes section reporting a point
+    /// `not done` when `not_done`.
+    fn settle_notes(
+        core: &mut AppCore,
+        run: WorkflowId,
+        first_line: &str,
+        not_done: bool,
+        at: u64,
+    ) -> Vec<Effect> {
         let path = core.workflow(run).unwrap().awaited_file().unwrap().clone();
         let mut last = Vec::new();
         for i in 0..SETTLE_PROBES {
+            let found = probed(first_line, 7).map(|p| Probed {
+                notes_not_done: not_done,
+                ..p
+            });
             last = core.dispatch(
                 AppAction::RoundFileProbed {
                     run,
                     path: path.clone(),
-                    found: probed(first_line, 7),
+                    found,
                 },
                 Clock::at(at + u64::from(i)),
             );
         }
         last
+    }
+
+    /// What Dispatch appends to the reviewer's prompts; the braces must
+    /// reach the reviewer as typed.
+    fn notes() -> crate::core::OwnerNotes {
+        crate::core::OwnerNotes {
+            first: "FIRST NOTES {plan}".into(),
+            round: "ROUND NOTES {plan}".into(),
+        }
+    }
+
+    /// A run started over the control port with `owner_notes` and
+    /// `owner_round`, the round cap 2; nothing launched or cloned yet.
+    fn start_with(
+        owner_notes: Option<crate::core::OwnerNotes>,
+        owner_round: Option<&str>,
+    ) -> (AppCore, WorkflowId, RecordId) {
+        let (mut core, source) = resumable_agent();
+        core.dispatch(AppAction::SetWorkflowRoundCap(2), Clock::at(1));
+        core.dispatch(
+            AppAction::Control {
+                op: "run".into(),
+                action: crate::core::ControlAction::StartWorkflow {
+                    source,
+                    plan: PLAN.into(),
+                    definition: BUILTIN_WORKFLOW.into(),
+                    reviewer_cwd: None,
+                    reviewer_args: Vec::new(),
+                    owner_round: owner_round.map(str::to_owned),
+                    dispatch_role: None,
+                    owner_notes,
+                },
+            },
+            Clock::at(100),
+        );
+        let (run, reviewer) = (run_of(&core).id, run_of(&core).reviewer);
+        (core, run, reviewer)
+    }
+
+    fn first_prompt_of(core: &AppCore, id: RecordId) -> String {
+        core.first_prompts
+            .iter()
+            .find(|(r, _)| *r == id)
+            .map_or_else(
+                || panic!("no first prompt: {:?}", core.first_prompts),
+                |(_, p)| p.clone(),
+            )
     }
 
     /// A run past its start: the reviewer spawned (so its pane counts as
@@ -5069,6 +5133,129 @@ mod workflow {
             Clock::at(401),
         );
         assert!(run_of(&core).rounds[0].snapshot);
+    }
+
+    /// The owner's notes follow every reviewer prompt, `first` after
+    /// the first-round template and `round` after the others; a round
+    /// that opens with the no-feedback line but reports a note `not
+    /// done` goes to the planner, who is told why, up to the cap.
+    #[test]
+    fn the_owners_notes_follow_the_reviewer_and_a_note_not_done_holds_the_round() {
+        let (mut core, run, reviewer) = start_with(Some(notes()), None);
+        assert_eq!(run_of(&core).definition, BUILTIN_WORKFLOW);
+        assert_eq!(run_of(&core).owner_notes, Some(notes()));
+        let first = first_prompt_of(&core, reviewer);
+        assert!(first.starts_with("Review the plan at"), "{first}");
+        assert!(first.ends_with("\n\nFIRST NOTES {plan}"), "{first}");
+        launch_agent(&mut core, reviewer, None);
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(130),
+        );
+        let planner = run_of(&core).planner.unwrap();
+        settle_notes(&mut core, run, "No further feedback.", true, 400);
+        let r = run_of(&core);
+        assert_eq!(r.state, RunState::AwaitingResponse);
+        assert_eq!(r.rounds[0].verdict, Some(Verdict::Changes));
+        let asked = first_prompt_of(&core, planner);
+        assert!(
+            asked.ends_with("Any point marked `not done` under `## Owner's notes` in that file is one to answer, whatever its first line says."),
+            "{asked}"
+        );
+        let effects = settle(&mut core, run, "answered", 500);
+        let sent_now = sent(&effects);
+        assert_eq!(sent_now.len(), 1);
+        assert!(
+            sent_now[0].1.contains("plan.feedback-2.md"),
+            "{}",
+            sent_now[0].1
+        );
+        assert!(
+            sent_now[0].1.ends_with("\n\nROUND NOTES {plan}"),
+            "{}",
+            sent_now[0].1
+        );
+        // Held at the cap, the run ends there and asks nothing more.
+        settle_notes(&mut core, run, "No further feedback.", true, 600);
+        assert_eq!(run_of(&core).state, RunState::AwaitingResponse);
+        settle(&mut core, run, "answered", 700);
+        assert_eq!(run_of(&core).state, RunState::AtCap);
+        // A round with every note done converges as before.
+        let effects = core.dispatch(AppAction::ContinueWorkflow(run), Clock::at(800));
+        assert!(sent(&effects)[0].1.ends_with("ROUND NOTES {plan}"));
+        settle_notes(&mut core, run, "No further feedback.", false, 900);
+        assert_eq!(run_of(&core).state, RunState::Converged);
+    }
+
+    /// Without the notes a `not done` is nobody's business: the first
+    /// line alone is the verdict, and the prompts carry nothing extra.
+    #[test]
+    fn a_run_without_notes_is_judged_on_its_first_line_alone() {
+        let (mut core, run, reviewer) = start_with(None, None);
+        let first = first_prompt_of(&core, reviewer);
+        assert!(!first.contains("NOTES"), "{first}");
+        launch_agent(&mut core, reviewer, None);
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(130),
+        );
+        settle_notes(&mut core, run, "No further feedback.", true, 400);
+        assert_eq!(run_of(&core).state, RunState::Converged);
+        assert_eq!(run_of(&core).owner_notes, None);
+    }
+
+    /// A run opened by the owner's round gives the reviewer the
+    /// first-round notes with its first prompt, at round 2.
+    #[test]
+    fn a_run_opened_by_the_owners_round_gives_the_first_notes_at_the_reviewers_first_prompt() {
+        let (mut core, run, reviewer) = start_with(Some(notes()), Some("Step 3 deletes data."));
+        assert!(!core.first_prompts.iter().any(|(id, _)| *id == reviewer));
+        launch_agent(&mut core, reviewer, None);
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(130),
+        );
+        let planner = run_of(&core).planner.unwrap();
+        let asked = first_prompt_of(&core, planner);
+        assert!(!asked.contains("not done"), "the owner's round: {asked}");
+        let effects = settle(&mut core, run, "ok", 200);
+        let sent_now = sent(&effects);
+        assert_eq!(sent_now.len(), 1);
+        assert!(sent_now[0].1.starts_with("Review the plan at"));
+        assert!(sent_now[0].1.contains("plan.feedback-2.md"));
+        assert!(
+            sent_now[0].1.ends_with("FIRST NOTES {plan}"),
+            "{}",
+            sent_now[0].1
+        );
+    }
+
+    /// A continue that prompts the reviewer again carries the notes.
+    #[test]
+    fn continue_carries_the_owners_notes() {
+        let (mut core, run, reviewer) = start_with(Some(notes()), None);
+        core.dispatch(
+            AppAction::WorkflowCloned {
+                run,
+                result: Ok(claude_handle()),
+            },
+            Clock::at(130),
+        );
+        core.dispatch(AppAction::PauseWorkflow(run), Clock::at(140));
+        core.first_prompts.clear();
+        core.dispatch(AppAction::ContinueWorkflow(run), Clock::at(150));
+        assert_eq!(run_of(&core).state, RunState::AwaitingFeedback);
+        let again = first_prompt_of(&core, reviewer);
+        assert!(again.ends_with("FIRST NOTES {plan}"), "{again}");
     }
 
     #[test]
@@ -6397,6 +6584,7 @@ mod workflow {
                     reviewer_args: Vec::new(),
                     owner_round: Some("  Step 3 deletes data.  ".into()),
                     dispatch_role: None,
+                    owner_notes: None,
                 },
             },
             Clock::at(100),
@@ -8273,6 +8461,7 @@ mod control {
                 reviewer_args: Vec::new(),
                 owner_round: None,
                 dispatch_role: Some(DispatchRole::Unattended),
+                owner_notes: None,
             },
             2,
         );
@@ -8977,6 +9166,7 @@ mod control {
             updated: t,
             op: None,
             dispatch_role: None,
+            owner_notes: None,
         });
     }
 
@@ -9137,6 +9327,7 @@ mod control {
                 reviewer_args: vec!["--allowedTools".into(), "Edit(//dispatch/**)".into()],
                 owner_round: None,
                 dispatch_role: None,
+                owner_notes: None,
             },
             4,
         );
@@ -9189,6 +9380,7 @@ mod control {
                 reviewer_args: Vec::new(),
                 owner_round: None,
                 dispatch_role: None,
+                owner_notes: None,
             },
             7,
         );
