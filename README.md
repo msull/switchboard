@@ -503,7 +503,12 @@ between the running version and that one appear after the update.
   for if absent; no other board is ever opened, since a port that never answers
   blocks the process in the kernel at exit).
 - `SWITCHBOARD_TMUX=<path>`: tmux binary to use.
-- `RUST_LOG=switchboard=debug`: verbose logging.
+- `RUST_LOG=switchboard=debug`: verbose logging, on stderr and in the
+  log file alike. A filter broader than the default also puts
+  dependencies' debug and trace lines in the file, which nobody has
+  checked for what they carry.
+- `SWITCHBOARD_LOG_FILE=<path>`: write the log file there instead (see
+  "The log file" under Data directory; the backup is `<name>.1.<ext>`).
 
 ## Keys
 
@@ -629,6 +634,32 @@ never in these files, under the accounts `global/<VAR>`,
 `project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
 `remote-key:<server id>` (the remote port's private key, as PEM).
 
+### The log file
+
+Every line the app logs to stderr (`RUST_LOG`, else `switchboard=info`)
+is also appended to a file, since an app started from Finder, the Dock
+or a login item has stderr on `/dev/null`. Settings → Reveal log shows
+it in Finder. Where it goes, decided once at startup:
+
+| `SWITCHBOARD_DATA_DIR` | Binary | File |
+| --- | --- | --- |
+| unset | either | `~/Library/Logs/Switchboard/Switchboard.log` (Console lists it) |
+| not the default directory | either | `<data dir>/Switchboard.log` |
+| the default directory | in a `.app` bundle | `~/Library/Logs/Switchboard/Switchboard.log` |
+| the default directory | bare (`cargo run`) | `<data dir>/Switchboard.log`, not the installed app's log |
+
+`SWITCHBOARD_LOG_FILE` overrides all of these. Every pane carries
+`SWITCHBOARD_DATA_DIR`, which is why the default directory alone does
+not mean the installed app. Each line is `[<UTC>Z LEVEL target]
+message`, cut at 64 KiB. At 10 MB the file moves to `Switchboard.1.log`
+(replacing the older one) and a new one starts, so it never holds more
+than 20 MB. Mode 0600. Lines carry names, ids, paths and error text,
+never a secret value; a find's query, a script line and a `list-panes`
+line are left out. A `views.json`, `settings.json`, `devices.json` or
+`identity.json` that does not parse is logged with the parser's message,
+which can quote a string from it. A file that cannot be opened leaves
+the app logging to stderr only, and says so there.
+
 ## Layout
 
 ```
@@ -686,6 +717,7 @@ src/adapters/
   git.rs                 branches, change counts, per-path status; finds repos one or two dirs down; a branch's commits and numstat over its base, one file's diff (`GitChanges`); a working copy against its branch point or the session's start, its counts and one file's diff, untracked files counted whole (`WorkingChanges`)
   diff.rs                one file's `git diff` read into numbered hunks, changed words marked with `similar`
   keychain.rs            secrets as generic-password items in the login Keychain (tests use a temp keychain)
+  logfile.rs             the log file: where it goes (`choose`), the 10 MB file with one backup that reopens when moved or deleted (`RotatingFile`), the logger writing stderr and the file alike (`Tee`), `install` from `main`
   dotenv.rs              .env parser (opt-in per project) and .env.example names
   project_config.rs      reads and validates .switchboard/project.json (capped, no symlinks)
   standing.rs            standing agents' directories under <data dir>/standing/: the instructions file written through the store's atomic path (capped, no symlinks, only a direct child of the root), its base text rewritten above the marker on Restart with the owner's bytes kept, its hash, and `handoff.md`'s modified time
@@ -745,6 +777,7 @@ web/                     the remote port's web page, no build step and no depend
 tests/ui.rs              headless flows via egui_kittest with fakes
 tests/control.rs         the control port over a real socket with fakes: ops on records, logged replies, interrupted launches, a non-replayable command logged before it runs and answered `interrupted` on a retry, a pane's screen with secrets named
 tests/remote.rs          the remote port over a real TLS listener with fakes (the control scope: a read device refused by name, a send typed once per op and a repeat answered from the log, a resume launching once, trust answering the folder question once, the bad bodies; a conversation paged by turn, from `last` or `before` a held turn, a page carrying the head of a tool result and the turn alone carrying it whole, its last response at the conversation's revision, a shell refused, a watched conversation moving as the transcript grows; a command's runs, a run's output masked, a missing run refused, a watched run output moving as the log grows): /info to anyone, pairing with the host's key and code, a token that reads every view, a pairing that asks for a scope getting no more than the window's, a ticket read's decision with its head, revocation, scope, the allowlist, bounded strings, a redacted screen, a missing key remaking the identity, the Keychain item named in the log before the key is read, Bonjour following the listen preference, the events socket (`hello`, `changed` and `removed` from the diff, a rename and a trust question with no save, ten quiet passes emitting nothing, the event and the snapshot at one revision, overflow and revocation closing the socket), watched screens (`watch` answered `watching`, the poll emitting `changed` when a pane or its policy moves and nothing while it holds still, two reads of one text at one revision, the cap evicting the least recently read, `unwatch`, a closed socket and a revocation dropping their watches), stalled strangers filling only their address's share, a fresh paired connection beside two of them, every reply to a stranger closing its connection while a paired one stays open, a head with no newline closed early with no reply, an oversize frame ending a subscription, `/ops/{op}`, the fingerprint pass timed, the web page (its files and headers to anyone, its route table served, a browser's pairing into a cookie named per host, two hosts' cookies kept apart, the `Origin` rule on writes and upgrades, `/me` and the revoked-cookie inference, a page load freeing its slot, the page's rate window), and the client fixtures (`client/Fixtures`, rewritten with `SWITCHBOARD_WRITE_FIXTURES=1`); the agent routes: a brief masked with a project's secret, the owner channel refused to a non-agent device (one that claimed to be an agent included), a read agent, a project with no supervisor and no runner, an ask read queued then delivered then answered with the reply masked, an agent's decision and park reaching Dispatch with its name, a report, a run refused for an agent, a running command and an unapproved entry and then run with its output masked and its op answered from the log, a project added only below a folder of the home directory
+tests/logfile.rs         the real `logfile::install()` in a child process with a fake `HOME`: the start line under `Library/Logs` with no data dir, in the data dir for another one and for the default one from a bare binary; only `main.rs` installs it and no test runs the app
 tests/paired_hosts.rs    two apps over real TLS, one paired with the other as a read device: lookup and pairing, an arm refused then armed on the rerun, a restart that keeps the wait and fires it with the decision's head, the host down and back on its port, revocation and a remade key ending the wait
 tests/fixtures/          a small real Claude Code transcript for the parser tests
 tests/browser/           the browser half of `tests/remote.rs`'s ignored `the_page_works_in_a_real_browser`: `page.mjs` drives the web page in headless Chromium step by step as the host answers, with Playwright pinned in `package.json` and `package-lock.json`

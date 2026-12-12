@@ -17,16 +17,25 @@ use crate::core::{
 use crate::ports::controller::ControllerEvent;
 
 pub fn run(app: &mut SwitchboardApp, text: &str) {
-    for line in text.lines() {
+    for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let words = words(line);
         if let Err(e) = step(app, &words) {
-            log::warn!("script: {}", report(&words, line, &e));
+            // The line can hold message text, which the log file keeps;
+            // the developer running the script still sees it on stderr.
+            eprintln!("switchboard script: {}", report(&words, line, &e));
+            log::warn!("{}", log_text(n + 1, &words));
         }
     }
+}
+
+/// What the log keeps of a failed line: its number and command word.
+fn log_text(number: usize, words: &[&str]) -> String {
+    let command = words.first().copied().unwrap_or("");
+    format!("script: line {number} ({command}) failed; the line and its error are on stderr")
 }
 
 /// A line cut into words. A word that starts with `"` and has a `"`
@@ -1370,7 +1379,7 @@ fn settings_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{report, tail_start, words};
+    use super::{log_text, report, tail_start, words};
 
     #[test]
     fn bare_words_split_on_whitespace() {
@@ -1439,6 +1448,21 @@ mod tests {
             assert_eq!(words(&line), [first, "a b", "c", "\"d\""], "{first}");
         }
         assert_eq!(tail_start("place-card"), usize::MAX);
+    }
+
+    #[test]
+    fn the_log_keeps_a_failed_line_number_and_command_only() {
+        for line in [
+            r#"send 4b1e "hello there, private words""#,
+            "set-secret demo TOKEN hunter2",
+        ] {
+            let out = log_text(7, &words(line));
+            for secret in ["hello", "private", "hunter2", "TOKEN", "demo", "4b1e"] {
+                assert!(!out.contains(secret), "{out}");
+            }
+            assert!(out.contains("line 7"), "{out}");
+        }
+        assert!(log_text(3, &words("send x y")).contains("(send)"));
     }
 
     #[test]

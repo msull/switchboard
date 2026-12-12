@@ -296,6 +296,22 @@ fn settings_menu_sets_the_theme() {
 }
 
 #[test]
+fn settings_reveals_the_log_file_only_when_there_is_one() {
+    let (mut harness, _) = harness();
+    click(&mut harness, "Settings");
+    assert_eq!(harness.query_all_by_label("Reveal log").count(), 0);
+
+    let opener = FakeOpener::default();
+    let (mut harness, _) = harness_with(opener.clone());
+    let log = std::path::PathBuf::from("/tmp/sb-test/Switchboard.log");
+    harness.state_mut().ui_state.log_file = Some(log.clone());
+    click(&mut harness, "Settings");
+    click(&mut harness, "Reveal log");
+    assert!(actions(&harness).contains(&AppAction::RevealDocument(log.clone())));
+    assert_eq!(opener.state().revealed, vec![log]);
+}
+
+#[test]
 fn the_rail_offers_a_newer_release_and_the_settings_menu_names_the_version() {
     let (mut harness, _) = harness();
     assert_eq!(harness.query_all_by_label("Update ↑").count(), 0);

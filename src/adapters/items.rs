@@ -62,7 +62,7 @@ fn read(path: &Path) -> Result<Option<ItemStore>, String> {
     };
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {}", path.display(), super::json_error(&e)))
 }
 
 /// The version of the file on disk, if one can be read.
@@ -244,6 +244,16 @@ mod tests {
         assert_eq!(files.load("ops").unwrap(), Some(store));
         std::fs::write(root.join("ops.json.bak"), "{ not json").unwrap();
         assert!(files.load("ops").is_err());
+    }
+
+    #[test]
+    fn a_wrong_typed_string_is_not_quoted_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ops.json");
+        std::fs::write(&path, r#"{"schema_version": "private words"}"#).unwrap();
+        let err = read(&path).unwrap_err();
+        assert!(!err.contains("private"), "{err}");
+        assert!(err.contains("a data error at line 1"), "{err}");
     }
 
     #[test]

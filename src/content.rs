@@ -178,6 +178,16 @@ impl ContentKey {
         }
     }
 
+    /// The `id` as a log line may carry it: a find's id is the query
+    /// the user typed, so it is left out.
+    #[must_use]
+    pub fn log_id(&self) -> String {
+        match self {
+            Self::Find(_) => String::new(),
+            _ => self.id(),
+        }
+    }
+
     /// The key a `watch` frame names, if this host serves the kind.
     #[must_use]
     pub fn parse(kind: &str, id: &str) -> Option<Self> {
@@ -1138,7 +1148,7 @@ fn observe_caught(
         log::warn!(
             "content: the read of {} {} panicked",
             job.key.kind(),
-            job.key.id()
+            job.key.log_id()
         );
         cache.reset();
         Observed {
@@ -2399,6 +2409,16 @@ mod tests {
         }
         let r = ask_reply(&turns(2), 7);
         assert_eq!(r, ask_unanswered(7));
+    }
+
+    #[test]
+    fn a_find_key_logs_no_query() {
+        let find = ContentKey::Find("my private words".into());
+        assert_eq!(find.log_id(), "");
+        assert_eq!(find.id(), "my private words");
+        let id = RecordId(uuid::Uuid::new_v4());
+        let screen = ContentKey::Screen(id);
+        assert_eq!(screen.log_id(), screen.id());
     }
 
     #[test]
