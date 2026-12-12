@@ -1,0 +1,8 @@
+parallel=18 rounds=30
+ 0:00  up 7 days,  8:21, 1 user, load averages: 7.81 9.53 11.26
+ 0:00  up 7 days,  8:21, 1 user, load averages: 10.10 9.95 11.37
+seen=     540 never=0
+p50=0.007s
+p90=0.011s
+p99=0.021s
+p100=0.025s

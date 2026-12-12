@@ -175,10 +175,13 @@ impl Gate {
         self.host.list().expect("tmux list")
     }
 
+    /// The record's pane text, or why tmux could not give it.
+    fn capture(&self, id: RecordId) -> std::io::Result<String> {
+        self.host.snapshot(&HostId(id.host_name()), Some(50))
+    }
+
     fn snapshot(&self, id: RecordId) -> String {
-        self.host
-            .snapshot(&HostId(id.host_name()), Some(50))
-            .unwrap_or_default()
+        self.capture(id).unwrap_or_default()
     }
 
     /// Type `text` and press return in the record's own pane.
@@ -216,15 +219,25 @@ impl Gate {
     }
 }
 
-/// Checks `ready` every 25 ms until it holds, failing after `timeout`.
+/// Waits for `ready` to hold, panicking with `what` after `timeout`.
+fn poll_to(what: &str, timeout: Duration, ready: impl FnMut() -> bool) {
+    assert!(holds_within(timeout, ready), "timed out waiting for {what}");
+}
+
+/// Checks `ready` every 25 ms until it holds or `timeout` passes, and
+/// says which, so a caller can explain a timeout in its own words.
 /// Every wait in this file comes down to this loop, so a slow machine
-/// only makes a test slower, never wrong.
-fn poll_to(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
+/// only makes a test slower, as long as the deadline is well past the
+/// slowest case: a wait that covers a shell's start takes `SHELL_START`.
+fn holds_within(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while !ready() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
+    true
 }
 
 /// Polls the app until `ready`, failing after `timeout`. `step` is the
@@ -278,6 +291,12 @@ fn hold(
 
 const QUICK: Duration = Duration::from_millis(100);
 const SLOW: Duration = Duration::from_millis(500);
+/// The deadline of a wait that covers a login shell reading its startup
+/// files. The marker wait has timed out at 5 s under load, and this allows
+/// for a slow shell start. It costs nothing unless the wait fails, and a
+/// shell that starts late still runs keys typed before its first prompt
+/// (`spikes/20261212-0758-early-keys`).
+const SHELL_START: Duration = Duration::from_secs(60);
 
 fn add_project(app: &mut SwitchboardApp, root: &Path) -> ProjectId {
     app.dispatch(AppAction::AddProject {
@@ -811,12 +830,21 @@ fn restart_reattaches_to_live_sessions() {
         // Quoting splits the typed line so only the output matches.
         let (head, tail) = marker.split_at(8);
         gate.type_line(id, &format!("echo {head}\"\"{tail}"));
-        wait_until(
-            &mut app,
-            "marker output",
-            Duration::from_secs(5),
-            QUICK,
-            |_| gate.snapshot(id).contains(&marker),
+        // tmux is read directly, so the app needs no poll. The last
+        // capture goes in the failure, which tells a line never typed
+        // from one typed and not run, or a pane tmux could not read.
+        let mut pane = Ok(String::new());
+        let seen = holds_within(SHELL_START, || {
+            pane = gate.capture(id);
+            pane.as_ref().is_ok_and(|text| text.contains(&marker))
+        });
+        assert!(
+            seen,
+            "timed out waiting for marker output; {}",
+            match &pane {
+                Ok(text) => format!("the pane held:\n{text}"),
+                Err(e) => format!("capture-pane failed: {e}"),
+            }
         );
         (project, id)
         // `app` drops here: no shutdown, the store lock is released with it.
@@ -1097,11 +1125,10 @@ fn project_config_is_listed_but_never_run_until_approved() {
     assert!(!marker.exists());
     drop(app);
     let mut app = gate.started();
-    let launch = Duration::from_secs(10);
     wait_until(
         &mut app,
         "approved autostart service",
-        launch,
+        SHELL_START,
         QUICK,
         |_| marker.exists(),
     );
@@ -1117,7 +1144,8 @@ fn project_config_is_listed_but_never_run_until_approved() {
         .unwrap()
         .set_modified(SystemTime::now() + Duration::from_secs(2))
         .unwrap();
-    wait_until(&mut app, "changed definition", launch, QUICK, |app| {
+    let reread = Duration::from_secs(10);
+    wait_until(&mut app, "changed definition", reread, QUICK, |app| {
         listed(app).approval() == Approval::Changed
     });
     app.dispatch(AppAction::RestartSession(evil.id));

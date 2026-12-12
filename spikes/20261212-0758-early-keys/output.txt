@@ -1,0 +1,19 @@
+tmux 3.8
+zsh 5.9 (arm64-apple-darwin26.0)
+23:59  up 7 days,  8:19, 1 user, load averages: 11.84 10.44 11.70
+== 1. rc sleeps 8 s, keys typed before the first prompt
+default-shell: /bin/zsh  default-command: ''
+right after new-session: pane_current_command=sleep ps args=-zsh
+slow: new-session 0.017 s; marker after Enter: 7.659 s
+--- pane
+echo GATE_MAR""KER_E7E4904F0AB84744A4371CF272A11E72
+user@HOST T % echo GATE_MAR""KER_E7E4904F0AB84744A4371CF272A11E72
+GATE_MARKER_E7E4904F0AB84744A4371CF272A11E72
+user@HOST T %
+---
+== 2. the user's own startup files, five times
+own1: new-session 0.019 s; marker after Enter: 0.028 s
+own2: new-session 0.019 s; marker after Enter: 0.029 s
+own3: new-session 0.016 s; marker after Enter: 0.025 s
+own4: new-session 0.015 s; marker after Enter: 0.030 s
+own5: new-session 0.018 s; marker after Enter: 0.027 s
