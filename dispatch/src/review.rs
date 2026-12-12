@@ -2017,6 +2017,8 @@ impl Runner {
     /// A `keep` answer to a failed rewrite: the attempt completes at the
     /// head its checks passed at, with the history as it is. Nothing runs
     /// again, so each thing the checks proved is checked to still hold.
+    /// `decide` refuses a moved head first, through `asked_head`, which
+    /// mirrors the guards here: change them together.
     pub(crate) fn keep_history(
         &mut self,
         t: &mut Ticket,
@@ -3211,7 +3213,9 @@ impl Runner {
     /// An answer to `message`: `accept` completes the attempt with the
     /// messages as they are, `rewrite` starts the rewriter on the next
     /// pass. A head that moved since the question makes the answer
-    /// stale: the ticket parks with the two heads named.
+    /// stale: `decide` refuses it first, through `asked_head`, which
+    /// mirrors the guards here (change them together), and one that
+    /// moves after the answer parks the ticket with the two heads named.
     pub(crate) fn message_answer(
         &mut self,
         t: &mut Ticket,
@@ -3283,8 +3287,11 @@ impl Runner {
     /// (the checks run at it next), `more` at the cap authorises one
     /// fix pass and one review pass beyond it. The note on a `fix` or
     /// `more` is kept on the round as its fix pass's scope. A head that
-    /// moved since the question makes the answer stale: the ticket
-    /// parks with the two heads named, as any unexpected movement does.
+    /// moved since the question makes the answer stale: `decide` refuses
+    /// it first, through `asked_head`, which mirrors the guards here
+    /// (change them together), and one that moves after the answer parks
+    /// the ticket with the two heads named, as any unexpected movement
+    /// does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn review_answer(
         &mut self,
@@ -3371,6 +3378,40 @@ impl Runner {
             }
         }
     }
+}
+
+/// The `(context, head)` an answer to the question `name` is good for;
+/// `None` for an answer the runner would ignore and for every answer
+/// not bound to a head (`park` among them, which must stay possible at
+/// any head). It must match the guards of `review_answer`,
+/// `message_answer` and `keep_history`, so that `decide` refuses a
+/// moved head only where the runner would park.
+pub(crate) fn asked_head(
+    t: &Ticket,
+    name: &str,
+    answer: &str,
+    attempt: Option<&(String, u32)>,
+) -> Option<(String, String)> {
+    let (stage, n) = attempt?;
+    let a = find_attempt(t, stage, *n)?;
+    let head = match (name, answer) {
+        ("review-code" | "review-cap" | RESOLUTION, "fix" | "accept" | "more") => {
+            let round = a.rounds.last()?;
+            (round.state == RoundState::Findings).then(|| round.head.clone())?
+        }
+        ("message", "accept" | "rewrite") => {
+            let r = a.rewrite.as_ref().filter(|r| !r.stale.is_empty())?;
+            a.is_open().then(|| r.after.clone())??
+        }
+        ("rerun", "keep") => {
+            if !matches!(a.state, AttemptState::Failed { .. }) {
+                return None;
+            }
+            a.rewrite.as_ref()?.before.clone()
+        }
+        _ => return None,
+    };
+    Some((a.context.clone(), head))
 }
 
 /// What a fix pass is given to read and write: the points (the

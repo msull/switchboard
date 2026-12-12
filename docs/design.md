@@ -6562,6 +6562,41 @@ Known gaps:
 - A confined command whose `fnm env` cannot write its link still
   passes that step; only the guide and the command's output say why.
 
+## Dispatch refuses an answer for a moved head (2026-12-12)
+
+An answer that is good only at the head its question was asked at is
+refused by `dispatch decide` when the context's tree has moved since,
+instead of being taken and parking the ticket on the runner's next
+pass. One `Runner::decide` serves the CLI, the control port, the
+remote port, `switchboard-mcp` and the device, so every caller gets
+the refusal.
+
+- **The rule.** `review::asked_head` mirrors the runner's own guards,
+  so `decide` refuses only where the runner would park: `fix`,
+  `accept`, `more` on `review-code`, `review-cap` and `resolution`
+  against the last round's head when that round has findings;
+  `accept`, `rewrite` on `message` against the rewritten head when the
+  attempt is open with stale messages; `keep` on `rerun` against the
+  head the checks passed at when the attempt failed. `park`, and every
+  other answer, is taken at any head.
+- **Nothing is written.** The decision stays pending with no refusal
+  entry and no event; the error is an ordinary failure (exit 1), naming
+  both heads and the route: `park`, `resume`, then `rerun` on the new
+  question for the review questions and `message`, since nothing asks
+  them again in place; `rerun` on the same decision for `keep`.
+- **An unread head refuses nothing.** When the pipeline, the tree or
+  the head cannot be read, `decide` logs it and takes the answer. The
+  runner compares again once it can read, and still parks on a head
+  that moved.
+
+Known gaps:
+
+- Only the lane's local `HEAD` is read: a push that is only on the
+  remote is caught by neither check.
+- A `resolution` question whose lane is brought up again on resume
+  gets no `rerun` question: a conflict resolved in that bring-up is
+  reviewed unasked, and a clean bring-up gets no resolution review.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

@@ -525,6 +525,41 @@ the decision still waits on the owner. That is unless the running
 runner is another version; then the command gets the version refusal
 and nothing is saved.
 
+`decide` also refuses, with exit 1, an answer whose branch has moved
+since the question was asked: `fix`, `accept` or `more` on
+`review-code`, `review-cap` or `resolution`, `accept` or `rewrite` on
+`message`, and `keep` on `rerun`. The refusal names both heads;
+nothing is saved, and the decision still waits. On that refusal:
+
+- Do not retry the same answer, and do not move the branch back to
+  make it fit. Report both heads.
+- A review question or `message`: follow the route the refusal names.
+  Answer `park` (it stops every lane of the ticket, not only this
+  one), once `dispatch status` reads the ticket `parked` run
+  `dispatch resume <ticket>`, then answer the new `rerun` question
+  with `rerun`, a new paid review. That review is not the only paid
+  step: a plain `resume` also reruns, unasked, what the park stopped
+  mid-run, other lanes included. `dispatch resume <ticket> --no-rerun`
+  asks about those instead; a resume from the app or a device cannot
+  skip them. A note sent with the refused answer was not saved: send
+  it again with the later answer. One exception: if the resume brings
+  a `resolution` question's lane up to a moved base again, no `rerun`
+  question comes. A conflict resolved in that bring-up is reviewed
+  unasked and a clean bring-up is not reviewed, so do not wait for the
+  question; report it.
+- `keep`: answer `rerun` on the same decision, which starts again from
+  the branch as it is (a paid run).
+- A supervisor follows either route only if its `decides` has `rerun`,
+  which the final `rerun` answer and a plain `resume` both need.
+  Otherwise it leaves the decision waiting and tells the owner.
+- A `switchboard-mcp` caller cannot resume a ticket. Before answering
+  `park`, make sure the owner (CLI, app or device) will resume it, and
+  tell them that only the CLI's `--no-rerun` holds back the other
+  reruns.
+
+Only the lane's local `HEAD` is compared: a commit that is only on the
+remote is not seen.
+
 ```
 dispatch decide 3e0dcacd d2 proceed
 dispatch decide 3e0dcacd d2 rerun --note "The grid still overflows at 50 rows; see the issue's second screenshot."

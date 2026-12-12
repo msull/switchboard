@@ -10750,6 +10750,12 @@ impl Runner {
                     Err(e) => log::warn!("ticket {ticket}: note route unread: {e:#}"),
                 }
             }
+            if let Some(d) = t.decisions.iter().find(|d| d.id == decision)
+                && let Some((context, asked)) =
+                    crate::review::asked_head(&t, &d.name, answer, d.attempt.as_ref())
+            {
+                self.refuse_moved_head(&t, decision, answer, &context, &asked)?;
+            }
             let d = t
                 .decisions
                 .iter_mut()
@@ -10771,6 +10777,57 @@ impl Runner {
             write_ticket_stamped(&self.data, &mut t, now_ms)?;
             Ok(d)
         })
+    }
+
+    /// An answer bound to a head (`review::asked_head`) refused when the
+    /// context's tree has moved since the question, so the decision still
+    /// waits instead of the runner parking on it later. Nothing is
+    /// written. A head that cannot be read refuses nothing: the runner
+    /// compares again when it acts on the answer.
+    fn refuse_moved_head(
+        &self,
+        t: &Ticket,
+        decision: &str,
+        answer: &str,
+        context: &str,
+        asked: &str,
+    ) -> Result<()> {
+        let head = self
+            .pipeline_of(t)
+            .and_then(|p| tree_of(t, &p, context).context("the context has no tree"))
+            .and_then(|cwd| self.git.head(&cwd));
+        let head = match head {
+            Ok(h) => h,
+            Err(e) => {
+                log::warn!(
+                    "ticket {}: decision {decision}: head of {context} unread: {e:#}",
+                    t.id
+                );
+                return Ok(());
+            }
+        };
+        if head == asked {
+            return Ok(());
+        }
+        let ticket = &t.id;
+        let lead = format!(
+            "decision {decision} was asked at head {asked} but {context} is at {head}: \
+             `{answer}` is not taken and the decision still waits."
+        );
+        if answer == "keep" {
+            bail!(
+                "{lead} `keep` cannot be taken at the new head; `dispatch decide {ticket} \
+                 {decision} rerun` starts again from the branch as it is (a paid run)."
+            );
+        }
+        bail!(
+            "{lead} Nothing asks it again in place. To have the new head reviewed, run \
+             `dispatch decide {ticket} {decision} park` (it stops every lane), once \
+             `dispatch status` reads parked run `dispatch resume {ticket}`, then answer the \
+             new `rerun` question with `rerun` (a new review, paid). `resume` also reruns what the \
+             park stopped mid-run, in other lanes too (paid); `dispatch resume {ticket} \
+             --no-rerun` (CLI only) asks about those instead."
+        );
     }
 }
 
