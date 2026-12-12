@@ -3,7 +3,7 @@
 // state, kind, project and a name search), read one (a Claude Code
 // session as its conversation, a command or service as its runs with
 // the chosen run's output or, while it runs, its screen, anything else
-// as its screen), and reply.
+// as its screen), reply, and list the files pinned in the host's sets.
 // It speaks the remote port's /api/v1 as a native client does, with
 // two differences: the token is a cookie this script never sees, and
 // changes arrive by polling, the events socket only hastening them.
@@ -25,6 +25,8 @@ const API = {
   runOutput: 'GET /api/v1/sessions/{id}/runs/{n}/output',
   send: 'POST /api/v1/sessions/{id}/send',
   events: 'GET /api/v1/events',
+  spaces: 'GET /api/v1/spaces',
+  sets: 'GET /api/v1/spaces/{id}/sets',
 };
 
 const STORE_KEY = 'switchboard-host';
@@ -96,6 +98,11 @@ function isCurrent(held, next) {
   if (!held) return true;
   if (held.epoch !== next.epoch) return true;
   return next.revision >= held.revision;
+}
+
+/** Whether two `{epoch, revision}` marks are both there and equal. */
+function sameMark(a, b) {
+  return Boolean(a && b) && a.epoch === b.epoch && a.revision === b.revision;
 }
 
 // The list's choices: which sessions show and in what order.
@@ -370,6 +377,31 @@ function earlierBefore(turns) {
 }
 
 /**
+ * The file pins of every set, in `spaces` order and then each listing's
+ * order, as `{set, space, rows}` with a row `{path, project}` per pin.
+ * Only projects the page lists are kept, since the sets are not
+ * filtered as the projects are; rows go top to bottom, then left to
+ * right, as the Mac places the cards; a set left with no rows, and a
+ * rule set, whose cards are the host's to choose, is dropped.
+ */
+function pinGroups(spaces, setsBySpace, projects) {
+  const byId = new Map(projects.map((p) => [p.id, p]));
+  const groups = [];
+  for (const space of spaces) {
+    for (const set of setsBySpace[space.id] || []) {
+      if (set.rule) continue;
+      const pins = (set.items || []).filter((pin) => pin.target && pin.target.file && byId.has(pin.target.file.project));
+      // `sort` is stable, so cards in one place keep their stored order.
+      const at = (pin) => pin.rect || { x: 0, y: 0 };
+      pins.sort((a, b) => (at(a).y - at(b).y) || (at(a).x - at(b).x));
+      const rows = pins.map((pin) => ({ path: pin.target.file.path, project: byId.get(pin.target.file.project) }));
+      if (rows.length > 0) groups.push({ set, space, rows });
+    }
+  }
+  return groups;
+}
+
+/**
  * What the reply box holds once a send of `sent` (already trimmed) has
  * succeeded: what was typed after it, nothing if there is none, or the
  * whole box if it no longer starts with the sent text.
@@ -409,6 +441,7 @@ if (typeof module !== 'undefined' && module.exports) {
     turnBoundary,
     earlierBefore,
     afterSend,
+    pinGroups,
   };
 }
 
@@ -447,6 +480,12 @@ if (typeof document !== 'undefined') {
     socketRetry: SOCKET_RETRY_MS,
     pollMs: POLL_FAST_MS,
     timer: null,
+    // The pins section: whether it is open, whether a walk has drawn it,
+    // and the `listMark` the last walk filtered its pins by, null after a
+    // walk that got no answer.
+    pinsOpen: false,
+    pinsDrawn: false,
+    pinsMark: null,
   };
 
   class HttpError extends Error {
@@ -491,7 +530,7 @@ if (typeof document !== 'undefined') {
   }
 
   function show(section) {
-    for (const id of ['notice', 'list', 'session']) $(id).hidden = id !== section;
+    for (const id of ['notice', 'list', 'session', 'pins']) $(id).hidden = id !== section;
     $('header').hidden = section === 'notice' || !state.me;
   }
 
@@ -555,9 +594,10 @@ if (typeof document !== 'undefined') {
     return run;
   }
 
-  /** The section the signed-in page is on: the open session or the list. */
+  /** The section the signed-in page is on: the pins, the open session or the list. */
   function showCurrent() {
-    show(state.open ? 'session' : 'list');
+    if (state.pinsOpen) show('pins');
+    else show(state.open ? 'session' : 'list');
   }
 
   async function pair(invite) {
@@ -1146,6 +1186,101 @@ if (typeof document !== 'undefined') {
     return null;
   }
 
+  // --- the pinned files
+
+  /**
+   * The pins section, from any view. The open session is closed first,
+   * so no hidden session keeps being read; an unsent reply goes, as
+   * with Back.
+   */
+  function openPins() {
+    closeSession();
+    state.pinsOpen = true;
+    if (!state.pinsDrawn) $('pins-status').textContent = 'Loading…';
+    show('pins');
+    serial(loadPins);
+  }
+
+  function closePins() {
+    state.pinsOpen = false;
+    show('list');
+  }
+
+  /**
+   * Walks every space's sets and draws their file pins, while the
+   * section is open. A space whose sets are refused gets a line and the
+   * others still draw; a request that got no answer leaves the walk to
+   * the next answered poll. Nothing is cached between walks.
+   */
+  async function loadPins() {
+    if (!state.pinsOpen) return null;
+    state.pinsMark = state.listMark;
+    let spaces;
+    try {
+      spaces = (await call(API.spaces)).body.spaces || [];
+    } catch (error) {
+      if (error instanceof HttpError && error.status !== 401) {
+        $('pins-status').textContent = error.message;
+        return null;
+      }
+      if (!(error instanceof HttpError)) state.pinsMark = null;
+      return failed(error);
+    }
+    const setsBySpace = {};
+    const errors = [];
+    for (const space of spaces) {
+      try {
+        setsBySpace[space.id] = (await call(API.sets, space.id)).body.sets || [];
+      } catch (error) {
+        if (error instanceof HttpError && error.status !== 401) {
+          errors.push(`${space.name}: ${error.message}`);
+          continue;
+        }
+        if (!(error instanceof HttpError)) state.pinsMark = null;
+        return failed(error);
+      }
+    }
+    if (!state.pinsOpen) return null;
+    drawPins(pinGroups(spaces, setsBySpace, state.loaded.projects), errors);
+    return null;
+  }
+
+  /** A heading per set, then a row per pinned file: its path and project. */
+  function drawPins(groups, errors) {
+    state.pinsDrawn = true;
+    $('pins-status').textContent = groups.length === 0 && errors.length === 0 ? 'No pinned files.' : '';
+    const problems = $('pins-errors');
+    problems.replaceChildren();
+    for (const line of errors) {
+      const p = document.createElement('p');
+      p.className = 'meta';
+      p.textContent = line;
+      problems.append(p);
+    }
+    const root = $('pin-groups');
+    root.replaceChildren();
+    for (const { set, space, rows } of groups) {
+      const heading = document.createElement('h3');
+      heading.textContent = set.name;
+      const where = document.createElement('p');
+      where.className = 'meta';
+      where.textContent = space.name;
+      root.append(heading, where);
+      for (const { path, project } of rows) {
+        const row = document.createElement('div');
+        row.className = 'row';
+        const name = document.createElement('div');
+        name.className = 'name path';
+        name.textContent = path;
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.textContent = project.name;
+        row.append(name, meta);
+        root.append(row);
+      }
+    }
+  }
+
   // --- updates: a poll, hastened by the events socket when it connects
 
   async function poll() {
@@ -1157,8 +1292,7 @@ if (typeof document !== 'undefined') {
       await serial(async () => {
         try {
           const reply = await call(API.waiting);
-          const mark = state.listMark;
-          if (!mark || mark.epoch !== reply.epoch || mark.revision !== reply.revision) {
+          if (!sameMark(state.listMark, reply)) {
             await loadList();
           } else {
             // Nothing changed, but an earlier failed poll may have put up
@@ -1169,6 +1303,9 @@ if (typeof document !== 'undefined') {
             const open = state.open && state.sessions[state.open];
             if (open && hasRuns(open)) await loadRuns(state.open, open, { tick: true });
           }
+          // After the list, which the pins are filtered by: a reload that
+          // failed leaves them for the poll whose reload succeeds.
+          if (!sameMark(state.pinsMark, state.listMark) && state.me) await loadPins();
         } catch (error) {
           await failed(error);
         }
@@ -1236,6 +1373,8 @@ if (typeof document !== 'undefined') {
 
   document.addEventListener('DOMContentLoaded', () => {
     $('back').addEventListener('click', closeSession);
+    $('pins-open').addEventListener('click', openPins);
+    $('pins-back').addEventListener('click', closePins);
     $('send').addEventListener('click', send);
     $('earlier').addEventListener('click', loadEarlier);
     state.view = storedView();

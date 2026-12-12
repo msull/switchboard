@@ -13,6 +13,7 @@
 <header id="header" hidden>
   <h1 id="host-name">Switchboard</h1>
   <span id="scope" class="meta"></span>
+  <button id="pins-open" type="button">Pins</button>
 </header>
 
 <main>
@@ -89,6 +90,14 @@
       <button id="send" type="button">Send</button>
       <p id="reply-status" class="meta" role="status"></p>
     </div>
+  </section>
+
+  <section id="pins" hidden>
+    <button id="pins-back" type="button">Back</button>
+    <h2>Pinned files</h2>
+    <p id="pins-status" class="meta" role="status"></p>
+    <div id="pins-errors"></div>
+    <div id="pin-groups"></div>
   </section>
 </main>
 </body>

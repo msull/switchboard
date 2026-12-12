@@ -27,7 +27,7 @@ use switchboard::adapters::remote::{
 };
 use switchboard::app::Services;
 use switchboard::content::ContentKey;
-use switchboard::core::{AppAction, Ask, RecordId};
+use switchboard::core::{AppAction, Ask, RecordId, SpaceId};
 use switchboard::ports::events::{EventKind, SessionEvent};
 use switchboard::ports::host::{HostId, HostStatus, Liveness as HostLiveness};
 use switchboard::ports::remote::{Listen, Scope};
@@ -1381,30 +1381,50 @@ fn a_control_device_opens_a_session_in_a_project_and_nowhere_else() {
     );
 }
 
-/// A working set in `space` pinning `paths` of `project`.
+/// A working set "Desk" in `space` pinning `paths` of `project`.
 fn pin_files(port: &mut Port, space: &str, project: &str, paths: &[&str]) -> String {
+    let targets = paths
+        .iter()
+        .zip((0..).step_by(2))
+        .map(|(path, y)| {
+            let target = PinTarget::File {
+                project: project.to_owned(),
+                path: PathBuf::from(path),
+            };
+            (target, y)
+        })
+        .collect();
+    pin_set(port, "st", space, "Desk", targets)
+}
+
+/// A working set `name` in `space` holding `targets` in one column, each
+/// at its `y`. `op` heads the two control requests' ops, so a test
+/// making several sets on one port gives each its own.
+fn pin_set(
+    port: &mut Port,
+    op: &str,
+    space: &str,
+    name: &str,
+    targets: Vec<(PinTarget, u32)>,
+) -> String {
     let reply = control(
         port,
         Request::new(
-            "st",
+            format!("{op}-new"),
             Body::SetNew {
                 space: space.to_owned(),
-                name: "Desk".into(),
+                name: name.into(),
             },
         ),
     );
     let set = made_id(&reply, RecordKind::Set);
-    let items = paths
-        .iter()
-        .enumerate()
-        .map(|(i, path)| Pin {
-            target: PinTarget::File {
-                project: project.to_owned(),
-                path: PathBuf::from(path),
-            },
+    let items = targets
+        .into_iter()
+        .map(|(target, y)| Pin {
+            target,
             rect: Rect {
                 x: 0,
-                y: u32::try_from(i).unwrap() * 2,
+                y,
                 w: 2,
                 h: 2,
             },
@@ -1413,7 +1433,7 @@ fn pin_files(port: &mut Port, space: &str, project: &str, paths: &[&str]) -> Str
     let reply = control(
         port,
         Request::new(
-            "ss",
+            format!("{op}-sync"),
             Body::SetSync {
                 set: set.clone(),
                 items,
@@ -4875,7 +4895,7 @@ fn the_page_is_served_to_anyone_with_its_headers() {
 #[test]
 fn the_page_calls_only_routes_the_host_serves() {
     let mut port = port();
-    let (_, project, session) = seed(&mut port, "");
+    let (space, project, session) = seed(&mut port, "");
     let token = pair(&mut port, "ABCD2345", Scope::Control, "Pad");
     let script = include_str!("../web/app.js");
     let mut routes = Vec::new();
@@ -4897,6 +4917,8 @@ fn the_page_calls_only_routes_the_host_serves() {
     for (method, path) in routes {
         let id = if path.starts_with("/api/v1/projects/") {
             &project
+        } else if path.starts_with("/api/v1/spaces/") {
+            &space
         } else {
             &session
         };
@@ -5163,7 +5185,7 @@ fn the_page_works_in_a_real_browser() {
     );
     let mut port = port();
     port.transcripts.set(Some(conversation(3)));
-    let (_, project, session) = seed(&mut port, "");
+    let (space, project, session) = seed(&mut port, "");
     let record = launched(&mut port, &session);
     running(&mut port, &session, "\u{276f} ");
     // A session that has reported no turn refuses a reply.
@@ -5204,7 +5226,7 @@ fn the_page_works_in_a_real_browser() {
         text
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + Duration::from_secs(150);
     let mut done = false;
     loop {
         assert!(
@@ -5224,7 +5246,7 @@ fn the_page_works_in_a_real_browser() {
             println!("{line}");
             continue;
         };
-        let answer = browser_step(&mut port, step, &project, record, helper_id);
+        let answer = browser_step(&mut port, step, &space, &project, record, helper_id);
         writeln!(stdin, "{answer}").unwrap();
         stdin.flush().unwrap();
     }
@@ -5247,6 +5269,7 @@ impl Drop for Browser {
 fn browser_step(
     port: &mut Port,
     step: &str,
+    space: &str,
     project: &str,
     record: RecordId,
     helper: RecordId,
@@ -5330,12 +5353,74 @@ fn browser_step(
             running_command(port, project, "$ make\nlive screen");
             "go".into()
         }
+        "pins" | "pin-later" | "rename-project" | "rename-after-pins" => {
+            pins_step(port, step, space, project, record, helper);
+            "go".into()
+        }
         "changed-and-removed" => {
             revoke_all(port);
             "go".into()
         }
         _ => "go".into(),
     }
+}
+
+/// The pins steps of `tests/browser/page.mjs`: the first sets, a set
+/// added later, a project renamed under the open section, and a session
+/// renamed once it is closed.
+fn pins_step(
+    port: &mut Port,
+    step: &str,
+    space: &str,
+    project: &str,
+    record: RecordId,
+    helper: RecordId,
+) {
+    match step {
+        "pins" => {
+            let file = |path: &str| PinTarget::File {
+                project: project.to_owned(),
+                path: PathBuf::from(path),
+            };
+            let long = format!("docs/{}.md", "x".repeat(150));
+            // Stored out of place: the page lists them top to bottom.
+            let notes = vec![
+                (file("<i>note.md"), 4),
+                (file("docs/plan.md"), 0),
+                (file(&long), 2),
+            ];
+            pin_set(port, "pn", space, "Notes", notes);
+            let global = SpaceId::GLOBAL.0.to_string();
+            pin_set(
+                port,
+                "pg",
+                &global,
+                "Global desk",
+                vec![(file("global.md"), 0)],
+            );
+            let session = PinTarget::Session {
+                session: record.0.to_string(),
+            };
+            pin_set(port, "ps", space, "Sessions only", vec![(session, 0)]);
+        }
+        "pin-later" => {
+            let later = PinTarget::File {
+                project: project.to_owned(),
+                path: PathBuf::from("later.md"),
+            };
+            pin_set(port, "pl", space, "Later", vec![(later, 0)]);
+        }
+        "rename-project" => {
+            let id = switchboard::core::ProjectId(uuid::Uuid::parse_str(project).unwrap());
+            port.app
+                .dispatch(AppAction::RenameProject(id, "renamed project".into()));
+        }
+        _ => {
+            port.app
+                .dispatch(AppAction::RenameSession(helper, "helper build".into()));
+        }
+    }
+    port.app.poll_now();
 }
 
 /// A set's secret, with a quote in it so a mask after serialization
