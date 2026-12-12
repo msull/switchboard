@@ -3404,7 +3404,10 @@ fn a_mutation_after_hello_is_seen_at_the_revision_the_snapshot_carries() {
 /// that keeps up sees every event meanwhile. The device's socket
 /// buffers hold a good deal before the host's send blocks, so the
 /// burst here is a hundred and fifty sessions flipping between listed
-/// and not, as many times as it takes.
+/// and not, as many times as it takes. The producer waits after each
+/// step until the reading subscriber has received it: the queue bound
+/// counts events and allows no time, so a producer that ran ahead of
+/// a starved writer thread would drop the reading one too.
 #[test]
 fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up() {
     let mut port = port();
@@ -3413,6 +3416,8 @@ fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up(
     let slow = subscribe(&mut port, &token);
     let fast = subscribe(&mut port, &token);
     slow.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut seen_by_fast = Vec::new();
+    let mut revision = port.app.revision();
     for n in 1..150 {
         port.app.dispatch(AppAction::Control {
             op: format!("se{n}"),
@@ -3431,6 +3436,10 @@ fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up(
             })
             .unwrap(),
         });
+        if port.app.revision() > revision {
+            revision = port.app.revision();
+            read_until(&mut port, &fast, &mut seen_by_fast, revision, 1);
+        }
     }
     let all: Vec<HostStatus> = port.app.core().workspaces()[0]
         .sessions
@@ -3455,34 +3464,89 @@ fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up(
         };
         port.app.poll_now();
         port.app.serve_pending();
+        if port.app.subscriber_count() < 2 {
+            // Its writer gives up on a socket that takes nothing for
+            // the write deadline, and would then close with no notice.
+            slow.paused
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        if port.app.revision() > revision {
+            revision = port.app.revision();
+            read_until(&mut port, &fast, &mut seen_by_fast, revision, all.len());
+        }
         rounds += 1;
     }
+    // The fast one has read the round that dropped one, so the one
+    // dropped is the slow one.
     assert_eq!(port.app.subscriber_count(), 1, "the slow one is dropped");
     slow.paused
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let mut last_text = None;
-    let mut closed = false;
-    while let Some(frame) = next_frame(&mut port, &slow, 15) {
-        let Ok(text) = frame else {
-            closed = true;
-            break;
-        };
-        last_text = Some(text);
-    }
-    let last: serde_json::Value = serde_json::from_str(&last_text.expect("frames")).unwrap();
-    assert_eq!(last["type"], "resync_required", "{last}");
-    assert!(closed, "the socket was closed after it");
-    let seen_by_fast = events(&mut port, &fast);
+    let mut seen_by_slow = Vec::new();
+    let ended = loop {
+        match next_frame(&mut port, &slow, 30) {
+            Some(Ok(text)) => seen_by_slow.push(text),
+            Some(Err(e)) => break e,
+            None => panic!(
+                "the slow one was not closed: {}",
+                report(&seen_by_slow, "silent")
+            ),
+        }
+    };
+    let last: serde_json::Value =
+        serde_json::from_str(seen_by_slow.last().map_or("null", String::as_str)).unwrap();
+    assert_eq!(
+        last["type"],
+        "resync_required",
+        "the slow one was closed without it: {}",
+        report(&seen_by_slow, &ended)
+    );
     assert!(
         seen_by_fast.len() > 300,
-        "{} events reached the fast one",
-        seen_by_fast.len()
+        "too few events reached the fast one: {}",
+        report(&seen_by_fast, "still open")
     );
     assert_eq!(
         port.app.subscriber_count(),
         1,
         "the fast one is still subscribed"
     );
+}
+
+/// Read `s` until `n` frames at `revision` have come, keeping every
+/// frame it reads in `seen`. A close, or 30 s of nothing, fails the
+/// test with what the stream delivered.
+fn read_until(port: &mut Port, s: &Subscriber, seen: &mut Vec<String>, revision: u64, n: usize) {
+    let mut matched = 0;
+    while matched < n {
+        let text = match next_frame(port, s, 30) {
+            Some(Ok(text)) => text,
+            Some(Err(e)) => panic!(
+                "closed waiting for revision {revision}: {}",
+                report(seen, &e)
+            ),
+            None => panic!(
+                "nothing for 30 s waiting for revision {revision}: {}",
+                report(seen, "silent")
+            ),
+        };
+        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if frame["revision"].as_u64() == Some(revision) {
+            matched += 1;
+        }
+        seen.push(text);
+    }
+}
+
+/// What a stream delivered, for a failure: how many frames, how it
+/// ended, and the last twenty verbatim (there are thousands).
+fn report(frames: &[String], end: &str) -> String {
+    let tail = &frames[frames.len().saturating_sub(20)..];
+    format!(
+        "{} frames, ended {end}; the last {}:\n{}",
+        frames.len(),
+        tail.len(),
+        tail.join("\n")
+    )
 }
 
 /// Revoke in the dialog closes the device's socket at once, with no
