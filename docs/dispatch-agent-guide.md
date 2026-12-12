@@ -503,8 +503,8 @@ What a note does depends on the answer it is given with:
 
 | Answer | The note |
 |---|---|
-| `proceed` or `done` on a gate | goes forward: to the top of the next agent stage's prompt (or where a later stage names `{decisions.<name>.note}`) and to every later code review, whose reviewers hold the branch to it; with no review after the gate the route says `(no review holds the branch to it)`; refused, with what to answer instead, only when no later stage is an agent stage, a code review or names it |
-| `finalize` on `finalize`, `continue` on `paused` | goes forward the same way, but is refused when no code review follows and no later stage names it (the next agent stage alone does not count) |
+| `proceed` or `done` on a gate | goes forward: to the top of the next agent stage's prompt (or where a later stage names `{decisions.<name>.note}`), to every later code review, whose reviewers hold the branch to it, and to every later plan review, whose reviewer holds the plan to it; with no review after the gate the route says `(no review holds the branch to it)`, and with only a plan review `(no code review holds the branch to it)`; refused, with what to answer instead, only when no later stage is an agent stage, a review or names it |
+| `finalize` on `finalize`, `continue` on `paused` | goes forward the same way, but is refused when no code or plan review follows and no later stage names it (the next agent stage alone does not count); once accepted it also tops the next agent stage's prompt, though a plan review holds only the plan |
 | `recheck` on `refresh` or a merge decision | reaches only a rebaser, and only if a conflict starts one: the refresh's when the bring-up stops, or the pull request's when the provider reads it as conflicting; it opens that rebaser's prompt. A clean rebase reads nothing. A `refresh` question names no lane, so any lane's rebaser may read it. Refused when the pipeline has no `rebaser`, `max_rebases` is 0, or a merge decision's `recheck` cannot go back through its `pr-checks` stage (an agent stage lies between) |
 | `revise` on `finalize` | is the objection the planner gets |
 | `rerun` on any decision | goes into the rerun or send-back's prompt |
@@ -523,7 +523,12 @@ read it. Code reviewers report each point of a
 note under `## Owner's notes` as `done`, `not done` (also a point of the
 round) or `not checked` with a reason; the review's summary keeps the
 report, and the try gate's question lists the `not done` and `not
-checked` points.
+checked` points. A plan reviewer is given the notes too and reports the
+same way in each round's file; a `not done` keeps the plan review going,
+whatever the file's first line says, until its cap, and the `finalize`
+question lists the last round's `not done` and `not checked` points (or
+says the round carries no report). With `finalize = auto` that goes to
+the runner's log instead.
 
 A supervisor's `decide` on a decision whose name is not in its
 `decides` is refused with exit 1: the refusal is saved on the decision

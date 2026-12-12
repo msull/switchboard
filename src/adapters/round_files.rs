@@ -33,6 +33,7 @@ impl RoundFiles for DiskRoundFiles {
                 len: meta.len(),
             },
             first_line,
+            notes_not_done: switchboard_control::owner_notes::any_not_done(&text),
         })
     }
 
@@ -91,6 +92,15 @@ mod tests {
         let probed = DiskRoundFiles.probe(&path).unwrap();
         assert_eq!(probed.first_line, "No further feedback.");
         assert_eq!(probed.stamp.len, 31);
+        assert!(!probed.notes_not_done);
+        std::fs::write(
+            &path,
+            "No further feedback.\n\n## Owner's notes\n\n- N1 (reviewer): not done: step 3\n",
+        )
+        .unwrap();
+        let probed = DiskRoundFiles.probe(&path).unwrap();
+        assert_eq!(probed.first_line, "No further feedback.");
+        assert!(probed.notes_not_done);
     }
 
     #[test]

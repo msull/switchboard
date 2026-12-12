@@ -357,7 +357,7 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing schema_version".to_string())?;
     match version {
-        // v2 to v21 added optional fields and variants only (v8: the
+        // v2 to v22 added optional fields and variants only (v8: the
         // project's space; v9: the control port's operation id, the
         // outside waiting reason, the pending-launch mark and the last
         // stop time; v10: a session's launcher environment; v11: when a
@@ -369,10 +369,10 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         // last began a session's turn; v18: a session's standing state;
         // v19: the conversations a launch replaced; v20: a standing
         // agent's run of silent replies and when it last replied; v21:
-        // what Dispatch said a session or a run is for), so an older
-        // document reads with their defaults; it is written back at the
-        // current version.
-        1..=21 => serde_json::from_value(value)
+        // what Dispatch said a session or a run is for; v22: the owner's
+        // notes a run's reviewer is given), so an older document reads
+        // with their defaults; it is written back at the current version.
+        1..=22 => serde_json::from_value(value)
             .map(|mut w: Workspace| {
                 w.schema_version = SCHEMA_VERSION;
                 w
@@ -1371,6 +1371,7 @@ mod tests {
             updated: w.project.created,
             op: None,
             dispatch_role: None,
+            owner_notes: None,
         });
         let mut value = serde_json::to_value(&w).unwrap();
         for s in value["sessions"].as_array_mut().unwrap() {
@@ -1390,6 +1391,42 @@ mod tests {
         let value = serde_json::to_value(&w).unwrap();
         assert_eq!(value["sessions"][0]["dispatch_role"], "unattended");
         assert_eq!(migrate(value).unwrap(), w);
+    }
+
+    #[test]
+    fn v21_runs_read_without_owner_notes_and_the_notes_round_trip() {
+        let mut w = workspace("v21");
+        w.schema_version = 21;
+        w.workflows.push(crate::core::WorkflowRun {
+            id: crate::core::WorkflowId::new(),
+            project: w.project.id,
+            definition: crate::core::BUILTIN_WORKFLOW.into(),
+            source: w.sessions[0].id,
+            plan: PathBuf::from("/tmp/proj/plan.md"),
+            planner: None,
+            reviewer: w.sessions[0].id,
+            rounds: Vec::new(),
+            state: crate::core::RunState::AwaitingFeedback,
+            cap: 2,
+            cleaned: false,
+            created: w.project.created,
+            updated: w.project.created,
+            op: None,
+            dispatch_role: None,
+            owner_notes: None,
+        });
+        let value = serde_json::to_value(&w).unwrap();
+        assert!(value["workflows"][0].get("owner_notes").is_none());
+        let loaded = migrate(value).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert_eq!(loaded.workflows[0].owner_notes, None);
+
+        let mut w = loaded;
+        w.workflows[0].owner_notes = Some(crate::core::OwnerNotes {
+            first: "N1".into(),
+            round: "N1 again".into(),
+        });
+        assert_eq!(migrate(serde_json::to_value(&w).unwrap()).unwrap(), w);
     }
 
     #[test]
@@ -1461,6 +1498,7 @@ mod tests {
             updated: w.project.created,
             op: None,
             dispatch_role: None,
+            owner_notes: None,
         });
         let mut value = serde_json::to_value(&w).unwrap();
         for r in value["workflows"][0]["rounds"].as_array_mut().unwrap() {
@@ -1506,6 +1544,7 @@ mod tests {
             updated: w.project.created,
             op: None,
             dispatch_role: None,
+            owner_notes: None,
         });
         let mut value = serde_json::to_value(&w).unwrap();
         let round = value["workflows"][0]["rounds"][0].as_object_mut().unwrap();

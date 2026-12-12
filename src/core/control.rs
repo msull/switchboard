@@ -17,8 +17,8 @@ use super::action::{
 use super::env::{SecretScope, valid_set_name, valid_var_name};
 use super::{
     Activity, AgentKind, AppCore, Ask, AskKind, AwsMethod, Clock, DISPATCH_WORKFLOW_PREFIX,
-    DispatchRole, ENV_SETUP_LOCKED, Effect, EnvSet, EnvVar, GridRect, Launch, PinTarget,
-    PinnedItem, ProjectId, RecordId, SessionKind, SetId, SetRule, Space, SpaceId,
+    DispatchRole, ENV_SETUP_LOCKED, Effect, EnvSet, EnvVar, GridRect, Launch, OwnerNotes,
+    PinTarget, PinnedItem, ProjectId, RecordId, SessionKind, SetId, SetRule, Space, SpaceId,
     WorkflowDefinition, WorkflowId, WorkingSet, grid,
 };
 use crate::ports::host::Liveness;
@@ -178,6 +178,8 @@ pub enum ControlAction {
         owner_round: Option<String>,
         /// The mark for the run's reviewer and planner.
         dispatch_role: Option<DispatchRole>,
+        /// The owner's notes appended to every reviewer prompt.
+        owner_notes: Option<OwnerNotes>,
     },
     PauseWorkflow(WorkflowId),
     ContinueWorkflow(WorkflowId),
@@ -558,6 +560,7 @@ impl AppCore {
                 reviewer_args,
                 owner_round,
                 dispatch_role,
+                owner_notes,
             } => {
                 let before: Vec<WorkflowId> = self.workflows().map(|r| r.id).collect();
                 self.start_workflow(
@@ -568,6 +571,7 @@ impl AppCore {
                     reviewer_args,
                     owner_round,
                     dispatch_role,
+                    owner_notes,
                     now,
                     out,
                 );
@@ -1633,6 +1637,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 reviewer_args,
                 owner_round,
                 dispatch_role: role,
+                owner_notes,
             } => Self::StartWorkflow {
                 source: session(&source)?,
                 plan,
@@ -1641,6 +1646,10 @@ impl TryFrom<wire::Body> for ControlAction {
                 reviewer_args,
                 owner_round,
                 dispatch_role: role.map(dispatch_role),
+                owner_notes: owner_notes.map(|n| OwnerNotes {
+                    first: n.first,
+                    round: n.round,
+                }),
             },
             wire::Body::WorkflowPause { run: r } => Self::PauseWorkflow(run(&r)?),
             wire::Body::WorkflowContinue { run: r } => Self::ContinueWorkflow(run(&r)?),

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump when the on-disk shape changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = 22;
 
 /// How the UI picks its colours: follow the system, or force one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -387,6 +387,22 @@ pub struct WorkflowRun {
     /// planner too, which is made after the request has returned.
     #[serde(default)]
     pub dispatch_role: Option<DispatchRole>,
+    /// The owner's notes the request that started the run carried,
+    /// appended to every reviewer prompt; with them, a `not done` under
+    /// the round file's owner's-notes heading holds the round open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_notes: Option<OwnerNotes>,
+}
+
+/// The owner's notes a plan review's reviewer is given, as Dispatch
+/// built them: text appended after the rendered template, never
+/// rendered itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerNotes {
+    /// After the first-round prompt.
+    pub first: String,
+    /// After every later round's prompt.
+    pub round: String,
 }
 
 impl WorkflowRun {

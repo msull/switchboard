@@ -27139,6 +27139,17 @@ const LEAD_QUESTION: &str = "Open decisions are in {inputs.notes}. Answer each i
 /// planner's prompt, its guidance and the review's first template
 /// naming the answer and its note.
 fn with_decisions(env: &Env, question: Option<&str>) {
+    decisions_gate(env, question);
+    live_edit(
+        env,
+        "review_first = \"Review {plan}",
+        "review_first = \"Lead: [{decisions.decisions.note}]. Review {plan}",
+    );
+}
+
+/// `with_decisions` but for the review's template, which names no
+/// note.
+fn decisions_gate(env: &Env, question: Option<&str>) {
     let question = question.map_or_else(String::new, |q| format!(", question = \"{q}\""));
     live_edit(
         env,
@@ -27156,11 +27167,6 @@ fn with_decisions(env: &Env, question: Option<&str>) {
         env,
         "[operators.planner]\nkind = \"claude\"",
         "[operators.planner]\nkind = \"claude\"\nguidance = \"Guided by [{decisions.decisions.note}].\"",
-    );
-    live_edit(
-        env,
-        "review_first = \"Review {plan}",
-        "review_first = \"Lead: [{decisions.decisions.note}]. Review {plan}",
     );
 }
 
@@ -27180,6 +27186,170 @@ fn at_decisions(env: &mut Env, number: u64, question: Option<&str>) -> String {
         t.pending_decisions().iter().any(|d| d.name == "decisions")
     });
     id
+}
+
+/// A ticket on `decisions_gate`'s pipeline answered `proceed` with
+/// `note` (none when `None`), its plan written and its review run
+/// started; the `workflow.start` sent.
+fn at_noted_review(env: &mut Env, number: u64, note: Option<&str>) -> (String, Body) {
+    decisions_gate(env, Some(LEAD_QUESTION));
+    let id = env.take(number).id;
+    env.step();
+    let t = env.ticket(&id);
+    env.finish(
+        &session_of(&t, "investigate"),
+        &artifact_of(&t, "investigate", "notes"),
+        "# notes\n## Open questions\n- [owner] which way?",
+    );
+    env.steps_until(&id, "the decisions question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "decisions")
+    });
+    decide_named(env, &id, "decisions", "proceed", note);
+    env.steps_until(&id, "the plan stage", |t, _| {
+        t.attempts_of("plan").next().is_some()
+    });
+    let t = env.ticket(&id);
+    env.finish(
+        &session_of(&t, "plan"),
+        &artifact_of(&t, "plan", "plan"),
+        "# plan\nsteps",
+    );
+    env.steps_until(&id, "the review run", |t, _| {
+        t.attempts_of("review")
+            .last()
+            .is_some_and(|a| a.run.is_some())
+    });
+    let start = env
+        .sb()
+        .calls
+        .iter()
+        .rev()
+        .find(|r| matches!(r.body, Body::WorkflowStart { .. }))
+        .expect("a workflow.start was sent")
+        .body
+        .clone();
+    (id, start)
+}
+
+/// A `proceed` note reaches the plan reviewer on the start, with the
+/// question it answers and how to report, and never on the definition,
+/// which is what it would be without the note.
+#[test]
+fn a_gates_note_reaches_the_plan_reviewer_on_the_start_not_the_definition() {
+    let mut env = Env::new();
+    let note = "1. Keep {the old flag}.";
+    let (noted_id, start) = at_noted_review(&mut env, 7, Some(note));
+    let Body::WorkflowStart {
+        definition,
+        owner_notes: Some(notes),
+        ..
+    } = start
+    else {
+        panic!("no owner_notes on {start:?}");
+    };
+    for text in [&notes.first, &notes.round] {
+        assert!(
+            text.starts_with("The owner gave these notes with their answers. Hold the plan to them as requirements."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Note on `decisions` (answered `proceed`)"),
+            "{text}"
+        );
+        assert!(text.contains("Answer each in the note."), "{text}");
+        assert!(text.contains("> 1. Keep {the old flag}."), "{text}");
+        assert!(text.contains("## Owner's notes"), "{text}");
+    }
+    let defs = env.sb().definitions.clone();
+    let d = defs.iter().find(|d| d.name == definition).unwrap();
+    for text in [&d.review_first, &d.review_round] {
+        assert!(!text.contains("Keep"), "{text}");
+        assert!(!text.contains("Owner's notes"), "{text}");
+    }
+    // A ticket answered without a note starts with none, and its
+    // definition's prompts are the same text but for its own tree.
+    let mut bare = Env::new();
+    let (id, start) = at_noted_review(&mut bare, 7, None);
+    let Body::WorkflowStart {
+        definition: bare_name,
+        owner_notes: None,
+        ..
+    } = start
+    else {
+        panic!("owner_notes without a note: {start:?}");
+    };
+    let bare_defs = bare.sb().definitions.clone();
+    let b = bare_defs.iter().find(|d| d.name == bare_name).unwrap();
+    let tree = bare.ticket(&id).lanes[0].worktree.display().to_string();
+    let ours = env.ticket(&noted_id).lanes[0]
+        .worktree
+        .display()
+        .to_string();
+    assert_eq!(d.review_first.replace(&ours, &tree), b.review_first);
+    assert_eq!(d.review_round.replace(&ours, &tree), b.review_round);
+}
+
+/// `finalize` on a run that carried the notes lists the last reviewer
+/// round's points not done, says the planner answered after it, and
+/// names a round with no report.
+#[test]
+fn finalize_carries_the_plan_reviewers_report_on_the_owners_notes() {
+    let mut env = Env::new();
+    let (id, _) = at_noted_review(&mut env, 7, Some("Keep the old flag."));
+    let copy = artifact_of(&env.ticket(&id), "review", "plan");
+    std::fs::write(
+        dispatch::report::round_file(&copy, 1),
+        "No further feedback.\n\n## Owner's notes\n\n- N1 (reviewer): not done: the flag is gone\n",
+    )
+    .unwrap();
+    let response = dispatch::report::response_file(&copy, 1);
+    std::fs::write(&response, "Kept it.").unwrap();
+    env.sb().runs[0].state = RunState::AtCap;
+    env.step();
+    let d = pending_named(&env, &id, "finalize").expect("finalize asked");
+    assert!(
+        d.question.contains(&format!(
+            "These are as review round 1 found them; the planner answered afterwards ({}), so the copy may differ.",
+            response.display()
+        )),
+        "{}",
+        d.question
+    );
+    assert!(
+        d.question
+            .ends_with("Owner's notes not done:\nN1 (reviewer): not done: the flag is gone"),
+        "{}",
+        d.question
+    );
+
+    let mut env = Env::new();
+    let (id, _) = at_noted_review(&mut env, 7, Some("Keep the old flag."));
+    let copy = artifact_of(&env.ticket(&id), "review", "plan");
+    let round = dispatch::report::round_file(&copy, 1);
+    std::fs::write(&round, "No further feedback.\n").unwrap();
+    env.sb().runs[0].state = RunState::Converged;
+    env.step();
+    let d = pending_named(&env, &id, "finalize").expect("finalize asked");
+    assert!(
+        d.question.ends_with(&format!(
+            "Owner's notes: the last review round carries no report (`## Owner's notes`), so nothing shows the plan was checked against them: {}",
+            round.display()
+        )),
+        "{}",
+        d.question
+    );
+
+    // A run started without notes asks as it always did.
+    let mut env = Env::new();
+    let (id, _) = at_noted_review(&mut env, 7, None);
+    env.sb().runs[0].state = RunState::Converged;
+    env.step();
+    let d = pending_named(&env, &id, "finalize").expect("finalize asked");
+    assert!(
+        d.question.ends_with("Finalize it, or revise with --note?"),
+        "{}",
+        d.question
+    );
 }
 
 fn decide_named(env: &mut Env, id: &str, name: &str, with: &str, note: Option<&str>) {

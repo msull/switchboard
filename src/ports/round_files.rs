@@ -14,11 +14,15 @@ pub struct FileStamp {
     pub len: u64,
 }
 
-/// What a probe found: the stamp and the file's first line, trimmed.
+/// What a probe found: the stamp, the file's first line, trimmed, and
+/// whether its owner's-notes section reports a point `not done`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probed {
     pub stamp: FileStamp,
     pub first_line: String,
+    /// Every probe reads it; only a run that gave the reviewer the
+    /// owner's notes is judged on it.
+    pub notes_not_done: bool,
 }
 
 pub trait RoundFiles: Send + Sync {

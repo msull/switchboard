@@ -1,0 +1,2 @@
+Added: The plan reviewer is given the owner's notes and reports each point; a point not done keeps the plan review from converging, and the finalize question lists what was not done or not reported.
+Changed: A note given with `finalize` or `continue` is now accepted when a plan review follows, and it also opens the prompt of the first later agent stage, though no code review holds that stage's work to it.

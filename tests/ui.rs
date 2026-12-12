@@ -5578,6 +5578,7 @@ fn seed_review(
         updated: at(200),
         op: None,
         dispatch_role: None,
+        owner_notes: None,
     };
     let id = run.id;
     let core = harness.state_mut().core_mut_for_seeding();

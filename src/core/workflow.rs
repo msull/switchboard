@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 use crate::core::action::{AppAction, AppCore, Clock, Effect, Out, View};
 use crate::core::model::{
     Activity, AgentKind, CardLayout, DISPATCH_WORKFLOW_PREFIX, DispatchRole, HandoffMode, Launch,
-    RecordId, ResumeHandle, Round, RunState, SessionKind, SessionRecord, Settings, Verdict,
-    WorkflowDefinition, WorkflowId, WorkflowRun,
+    OwnerNotes, RecordId, ResumeHandle, Round, RunState, SessionKind, SessionRecord, Settings,
+    Verdict, WorkflowDefinition, WorkflowId, WorkflowRun,
 };
 use crate::core::sessions::next_order;
 use crate::ports::host::Liveness;
@@ -159,6 +159,41 @@ fn respond_prompt(def: &WorkflowDefinition, round: &Round, plan: &Path, cap: u32
     }
 }
 
+/// A reviewer's prompt: `template` rendered, then the owner's notes the
+/// run carries for it (`first` when the template is `review_first`,
+/// `round` otherwise). Appended after rendering, so braces in a note stay as typed.
+fn reviewer_prompt(
+    run: &WorkflowRun,
+    def: &WorkflowDefinition,
+    first: bool,
+    template: &str,
+    round: &Round,
+    cap: u32,
+) -> String {
+    let mut prompt = def.render(template, round, &run.plan, cap);
+    if let Some(notes) = &run.owner_notes {
+        let text = if first { &notes.first } else { &notes.round };
+        prompt.push_str("\n\n");
+        prompt.push_str(text);
+    }
+    prompt
+}
+
+/// What the planner's prompt for a reviewer's round adds on a run that
+/// gave the reviewer the owner's notes: a held round's file may open
+/// with the no-feedback line and still ask for changes.
+const NOT_DONE_SENTENCE: &str = "Any point marked `not done` under `## Owner's notes` in that file is one to answer, whatever its first line says.";
+
+/// The planner's prompt for a reviewer's round on `run`.
+fn planner_prompt(run: &WorkflowRun, def: &WorkflowDefinition, round: &Round) -> String {
+    let mut prompt = respond_prompt(def, round, &run.plan, run.cap);
+    if run.owner_notes.is_some() && round.user_feedback.is_none() {
+        prompt.push_str("\n\n");
+        prompt.push_str(NOT_DONE_SENTENCE);
+    }
+    prompt
+}
+
 /// The word a round goes by in the rounds list: who is at work on it,
 /// or what came of it.
 #[must_use]
@@ -206,6 +241,7 @@ impl AppCore {
                 &definition,
                 None,
                 Vec::new(),
+                None,
                 None,
                 None,
                 now,
@@ -350,6 +386,7 @@ impl AppCore {
         reviewer_args: Vec<String>,
         owner_round: Option<String>,
         dispatch_role: Option<DispatchRole>,
+        owner_notes: Option<OwnerNotes>,
         now: Clock,
         out: &mut Out,
     ) {
@@ -430,7 +467,11 @@ impl AppCore {
             updated: now.wall,
             op: self.quiet_op.clone(),
             dispatch_role,
+            owner_notes,
         };
+        let first_prompt = owner_round
+            .is_none()
+            .then(|| reviewer_prompt(&run, &def, true, &def.review_first, &round, cap));
         if let Some(w) = self
             .workspaces
             .iter_mut()
@@ -438,8 +479,7 @@ impl AppCore {
         {
             w.workflows.push(run);
         }
-        if owner_round.is_none() {
-            let prompt = def.render(&def.review_first, &round, plan, cap);
+        if let Some(prompt) = first_prompt {
             self.first_prompts.push((reviewer, prompt));
         }
         self.launch_fresh(reviewer, now, out);
@@ -665,7 +705,7 @@ impl AppCore {
         };
         if streak >= SETTLE_PROBES {
             self.probes.retain(|p| p.run != id);
-            self.settled(id, &found.first_line, now, out);
+            self.settled(id, &found, now, out);
         }
     }
 
@@ -832,8 +872,11 @@ impl AppCore {
     }
 
     /// The awaited file stopped changing: record what it says and move
-    /// the run along.
-    fn settled(&mut self, id: WorkflowId, first_line: &str, now: Clock, out: &mut Out) {
+    /// the run along. A reviewer's round asks for changes when its first
+    /// line is not the no-feedback line, or, on a run that gave it the
+    /// owner's notes, when it reports one `not done` (the round is held
+    /// open whatever its first line says).
+    fn settled(&mut self, id: WorkflowId, found: &Probed, now: Clock, out: &mut Out) {
         let Some(run) = self.workflow(id).cloned() else {
             return;
         };
@@ -843,7 +886,8 @@ impl AppCore {
         };
         match run.state {
             RunState::AwaitingFeedback => {
-                let verdict = if first_line.trim() == def.no_feedback.trim() {
+                let held = run.owner_notes.is_some() && found.notes_not_done;
+                let verdict = if found.first_line.trim() == def.no_feedback.trim() && !held {
                     Verdict::Nothing
                 } else {
                     Verdict::Changes
@@ -859,7 +903,7 @@ impl AppCore {
                 });
                 Self::snapshot(&run, &round, out);
                 if verdict == Verdict::Changes {
-                    let prompt = def.render(&def.respond, &round, &run.plan, run.cap);
+                    let prompt = planner_prompt(&run, &def, &round);
                     self.prompt_planner(id, &prompt, Voice::Machinery, now, out);
                 }
             }
@@ -914,14 +958,15 @@ impl AppCore {
         // round's, the one it is asked to read; `{feedback}` is the new
         // file to write. A reviewer that has only seen owner rounds has
         // never read the plan, so it gets the first round's prompt.
+        let first = !reviewer_asked_before(&run, n);
         let template = match run.current() {
-            _ if !reviewer_asked_before(&run, n) => def.review_first.clone(),
+            _ if first => def.review_first.clone(),
             Some(prev) => def
                 .review_round
                 .replace("{response}", &prev.response.display().to_string()),
             None => def.review_round.clone(),
         };
-        let prompt = def.render(&template, &round, &run.plan, run.cap.max(n));
+        let prompt = reviewer_prompt(&run, &def, first, &template, &round, run.cap.max(n));
         self.edit_run(id, now, out, |r| {
             r.rounds.push(round);
             r.cap = r.cap.max(n);
@@ -1035,21 +1080,22 @@ impl AppCore {
                 }
                 let (state, agent, prompt) = match round.verdict {
                     None => {
-                        let template = if reviewer_asked_before(&run, round.n) {
-                            &def.review_round
-                        } else {
+                        let first = !reviewer_asked_before(&run, round.n);
+                        let template = if first {
                             &def.review_first
+                        } else {
+                            &def.review_round
                         };
                         (
                             RunState::AwaitingFeedback,
                             run.reviewer,
-                            def.render(template, &round, &run.plan, run.cap),
+                            reviewer_prompt(&run, &def, first, template, &round, run.cap),
                         )
                     }
                     Some(Verdict::Changes) if !round.responded => (
                         RunState::AwaitingResponse,
                         run.planner.unwrap_or(run.reviewer),
-                        respond_prompt(&def, &round, &run.plan, run.cap),
+                        planner_prompt(&run, &def, &round),
                     ),
                     Some(_) => {
                         self.next_review_round(id, now, out);

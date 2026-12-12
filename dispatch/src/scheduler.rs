@@ -9921,11 +9921,13 @@ impl Runner {
         };
         // Rendered before anything is written, so a template naming a
         // decision with no value holds the ticket at no cost.
-        let definition = match definition_of(&reviewer_name, review.clone(), &vars_for(t, p, lane))
-        {
+        let vars = vars_for(t, p, lane);
+        let definition = match definition_of(&reviewer_name, review.clone(), &vars) {
             Ok(definition) => definition,
             Err(e) => return self.park(t, ps, &format!("stage {}: {e:#}", stage.name), now_ms),
         };
+        let owner_notes =
+            plan_review_notes(t, p, &vars, lane, &stage.name, &review, &reviewer_name);
         let dir = self.attempt_dir(t, &stage.name, n, ctx)?;
         let copy = dir.join(format!("{subject}.md"));
         std::fs::copy(&source.path, &copy)
@@ -9974,6 +9976,7 @@ impl Runner {
                 reviewer_args,
                 owner_round: source.owner.as_ref().map(|o| o.text.clone()),
                 dispatch_role: Some(wire::DispatchRole::Unattended),
+                owner_notes,
             },
             now_ms,
         )?;
@@ -10166,7 +10169,27 @@ impl Runner {
         } else {
             format!("hit its cap of {} rounds", view.cap)
         };
+        let report = a
+            .artifacts
+            .get(&subject)
+            .filter(|_| carried_owner_notes(t, a))
+            .map(|copy| crate::review::plan_notes_report(copy))
+            .unwrap_or_default();
         if p.dial("finalize") == "auto" {
+            // The report quotes the reviewer, so the line names only
+            // where to read it.
+            if !report.is_empty() {
+                log::warn!(
+                    "ticket {} {}/{}: finalized unasked though the last review round reports owner's notes not done or not checked, or no report; see the rounds beside {}",
+                    t.id,
+                    a.stage,
+                    a.n,
+                    a.artifacts
+                        .get(&subject)
+                        .map(|c| c.display().to_string())
+                        .unwrap_or_default()
+                );
+            }
             self.send(
                 t,
                 ps,
@@ -10193,7 +10216,7 @@ impl Runner {
                 kind: DecisionKind::Permission,
                 question: format!(
                     "The review of {subject} {how}. The reviewed copy is {copy}. \
-                     Finalize it, or revise with --note?"
+                     Finalize it, or revise with --note?{report}"
                 ),
                 options: &["finalize", "revise", "park"],
                 recommendation: Some("finalize".into()),
@@ -13971,6 +13994,45 @@ fn settle_seen(mtime_ms: u64, len: u64, settle: &mut Option<Settle>) -> bool {
         };
     }
     entry.polls >= SETTLE_POLLS
+}
+
+/// The owner's notes plan review stage `stage`'s reviewer `reviewer` is
+/// given, from the unrendered templates of `review`, so the definition,
+/// its name and its hash are what they were without the notes.
+fn plan_review_notes(
+    t: &Ticket,
+    p: &Pipeline,
+    vars: &Vars,
+    lane: Option<&str>,
+    stage: &str,
+    review: &crate::pipeline::Review,
+    reviewer: &str,
+) -> Option<wire::OwnerNotes> {
+    crate::review::plan_owner_notes(
+        &crate::review::forward_notes(t, p, vars, lane, stage),
+        &review.review_first,
+        &review.review_round,
+        reviewer,
+    )
+}
+
+/// Whether attempt `a`'s run was started with the owner's notes: its
+/// ledger's `run` request carried them, so what was sent is what is
+/// judged, never a recomputation.
+fn carried_owner_notes(t: &Ticket, a: &Attempt) -> bool {
+    t.ledger.iter().any(|o| {
+        o.intent == "run"
+            && o.attempt
+                .as_ref()
+                .is_some_and(|(stage, n)| *stage == a.stage && *n == a.n)
+            && matches!(
+                &o.body,
+                Some(Body::WorkflowStart {
+                    owner_notes: Some(_),
+                    ..
+                })
+            )
+    })
 }
 
 /// The definition a reviewer operator installs, with Dispatch's
