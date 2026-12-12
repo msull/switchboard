@@ -2485,10 +2485,11 @@ impl Runner {
             .operators
             .get(operator)
             .map_or("", |o| o.guidance.as_str());
-        let mut prompt = match guidance_prelude(guidance, &vars) {
-            Ok(prompt) => prompt,
+        let mut prompt = rebase_notes(t, p, Some(&name), Rebaser::Refresh);
+        match guidance_prelude(guidance, &vars) {
+            Ok(guidance) => prompt.push_str(&guidance),
             Err(e) => return self.fail_unrendered(t, ps, (REFRESH, &name), n, &e, now_ms),
-        };
+        }
         let plan = plan_clause(t, p, Some(&name));
         let rebase = rebase_clause(t, p, Some(&name), onto);
         let checks = p
@@ -8455,12 +8456,18 @@ impl Runner {
         let rebase = rebase_clause(t, p, lane, &base);
         let mut vars = vars_for(t, p, lane);
         vars.set("notes", notes.display().to_string());
-        let mut prompt = match guidance_prelude(&p.operators[&operator].guidance, &vars) {
-            Ok(prompt) => prompt,
+        // Only a rebase reads the owner's `recheck` notes; a fixer's
+        // work is the failing checks.
+        let mut prompt = match remedy {
+            Remedy::Rebase => rebase_notes(t, p, lane, Rebaser::PullRequest),
+            Remedy::Fix(..) => String::new(),
+        };
+        match guidance_prelude(&p.operators[&operator].guidance, &vars) {
+            Ok(guidance) => prompt.push_str(&guidance),
             Err(err) => {
                 return self.fail_unrendered(t, ps, (&a.stage, &a.context), n, &err, now_ms);
             }
-        };
+        }
         let plan = plan_clause(t, p, lane);
         let branch = lane_record.map_or("", |l| l.branch.as_str());
         let _ = write!(
@@ -11568,7 +11575,7 @@ fn recheck_pr(t: &mut Ticket, attempt: Option<&(String, u32)>) {
 }
 
 /// Whether the stage is a `pr-merged` watch.
-fn is_merge_watch(stage: &Stage) -> bool {
+pub(crate) fn is_merge_watch(stage: &Stage) -> bool {
     matches!(&stage.gate, Some(Gate::External { check, .. }) if check == "pr-merged")
 }
 
@@ -12911,7 +12918,7 @@ fn refresh_runs_at(p: &Pipeline, k: usize) -> bool {
 }
 
 /// The nearest stage before `stage` that reads a pull request's checks.
-fn checks_before(p: &Pipeline, stage: usize) -> Option<usize> {
+pub(crate) fn checks_before(p: &Pipeline, stage: usize) -> Option<usize> {
     p.stages.iter().take(stage).rposition(reads_pr)
 }
 
@@ -14632,20 +14639,12 @@ pub(crate) struct AnsweredNote {
 /// writes are; a later answer (a gate asked again after a `rerun`) takes
 /// over from an earlier one, note and all.
 pub(crate) fn newest_answers(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vec<AnsweredNote> {
-    let seen = |d: &Decision| {
-        d.attempt.as_ref().is_none_or(|(stage, n)| {
-            t.attempts
-                .iter()
-                .find(|a| &a.stage == stage && a.n == *n)
-                .is_none_or(|a| visible(p, lane, a))
-        })
-    };
     decision_names_of(p)
         .into_iter()
         .filter_map(|name| {
             t.decisions
                 .iter()
-                .filter(|d| d.name == name && seen(d))
+                .filter(|d| d.name == name && seen_by(t, p, lane, d))
                 .filter_map(|d| match &d.state {
                     DecisionState::Answered {
                         answer,
@@ -14665,6 +14664,86 @@ pub(crate) fn newest_answers(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Ve
                 })
         })
         .collect()
+}
+
+/// Whether a reader in `lane` sees decision `d`: one about an attempt
+/// is seen where that attempt's writes are, one about none everywhere.
+fn seen_by(t: &Ticket, p: &Pipeline, lane: Option<&str>, d: &Decision) -> bool {
+    d.attempt.as_ref().is_none_or(|(stage, n)| {
+        t.attempts
+            .iter()
+            .find(|a| &a.stage == stage && a.n == *n)
+            .is_none_or(|a| visible(p, lane, a))
+    })
+}
+
+/// Which rebaser asks for the owner's `recheck` notes, since each
+/// spends a note differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rebaser {
+    /// The refresh's, started when a bring-up of the lane stops on a
+    /// conflict.
+    Refresh,
+    /// The pull request's, started when a provider reads it as
+    /// conflicting.
+    PullRequest,
+}
+
+/// The notes the owner gave with a `recheck` that a rebaser in `lane`
+/// reads, as the paragraph at the very top of its prompt, under the
+/// same opening line as a forward note (spike
+/// 20261204-0515-note-heading). For each decision name, the newest
+/// decision of it this lane sees is taken in any state, so a question
+/// asked again spends the note; it counts only when answered with a
+/// note `NoteUse::Rebase` reads. The refresh's rebaser reads it until
+/// the lane is brought up after the answer; the pull request's reads
+/// it after a clean bring-up on the same trip, since that is when it
+/// follows, but a `refresh` answer only while the ticket is still at
+/// the stage it was asked at. A `refresh` question has no lane, so its
+/// note carries the question, which names the lane it was about.
+/// Empty when there is none.
+pub(crate) fn rebase_notes(t: &Ticket, p: &Pipeline, lane: Option<&str>, by: Rebaser) -> String {
+    let refreshed = lane
+        .and_then(|l| t.lanes.iter().find(|x| x.name == l))
+        .and_then(|l| l.refreshed.as_ref())
+        .map(|r| r.at_ms);
+    let here = p.stages.get(t.stage).map(|s| s.name.as_str());
+    decision_names_of(p)
+        .into_iter()
+        .filter_map(|name| {
+            t.decisions
+                .iter()
+                .rfind(|d| d.name == name && seen_by(t, p, lane, d))
+        })
+        .filter_map(|d| match &d.state {
+            DecisionState::Answered {
+                answer,
+                note: Some(note),
+                at_ms,
+                ..
+            } if crate::note_use(&d.name, answer) == crate::NoteUse::Rebase
+                && !note.trim().is_empty() =>
+            {
+                Some((d, note.trim(), *at_ms))
+            }
+            _ => None,
+        })
+        .filter(|(d, _, at_ms)| match by {
+            Rebaser::Refresh => refreshed.is_none_or(|r| r < *at_ms),
+            Rebaser::PullRequest => d.name != REFRESH || here == Some(d.stage.as_str()),
+        })
+        .fold(String::new(), |mut out, (d, note, _)| {
+            let _ = write!(out, "The owner said, when answering {}:\n\n", d.name);
+            if d.name == REFRESH {
+                let _ = write!(
+                    out,
+                    "The question it answered, which may be about another lane: {}\n\n",
+                    d.question.trim()
+                );
+            }
+            let _ = write!(out, "{note}\n\n");
+            out
+        })
 }
 
 /// The summary of the newest completed code review a reader in `lane`
@@ -14689,18 +14768,35 @@ fn review_summary<'a>(t: &'a Ticket, p: &Pipeline, lane: Option<&str>) -> Option
 /// reworded: spike 20261204-0515-note-heading showed an agent attends
 /// to a note opened this way. Empty when there is none.
 fn owner_notes_prelude(t: &Ticket, p: &Pipeline, stage: &Stage, lane: Option<&str>) -> String {
-    newest_answers(t, p, lane)
+    // A root or joined reader does not see a gate asked about a per-lane
+    // attempt, so each chosen lane's answers are read too, and headed
+    // with the lane when the root does not see them.
+    let mut answers: Vec<(Option<&str>, AnsweredNote)> = newest_answers(t, p, lane)
         .into_iter()
-        .filter(|a| !a.note.trim().is_empty())
-        .filter(|a| crate::note_use(&a.name, &a.answer) == crate::NoteUse::Forward)
-        .filter(|a| {
-            p.default_note_stage(&a.stage, &a.name)
+        .map(|a| (None, a))
+        .collect();
+    if lane.is_none() {
+        for l in t.lanes.iter().filter(|l| l.chosen) {
+            for a in newest_answers(t, p, Some(&l.name)) {
+                if !answers.iter().any(|(_, x)| *x == a) {
+                    answers.push((Some(l.name.as_str()), a));
+                }
+            }
+        }
+    }
+    answers
+        .into_iter()
+        .filter(|(_, a)| !a.note.trim().is_empty())
+        .filter(|(_, a)| crate::note_use(&a.name, &a.answer) == crate::NoteUse::Forward)
+        .filter(|(_, a)| {
+            p.default_note_stage(&a.stage, &a.name, &a.answer)
                 .is_some_and(|s| s.name == stage.name)
         })
-        .fold(String::new(), |mut out, a| {
+        .fold(String::new(), |mut out, (from, a)| {
+            let lane = from.map(|l| format!(" ({l})")).unwrap_or_default();
             let _ = write!(
                 out,
-                "The owner said, when answering {}:\n\n{}\n\n",
+                "The owner said, when answering {}{lane}:\n\n{}\n\n",
                 a.name,
                 a.note.trim()
             );
@@ -16950,6 +17046,206 @@ gate = {{ kind = "command", argv = ["true"], in = "lane" }}
         );
         let prompt = implement_prompt(&t, &p);
         assert_eq!(prompt, "Implement it. Owner: Add a done tap.");
+    }
+
+    /// A chosen lane's record, as a test ticket needs it.
+    fn chosen_lane(name: &str) -> LaneRecord {
+        LaneRecord {
+            name: name.into(),
+            worktree: PathBuf::from(format!("/wt/{name}")),
+            branch: "dispatch/1-x".into(),
+            project: None,
+            chosen: true,
+            setup_done: false,
+            base_sha: None,
+            refreshed: None,
+            pushed: None,
+            removed: false,
+            conflict: None,
+        }
+    }
+
+    #[test]
+    fn a_per_lane_gate_s_note_opens_a_joined_stage_s_prompt_headed_with_its_lane() {
+        let p = crate::pipeline::two_lanes(
+            r#"
+[[stages]]
+name = "inspect"
+context = "each"
+gate = { kind = "human", decision = "inspect" }
+
+[[stages]]
+name = "try"
+operator = "agent"
+context = "joined"
+prompt = "Try it."
+"#,
+        );
+        let mut t = crate::ticket::blank();
+        t.lanes = vec![chosen_lane("A"), chosen_lane("B")];
+        decided(
+            &mut t,
+            "inspect",
+            1,
+            "A",
+            "inspect",
+            Some(("proceed", Some("Mind the cache."), 5)),
+        );
+        // The root alone does not see a decision about A's attempt.
+        assert!(newest_answers(&t, &p, None).is_empty());
+        let prompt = stage_prompt(&t, &p, &p.stages[1], "agent", None, &BTreeMap::new(), None)
+            .unwrap()
+            .0;
+        assert_eq!(
+            prompt,
+            "The owner said, when answering inspect (A):\n\nMind the cache.\n\nTry it."
+        );
+    }
+
+    /// Two lanes, a `refresh`-running agent stage, a checks stage and a
+    /// merge watch, with a rebaser.
+    fn rebased_pipeline() -> Pipeline {
+        crate::pipeline::two_lanes(
+            r#"
+[policy]
+rebaser = "agent"
+
+[[stages]]
+name = "implement"
+operator = "agent"
+context = "each"
+prompt = "Implement it."
+
+[[stages]]
+name = "checks"
+context = "each"
+gate = { kind = "external", check = "pr-checks" }
+
+[[stages]]
+name = "watch"
+context = "each"
+gate = { kind = "external", check = "pr-merged" }
+"#,
+        )
+    }
+
+    /// A `refresh` question asked at stage `at` about no attempt, as
+    /// `ask_refresh` asks it, answered `recheck` with `note` at `at_ms`.
+    fn refresh_answered(t: &mut Ticket, at: &str, question: &str, note: &str, at_ms: u64) {
+        let mut d = new_decision(
+            t,
+            Ask {
+                stage: at,
+                name: REFRESH,
+                kind: DecisionKind::Permission,
+                question: question.into(),
+                options: &["recheck", "park"],
+                recommendation: None,
+                attempt: None,
+            },
+            0,
+        );
+        d.state = DecisionState::Answered {
+            answer: "recheck".into(),
+            note: Some(note.into()),
+            by: "owner".into(),
+            at_ms,
+            acted: true,
+        };
+        t.decisions.push(d);
+    }
+
+    #[test]
+    fn a_merge_recheck_note_reaches_a_rebaser_until_it_is_spent() {
+        use Rebaser::{PullRequest, Refresh};
+        let p = rebased_pipeline();
+        let mut t = crate::ticket::blank();
+        t.lanes = vec![chosen_lane("A"), chosen_lane("B")];
+        t.stage = 1;
+        decided(
+            &mut t,
+            "watch",
+            1,
+            "A",
+            DEFAULT_MERGE,
+            Some(("recheck", Some("Keep both toggles.\n"), 10)),
+        );
+        let want = "The owner said, when answering merge:\n\nKeep both toggles.\n\n";
+        assert_eq!(rebase_notes(&t, &p, Some("A"), Refresh), want);
+        assert_eq!(rebase_notes(&t, &p, Some("A"), PullRequest), want);
+        // Another lane does not see A's merge question.
+        assert_eq!(rebase_notes(&t, &p, Some("B"), Refresh), "");
+
+        // A bring-up after the answer spends it for the refresh's
+        // rebaser; the pull request's follows a clean one and still
+        // reads it.
+        t.lanes[0].refreshed = Some(Refreshed {
+            from: "a".into(),
+            to: "b".into(),
+            commits: true,
+            notes: None,
+            at_ms: 20,
+            conflict: None,
+            after: None,
+        });
+        assert_eq!(rebase_notes(&t, &p, Some("A"), Refresh), "");
+        assert_eq!(rebase_notes(&t, &p, Some("A"), PullRequest), want);
+        // One from before the answer does not.
+        t.lanes[0].refreshed.as_mut().unwrap().at_ms = 5;
+        assert_eq!(rebase_notes(&t, &p, Some("A"), Refresh), want);
+
+        // The question asked again spends it for both.
+        decided(&mut t, "watch", 2, "A", DEFAULT_MERGE, None);
+        assert_eq!(rebase_notes(&t, &p, Some("A"), Refresh), "");
+        assert_eq!(rebase_notes(&t, &p, Some("A"), PullRequest), "");
+
+        // A blank note, or a `park`, gives nothing.
+        let mut t = crate::ticket::blank();
+        t.lanes = vec![chosen_lane("A")];
+        decided(
+            &mut t,
+            "watch",
+            1,
+            "A",
+            DEFAULT_MERGE,
+            Some(("recheck", Some("  \n"), 10)),
+        );
+        assert_eq!(rebase_notes(&t, &p, Some("A"), Refresh), "");
+        decided(
+            &mut t,
+            "watch",
+            2,
+            "A",
+            DEFAULT_MERGE,
+            Some(("park", Some("why"), 11)),
+        );
+        assert_eq!(rebase_notes(&t, &p, Some("A"), PullRequest), "");
+    }
+
+    #[test]
+    fn a_refresh_recheck_note_carries_its_question_and_is_spent_off_its_stage() {
+        use Rebaser::{PullRequest, Refresh};
+        let p = rebased_pipeline();
+        let mut t = crate::ticket::blank();
+        t.lanes = vec![chosen_lane("A"), chosen_lane("B")];
+        t.stage = 1;
+        refresh_answered(
+            &mut t,
+            "checks",
+            "checks (B): the rebase stops on src/x.rs",
+            "Take main's side in x.rs.",
+            10,
+        );
+        let want = "The owner said, when answering refresh:\n\nThe question it answered, which may be about another lane: checks (B): the rebase stops on src/x.rs\n\nTake main's side in x.rs.\n\n";
+        // Any lane's rebaser reads it: the question has no lane.
+        assert_eq!(rebase_notes(&t, &p, Some("A"), Refresh), want);
+        assert_eq!(rebase_notes(&t, &p, Some("B"), Refresh), want);
+        assert_eq!(rebase_notes(&t, &p, Some("B"), PullRequest), want);
+        // Past the stage it was asked at, the pull request's rebaser does
+        // not read it; the refresh's still does until a bring-up.
+        t.stage = 2;
+        assert_eq!(rebase_notes(&t, &p, Some("B"), PullRequest), "");
+        assert_eq!(rebase_notes(&t, &p, Some("B"), Refresh), want);
     }
 
     #[test]

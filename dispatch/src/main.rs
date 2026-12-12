@@ -2278,7 +2278,7 @@ prompt = "p {decisions.lead.note}"
         };
         assert_eq!(
             p.note_clause(&d, "proceed", Some("x")),
-            "; note goes to: plan"
+            "; note goes to: plan (no review holds the branch to it)"
         );
         assert_eq!(
             p.note_clause(&d, "park", Some("x")),

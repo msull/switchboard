@@ -68,12 +68,15 @@ fn decision_words(name: &str) -> Option<&'static str> {
             "`rerun` runs a failed or cancelled attempt again and spends an agent run; \
              `check` runs only its checks again; `keep` keeps a rewritten history"
         }
-        "pr" => "`recheck` looks for the attempt's pull request again",
+        "pr" => "`recheck` looks for the attempt's pull request again; it takes no note",
         "branch" => {
             "`reuse` checks out an earlier ticket's branch as it is; `fresh` renames it and cuts a new one"
         }
         "lanes" => "the lanes the ticket works in, joined by commas",
-        "refresh" => "`recheck` brings the lanes up to their bases again",
+        "refresh" => {
+            "`recheck` brings the lanes up to their bases again; a note on it reaches only a \
+             rebaser a conflict starts"
+        }
         "base" => {
             "a base taken with `take --base` moved, merged or went away: `move` records the \
              branch the question names as the base and rebases only the ticket's own commits \
@@ -82,7 +85,8 @@ fn decision_words(name: &str) -> Option<&'static str> {
         }
         "merge" => {
             "`recheck` sends the ticket back through the `pr-checks` stage before it to bring \
-             the branch up and read the checks again; `park` stops it; you never merge"
+             the branch up and read the checks again, and a note on it reaches only a rebaser \
+             a conflict starts; `park` stops it; you never merge"
         }
         _ => return None,
     })
@@ -103,9 +107,10 @@ stage's services are stopped and started again first and nothing is deployed aga
 when the work could not be judged, for example when the notes' first line, shown in the \
 question, says nothing could be tested. `park` stops the ticket. A merge gate's lists \
 `recheck`, which sends the ticket back through the `pr-checks` stage before it, and `park`. \
-A note on `proceed` or `done` goes to the next agent stage and the code reviewers, and is \
-refused where no code review follows the gate and no later stage names the note; a note on \
-`park` is read by no agent.";
+A note on `proceed` or `done` goes to the next agent stage and any later code review, and is \
+refused only where nothing after the gate could read it. A note on a merge gate's or a \
+`refresh` `recheck` reaches only a rebaser a conflict starts. A note on `park` is read by no \
+agent.";
 
 /// The seed: everything the session needs to start, written to
 /// `seed.md`. Pure: the caller gives the paths, and `ask` when

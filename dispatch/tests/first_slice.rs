@@ -1537,6 +1537,138 @@ fn a_conflicting_pr_is_rebased_by_a_clone_of_the_implementer() {
     );
 }
 
+/// The newest prompt a cloned session named `name` was started with.
+fn last_clone_prompt_of(env: &Env, name: &str) -> String {
+    env.sb()
+        .calls
+        .iter()
+        .rev()
+        .find_map(|r| match &r.body {
+            Body::SessionClone {
+                prompt, name: n, ..
+            } if n == name => Some(prompt.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// A note on `proceed` at a gate with an agent stage after it and no
+/// code review reaches that agent: it opens its prompt, and the answer
+/// says nothing holds the branch to it.
+#[test]
+fn a_proceed_note_opens_the_next_agent_s_prompt_with_no_review_after_it() {
+    let mut env = Env::new();
+    let path = env.data.pipeline(PROJECT);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let ready = "[[stages]]\nname = \"ready\"\n";
+    assert!(text.contains(ready));
+    let text = text
+        .replace(
+            ready,
+            &format!(
+                "[[stages]]\nname = \"push\"\noperator = \"pusher\"\ncontext = \"each\"\nwrites = [\"notes\"]\nprompt = \"Push {{branch}}.\"\n\n{ready}"
+            ),
+        )
+        .replace(
+            "[operators.rebaser]",
+            "[operators.pusher]\nkind = \"claude\"\n\n[operators.rebaser]",
+        );
+    std::fs::write(&path, text).unwrap();
+    let id = at_inspect(&mut env);
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "inspect")
+        .unwrap();
+    let now = env.tick();
+    // Refused before: nothing after `inspect` named the note or
+    // reviewed the work.
+    env.runner
+        .decide(&id, &d.id, "proceed", Some("Push it as a draft."), now)
+        .unwrap();
+    env.steps_until(&id, "the push agent", |t, _| {
+        t.attempts_of("push").any(|a| a.session.is_some())
+    });
+    let prompt = last_prompt_of(&env, "pusher");
+    assert!(
+        prompt
+            .starts_with("The owner said, when answering inspect:\n\nPush it as a draft.\n\nPush "),
+        "{prompt}"
+    );
+}
+
+/// A `recheck` on the merge decision, with a note, and a base that
+/// moved into a conflict: the trip back to `ready` starts the refresh's
+/// rebaser, and its prompt opens with the note.
+#[test]
+fn a_merge_recheck_note_opens_the_refresh_rebaser_s_prompt() {
+    let mut env = Env::new();
+    let (id, tree) = reviewed_at_inspect(&mut env);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    env.inspect(&id, "proceed", None);
+    env.steps_until_aged(&id, "the merge decision", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "merge")
+    });
+    base_moves(&env, &tree, &["src/a.rs"]);
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.rebase_conflicts.push(tree.clone());
+        repo.conflicting
+            .insert(tree.clone(), vec!["pick0001".into()]);
+    }
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "merge")
+        .unwrap();
+    let now = env.tick();
+    env.runner
+        .decide(&id, &d.id, "recheck", Some("Keep both toggles."), now)
+        .unwrap();
+    rebaser_started(&mut env, &id);
+    let prompt = last_clone_prompt_of(&env, "rebaser");
+    assert!(
+        prompt.starts_with(
+            "The owner said, when answering merge:\n\nKeep both toggles.\n\nRebase carefully on "
+        ),
+        "{prompt}"
+    );
+}
+
+/// A `recheck` on the merge decision, with a note, whose trip back
+/// brings the branch up cleanly while the provider still reads the PR
+/// as conflicting: the pull request's rebaser starts, and its prompt
+/// opens with the note.
+#[test]
+fn a_merge_recheck_note_opens_the_pull_request_rebaser_s_prompt() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "merge")
+        .unwrap();
+    let now = env.tick();
+    env.runner
+        .decide(&id, &d.id, "recheck", Some("Keep both toggles."), now)
+        .unwrap();
+    env.pr_is_with(&id, "base0000", "open", Checks::Passed, Some("conflicting"));
+    env.wait(PR_POLL_MS);
+    env.steps_until(&id, "the rebaser", |t, _| {
+        t.attempts_of("ready")
+            .any(|a| a.kind == AttemptKind::Agent && a.session.is_some())
+    });
+    let prompt = last_clone_prompt_of(&env, "rebaser");
+    assert!(
+        prompt.starts_with(
+            "The owner said, when answering merge:\n\nKeep both toggles.\n\nRebase carefully on "
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("--force-with-lease"), "{prompt}");
+}
+
 /// A rebaser that could not start (no transcript to clone) is a rerun
 /// question, counts as nothing, and runs once the answer is given.
 #[test]

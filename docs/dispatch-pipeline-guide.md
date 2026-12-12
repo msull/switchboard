@@ -683,19 +683,20 @@ A file that sets a dial other than `ask` for a human gate's decision is
 refused at take and at restart, naming the stage; `lanes` is the one
 exception.
 **Where a note on `proceed` or `done` goes.** A note given with a
-gate's forward answer (`proceed`, `done`, a plan's `finalize`) goes,
-with no template naming it, to the top of the first agent stage after
-the gate, under `The owner said, when answering <name>:`, at every
-launch of that stage until a newer answer replaces it; and to every
-code review stage after the gate, whose reviewers report each point of
-it as done, not done or not checked. A stage that names
-`{decisions.<name>.note}` gets it where it names it, not twice. Where no
-later stage names it and no code review follows (a `try` gate at the
-end, or one followed only by a stage that pushes the branch), the note
-is refused with what to answer instead (the first agent stage after the
-gate does not get it either), and `dispatch check` warns of the gate:
-give the note to a stage with `{decisions.<name>.note}` if you want one
-there.
+gate's `proceed` or `done` goes, with no template naming it, to the
+top of the first agent stage after the gate, under `The owner said,
+when answering <name>:`, at every launch of that stage until a newer
+answer replaces it; and to every code review stage after the gate,
+whose reviewers report each point of it as done, not done or not
+checked. A stage that names `{decisions.<name>.note}` gets it where it
+names it, not twice. With no code review after the gate the note is
+still accepted, and the route the answer reports ends in `(no review
+holds the branch to it)`. It is refused, with what to answer instead,
+only where no later stage is an agent stage, a code review or names it
+(a `try` gate at the end, or one followed only by a stage that pushes
+the branch), and `dispatch check` warns of such a gate. A plan's
+`finalize` note goes to the same places but is refused unless a later
+stage names it or a code review follows.
 Every `{decisions.<name>}` must name a decision some gate of the file
 or Dispatch itself asks, or a take of the file is refused. A ticket
 taken before the stage was added gets it only through `dispatch

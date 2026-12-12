@@ -503,16 +503,23 @@ What a note does depends on the answer it is given with:
 
 | Answer | The note |
 |---|---|
-| `finalize` on `finalize`, `continue` on `paused`, `proceed` or `done` on a gate | goes forward: to the top of the next agent stage's prompt (or where a later stage names `{decisions.<name>.note}`) and to every later code review, whose reviewers hold the branch to it; refused, with what to answer instead, when no code review follows and no later stage names it (an agent stage alone does not count) |
+| `proceed` or `done` on a gate | goes forward: to the top of the next agent stage's prompt (or where a later stage names `{decisions.<name>.note}`) and to every later code review, whose reviewers hold the branch to it; with no review after the gate the route says `(no review holds the branch to it)`; refused, with what to answer instead, only when no later stage is an agent stage, a code review or names it |
+| `finalize` on `finalize`, `continue` on `paused` | goes forward the same way, but is refused when no code review follows and no later stage names it (the next agent stage alone does not count) |
+| `recheck` on `refresh` or a merge decision | reaches only a rebaser, and only if a conflict starts one: the refresh's when the bring-up stops, or the pull request's when the provider reads it as conflicting; it opens that rebaser's prompt. A clean rebase reads nothing. A `refresh` question names no lane, so any lane's rebaser may read it. Refused when the pipeline has no `rebaser`, `max_rebases` is 0, or a merge decision's `recheck` cannot go back through its `pr-checks` stage (an agent stage lies between) |
 | `revise` on `finalize` | is the objection the planner gets |
 | `rerun` on any decision | goes into the rerun or send-back's prompt |
 | `fix`, `accept`, `more` on a review | scopes the fix pass |
 | `park` | is saved; no agent reads it |
-| `lanes`, `check`, `keep`, `accept` on `rerun`, `recheck`, `reuse`, `fresh`, `rewrite` and `accept` on `message`, `retry`, `relaunch`, `wait`, `released` | is refused (exit 64): nothing reads it |
+| `lanes`, `check`, `keep`, `accept` on `rerun`, `recheck` on `pr` or `base`, `reuse`, `fresh`, `rewrite` and `accept` on `message`, `retry`, `relaunch`, `wait`, `released` | is refused (exit 64): nothing reads it. On `pr` the refusal names `dispatch restart <ticket> <stage> --keep --note <text>`, which does send a note to an agent |
 
 `decide` says where an accepted note went, `; note goes to: plan,
-review-code` or `; no agent reads this note`, and `show` and the
-`answered` event say the same. Code reviewers report each point of a
+review-code`, `; note goes to: pr (no review holds the branch to it)`,
+`; note goes to: a rebaser, only if one starts on a conflict (a clean
+rebase reads nothing, and no review holds the branch to it)` or `; no
+agent reads this note`, and `show` and the `answered` event say the
+same. A `refresh` note's route adds that the refresh starts no rebaser
+for a lane that has spent `max_rebases` and that any lane's rebaser may
+read it. Code reviewers report each point of a
 note under `## Owner's notes` as `done`, `not done` (also a point of the
 round) or `not checked` with a reason; the review's summary keeps the
 report, and the try gate's question lists the `not done` and `not
