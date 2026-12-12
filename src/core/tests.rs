@@ -15382,7 +15382,7 @@ mod tickets {
 
 mod window_fit {
     use super::super::window_fit::{
-        Area, Display, MAX_SURFACE_PIXELS, TITLE_BAR, first_launch, fit,
+        Area, Display, MAX_SURFACE_PIXELS, TITLE_BAR, first_launch, fit, sized,
     };
     use super::WindowFrame;
 
@@ -15410,6 +15410,45 @@ mod window_fit {
             },
             scale,
         }
+    }
+
+    #[test]
+    fn sized_takes_the_title_bar_off_the_outer_size() {
+        let laptop = display("Built-in", 0, 0, 1512, 1100, 2.0);
+        let got = sized(
+            &frame(0, 25, 1000, 700, "Built-in"),
+            (1512, 944),
+            (0, 32),
+            std::slice::from_ref(&laptop),
+        );
+        assert_eq!((got.w, got.h), (1512, 912));
+        assert_eq!((got.x, got.y), (0, 25), "already on screen, not moved");
+    }
+
+    #[test]
+    fn sized_over_the_visible_frame_is_cut_and_kept_on_screen() {
+        let small = display("Small", 0, 0, 1280, 800, 1.0);
+        let got = sized(
+            &frame(400, 300, 1000, 600, "Small"),
+            (1512, 944),
+            (0, 32),
+            std::slice::from_ref(&small),
+        );
+        assert_eq!(got.w, small.visible.w);
+        assert_eq!(got.h, small.visible.h - TITLE_BAR);
+        assert_eq!((got.x, got.y), (small.visible.x, small.visible.y));
+    }
+
+    #[test]
+    fn sized_subtracts_the_chrome_it_is_given() {
+        let big = display("Big", 0, 0, 2560, 1440, 1.0);
+        let got = sized(
+            &frame(0, 25, 1000, 700, "Big"),
+            (1200, 800),
+            (2, 28),
+            std::slice::from_ref(&big),
+        );
+        assert_eq!((got.w, got.h), (1198, 772));
     }
 
     #[test]

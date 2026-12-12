@@ -983,6 +983,15 @@ fn standing_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// The main window's outer size from a `window-size <w> <h>` line: two
+/// positive whole numbers of points.
+fn window_size(w: &str, h: &str) -> Result<(i32, i32), String> {
+    let side = |v: &str| v.parse::<i32>().ok().filter(|v| *v > 0);
+    side(w)
+        .zip(side(h))
+        .ok_or_else(|| "window-size <w> <h>".to_owned())
+}
+
 fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         ["add-project", name, root] => app.dispatch(AppAction::AddProject {
@@ -1026,6 +1035,7 @@ fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         ["files", on] => app.dispatch(AppAction::SetFilesOpen(*on == "on")),
         ["side-position", at] => app.dispatch(AppAction::SetSideLeft(*at == "left")),
         ["terminal", on] => app.ui_state.terminal_open = *on == "on",
+        ["window-size", w, h] => app.ui_state.window_size = Some(window_size(w, h)?),
         ["select-file", p, rel] => {
             let (id, root) = project(app, p)?;
             app.ui_state.files.entry(id).or_default().selected = Some(root.join(rel));

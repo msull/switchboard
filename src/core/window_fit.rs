@@ -83,6 +83,27 @@ pub fn fit(frame: &WindowFrame, displays: &[Display]) -> WindowFrame {
     fitted
 }
 
+/// `base` resized so that the window's outer size is `outer`, given the
+/// `chrome` (outer less inner) it has now, then fitted like any frame.
+/// The chrome is taken from the live window rather than `TITLE_BAR`
+/// because the title bar's height is measured only on recent macOS.
+#[must_use]
+pub fn sized(
+    base: &WindowFrame,
+    outer: (i32, i32),
+    chrome: (i32, i32),
+    displays: &[Display],
+) -> WindowFrame {
+    fit(
+        &WindowFrame {
+            w: outer.0 - chrome.0,
+            h: outer.1 - chrome.1,
+            ..base.clone()
+        },
+        displays,
+    )
+}
+
 /// The frame a window opens at with nothing saved: the primary display's
 /// visible frame, as a size the app chose (and so can bound) rather than
 /// the system's zoomed state. `None` when no display is listed.

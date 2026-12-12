@@ -1,0 +1,15 @@
+[package]
+name = "window-size"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+eframe = "=0.37.0"
+raw-window-handle = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSColor", "NSResponder"] }
+
+[profile.dev]
+opt-level = 1

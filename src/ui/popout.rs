@@ -14,7 +14,7 @@ use egui::{Context, Key, Modifiers, Ui, ViewportBuilder, ViewportCommand, Viewpo
 const HOLD_AT_LAUNCH: Duration = Duration::from_millis(1500);
 
 use super::{DrawCtx, session, side_panel, theme, zoom};
-use crate::core::window_fit::{Display, fit};
+use crate::core::window_fit::{Display, fit, sized};
 use crate::core::{AppAction, AppCore, Popout, RecordId, SessionKind, View, WindowFrame};
 
 /// Size of a new window before it is moved or resized.
@@ -285,8 +285,9 @@ pub(super) fn settled(seen: &mut (WindowFrame, Instant), now: WindowFrame) -> bo
     seen.1.elapsed() >= SETTLE
 }
 
-/// The main window's frame, saved like a pop-out's once it settles, so
-/// the next launch opens it there.
+/// The main window's frame, saved like a pop-out's once it settles,
+/// so the next launch opens it there. A run whose script set the
+/// window's size saves nothing: that size is for the run only.
 pub fn remember_main_window(cx: &mut DrawCtx<'_>, ctx: &Context, monitor: String) {
     let factor = ctx.zoom_factor();
     let rects = ctx.input(|i| {
@@ -297,13 +298,27 @@ pub fn remember_main_window(cx: &mut DrawCtx<'_>, ctx: &Context, monitor: String
         return;
     };
     let now = frame_of(inner * factor, outer * factor, monitor);
+    let first_drawn = cx.state.first_frame.is_none();
     let first = *cx.state.first_frame.get_or_insert_with(Instant::now);
     if first.elapsed() < HOLD_AT_LAUNCH {
+        let request = cx.state.window_size.map(|outer_size| Request {
+            outer: outer_size,
+            chrome: (
+                whole(outer.width() * factor) - whole(inner.width() * factor),
+                whole(outer.height() * factor) - whole(inner.height() * factor),
+            ),
+            first_drawn,
+        });
         let displays = cx
             .state
             .displays
             .get_or_insert_with(crate::adapters::displays::displays);
-        hold_at_launch(cx.core, ctx, &now, factor, displays);
+        hold_at_launch(cx.core, ctx, &now, factor, displays, request);
+        return;
+    }
+    // Returning before `main_frame` is filled also keeps the quit path
+    // from saving, since it saves only the frame last seen here.
+    if cx.state.window_size.is_some() {
         return;
     }
     let seen = cx
@@ -315,31 +330,80 @@ pub fn remember_main_window(cx: &mut DrawCtx<'_>, ctx: &Context, monitor: String
     }
 }
 
-/// The saved frame is asked for again while the window is elsewhere,
-/// in the window's own zoomed points, which is what viewport commands
-/// take.
+/// A script's request for the main window's outer size, with the
+/// chrome (outer less inner, in native points) the window has now.
+#[derive(Clone, Copy)]
+struct Request {
+    outer: (i32, i32),
+    chrome: (i32, i32),
+    /// Whether this is the first frame drawn, when a size the display
+    /// cut is reported once.
+    first_drawn: bool,
+}
+
+/// The saved frame, or the size a script asked for, is asked for again
+/// while the window is elsewhere, in the window's own zoomed points,
+/// which is what viewport commands take. The request goes into the hold
+/// rather than beside it: of two `InnerSize` commands in a frame the
+/// last wins, so a separate one would be undone by the saved frame.
 fn hold_at_launch(
     core: &AppCore,
     ctx: &Context,
     now: &WindowFrame,
     factor: f32,
     displays: &[Display],
+    request: Option<Request>,
 ) {
-    let Some(saved) = core.settings().main_window.as_ref() else {
+    let saved = core
+        .settings()
+        .main_window
+        .as_ref()
+        .filter(|s| zoom::monitor_attached(&s.monitor));
+    let Some(request) = request else {
+        let Some(saved) = saved else {
+            return;
+        };
+        // Fitted as at launch, or the hold would ask for the oversize
+        // frame again; a fitted frame fits to itself, so a window
+        // already there is left alone.
+        let saved = fit(saved, displays);
+        if saved == *now {
+            return;
+        }
+        let r = rect_of(&saved);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min / factor));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size() / factor));
+        ctx.request_repaint_after(Duration::from_millis(100));
         return;
     };
-    if !zoom::monitor_attached(&saved.monitor) {
+    let target = sized(
+        saved.unwrap_or(now),
+        request.outer,
+        request.chrome,
+        displays,
+    );
+    let got = (target.w + request.chrome.0, target.h + request.chrome.1);
+    if request.first_drawn && got != request.outer {
+        log::warn!(
+            "window-size: asked for {}x{}, the display fits {}x{}",
+            request.outer.0,
+            request.outer.1,
+            got.0,
+            got.1
+        );
+    }
+    let r = rect_of(&target);
+    if saved.is_some() {
+        if target == *now {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min / factor));
+    } else if (target.w, target.h) == (now.w, now.h) {
+        // With nothing saved the window stays where it opened: a
+        // position computed from `now` could be read on a frame whose
+        // zoom just changed, and would move it.
         return;
     }
-    // Fitted as at launch, or the hold would ask for the oversize frame
-    // again; a fitted frame fits to itself, so a window already there
-    // is left alone.
-    let saved = fit(saved, displays);
-    if saved == *now {
-        return;
-    }
-    let r = rect_of(&saved);
-    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min / factor));
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(r.size() / factor));
     ctx.request_repaint_after(Duration::from_millis(100));
 }

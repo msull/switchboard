@@ -429,6 +429,9 @@ between the running version and that one appear after the update.
   `src/script.rs` for the lines (`add-project`, `new-shell`, `new-claude`,
   `new-codex`, `new-service`, `show-board`, `show-session`, `show-document`,
   `show-file`, `files`, `side-position`, `terminal`, `select-file`,
+  `window-size <w> <h>` (the main window's outer size in points, title
+  bar included, fitted to the display; for this run only, and the run
+  saves no main window frame),
   `set-env`, `set-secret`, `dotenv`, `environment`, `config`,
   `env-setup unlock|lock`, `restart-tmux-server` (the confirmation),
   `restart-tmux-server confirm` (restarts the server and waits for the old
@@ -644,7 +647,7 @@ src/core/
   revision.rs            the read-model fingerprints behind the remote port's revision: every exported view hashed with its time-derived fields held still, and the `changed`/`removed` diff between two passes (and a record's runs as the `runs` collection)
   diff.rs                a changed file's diff as held per ticket, lane and path, when a re-read is due, which unchanged runs fold
   dispatch.rs            Dispatch as the app shows it: the runner's last status as views, decisions answered as calls, a ticket's events and full view read once per change and its timeline, a project's supervisor chip, the console session; the stale-runner rule (an older build is restarted once no attempt is open, else named and offered Restart)
-  window_fit.rs          a saved window frame fitted before a window is asked for it: to its display's visible frame and to 8192 device pixels a side; the first launch's frame from the primary display
+  window_fit.rs          a saved window frame fitted before a window is asked for it: to its display's visible frame and to 8192 device pixels a side; the first launch's frame from the primary display; the dev script's `window-size` request as a fitted frame
   tests.rs               state-transition tests for the core
 src/ports/               traits: store, host, events, agent, opener, transcript, secrets, project_config, standing (a standing agent's directory: prepare, inspect, read and write its instructions, refresh their base text), items (a standing agent's items file: load, save), round_files, artifacts, changes (a branch's commits and files over its base, one file's diff), controller, control (the operations log), dispatch (Dispatch's port), remote (the identity and paired-device files, and the Bonjour advertisement), paired_hosts (`paired_hosts.rs`: the hosts this Mac paired with as a read device, their file, and the link that looks one up, pairs, reads a ticket and follows events), updates (the release source: the newest release, its bundle fetched and checked, the swap arranged)
 src/adapters/

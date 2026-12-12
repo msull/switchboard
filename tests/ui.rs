@@ -25,7 +25,7 @@ use switchboard::core::{
     CardState, Composer, ControlAction, Definition, HandoffMode, Launch, Notice, PinTarget,
     Project, ProjectEnv, ProjectId, RecordId, ResumeHandle, Round, RunState, SessionKind,
     SessionRecord, SideTab, SpaceId, StopPending, ThemeMode, Verdict, View, VoiceSettings, Wakeup,
-    WorkflowDefinition, WorkflowId, WorkflowRun, Workspace, round_paths,
+    WindowFrame, WorkflowDefinition, WorkflowId, WorkflowRun, Workspace, round_paths,
 };
 use switchboard::ports::changes::{Changes, Commit, FileStat};
 use switchboard::ports::events::{EventKind, SessionEvent};
@@ -10530,6 +10530,124 @@ fn main_window_is_made_opaque_once_on_the_first_frame() {
     harness.step();
     assert_eq!(sent(&harness), 1);
     assert!(harness.state().ui_state.opaque_sent);
+}
+
+// ---- the window-size script line -----------------------------------------
+
+/// A harness that has run `script` with no frame state and an empty
+/// display list, so nothing depends on the machine's displays.
+fn sized_harness(script: &str) -> Harness<'static, SwitchboardApp> {
+    let (mut harness, _) = harness();
+    let state = &mut harness.state_mut().ui_state;
+    state.displays = Some(Vec::new());
+    state.first_frame = None;
+    state.main_frame = None;
+    switchboard::script::run(harness.state_mut(), script);
+    harness
+}
+
+/// One frame with the window at outer `(x, y)` and inner size `(w, h)`;
+/// the viewport commands it sent to the root. The outer rect is a title
+/// bar of 32 taller than the inner one.
+fn sized_step(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    (x, y, w, h): (f32, f32, f32, f32),
+) -> Vec<egui::ViewportCommand> {
+    let viewport = harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default();
+    viewport.outer_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(x, y),
+        egui::vec2(w, h + 32.0),
+    ));
+    viewport.inner_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(x, y + 32.0),
+        egui::vec2(w, h),
+    ));
+    harness.step();
+    harness
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|out| out.commands.clone())
+        .unwrap_or_default()
+}
+
+fn inner_sizes(commands: &[egui::ViewportCommand]) -> Vec<egui::Vec2> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::ViewportCommand::InnerSize(v) => Some(*v),
+            _ => None,
+        })
+        .collect()
+}
+
+fn outer_positions(commands: &[egui::ViewportCommand]) -> Vec<egui::Pos2> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::ViewportCommand::OuterPosition(p) => Some(*p),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn window_size_line_asks_for_the_inner_size_and_no_position_with_nothing_saved() {
+    let mut harness = sized_harness("window-size 800 600");
+    assert_eq!(harness.state().ui_state.window_size, Some((800, 600)));
+    let commands = sized_step(&mut harness, (0.0, 25.0, 1000.0, 700.0));
+    assert_eq!(inner_sizes(&commands), vec![egui::vec2(800.0, 568.0)]);
+    assert!(outer_positions(&commands).is_empty());
+    // At the size asked for, nothing more is sent.
+    let commands = sized_step(&mut harness, (0.0, 25.0, 800.0, 568.0));
+    assert!(inner_sizes(&commands).is_empty());
+    assert!(harness.state().ui_state.main_frame.is_none());
+    assert!(harness.state().core().settings().main_window.is_none());
+}
+
+#[test]
+fn window_size_line_resizes_at_the_saved_position_and_leaves_the_record() {
+    let saved = WindowFrame {
+        x: 100,
+        y: 50,
+        w: 1000,
+        h: 700,
+        monitor: String::new(),
+    };
+    let mut harness = sized_harness("window-size 800 600");
+    harness
+        .state_mut()
+        .dispatch(AppAction::MainWindowMoved(saved.clone()));
+    let commands = sized_step(&mut harness, (300.0, 200.0, 1200.0, 800.0));
+    assert_eq!(outer_positions(&commands), vec![egui::pos2(100.0, 50.0)]);
+    assert_eq!(inner_sizes(&commands), vec![egui::vec2(800.0, 568.0)]);
+    sized_step(&mut harness, (100.0, 50.0, 800.0, 568.0));
+    assert_eq!(
+        harness.state().core().settings().main_window.as_ref(),
+        Some(&saved)
+    );
+    assert!(harness.state().ui_state.main_frame.is_none());
+}
+
+#[test]
+fn window_size_line_stops_asking_after_the_launch_hold_and_saves_nothing() {
+    let mut harness = sized_harness("window-size 800 600");
+    harness.state_mut().ui_state.first_frame = Instant::now().checked_sub(Duration::from_secs(5));
+    let commands = sized_step(&mut harness, (0.0, 25.0, 1000.0, 700.0));
+    assert!(inner_sizes(&commands).is_empty());
+    assert!(harness.state().ui_state.main_frame.is_none());
+}
+
+#[test]
+fn window_size_line_refuses_sizes_that_are_not_positive_whole_numbers() {
+    for line in ["window-size 0 600", "window-size a b", "window-size -5 600"] {
+        let harness = sized_harness(line);
+        assert_eq!(harness.state().ui_state.window_size, None, "{line}");
+    }
 }
 
 // ---- the session view's height ------------------------------------------
