@@ -355,6 +355,10 @@ pub struct UiState {
     /// main window is put back at its saved frame if the system moved
     /// it (a Dock launch drags a new window onto the Dock's display).
     pub first_frame: Option<std::time::Instant>,
+    /// The main window's outer size, title bar included, in native
+    /// points, that a script line asked for: held during the launch
+    /// hold, and the run then saves no main window frame.
+    pub window_size: Option<(i32, i32)>,
     /// The widget that had focus at the end of the last frame. egui
     /// drops focus on Escape before the frame runs, so this is how the
     /// Escape that left a text field is told from one meant as Back.
@@ -486,6 +490,7 @@ impl Default for UiState {
             popout_opened: HashMap::new(),
             main_frame: None,
             first_frame: None,
+            window_size: None,
             had_focus: None,
             main_zoom: None,
             zoom_under_pointer: None,

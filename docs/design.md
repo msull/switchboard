@@ -6420,6 +6420,41 @@ Known gaps:
 - The edited-files pane needs a git checkout to show a diff, in the
   session view as in the carousel.
 
+## The script sets the window's size (2026-12-11)
+
+A `window-size <w> <h>` line in `SWITCHBOARD_SCRIPT` sets the main
+window's size for a screenshot at a known size. Spike:
+`spikes/20261212-0633-window-size`.
+
+- **Outer size.** The figures are the window's outer size in native
+  points, title bar included, which is what `screencapture -l` takes.
+  They do not change with the window's zoom.
+- **Title bar at run time.** The inner size asked for is the request
+  minus the difference between the window's outer and inner rects, read
+  each frame. `TITLE_BAR` is not used: 32 points is measured only on
+  macOS 26 and 27.
+- **Held, then let go.** The script runs before the first frame and has
+  no context, so the line only stores the request in `UiState`; the
+  launch hold (`popout.rs`) asks for it every frame for its 1.5 s, at
+  the saved position when a frame is saved on an attached display and
+  at the window's own position otherwise. It goes into the hold rather
+  than beside it, since of two `InnerSize` commands in a frame the
+  last wins. After the hold the window can be resized by hand.
+- **Never saved.** A run with the line saves no main window frame,
+  neither when the window settles nor at quit, so the next launch opens
+  as before. Pop-outs and the Dispatch window are untouched.
+- **Cut on a smaller display.** The size is fitted by `window_fit`'s
+  rules, so on a display without room the window is shorter or
+  narrower than asked, and a warning in the log names both sizes on
+  the first frame.
+
+Known gaps:
+
+- Nothing is measured on a 2x or notched display, or before macOS 26.
+  Where the title bar differs from 32, `window_fit::fit` still caps
+  with `TITLE_BAR`, so only a request over the display is off, by the
+  difference.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
