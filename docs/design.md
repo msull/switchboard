@@ -908,7 +908,9 @@ items last named: see "Active document card".
 Carousel (2026-12-10). Any set, hand or rule, can be drawn as a
 carousel instead of a grid (the header's Grid | Carousel switch,
 `SetSetLayout`): a strip naming every card in `set_cards` order (the
-shown one lit, a session that `counts_as_waiting` marked), the shown
+shown one lit, a card that waits on the owner (`card_waits`) marked: a
+session that `counts_as_waiting`, or a standing agent's items card with
+a question or to-do not yet answered, while the agent exists), the shown
 card at full size between two side panes, and a bar between each pane
 and the card. A session card is the session's own page; a file, active
 document or items card is the card the grid draws. The shown card,
@@ -941,9 +943,9 @@ disabled while it is folded or while reopening it is refused
 
 Known gaps: no game controller beyond the stick's steps; no web page
 pane (the Mac has no web view); the remote port and the headset do not
-see the view (`SetView` has no layout field); an items card is never
-marked waiting on the strip; the least widths have not yet been seen
-on the owner's display.
+see the view (`SetView` has no layout field); an items card's mark is
+not counted in the Dock badge, the rail or the switcher; the least
+widths have not yet been seen on the owner's display.
 
 ## Clone session status (2026-09-15)
 

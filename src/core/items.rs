@@ -284,6 +284,13 @@ fn one() -> u32 {
 }
 
 impl Item {
+    /// An item that waits on the owner: a question or a to-do with no
+    /// answer yet. Exactly what the board files under "Needs you".
+    #[must_use]
+    pub fn needs_owner(&self) -> bool {
+        matches!(self.state, ItemState::NeedsAnswer | ItemState::OwnerTodo) && self.answer.is_none()
+    }
+
     /// A waiting item whose due time has passed.
     #[must_use]
     pub fn is_due(&self, now: SystemTime) -> bool {

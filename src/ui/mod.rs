@@ -974,7 +974,7 @@ pub enum CarouselKey {
     ToggleLeft,
     /// Open or close the right pane.
     ToggleRight,
-    /// Show the next session waiting on the user.
+    /// Show the next card waiting on the user.
     NextWaiting,
 }
 

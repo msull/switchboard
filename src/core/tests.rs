@@ -22192,6 +22192,17 @@ mod carousel {
     /// in strip order 0, 1, 2 laid out in one row; the set shown as a
     /// carousel.
     fn three() -> (AppCore, SetId, Vec<RecordId>) {
+        build(false)
+    }
+
+    /// `three`, plus a standing agent `ops` with no session card of its
+    /// own and its items card last on the strip. Its store is empty
+    /// until a test loads one.
+    fn three_and_ops() -> (AppCore, SetId, Vec<RecordId>) {
+        build(true)
+    }
+
+    fn build(ops: bool) -> (AppCore, SetId, Vec<RecordId>) {
         let mut p = project("p");
         p.root = PathBuf::from("/work/p");
         let pid = p.id;
@@ -22200,14 +22211,24 @@ mod carousel {
             w.sessions.push(record(pid, agent(), i));
         }
         let ids: Vec<RecordId> = w.sessions.iter().map(|s| s.id).collect();
+        if ops {
+            let mut r = record(pid, agent(), 3);
+            r.cwd = PathBuf::from("/work/agents/ops");
+            r.standing = Some(crate::core::model::Standing::default());
+            w.sessions.push(r);
+        }
         let host = ids.iter().map(|id| running(*id)).collect();
         let (mut core, _) = loaded(vec![w], host);
         let set = new_set(&mut core, 2);
-        for (n, id) in ids.iter().enumerate() {
+        let mut targets: Vec<PinTarget> = ids.iter().map(|id| PinTarget::Session(*id)).collect();
+        if ops {
+            targets.push(PinTarget::StandingItems("ops".into()));
+        }
+        for (n, target) in targets.into_iter().enumerate() {
             core.dispatch(
                 AppAction::AddToWorkingSet {
                     set,
-                    target: PinTarget::Session(*id),
+                    target,
                     columns: 40,
                 },
                 Clock::at(3 + n as u64),
@@ -22531,6 +22552,147 @@ mod carousel {
         ask(&mut core, ids[0], 20);
         core.dispatch(AppAction::NextWaitingCard, Clock::at(23));
         assert_eq!(shown(&core, set), s(ids[0]));
+    }
+
+    fn ops_card() -> PinTarget {
+        PinTarget::StandingItems("ops".into())
+    }
+
+    fn open_call(title: &str, todo: bool) -> switchboard_control::ItemCall {
+        switchboard_control::ItemCall::Open {
+            parent: None,
+            title: title.into(),
+            body: String::new(),
+            options: if todo {
+                vec![]
+            } else {
+                ["east", "west"]
+                    .map(|w| switchboard_control::ItemOptionView {
+                        word: w.into(),
+                        consequence: String::new(),
+                        recommended: false,
+                    })
+                    .to_vec()
+            },
+            todo,
+            links: vec![],
+            detail: String::new(),
+        }
+    }
+
+    /// A store holding one item, opened by `call` and then changed by
+    /// `edit`.
+    fn store_of(
+        call: switchboard_control::ItemCall,
+        edit: impl FnOnce(&mut crate::core::items::Item),
+    ) -> crate::core::items::ItemStore {
+        let (mut store, _) = crate::core::items::apply(
+            &crate::core::items::ItemStore::default(),
+            call,
+            Clock::at(15).wall,
+        )
+        .expect("a valid call");
+        edit(&mut store.items[0]);
+        store
+    }
+
+    fn load_ops(core: &mut AppCore, store: crate::core::items::ItemStore, at: u64) {
+        core.dispatch(
+            AppAction::ItemsLoaded {
+                agent: "ops".into(),
+                result: Ok(Some(store)),
+            },
+            Clock::at(at),
+        );
+    }
+
+    #[test]
+    fn next_waiting_stops_on_an_items_card_that_needs_the_owner() {
+        for todo in [false, true] {
+            let (mut core, set, ids) = three_and_ops();
+            load_ops(
+                &mut core,
+                store_of(open_call("Which region?", todo), |_| {}),
+                20,
+            );
+            assert!(core.card_waits(&ops_card()));
+            core.dispatch(AppAction::NextWaitingCard, Clock::at(21));
+            assert_eq!(shown(&core, set), Some(ops_card()), "todo {todo}");
+            // Shown and alone in waiting: nothing moves.
+            core.dispatch(AppAction::NextWaitingCard, Clock::at(22));
+            assert_eq!(shown(&core, set), Some(ops_card()));
+            // With a session asking too, Y visits both and wraps.
+            ask(&mut core, ids[1], 23);
+            core.dispatch(AppAction::NextWaitingCard, Clock::at(24));
+            assert_eq!(shown(&core, set), s(ids[1]), "past the end it wraps");
+            core.dispatch(AppAction::NextWaitingCard, Clock::at(25));
+            assert_eq!(shown(&core, set), Some(ops_card()));
+        }
+    }
+
+    #[test]
+    fn an_items_card_with_nothing_for_the_owner_is_not_waiting() {
+        use crate::core::items::{AnsweredBy, ItemAnswer, ItemState, ItemStore, WaitsOn};
+        let past_due = store_of(open_call("Renew the domain", false), |i| {
+            i.state = ItemState::Waiting;
+            i.waits_on = Some(WaitsOn {
+                due: Some(Clock::at(16).wall),
+                event: None,
+                next: "renew it".into(),
+                authorized: false,
+                ticket: None,
+            });
+        });
+        let answered = store_of(open_call("Which region?", false), |i| {
+            i.answer = Some(ItemAnswer {
+                words: "west".into(),
+                by: AnsweredBy::Tapped,
+                at: Clock::at(16).wall,
+            });
+        });
+        let (dropped, _) = crate::core::items::apply(
+            &store_of(open_call("Which region?", false), |_| {}),
+            switchboard_control::ItemCall::Drop {
+                key: "D1".into(),
+                note: None,
+            },
+            Clock::at(16).wall,
+        )
+        .expect("a valid drop");
+        let needs = store_of(open_call("Which region?", false), |_| {});
+        for (store, waits) in [
+            (ItemStore::default(), false),
+            (past_due, false),
+            (answered, false),
+            (dropped, false),
+            (needs, true),
+        ] {
+            let (mut core, set, ids) = three_and_ops();
+            load_ops(&mut core, store, 20);
+            let now = Clock::at(30).wall;
+            let board = core.item_board("ops", now, now);
+            assert_eq!(core.card_waits(&ops_card()), waits);
+            assert_eq!(waits, !board.needs_you.is_empty(), "the board agrees");
+            if !waits {
+                core.dispatch(AppAction::NextWaitingCard, Clock::at(31));
+                assert_eq!(shown(&core, set), s(ids[0]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_agents_items_card_is_not_waiting() {
+        let (mut core, _, _) = three_and_ops();
+        load_ops(
+            &mut core,
+            store_of(open_call("Which region?", false), |_| {}),
+            20,
+        );
+        assert!(core.card_waits(&ops_card()));
+        let ops = core.standing_record_named("ops").expect("ops");
+        core.dispatch(AppAction::RemoveStanding(ops), Clock::at(21));
+        assert!(core.standing_items("ops").is_some(), "still in memory");
+        assert!(!core.card_waits(&ops_card()));
     }
 
     #[test]

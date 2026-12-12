@@ -587,7 +587,7 @@ impl AppCore {
     }
 
     /// From the shown card forward in strip order, wrapping, to the
-    /// first other session card that waits on the user.
+    /// first other card that waits on the user.
     fn next_waiting_card(&mut self, out: &mut Out) {
         let View::WorkingSet(set) = self.view() else {
             return;
@@ -606,10 +606,29 @@ impl AppCore {
             .unwrap_or(0);
         let next = (1..cards.len())
             .map(|k| &cards[(from + k) % cards.len()])
-            .find(|t| matches!(t, PinTarget::Session(id) if self.counts_as_waiting(*id)))
+            .find(|t| self.card_waits(t))
             .cloned();
         if let Some(target) = next {
             self.activate_card(set, target, out);
+        }
+    }
+
+    /// Whether the card `target` waits on the owner: a session that
+    /// counts as waiting, or a standing agent's items card holding a
+    /// question or to-do with no answer. The agent must still be on a
+    /// board, because a removed agent's items stay in memory until
+    /// restart.
+    #[must_use]
+    pub fn card_waits(&self, target: &PinTarget) -> bool {
+        match target {
+            PinTarget::Session(id) => self.counts_as_waiting(*id),
+            PinTarget::StandingItems(name) => {
+                self.standing_record_named(name).is_some()
+                    && self
+                        .standing_items(name)
+                        .is_some_and(|s| s.items.iter().any(super::items::Item::needs_owner))
+            }
+            PinTarget::File(..) | PinTarget::ActiveDocument => false,
         }
     }
 
