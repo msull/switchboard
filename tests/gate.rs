@@ -339,6 +339,24 @@ fn is_running(app: &SwitchboardApp, id: RecordId) -> bool {
         .is_some_and(|h| matches!(h.liveness, Liveness::Running { .. }))
 }
 
+/// Polls until the record's pane reads as running. A successful spawn
+/// leaves a placeholder that already does, so a timeout means the spawn
+/// failed or tmux lists no live pane, and the message shows which. The
+/// wait borrows `SHELL_START` as the file's generous deadline, not because
+/// it is expected to last through a shell's start.
+fn wait_shell_running(app: &mut SwitchboardApp, id: RecordId) {
+    let running = holds_within(SHELL_START, || {
+        app.poll_now();
+        is_running(app, id)
+    });
+    assert!(
+        running,
+        "timed out waiting for shell running; status: {:?}; notices: {:?}",
+        app.core().host_status(id),
+        app.core().notices()
+    );
+}
+
 fn claude_session_id(app: &SwitchboardApp, id: RecordId) -> Uuid {
     match &app.core().session(id).expect("record").resume {
         Some(ResumeHandle::ClaudeCode { session_id, .. }) => *session_id,
@@ -589,13 +607,7 @@ fn killing_the_attached_client_keeps_the_session() {
     let mut app = gate.started();
     let project = add_project(&mut app, &work);
     let id = new_session(&mut app, project, "shell", SessionKind::Shell, &work);
-    wait_until(
-        &mut app,
-        "shell running",
-        Duration::from_secs(5),
-        QUICK,
-        |app| is_running(app, id),
-    );
+    wait_shell_running(&mut app, id);
     let pid_before = match &app.core().host_status(id).unwrap().liveness {
         Liveness::Running { pid, .. } => *pid,
         other => panic!("{other:?}"),
@@ -676,13 +688,7 @@ fn repeated_return_opens_at_most_one_window_and_one_session() {
     }
     assert_eq!(gate.list().len(), 1);
 
-    wait_until(
-        &mut app,
-        "shell running",
-        Duration::from_secs(5),
-        QUICK,
-        |app| is_running(app, id),
-    );
+    wait_shell_running(&mut app, id);
     for _ in 0..2 {
         app.dispatch(AppAction::ReturnToSession(id));
     }
@@ -820,13 +826,7 @@ fn restart_reattaches_to_live_sessions() {
         let mut app = gate.started();
         let project = add_project(&mut app, &work);
         let id = new_session(&mut app, project, "shell", SessionKind::Shell, &work);
-        wait_until(
-            &mut app,
-            "shell running",
-            Duration::from_secs(5),
-            QUICK,
-            |app| is_running(app, id),
-        );
+        wait_shell_running(&mut app, id);
         // Quoting splits the typed line so only the output matches.
         let (head, tail) = marker.split_at(8);
         gate.type_line(id, &format!("echo {head}\"\"{tail}"));

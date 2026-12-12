@@ -14894,21 +14894,24 @@ impl Cli {
 }
 
 /// Issue 8 taken by another process once a removal is stopped at
-/// `gate`, which it then lets go: the thread returns the new ticket's id
-/// and how long the take took.
-fn take_in_the_gap(
-    gate: &Arc<Gate>,
-    cli: Cli,
-    now: u64,
-) -> std::thread::JoinHandle<(String, std::time::Duration)> {
+/// `gate`, which it then lets go: the thread returns the new ticket's id.
+///
+/// The order is proved by the gate, not by a clock. The only `release`
+/// is this thread's, after `take_issue` returns, so a take that waited
+/// for the removal could never return while the removal is stopped:
+/// `Gate::pass` would panic after its limit ("a gate was never
+/// released") and nothing in `dispatch/src` catches that, so the test
+/// fails. That holds for the likeliest bug, the writer lock kept across
+/// the removal: the take blocks on the lock (two handles in one process
+/// do contend) until the panic drops it. A wall-clock cap on the take
+/// would add nothing to the order and fails when a busy machine is slow.
+fn take_in_the_gap(gate: &Arc<Gate>, cli: Cli, now: u64) -> std::thread::JoinHandle<String> {
     let gate = Arc::clone(gate);
     std::thread::spawn(move || {
         gate.wait_entered();
-        let started = std::time::Instant::now();
         let b = take_issue(&mut cli.runner(), &cli.data, 8, now + 500).unwrap();
-        let took = started.elapsed();
         gate.release();
-        (b.id, took)
+        b.id
     })
 }
 
@@ -14929,8 +14932,7 @@ fn a_take_during_a_long_tree_removal_returns_at_once_and_runs_next_pass() {
     let cli = Cli::of(&env);
     let taker = take_in_the_gap(&gate, cli, env.now);
     env.step();
-    let (b, took) = taker.join().unwrap();
-    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+    let b = taker.join().unwrap();
     let t = env.ticket(&a);
     assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
     let ps = env.runner.load_project(PROJECT).unwrap();
@@ -14951,8 +14953,7 @@ fn a_take_while_the_last_stage_closes_the_ticket_is_kept() {
     let cli = Cli::of(&env);
     let taker = take_in_the_gap(&gate, cli, env.now);
     env.steps_until(&id, "the ticket closing", |t, _| !t.active());
-    let (b, took) = taker.join().unwrap();
-    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+    let b = taker.join().unwrap();
     let t = env.ticket(&id);
     assert!(
         matches!(&t.state, TicketState::Closed { reason } if reason == "every stage is done"),

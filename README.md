@@ -848,7 +848,9 @@ A confined check's exit gets the longer `poll_within` deadline in
 `git.rs`, because the sandbox wrapper's `log show` queries ride on it.
 Dispatch's integration tests skip the device flush
 (`store::skip_fsync_for_tests`) and move time with `Env::wait` rather
-than stepping through it.
+than stepping through it. A test that says something does not wait for
+slow work holds that work at a gate and asserts the order, never a
+duration.
 
 Tests that hit real services (a model, a paid API) go in their own
 `tests/*.rs` file, marked `#[ignore]`, with the command to run them
