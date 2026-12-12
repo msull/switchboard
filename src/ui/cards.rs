@@ -340,33 +340,43 @@ fn clamp_lines(ui: &Ui, text: &str, style: &egui::TextStyle, lines: usize) -> St
 /// The action row: ghost buttons flush left, destructive ones last in
 /// neutral.
 pub(super) fn actions(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, running: bool) {
-    ui.horizontal(|ui| {
-        super::action_spacing(ui);
-        let id = record.id;
-        match record.kind {
-            SessionKind::Agent(_) | SessionKind::Shell => {
-                if running {
-                    if theme::ghost(ui, "Open").clicked() {
-                        cx.dispatch(AppAction::ReturnToSession(id));
-                    }
-                    if theme::ghost_muted(ui, "Kill").clicked() {
-                        cx.dispatch(AppAction::KillSession(id));
-                    }
-                } else {
-                    if theme::ghost(ui, "Return").clicked() {
-                        cx.dispatch(AppAction::ReturnToSession(id));
-                    }
-                    if theme::ghost_muted(ui, "Remove").clicked() {
-                        cx.dispatch(AppAction::RemoveSession(id));
-                    }
+    ui.horizontal(|ui| action_buttons(cx, ui, record, running));
+}
+
+/// The buttons of [`actions`], added to `ui` as they are, so a caller
+/// with a wrapping layout can let each one move to the next row: a
+/// nested `ui.horizontal` never breaks inside.
+pub(super) fn action_buttons(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    record: &SessionRecord,
+    running: bool,
+) {
+    super::action_spacing(ui);
+    let id = record.id;
+    match record.kind {
+        SessionKind::Agent(_) | SessionKind::Shell => {
+            if running {
+                if theme::ghost(ui, "Open").clicked() {
+                    cx.dispatch(AppAction::ReturnToSession(id));
+                }
+                if theme::ghost_muted(ui, "Kill").clicked() {
+                    cx.dispatch(AppAction::KillSession(id));
+                }
+            } else {
+                if theme::ghost(ui, "Return").clicked() {
+                    cx.dispatch(AppAction::ReturnToSession(id));
+                }
+                if theme::ghost_muted(ui, "Remove").clicked() {
+                    cx.dispatch(AppAction::RemoveSession(id));
                 }
             }
-            SessionKind::Command | SessionKind::Service => {
-                super::runs::actions(cx, ui, record, running);
-            }
         }
-        dismiss_ask(cx, ui, record.id);
-    });
+        SessionKind::Command | SessionKind::Service => {
+            super::runs::actions(cx, ui, record, running);
+        }
+    }
+    dismiss_ask(cx, ui, record.id);
 }
 
 /// "Dismiss question" for a session that asked the owner something.

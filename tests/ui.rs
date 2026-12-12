@@ -4098,6 +4098,200 @@ fn a_rule_set_card_is_dismissed_from_its_corner() {
     harness.get_by_label("No session active in the last 24 h");
 }
 
+/// The rectangles of `labels` on screen, panicking on any that is missing.
+fn rects_of(
+    harness: &Harness<'static, SwitchboardApp>,
+    labels: &[&str],
+) -> Vec<(String, egui::Rect)> {
+    labels
+        .iter()
+        .map(|label| ((*label).to_owned(), harness.get_by_label(label).rect()))
+        .collect()
+}
+
+/// Panics if any two of `rects` overlap; touching edges are allowed.
+fn assert_apart(rects: &[(String, egui::Rect)], what: &str) {
+    for (i, (a, ra)) in rects.iter().enumerate() {
+        for (b, rb) in &rects[i + 1..] {
+            assert!(
+                !ra.shrink(0.5).intersects(rb.shrink(0.5)),
+                "{what}: {a} {ra:?} overlaps {b} {rb:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_narrow_working_set_card_wraps_its_action_row() {
+    for answered in [true, false] {
+        // The single row at 12 units, where every narrower card's last
+        // row has to end: the rows grow upward, into the body.
+        let mut single_bottom = None;
+        for units in (5u32..=12).rev() {
+            let (mut harness, ids) = harness();
+            let id = seed_claude(&mut harness, &ids);
+            harness.state_mut().core_mut_for_seeding().dispatch(
+                AppAction::NewWorkingSet {
+                    name: None,
+                    clone_of: None,
+                    with: Some(PinTarget::Session(id)),
+                    columns: 40,
+                },
+                switchboard::core::Clock::at(1),
+            );
+            let set = first_set(&harness);
+            harness.state_mut().core_mut_for_seeding().dispatch(
+                AppAction::PlacePin {
+                    set,
+                    target: PinTarget::Session(id),
+                    rect: switchboard::core::GridRect {
+                        x: 0,
+                        y: 0,
+                        w: units,
+                        h: 11,
+                    },
+                },
+                switchboard::core::Clock::at(2),
+            );
+            harness.set_size(egui::vec2(1512.0, 944.0));
+            showing(&mut harness, View::WorkingSet(set));
+            if answered {
+                harness.state_mut().conversations.seed(id, two_turns());
+            }
+            seed_ask(&mut harness, id, "which schema should the migration use?");
+            harness.run_steps(4);
+            let what = format!("{units} units, answered {answered}");
+            let mut labels = vec!["Open", "Kill", "Dismiss question"];
+            if answered {
+                labels.push("View");
+            }
+            labels.push("Terminal");
+            let rects = rects_of(&harness, &labels);
+            assert_apart(&rects, &what);
+            let open = rects[0].1;
+            // `UNIT` is 34 with 8 between cards; the card's margin is 14.
+            #[allow(clippy::cast_precision_loss)]
+            let width = units as f32 * 34.0 - 8.0;
+            let left = open.left() - 14.0;
+            let right = left + width;
+            let send = harness.get_by_label("Line to send").rect();
+            for (label, r) in &rects {
+                assert!(
+                    r.left() >= left - 0.5 && r.right() <= right + 0.5,
+                    "{what}: {label} {r:?} is outside the card {left}..{right}"
+                );
+                assert!(
+                    r.top() >= send.bottom(),
+                    "{what}: {label} {r:?} is not below the send line {send:?}"
+                );
+            }
+            let bottom = rects
+                .iter()
+                .map(|(_, r)| r.bottom())
+                .fold(f32::MIN, f32::max);
+            let single = *single_bottom.get_or_insert(bottom);
+            assert!(
+                (bottom - single).abs() <= 3.0,
+                "{what}: the last row ends at {bottom}, the single row at {single}"
+            );
+            let terminal = rects.last().unwrap().1;
+            if units == 12 {
+                assert!(
+                    (terminal.top() - open.top()).abs() < 1.0,
+                    "{what}: Terminal {terminal:?} is not on Open's row {open:?}"
+                );
+                assert!(
+                    (terminal.right() - (right - 14.0)).abs() <= 1.0,
+                    "{what}: Terminal {terminal:?} does not end at the content's edge {}",
+                    right - 14.0
+                );
+            }
+            // "Terminal" wraps at 9 units and narrower with a rendered
+            // answer's "View", at 8 and narrower without.
+            let wraps_below = if answered { 10 } else { 9 };
+            if units < wraps_below {
+                assert!(
+                    terminal.top() >= open.bottom(),
+                    "{what}: Terminal {terminal:?} is on Open's row {open:?}"
+                );
+            } else {
+                assert!(
+                    (terminal.top() - open.top()).abs() < 1.0,
+                    "{what}: Terminal {terminal:?} is not on Open's row {open:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_short_narrow_working_set_card_keeps_its_send_line_under_the_header() {
+    for (w, h) in [(3u32, 6u32), (4, 6), (5, 6), (6, 5)] {
+        let (mut harness, ids) = harness();
+        let id = seed_claude(&mut harness, &ids);
+        harness.state_mut().core_mut_for_seeding().dispatch(
+            AppAction::NewWorkingSet {
+                name: None,
+                clone_of: None,
+                with: Some(PinTarget::Session(id)),
+                columns: 40,
+            },
+            switchboard::core::Clock::at(1),
+        );
+        let set = first_set(&harness);
+        harness.state_mut().core_mut_for_seeding().dispatch(
+            AppAction::PlacePin {
+                set,
+                target: PinTarget::Session(id),
+                rect: switchboard::core::GridRect { x: 0, y: 0, w, h },
+            },
+            switchboard::core::Clock::at(2),
+        );
+        harness.set_size(egui::vec2(1512.0, 944.0));
+        showing(&mut harness, View::WorkingSet(set));
+        harness.state_mut().conversations.seed(id, two_turns());
+        seed_ask(&mut harness, id, "which schema should the migration use?");
+        harness.run_steps(4);
+        let send = harness.get_by_label("Line to send").rect();
+        let meta = harness.get_by_label_contains("Claude Code · ").rect();
+        assert!(
+            send.top() >= meta.bottom() - 0.5,
+            "{w}x{h}: the send line {send:?} is over the header line {meta:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_rule_set_card_wraps_its_action_row() {
+    for scale in [90u32, 100] {
+        let (mut harness, ids) = harness();
+        let (set, id) = recent_set_of_one(&mut harness, &ids);
+        harness.state_mut().conversations.seed(id, two_turns());
+        let core = harness.state_mut().core_mut_for_seeding();
+        let workspaces = core.workspaces().to_vec();
+        core.seed(
+            workspaces,
+            vec![HostStatus {
+                id: HostId(id.host_name()),
+                liveness: Liveness::Exited { code: Some(0) },
+                cwd: None,
+                last_activity: Some(SystemTime::now()),
+                title: None,
+            }],
+        );
+        core.dispatch(
+            AppAction::SetRuleCardScale { set, scale },
+            switchboard::core::Clock::at(2),
+        );
+        harness.run_steps(4);
+        let rects = rects_of(
+            &harness,
+            &["Return", "Remove", "Dismiss", "View", "Terminal"],
+        );
+        assert_apart(&rects, &format!("scale {scale}"));
+    }
+}
+
 /// A kind's pill hides that kind; the set then says the filters hid
 /// everything, and the pill stays to bring it back.
 #[test]
