@@ -135,7 +135,7 @@ fn top_row(
 }
 
 /// The strip: one chip per card in strip order, the shown one lit and
-/// a session waiting on the user marked. A click shows that card.
+/// a card waiting on the user (`card_waits`) marked. A click shows that card.
 fn strip(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
@@ -151,7 +151,7 @@ fn strip(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for item in items {
-                    let waiting = matches!(item.target, PinTarget::Session(id) if cx.core.counts_as_waiting(id));
+                    let waiting = cx.core.card_waits(&item.target);
                     let name = card_name(cx.core, &item.target);
                     let text = if waiting {
                         RichText::new(format!("● {name}")).color(p.accent_text)

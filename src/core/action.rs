@@ -480,8 +480,8 @@ pub enum AppAction {
         slot: crate::core::model::PaneSlot,
         permille: u32,
     },
-    /// Show the next session card, in strip order after the shown one
-    /// and wrapping, that waits on the user.
+    /// Show the next card, in strip order after the shown one and
+    /// wrapping, that waits on the user.
     NextWaitingCard,
     /// Open or close a side pane of `record`'s own session view.
     ToggleSessionPane {

@@ -8947,6 +8947,30 @@ fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboar
 }
 
 #[test]
+fn the_carousel_strip_marks_an_items_card_that_needs_the_owner() {
+    let (mut harness, set) = items_harness(true);
+    harness.state_mut().dispatch(AppAction::SetSetLayout {
+        set,
+        layout: switchboard::core::SetLayout::Carousel,
+    });
+    harness.run_steps(2);
+    let chip = |harness: &Harness<'static, SwitchboardApp>, name: &str| {
+        harness
+            .query_all_by_role(Role::Button)
+            .any(|n| n.accesskit_node().label().as_deref() == Some(name))
+    };
+    assert!(chip(&harness, "● Items · ops"));
+    // Nothing for the owner: the chip loses its mark.
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(switchboard::core::items::ItemStore::default())),
+    });
+    harness.run_steps(2);
+    assert!(chip(&harness, "Items · ops"));
+    assert!(!chip(&harness, "● Items · ops"));
+}
+
+#[test]
 fn the_items_card_groups_counts_and_marks_what_is_due() {
     let (harness, _) = items_harness(true);
     harness.get_by_label("NEEDS YOU 2");
