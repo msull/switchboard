@@ -7206,6 +7206,102 @@ Known gaps:
 - A space whose sets pass 1 MiB in one reply is refused whole and named
   in a line; its pins are not listed.
 
+## Tickets on the web page (2026-12-12)
+
+Built (#250, in part): the web page has a Tickets section beside
+Sessions and Pins in its header, the three one row of buttons with the
+shown one marked; the Pins section's Back goes to Sessions. The index lists the tickets not closed by
+project, in the host's order, each with its title, number, stage and
+standing (the waiting border when it `waits`, the standing coloured
+when `urgent`), and the closed ones folded under "Closed (N)", newest
+change first, with the listing's `dropped` count said. A ticket shows
+its title, project, kind and number, stage, standing and address (as
+text, not a link), and each pending decision: name and stage, the
+question, the options with the recommended one marked, "Any number of
+these" when `multiple`, "cancelling" when it is, and the files the
+decision is about by name, stage and attempt number. Nothing is
+answered or opened from the page: no input, no answer button, no file
+read. Host text is set with `textContent` only. All of it is in
+`web/app.js`; no route, wire type, record or `src/` change.
+
+Departures from the issue:
+
+- **Answer controls** are left to the owner's word, as the named
+  follow-up "Answer controls under `control`" below. The host already
+  serves `decide` to `control`-scope devices; the page calls no POST
+  ticket route, and every scope sees the same page.
+- **A decision's files are listed, never opened** (the owner's
+  narrowing): each row says "Open it on the Mac or the headset." The
+  page calls no `files/{key}` route.
+- **Worker records under `?scope=all`**: `scope` changes nothing on the
+  ticket routes, which answer before workers are hidden, so the page
+  sends none and links no worker session.
+- **Reading a frame's kind** saves requests only while the socket is
+  open: `/waiting` reports one revision for every change and there is
+  no revision per kind. In the Sessions section a `tickets` frame no
+  longer reloads the list, but the next poll sees the revision moved
+  and does (20 s with the socket, 3 s without).
+
+Which files a decision is about: neither the listing nor a decision
+carries files, a decision names a stage but no attempt, and a human
+gate's own attempt writes nothing (its question is about work done
+before it). So `decisionFiles` walks back from the decision's stage
+through the ticket's `stages` to the first stage with files, and takes,
+per context (lane), the files of that stage's newest attempt that has
+any. A stage not among `stages` looks only at itself.
+
+Signals. One poll chain, as before; what it reads depends on the
+section shown. In the Tickets section the list is not read: each poll
+reads `/waiting`, and only when its mark (epoch, revision, with the
+ticket open then) differs from the one held does it read the listing
+and then the open ticket. The mark is the `/waiting` reply's, read
+before them, because a ticket reply's own revision can be newer than
+its content. A failed read says the host's message above the tickets,
+drops the held mark so the next poll reads again though nothing moved,
+and brings that poll forward as a frame would. A reply over the port's
+body cap (`too_large`) would be refused again, so its mark is held and
+it is read again only when the host moves or on a click. A 404 on the
+open ticket says it is no longer on the host. A
+socket frame (`resync_required`, or one about `tickets`) or the socket
+closing only brings the next poll forward, to no sooner than 3 s after
+the last poll began; a frame during a poll in flight sets a flag that
+poll's own scheduling honours, so frames never queue polls. The socket
+stays a hint: the section works by polling alone (whether Safari counts
+a `wss:` socket against its per-host connections is unknown).
+
+Cost, against the host's 600 requests a minute per address:
+
+| State of the Tickets section | Requests |
+|---|---|
+| Idle | one `/waiting` per 3 s (20 s with the socket), no ticket read |
+| Host changing all the time | at most one refresh per 3 s: `/waiting`, the listing, one ticket: 60 a minute |
+| A click | opening a ticket: 3; the section: 2 |
+
+Known gaps:
+
+- A plan review round that moves no revision appears when the ticket
+  is opened again or at the next move.
+- A decision's files are chosen by stage order, so a question about an
+  older stage's file than the nearest one with files does not show it.
+- A slow ticket read holds the one-at-a-time queue for up to 60 s.
+- The listing may be up to 768 KiB, so a host with many closed tickets
+  that changes constantly, with no socket, can send about 15 MiB a
+  minute.
+- Only headless Chromium is driven; Safari on a phone is a hand check.
+- No body, events, report or images; no file is opened.
+
+Follow-ups for the owner:
+
+- **Answer controls under `control`.** The host serves `decide` today.
+  It takes no `op`, and a repeat while the decision is still pending is
+  dispatched again, so after a lost reply the page must read the ticket
+  again and resend only if the decision is still pending. `resume`,
+  `close` and `park` are further routes.
+- **Open a decision's file from the page**: the `files/{key}` route
+  serves text, cut at 256 KiB, and images.
+- **Safari on the phone**: does the Tickets section read and switch
+  correctly? A "no" is a follow-up fix.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

@@ -3,7 +3,9 @@
 // state, kind, project and a name search), read one (a Claude Code
 // session as its conversation, a command or service as its runs with
 // the chosen run's output or, while it runs, its screen, anything else
-// as its screen), reply, and list the files pinned in the host's sets.
+// as its screen), reply, and list the files pinned in the host's sets;
+// and, in a second section, list Dispatch's tickets and show one with
+// its pending decisions, read only.
 // It speaks the remote port's /api/v1 as a native client does, with
 // two differences: the token is a cookie this script never sees, and
 // changes arrive by polling, the events socket only hastening them.
@@ -27,6 +29,8 @@ const API = {
   events: 'GET /api/v1/events',
   spaces: 'GET /api/v1/spaces',
   sets: 'GET /api/v1/spaces/{id}/sets',
+  tickets: 'GET /api/v1/dispatch/tickets',
+  ticket: 'GET /api/v1/dispatch/tickets/{ticket}',
 };
 
 const STORE_KEY = 'switchboard-host';
@@ -239,13 +243,19 @@ function sinceText(ms, now) {
   return `${Math.floor(secs / 86400)} d ago`;
 }
 
-/** A route from the table with its `{id}` and `{n}` filled. */
+/**
+ * A route from the table with its `{id}` or `{ticket}` and its `{n}`
+ * filled. A ticket's id has its own name so a reader of the table, the
+ * host test among them, can tell it from a project's or session's.
+ */
 function route(entry, id, n) {
   const [method, path] = entry.split(' ');
+  const encoded = encodeURIComponent(id || '');
   return {
     method,
     path: path
-      .replace('{id}', encodeURIComponent(id || ''))
+      .replace('{id}', encoded)
+      .replace('{ticket}', encoded)
       .replace('{n}', encodeURIComponent(n == null ? '' : String(n))),
   };
 }
@@ -413,6 +423,108 @@ function afterSend(box, sent) {
   return typed.trim() === '' ? '' : typed;
 }
 
+// --- the Tickets section's pure parts
+
+/**
+ * Whether an events frame is about the ticket collection alone. A
+ * frame with no resource (`resync_required`) is not.
+ */
+function ticketsOnly(frame) {
+  return !!(frame && frame.resource && frame.resource.kind === 'tickets');
+}
+
+/**
+ * How long until the next poll: `pollMs`, or, when a frame hinted at a
+ * change, what is left of the 3 s since the last poll began, so frames
+ * never bring polls closer than that; never below 0.
+ */
+function nextDelay(now, polledAt, hinted, pollMs) {
+  if (!hinted) return pollMs;
+  if (polledAt == null) return 0;
+  return Math.max(0, polledAt + POLL_FAST_MS - now);
+}
+
+/**
+ * Whether the tickets drawn need reading again: nothing is held, the
+ * host's mark moved (another epoch or revision), or another ticket is
+ * open than the one read.
+ */
+function ticketsStale(held, mark, open) {
+  if (!held) return true;
+  if (held.epoch !== mark.epoch || held.revision !== mark.revision) return true;
+  return (held.ticket || null) !== (open || null);
+}
+
+/**
+ * The index's rows: the tickets not closed, grouped by project in the
+ * host's order, and the closed ones apart, newest change first.
+ */
+function ticketGroups(listing) {
+  const groups = [];
+  const byProject = new Map();
+  const closed = [];
+  for (const t of (listing && listing.tickets) || []) {
+    if (t.state === 'closed') {
+      closed.push(t);
+      continue;
+    }
+    let group = byProject.get(t.project);
+    if (!group) {
+      group = { project: t.project, tickets: [] };
+      byProject.set(t.project, group);
+      groups.push(group);
+    }
+    group.tickets.push(t);
+  }
+  closed.sort((a, b) => (b.updated_ms || 0) - (a.updated_ms || 0));
+  return { groups, closed };
+}
+
+/** The decisions still open: not answered, acted on or cancelled. */
+function pendingDecisions(detail) {
+  const settled = ['answered', 'acted', 'cancelled'];
+  return ((detail && detail.decisions) || []).filter((d) => !settled.includes(d.state));
+}
+
+/**
+ * The files a decision at `stage` is about. A decision names a stage
+ * but no attempt, and a human gate's own attempt writes nothing, so
+ * this walks back from `stage` through the ticket's `stages` to the
+ * first stage with files, and takes, per context (a lane), the files of
+ * its newest attempt that has any. A stage not among `stages` looks
+ * only at itself.
+ */
+function decisionFiles(attempts, stages, stage) {
+  const list = attempts || [];
+  const at = (stages || []).indexOf(stage);
+  const order = at < 0 ? [stage] : stages.slice(0, at + 1).reverse();
+  for (const name of order) {
+    const newest = new Map();
+    for (const a of list) {
+      if (a.stage !== name || !(a.files && a.files.length)) continue;
+      const held = newest.get(a.context);
+      if (!held || a.n > held.n) newest.set(a.context, a);
+    }
+    if (newest.size > 0) return [...newest.values()].flatMap((a) => a.files);
+  }
+  return [];
+}
+
+/**
+ * The line above the tickets: that no runner answers (with the tickets
+ * as last seen, or none seen since the app started), that there are
+ * none, or nothing.
+ */
+function ticketsNotice(listing) {
+  const any = ((listing && listing.tickets) || []).length > 0;
+  if (!listing || !listing.connected) {
+    return any
+      ? 'Dispatch is not running on the host. These are the tickets as last seen.'
+      : 'Dispatch is not running on the host, and Switchboard has seen no tickets since it started.';
+  }
+  return any ? '' : 'No tickets.';
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     API,
@@ -442,6 +554,13 @@ if (typeof module !== 'undefined' && module.exports) {
     earlierBefore,
     afterSend,
     pinGroups,
+    ticketsOnly,
+    nextDelay,
+    ticketsStale,
+    ticketGroups,
+    pendingDecisions,
+    decisionFiles,
+    ticketsNotice,
   };
 }
 
@@ -480,12 +599,27 @@ if (typeof document !== 'undefined') {
     socketRetry: SOCKET_RETRY_MS,
     pollMs: POLL_FAST_MS,
     timer: null,
-    // The pins section: whether it is open, whether a walk has drawn it,
-    // and the `listMark` the last walk filtered its pins by, null after a
-    // walk that got no answer.
-    pinsOpen: false,
+    // The pins section: whether a walk has drawn it, and the `listMark`
+    // the last walk filtered its pins by, null after a walk that got no
+    // answer.
     pinsDrawn: false,
     pinsMark: null,
+    // When the last poll began, whether one is in flight, and whether a
+    // frame asked for the next one sooner (`nextDelay`).
+    polledAt: null,
+    polling: false,
+    hinted: false,
+    // `sessions`, `tickets` or `pins`, the header's choice; not kept
+    // across loads.
+    section: 'sessions',
+    // The open ticket's id, the last listing drawn, the `/waiting` mark
+    // the tickets drawn were read at with the ticket open then, and the
+    // keys of what is drawn, so an unchanged reply redraws nothing.
+    ticket: null,
+    listing: null,
+    ticketsHeld: null,
+    drawnIndex: null,
+    drawnTicket: null,
   };
 
   class HttpError extends Error {
@@ -530,7 +664,7 @@ if (typeof document !== 'undefined') {
   }
 
   function show(section) {
-    for (const id of ['notice', 'list', 'session', 'pins']) $(id).hidden = id !== section;
+    for (const id of ['notice', 'list', 'session', 'pins', 'tickets']) $(id).hidden = id !== section;
     $('header').hidden = section === 'notice' || !state.me;
   }
 
@@ -594,9 +728,14 @@ if (typeof document !== 'undefined') {
     return run;
   }
 
-  /** The section the signed-in page is on: the pins, the open session or the list. */
+  /**
+   * The section the signed-in page is on: the tickets, the pins, the
+   * open session or the list. A late list draw lands here too, so it
+   * cannot take the reader out of the tickets or the pins.
+   */
   function showCurrent() {
-    if (state.pinsOpen) show('pins');
+    if (state.section === 'tickets') show('tickets');
+    else if (state.section === 'pins') show('pins');
     else show(state.open ? 'session' : 'list');
   }
 
@@ -833,7 +972,7 @@ if (typeof document !== 'undefined') {
     state.open = null;
     $('runs').hidden = true;
     clearConfirm();
-    show('list');
+    showCurrent();
   }
 
   /**
@@ -1195,15 +1334,19 @@ if (typeof document !== 'undefined') {
    */
   function openPins() {
     closeSession();
-    state.pinsOpen = true;
+    state.section = 'pins';
+    state.ticket = null;
+    markSection();
     if (!state.pinsDrawn) $('pins-status').textContent = 'Loading…';
     show('pins');
     serial(loadPins);
   }
 
+  /** Back from the pins goes to the session list. */
   function closePins() {
-    state.pinsOpen = false;
-    show('list');
+    state.section = 'sessions';
+    markSection();
+    showCurrent();
   }
 
   /**
@@ -1213,7 +1356,7 @@ if (typeof document !== 'undefined') {
    * the next answered poll. Nothing is cached between walks.
    */
   async function loadPins() {
-    if (!state.pinsOpen) return null;
+    if (state.section !== 'pins') return null;
     state.pinsMark = state.listMark;
     let spaces;
     try {
@@ -1240,7 +1383,7 @@ if (typeof document !== 'undefined') {
         return failed(error);
       }
     }
-    if (!state.pinsOpen) return null;
+    if (state.section !== 'pins') return null;
     drawPins(pinGroups(spaces, setsBySpace, state.loaded.projects), errors);
     return null;
   }
@@ -1281,6 +1424,270 @@ if (typeof document !== 'undefined') {
     }
   }
 
+  // --- the Tickets section: read only; a socket frame never reads it
+
+  /** The header's buttons say which section is shown. */
+  function markSection() {
+    for (const [id, section] of [['to-sessions', 'sessions'], ['to-tickets', 'tickets'], ['pins-open', 'pins']]) {
+      if (state.section === section) $(id).setAttribute('aria-current', 'page');
+      else $(id).removeAttribute('aria-current');
+    }
+  }
+
+  /**
+   * To the ticket index. An open session is closed first, as Back does,
+   * so nothing hidden is read for it.
+   */
+  function toTickets() {
+    if (state.open) closeSession();
+    state.section = 'tickets';
+    state.ticket = null;
+    markSection();
+    drawTicketsView();
+    showCurrent();
+    serial(() => loadTickets(null));
+  }
+
+  /** Back to the session list, read at once. */
+  function toSessions() {
+    state.section = 'sessions';
+    state.ticket = null;
+    markSection();
+    showCurrent();
+    poll();
+  }
+
+  function openTicket(id) {
+    state.ticket = id;
+    state.drawnTicket = null;
+    $('decisions').replaceChildren();
+    $('ticket-gone').hidden = true;
+    const summary = ((state.listing && state.listing.tickets) || []).find((t) => t.id === id);
+    if (summary) drawTicketHead(summary);
+    drawTicketsView();
+    window.scrollTo(0, 0);
+    serial(() => loadTickets(null));
+  }
+
+  /**
+   * Back to the index, drawn from the listing held: it was read at the
+   * held mark, so only the open ticket in that mark changes. After a
+   * read over the cap nothing was drawn at that mark, so the next poll
+   * reads.
+   */
+  function closeTicket() {
+    state.ticket = null;
+    state.drawnTicket = null;
+    const held = state.ticketsHeld;
+    state.ticketsHeld = held && !held.overCap ? { ...held, ticket: null } : null;
+    if (!state.ticketsHeld) hint();
+    drawTicketsView();
+  }
+
+  function drawTicketsView() {
+    $('tickets-index').hidden = state.ticket != null;
+    $('ticket').hidden = state.ticket == null;
+  }
+
+  /**
+   * The listing, then the open ticket, read at `mark`, the `/waiting`
+   * mark read before them; with none (a click), `/waiting` is read
+   * here. A reply for a ticket the reader has left is dropped.
+   */
+  async function loadTickets(mark) {
+    if (state.section !== 'tickets') return null;
+    const open = state.ticket;
+    let listing;
+    let detail = null;
+    try {
+      if (!mark) {
+        const reply = await call(API.waiting);
+        mark = { epoch: reply.epoch, revision: reply.revision };
+      }
+      listing = (await call(API.tickets)).body;
+      if (open) detail = await readTicket(open);
+    } catch (error) {
+      return ticketsFailed(error, mark, open);
+    }
+    if (state.section !== 'tickets') return null;
+    state.listing = listing;
+    drawIndex(listing);
+    if (open && state.ticket === open) drawTicket(listing, detail);
+    else if (open) return null;
+    state.ticketsHeld = { epoch: mark.epoch, revision: mark.revision, ticket: open };
+    $('tickets-status').textContent = '';
+    return null;
+  }
+
+  /** One ticket, or null when the host no longer has it. */
+  async function readTicket(id) {
+    try {
+      return (await call(API.ticket, id)).body;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * A failed ticket read: a 401 or no answer as any request's; anything
+   * else said above the tickets. The held mark is dropped, so the next
+   * poll reads again though the host has not moved, and it comes as a
+   * frame's hint would bring it, since no frame says the host is free
+   * again. A reply over the cap (`too_large`) would be refused again,
+   * so its mark is held until the host moves.
+   */
+  async function ticketsFailed(error, mark, open) {
+    state.ticketsHeld = null;
+    if (!(error instanceof HttpError) || error.status === 401) return failed(error);
+    $('tickets-status').textContent = error.message;
+    if (error.code === 'too_large') state.ticketsHeld = { ...mark, ticket: open, overCap: true };
+    else hint();
+    return null;
+  }
+
+  /** `#104 · plan · 1 waiting on you`, the standing coloured when urgent. */
+  function ticketLine(t, withProject) {
+    const line = document.createElement('div');
+    line.className = 'meta';
+    const number = t.number != null ? `${t.kind} #${t.number}` : t.kind;
+    line.textContent = `${[withProject ? t.project : null, number, t.stage].filter(Boolean).join(' · ')} · `;
+    const standing = document.createElement('span');
+    standing.className = t.urgent ? 'standing is-urgent' : 'standing';
+    standing.textContent = t.standing;
+    line.append(standing);
+    return line;
+  }
+
+  function ticketRow(t) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = t.waits ? 'row ticket-row is-waiting' : 'row ticket-row';
+    const title = document.createElement('div');
+    title.className = 'name';
+    title.textContent = t.title;
+    row.append(title, ticketLine(t, false));
+    row.addEventListener('click', () => openTicket(t.id));
+    return row;
+  }
+
+  /** The index: open tickets by project, closed ones folded beneath. */
+  function drawIndex(listing) {
+    const key = JSON.stringify(listing);
+    if (key === state.drawnIndex) return;
+    state.drawnIndex = key;
+    const notice = ticketsNotice(listing);
+    $('tickets-notice').hidden = notice === '';
+    $('tickets-notice').textContent = notice;
+    const { groups, closed } = ticketGroups(listing);
+    const root = $('ticket-groups');
+    root.replaceChildren();
+    for (const group of groups) {
+      const head = document.createElement('h3');
+      head.textContent = group.project;
+      root.append(head);
+      for (const t of group.tickets) root.append(ticketRow(t));
+    }
+    $('tickets-closed').hidden = closed.length === 0;
+    $('tickets-closed-title').textContent = `Closed (${closed.length})`;
+    $('tickets-closed-list').replaceChildren(...closed.map(ticketRow));
+    const dropped = listing.dropped || 0;
+    $('tickets-dropped').hidden = dropped === 0;
+    $('tickets-dropped').textContent = dropped === 1
+      ? '1 older closed ticket is not listed.'
+      : `${dropped} older closed tickets are not listed.`;
+  }
+
+  /** The open ticket's title, line and address, from a summary or its read. */
+  function drawTicketHead(t) {
+    $('ticket-title').textContent = t.title;
+    $('ticket-meta').replaceChildren(ticketLine(t, true));
+    // As text, not a link: the page follows nothing the host sends.
+    $('ticket-url').hidden = !t.url;
+    $('ticket-url').textContent = t.url || '';
+  }
+
+  /** The open ticket and its pending decisions; null when the host no longer has it. */
+  function drawTicket(listing, detail) {
+    const notice = listing && !listing.connected ? ticketsNotice(listing) : '';
+    $('ticket-notice').hidden = notice === '';
+    $('ticket-notice').textContent = notice;
+    $('ticket-gone').hidden = detail != null;
+    const key = JSON.stringify(detail);
+    if (key === state.drawnTicket) return;
+    state.drawnTicket = key;
+    const root = $('decisions');
+    root.replaceChildren();
+    if (!detail) return;
+    drawTicketHead(detail);
+    const pending = pendingDecisions(detail);
+    if (pending.length === 0) {
+      const none = document.createElement('p');
+      none.className = 'meta';
+      none.textContent = 'Nothing waits on a decision.';
+      root.append(none);
+    }
+    for (const d of pending) root.append(decisionBlock(detail, d));
+  }
+
+  /**
+   * A pending decision: its name and stage, the question, the options
+   * (the recommended one marked), and the files it is about, by name.
+   */
+  function decisionBlock(detail, d) {
+    const block = document.createElement('article');
+    block.className = 'decision';
+    const head = document.createElement('h3');
+    head.textContent = d.name;
+    const meta = document.createElement('p');
+    meta.className = 'meta';
+    meta.textContent = [`stage ${d.stage}`, d.state === 'cancelling' ? 'cancelling' : null].filter(Boolean).join(' · ');
+    const question = document.createElement('p');
+    question.className = 'question';
+    question.textContent = d.question;
+    block.append(head, meta, question);
+    if (d.multiple) {
+      const many = document.createElement('p');
+      many.className = 'meta';
+      many.textContent = 'Any number of these';
+      block.append(many);
+    }
+    const options = document.createElement('ul');
+    options.className = 'options';
+    for (const option of d.options || []) {
+      const item = document.createElement('li');
+      item.textContent = option;
+      if (option === d.recommendation) {
+        const mark = document.createElement('span');
+        mark.className = 'meta';
+        mark.textContent = ' (recommended)';
+        item.append(mark);
+      }
+      options.append(item);
+    }
+    block.append(options);
+    const files = decisionFiles(detail.attempts, detail.stages, d.stage);
+    if (files.length > 0) {
+      const title = document.createElement('h4');
+      title.textContent = 'Files';
+      const list = document.createElement('ul');
+      list.className = 'files';
+      for (const f of files) {
+        const item = document.createElement('li');
+        const name = document.createElement('div');
+        name.className = 'file-name';
+        name.textContent = f.name;
+        const where = document.createElement('div');
+        where.className = 'meta';
+        where.textContent = `${f.stage} ${f.n} · Open it on the Mac or the headset.`;
+        item.append(name, where);
+        list.append(item);
+      }
+      block.append(title, list);
+    }
+    return block;
+  }
+
   // --- updates: a poll, hastened by the events socket when it connects
 
   async function poll() {
@@ -1289,34 +1696,70 @@ if (typeof document !== 'undefined') {
     if (state.timer) clearTimeout(state.timer);
     state.timer = null;
     if (document.visibilityState === 'visible' && state.me) {
-      await serial(async () => {
-        try {
-          const reply = await call(API.waiting);
-          if (!sameMark(state.listMark, reply)) {
-            await loadList();
-          } else {
-            // Nothing changed, but an earlier failed poll may have put up
-            // "Can't reach the host"; the answer just now takes it down.
-            showCurrent();
-            // A run's log grows and its end lands without moving the
-            // list, so an open command or service reads its runs again.
-            const open = state.open && state.sessions[state.open];
-            if (open && hasRuns(open)) await loadRuns(state.open, open, { tick: true });
-          }
-          // After the list, which the pins are filtered by: a reload that
-          // failed leaves them for the poll whose reload succeeds.
-          if (!sameMark(state.pinsMark, state.listMark) && state.me) await loadPins();
-        } catch (error) {
-          await failed(error);
-        }
-      });
+      state.polledAt = Date.now();
+      state.polling = true;
+      state.hinted = false;
+      try {
+        await serial(pollOnce);
+      } finally {
+        state.polling = false;
+      }
     }
     if (state.me) schedule();
   }
 
+  /**
+   * One poll's reads, in the queue. In the Tickets section the list is
+   * not read: `/waiting` alone, then the tickets when its mark moved.
+   * Elsewhere the list is read when the mark moved, and in the Pins
+   * section the pins after it.
+   * The mark is taken from `/waiting`, read before the tickets, since a
+   * ticket reply's own revision can be newer than what it carries.
+   */
+  async function pollOnce() {
+    try {
+      const reply = await call(API.waiting);
+      if (state.section === 'tickets') {
+        // An answer takes down "Can't reach the host", moved or not.
+        showCurrent();
+        const mark = { epoch: reply.epoch, revision: reply.revision };
+        if (ticketsStale(state.ticketsHeld, mark, state.ticket)) await loadTickets(mark);
+        return null;
+      }
+      if (!sameMark(state.listMark, reply)) {
+        await loadList();
+      } else {
+        // Nothing changed, but an earlier failed poll may have put up
+        // "Can't reach the host"; the answer just now takes it down.
+        showCurrent();
+        // A run's log grows and its end lands without moving the
+        // list, so an open command or service reads its runs again.
+        const open = state.open && state.sessions[state.open];
+        if (open && hasRuns(open)) await loadRuns(state.open, open, { tick: true });
+      }
+      // After the list, which the pins are filtered by: a reload that
+      // failed leaves them for the poll whose reload succeeds.
+      if (!sameMark(state.pinsMark, state.listMark) && state.me) await loadPins();
+    } catch (error) {
+      await failed(error);
+    }
+    return null;
+  }
+
   function schedule() {
     if (state.timer) clearTimeout(state.timer);
-    state.timer = setTimeout(poll, state.pollMs);
+    state.timer = setTimeout(poll, nextDelay(Date.now(), state.polledAt, state.hinted, state.pollMs));
+  }
+
+  /**
+   * A frame says the tickets may have moved: the next poll comes
+   * sooner, but no sooner than 3 s after the last began. A poll in
+   * flight schedules the next itself and honours the flag, so frames
+   * arriving during a slow read do not queue a poll each.
+   */
+  function hint() {
+    state.hinted = true;
+    if (!state.polling) schedule();
   }
 
   function startUpdates() {
@@ -1352,15 +1795,23 @@ if (typeof document !== 'undefined') {
     socket.onmessage = (event) => {
       let frame;
       try { frame = JSON.parse(event.data); } catch (_) { return; }
-      if (frame.type === 'changed' || frame.type === 'removed' || frame.type === 'resync_required') {
+      if (frame.type !== 'changed' && frame.type !== 'removed' && frame.type !== 'resync_required') return;
+      // The tickets are read by the poll alone; the list ignores them.
+      if (state.section === 'tickets') {
+        if (frame.type === 'resync_required' || ticketsOnly(frame)) hint();
+      } else if (!ticketsOnly(frame)) {
         refreshList();
       }
     };
     socket.onclose = () => {
       state.socket = null;
       state.pollMs = POLL_FAST_MS;
-      refreshList();
-      schedule();
+      if (state.section === 'tickets') {
+        hint();
+      } else {
+        refreshList();
+        schedule();
+      }
       const wait = state.socketRetry;
       state.socketRetry = Math.min(state.socketRetry * 2, SOCKET_RETRY_MAX_MS);
       setTimeout(openSocket, wait);
@@ -1375,6 +1826,9 @@ if (typeof document !== 'undefined') {
     $('back').addEventListener('click', closeSession);
     $('pins-open').addEventListener('click', openPins);
     $('pins-back').addEventListener('click', closePins);
+    $('to-sessions').addEventListener('click', toSessions);
+    $('to-tickets').addEventListener('click', toTickets);
+    $('ticket-back').addEventListener('click', closeTicket);
     $('send').addEventListener('click', send);
     $('earlier').addEventListener('click', loadEarlier);
     state.view = storedView();
