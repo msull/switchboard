@@ -3828,12 +3828,22 @@ mod tests {
         })
     }
 
-    fn ps_field(field: &str, pid: u32) -> u32 {
+    /// `ps`'s number for `field` of `pid`, and what the call did, for the
+    /// message of an assert on it. The panic on a value that does not
+    /// parse carries `ps`'s status and output, so a failed read says
+    /// whether `ps` or the value was wrong.
+    fn ps_field(field: &str, pid: u32) -> (u32, String) {
+        let call = format!("ps -o {field}= -p {pid}");
         let out = Command::new("ps")
             .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
             .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+            .unwrap_or_else(|e| panic!("{call}: did not start: {e}"));
+        let report = format!("{call}: {out:?}");
+        let value = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("{report}: {e}"));
+        (value, report)
     }
 
     fn alive(pid: u32) -> bool {
@@ -3862,8 +3872,12 @@ mod tests {
         )
         .unwrap();
         let sleep = written_pid(dir.path());
-        let sh = ps_field("ppid", sleep);
-        assert_eq!(ps_field("pgid", sleep), sh, "the check leads its group");
+        let (sh, parent_read) = ps_field("ppid", sleep);
+        let (pgid, group_read) = ps_field("pgid", sleep);
+        assert_eq!(
+            pgid, sh,
+            "the check leads its group; {parent_read}; {group_read}"
+        );
         cli.kill_check("k");
         poll_to("the check gone", || cli.check_gone("k").then_some(()));
         assert!(!alive(sleep));
@@ -3896,7 +3910,8 @@ mod tests {
     fn an_adopted_orphan_is_stopped_by_its_group() {
         let dir = tempfile::tempdir().unwrap();
         let group = orphaned_sleep(dir.path());
-        assert_eq!(ps_field("pgid", group.pgid), group.pgid);
+        let (pgid, read) = ps_field("pgid", group.pgid);
+        assert_eq!(pgid, group.pgid, "{read}");
         let mut cli = GitCli::default();
         assert_eq!(cli.adopt_check("k", &group, false), Adopted::Killed);
         poll_to("the orphan gone", || cli.check_gone("k").then_some(()));
