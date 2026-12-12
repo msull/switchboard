@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 40;
+pub const RECORD_VERSION: u32 = 41;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -693,6 +693,12 @@ pub fn migrate(mut value: Value) -> Value {
         // `one` fold takes its lead as before. Nothing is transformed. A
         // build that would drop it must refuse the record, or a rerun's
         // fold would take the later commit's message again.
+        //
+        // 40 to 41: a plan review attempt gains `no_feedback`, absent
+        // from its serde default, which reads as the built-in "nothing
+        // further" line. Nothing is transformed. A build that would drop
+        // it must refuse the record, or a custom line's converged round
+        // would read as cut short and its copy would not be carried.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }

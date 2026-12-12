@@ -722,15 +722,49 @@ impl AppCore {
         if overdue && self.prompt_missing(agent, asked) {
             let name = self.session_name(agent);
             let file = path.display().to_string();
+            let state = self.session_state(agent, now);
             self.fail_workflow(
                 id,
                 &format!(
-                    "{name} never started a turn on the round's prompt; the file {file} was not written"
+                    "{name} never started a turn on the round's prompt; the file {file} was not written (session: {state})"
                 ),
                 now,
                 out,
             );
         }
+    }
+
+    /// What a lost prompt's failure says of the `agent`'s session: when
+    /// it last reported and its card then, what it waits on, and when
+    /// its pane started. No hook name is kept, and `activity_reason` is
+    /// free text from a hook, so neither is quoted. "Nothing" is all it
+    /// can wait on here: `prompt_missing` passes only without a wait.
+    fn session_state(&self, agent: RecordId, now: Clock) -> String {
+        let ago = |at: SystemTime| {
+            let secs = now.wall.duration_since(at).map_or(0, |d| d.as_secs());
+            format!("{secs} s ago")
+        };
+        let session = self.session(agent);
+        let hook = session.and_then(|s| s.last_event_at).map_or_else(
+            || "no hook yet".to_owned(),
+            |at| format!("last hook {}", ago(at)),
+        );
+        let card = match session.map(|s| s.activity).unwrap_or_default() {
+            Activity::Unknown => "unknown",
+            Activity::Working => "working",
+            Activity::WaitingOnYou => "waiting on you",
+            Activity::Idle => "idle",
+            Activity::Ended => "ended",
+        };
+        let pane = self
+            .spawned_at
+            .iter()
+            .find(|(r, _)| *r == agent)
+            .map_or_else(
+                || "pane adopted, start time unknown".to_owned(),
+                |(_, at)| format!("pane started {}", ago(*at)),
+            );
+        format!("{hook}, card {card}; waiting on nothing; {pane}")
     }
 
     /// No prompt began a turn in the Claude Code `agent` since `asked`,

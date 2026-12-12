@@ -436,7 +436,8 @@ pub struct Attempt {
     /// and context it continues: that attempt's last reviewed state, its
     /// settled and open points, are this one's start.
     /// For a plan review rerun, the failed attempt whose revised copy it
-    /// copied; it opens with the owner's round from it.
+    /// copied; it opens with the owner's round from it when the owner
+    /// revised that copy, else with the reviewer.
     /// Written when the attempt is made and never changed.
     #[serde(default)]
     pub carried_from: Option<(String, u32)>,
@@ -492,6 +493,12 @@ pub struct Attempt {
     /// a report read offline finds them here.
     #[serde(default)]
     pub run_sessions: BTreeMap<String, RunSession>,
+    /// A plan review's "nothing further" line, from the definition it
+    /// ran with: a last feedback file opening with it is a converged
+    /// round, not one cut short. `None`, as every record written before
+    /// it was kept, reads as `NO_FEEDBACK_LINE`.
+    #[serde(default)]
+    pub no_feedback: Option<String>,
     /// `claude` or `codex`: the kind of operator an agent attempt
     /// launched, so a report tells a Codex agent from a missing Claude
     /// one without the pipeline.
@@ -501,19 +508,63 @@ pub struct Attempt {
     pub ended_ms: Option<u64>,
 }
 
-/// A failed plan review attempt's copy the owner revised, as
-/// `Ticket::revised_copy` finds it.
+/// A plan review's "nothing further" line when the attempt recorded
+/// none. Mirrors Switchboard's `NO_FEEDBACK_LINE` (Dispatch does not
+/// link the app): a change there is carried over here.
+pub const NO_FEEDBACK_LINE: &str = "No further feedback.";
+
+/// What `Ticket::revised_copy` reads beside a plan review's copy, so a
+/// caller with no disk can say what is there.
+pub trait ReviewFiles {
+    /// The file's text, lossily decoded; `None` when it cannot be read.
+    /// Existence is `is_some()`.
+    fn read(&self, path: &Path) -> Option<String>;
+    /// The round numbers with a feedback or a response file beside
+    /// `copy`, ascending.
+    fn rounds(&self, copy: &Path) -> Vec<u32>;
+}
+
+/// `ReviewFiles` on the disk.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiskFiles;
+
+impl ReviewFiles for DiskFiles {
+    fn read(&self, path: &Path) -> Option<String> {
+        if !path.is_file() {
+            return None;
+        }
+        std::fs::read(path)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn rounds(&self, copy: &Path) -> Vec<u32> {
+        crate::report::plan_file_numbers(copy)
+    }
+}
+
+/// A failed or cancelled plan review attempt's copy a rerun starts
+/// from, as `Ticket::revised_copy` finds it: one the owner revised, or
+/// one its planner revised in an answered round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisedCopy {
-    /// The attempt whose `revise` this is: the attempt itself, or the
-    /// one a rerun carried it from.
+    /// The attempt whose revision this is: the attempt itself, or the
+    /// one a rerun carried the owner's revise from.
     pub from: u32,
+    /// The attempt's copy.
+    pub copy: PathBuf,
+    /// The owner's text the copy was revised with; `None` when it is
+    /// carried for its planner's answered rounds alone.
+    pub owner: Option<OwnerText>,
+}
+
+/// The owner's `revise` behind a `RevisedCopy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerText {
     /// Who answered `revise`.
     pub by: String,
     /// The round the owner's text opened.
     pub round: u32,
-    /// The attempt's copy.
-    pub copy: PathBuf,
     /// That round's file beside the copy, holding the owner's text.
     pub text_file: PathBuf,
 }
@@ -646,8 +697,9 @@ impl MergeWait {
     }
 }
 
-/// One owner's objection to a finished plan review, sent as round
-/// `round` of its run.
+/// An owner's round of a plan review. Past round 1 it is an objection
+/// to the finished review, from a `revise`; round 1 is what a rerun
+/// opened with: a carried objection, the `rerun` note, or both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
     pub round: u32,
@@ -1863,57 +1915,151 @@ impl Ticket {
             .find_map(|a| a.artifacts.get(name).map(|p| (a.stage.as_str(), p)))
     }
 
-    /// The owner's revised copy `a` holds, when `a` is a failed or
-    /// cancelled plan review attempt the owner had revised: a `revise`
-    /// answered about it with that round's file still beside the copy,
-    /// or a rerun that carried an earlier revise as its round 1 with
-    /// that file in place. A refused or lost revise has no file, so it
-    /// reads as not revised. `exists` is the file test, so a caller
-    /// with no disk can say what is there. Every reader of "revised"
-    /// asks this, so the rerun, `show` and the question agree.
+    /// The copy a rerun of the failed or cancelled plan review attempt
+    /// `a` starts from, if any. In order: none when a restart barred it
+    /// (`carry_barred`); the owner's own `revise` with that round's file
+    /// still beside the copy; a rerun that carried an owner's revise as
+    /// its round 1, with that file in place; else the copy itself when
+    /// at least one round was answered and none was cut short
+    /// (`cut_round`). A refused or lost revise has no file, so it reads
+    /// as not revised by the owner. Every reader of "revised" asks
+    /// this, so the rerun, `show` and the question agree.
     #[must_use]
-    pub fn revised_copy(&self, a: &Attempt, exists: &dyn Fn(&Path) -> bool) -> Option<RevisedCopy> {
-        if a.kind != AttemptKind::Workflow
-            || !matches!(
-                a.state,
-                AttemptState::Failed { .. } | AttemptState::Cancelled { .. }
-            )
-        {
+    pub fn revised_copy(&self, a: &Attempt, files: &dyn ReviewFiles) -> Option<RevisedCopy> {
+        if !ended_review(a) {
             return None;
         }
         // A plan review attempt has one artifact: its copy.
-        let copy = a.artifacts.values().next().filter(|c| exists(c))?;
-        let at = Some((a.stage.clone(), a.n));
-        let revised = self.decisions.iter().any(|d| {
-            d.name == "finalize"
-                && d.attempt == at
-                && matches!(&d.state, DecisionState::Answered { answer, .. } if answer == "revise")
-        });
-        let mut own = None;
-        if revised {
-            own = a.revisions.iter().rev().find_map(|r| {
+        let copy = a.artifacts.values().next()?;
+        files.read(copy)?;
+        if self.carry_barred(a) {
+            return None;
+        }
+        if let Some((from, owner)) = self.owner_text(a, files) {
+            return Some(RevisedCopy {
+                from,
+                copy: copy.clone(),
+                owner: Some(owner),
+            });
+        }
+        let rounds = files.rounds(copy);
+        let answered = rounds
+            .iter()
+            .any(|&n| files.read(&crate::report::response_file(copy, n)).is_some());
+        (answered && cut_round(a, files).is_none()).then(|| RevisedCopy {
+            from: a.n,
+            copy: copy.clone(),
+            owner: None,
+        })
+    }
+
+    /// The owner's text the ended plan review `a` was revised with, and
+    /// the attempt whose `revise` it was: `a`'s own, with the round file
+    /// beside its copy, or one a rerun carried as its round 1 from an
+    /// attempt that yields one itself. `a`'s own is a revision past
+    /// round 1, which only a `revise` records; the decision is not
+    /// asked, since a restart cancels it. A carried round 1 from an
+    /// attempt carried for its planner's rounds is not one: that file
+    /// is a reviewer's or a rerun note, never the owner's objection.
+    #[must_use]
+    pub fn owner_text(&self, a: &Attempt, files: &dyn ReviewFiles) -> Option<(u32, OwnerText)> {
+        if !ended_review(a) {
+            return None;
+        }
+        let copy = a.artifacts.values().next()?;
+        let own = a
+            .revisions
+            .iter()
+            .rev()
+            .filter(|r| r.round > 1)
+            .find_map(|r| {
                 let file = crate::report::round_file(copy, r.round);
-                exists(&file).then(|| RevisedCopy {
-                    from: a.n,
+                files.read(&file).is_some().then(|| OwnerText {
                     by: r.by.clone(),
                     round: r.round,
-                    copy: copy.clone(),
                     text_file: file,
                 })
             });
+        if let Some(own) = own {
+            return Some((a.n, own));
         }
-        if own.is_some() {
-            return own;
+        let (stage, from) = a.carried_from.as_ref()?;
+        // `carried_from` always names an earlier attempt; the bound
+        // keeps a damaged record from looping.
+        if *from >= a.n {
+            return None;
         }
-        let (_, from) = a.carried_from.as_ref()?;
+        let source = self
+            .attempts
+            .iter()
+            .find(|x| &x.stage == stage && x.n == *from)?;
+        self.owner_text(source, files)?;
         let file = crate::report::round_file(copy, 1);
-        exists(&file).then(|| RevisedCopy {
-            from: *from,
-            by: a.round_one_by(),
-            round: 1,
-            copy: copy.clone(),
-            text_file: file,
-        })
+        files.read(&file)?;
+        Some((
+            *from,
+            OwnerText {
+                by: a.round_one_by(),
+                round: 1,
+                text_file: file,
+            },
+        ))
+    }
+
+    /// Whether a restart or a gate's `rerun` bars `a`'s copy from being
+    /// carried. It does when `a`, or a later attempt writing the same
+    /// subject, was cancelled by one (`cancelled_by_restart`): such an
+    /// attempt had completed, and while it stood it stopped the scan for
+    /// a copy to carry, so its cancelling must not lift that. It does
+    /// too when one discarded the document `a` was copied from: the
+    /// newest earlier attempt writing the subject that is not a review
+    /// and had completed. An open review a restart's park cancelled is
+    /// not barred by its own cancelling.
+    #[must_use]
+    fn carry_barred(&self, a: &Attempt) -> bool {
+        let Some(subject) = a.artifacts.keys().next() else {
+            return false;
+        };
+        let Some(at) = self
+            .attempts
+            .iter()
+            .position(|x| x.stage == a.stage && x.n == a.n && x.context == a.context)
+        else {
+            return false;
+        };
+        let (earlier, from_a) = self.attempts.split_at(at);
+        let writes = |x: &&Attempt| x.artifacts.contains_key(subject);
+        let source = earlier
+            .iter()
+            .rev()
+            .filter(writes)
+            .filter(|x| x.kind != AttemptKind::Workflow)
+            .find(|x| x.state == AttemptState::Complete || cancelled_by_restart(x));
+        source.is_some_and(cancelled_by_restart)
+            || from_a.iter().filter(writes).any(cancelled_by_restart)
+    }
+
+    /// The failed or cancelled plan review attempt of `stage` in `ctx`
+    /// whose copy of `subject` a new review starts from, and what
+    /// `revised_copy` says of it: newest first, stopping at the newest
+    /// complete attempt that wrote `subject`, so a plan stage run after
+    /// the failure wins. The rerun and its question both ask this.
+    #[must_use]
+    pub fn carried_review(
+        &self,
+        stage: &str,
+        ctx: &str,
+        subject: &str,
+        files: &dyn ReviewFiles,
+    ) -> Option<(&Attempt, RevisedCopy)> {
+        self.attempts
+            .iter()
+            .rev()
+            .take_while(|a| {
+                !(a.state == AttemptState::Complete && a.artifacts.contains_key(subject))
+            })
+            .filter(|a| a.stage == stage && a.context == ctx && a.artifacts.contains_key(subject))
+            .find_map(|a| self.revised_copy(a, files).map(|r| (a, r)))
     }
 
     /// `shown_where` with no filter.
@@ -1925,9 +2071,9 @@ impl Ticket {
     /// `input_where` for a reader who wants the document as it stands: a
     /// workflow attempt still open counts too, since a review edits its
     /// copy in place until `finalize` is answered, and so does a failed
-    /// one the owner revised (`revised_copy`), which a rerun starts
-    /// from. Display only; an agent is handed `input_where`'s complete
-    /// files.
+    /// one a rerun would start from (`revised_copy`): revised by the
+    /// owner or in its planner's answered rounds. Display only; an
+    /// agent is handed `input_where`'s complete files.
     #[must_use]
     pub fn shown_where(
         &self,
@@ -1941,7 +2087,7 @@ impl Ticket {
             .filter(|a| {
                 a.state == AttemptState::Complete
                     || (a.kind == AttemptKind::Workflow && a.is_open())
-                    || self.revised_copy(a, &|p| p.is_file()).is_some()
+                    || self.revised_copy(a, &DiskFiles).is_some()
             })
             .filter(|a| keep(a))
             .find_map(|a| a.artifacts.get(name).map(|p| (a, p)))
@@ -2002,6 +2148,52 @@ impl Ticket {
     pub fn new_id() -> String {
         uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
     }
+}
+
+/// Whether `a` is a plan review attempt that ended without completing.
+fn ended_review(a: &Attempt) -> bool {
+    a.kind == AttemptKind::Workflow
+        && matches!(
+            a.state,
+            AttemptState::Failed { .. } | AttemptState::Cancelled { .. }
+        )
+}
+
+/// Whether a restart or a gate's `rerun` cancelled the completed `a`
+/// (`DISCARDED_BY`, `SUPERSEDED_BY`).
+fn cancelled_by_restart(a: &Attempt) -> bool {
+    matches!(&a.state, AttemptState::Cancelled { reason }
+        if reason.starts_with(crate::restart::DISCARDED_BY)
+            || reason.starts_with(crate::restart::SUPERSEDED_BY))
+}
+
+/// The first round of the plan review `a` that was cut short: its
+/// feedback asked for changes and the planner wrote no response. A
+/// round whose feedback opens with the attempt's "nothing further"
+/// line never asked the planner, so it is not one. Rounds are listed,
+/// not counted, so a round the notes box opened, with no feedback
+/// file, leaves the later ones seen; one of those cut short is not.
+#[must_use]
+pub fn cut_round(a: &Attempt, files: &dyn ReviewFiles) -> Option<u32> {
+    let copy = a.artifacts.values().next()?;
+    let line = a.no_feedback.as_deref().unwrap_or(NO_FEEDBACK_LINE).trim();
+    files.rounds(copy).into_iter().find(|&n| {
+        if files.read(&crate::report::response_file(copy, n)).is_some() {
+            return false;
+        }
+        files
+            .read(&crate::report::round_file(copy, n))
+            .is_some_and(|body| first_line(&body) != line)
+    })
+}
+
+/// The first line with anything on it, trimmed, as Switchboard reads a
+/// round file's verdict.
+fn first_line(body: &str) -> &str {
+    body.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
 }
 
 /// Per project: what Dispatch made in Switchboard for it, and the queue.
@@ -2669,24 +2861,56 @@ mod tests {
         }
     }
 
+    /// `ReviewFiles` over a list of `(path, text)`.
+    struct Files(Vec<(&'static str, &'static str)>);
+
+    impl ReviewFiles for Files {
+        fn read(&self, path: &Path) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(f, _)| Path::new(f) == path)
+                .map(|(_, text)| (*text).to_owned())
+        }
+
+        fn rounds(&self, copy: &Path) -> Vec<u32> {
+            let dir = copy.parent().unwrap_or_else(|| Path::new("/"));
+            let names: Vec<String> = self
+                .0
+                .iter()
+                .map(|(f, _)| Path::new(f))
+                .filter(|f| f.parent() == Some(dir))
+                .filter_map(|f| Some(f.file_name()?.to_str()?.to_owned()))
+                .collect();
+            crate::report::file_numbers(copy, names.iter().map(String::as_str))
+        }
+    }
+
+    /// Each path holding some text that asks for changes.
+    fn on_disk(paths: &[&'static str]) -> Files {
+        Files(paths.iter().map(|p| (*p, "Change this.")).collect())
+    }
+
+    fn plan_review(n: u32, copy: &str, state: AttemptState) -> Attempt {
+        new_attempt(
+            "review-plan",
+            n,
+            "root",
+            AttemptKind::Workflow,
+            state,
+            BTreeMap::from([("plan".to_owned(), PathBuf::from(copy))]),
+            0,
+        )
+    }
+
+    fn failed() -> AttemptState {
+        AttemptState::Failed {
+            reason: "review run gone".into(),
+        }
+    }
+
     #[test]
     fn a_failed_review_copy_is_revised_only_with_the_owners_round_on_disk() {
-        let review = |n: u32, copy: &str| {
-            new_attempt(
-                "review-plan",
-                n,
-                "root",
-                AttemptKind::Workflow,
-                AttemptState::Failed {
-                    reason: "review run gone".into(),
-                },
-                BTreeMap::from([("plan".to_owned(), PathBuf::from(copy))]),
-                0,
-            )
-        };
-        let on_disk = |files: &'static [&'static str]| {
-            move |p: &Path| files.iter().any(|f| Path::new(f) == p)
-        };
+        let review = |n: u32, copy: &str| plan_review(n, copy, failed());
         let mut t = blank();
         let mut a = review(1, "/r/1/plan.md");
         a.revisions = vec![revision(2), revision(3)];
@@ -2705,10 +2929,12 @@ mod tests {
             found,
             Some(RevisedCopy {
                 from: 1,
-                by: "you".into(),
-                round: 3,
                 copy: "/r/1/plan.md".into(),
-                text_file: "/r/1/plan.feedback-3.md".into(),
+                owner: Some(OwnerText {
+                    by: "you".into(),
+                    round: 3,
+                    text_file: "/r/1/plan.feedback-3.md".into(),
+                }),
             })
         );
         // A refused or lost revise left no file: not revised.
@@ -2718,26 +2944,60 @@ mod tests {
             t.revised_copy(&a, &on_disk(&["/r/1/plan.feedback-3.md"])),
             None
         );
-        // A revision with no `revise` answer about the attempt is not one.
-        let lone = blank();
+        // A restart cancels the answer; the revision still says it.
+        let mut restarted = t.clone();
+        restarted.decisions[0].state = DecisionState::Cancelled;
         assert_eq!(
-            lone.revised_copy(&a, &on_disk(&["/r/1/plan.md", "/r/1/plan.feedback-3.md"])),
+            restarted.owner_text(&a, &on_disk(&["/r/1/plan.md", "/r/1/plan.feedback-3.md"])),
+            Some((
+                1,
+                OwnerText {
+                    by: "you".into(),
+                    round: 3,
+                    text_file: "/r/1/plan.feedback-3.md".into(),
+                }
+            ))
+        );
+        // A round 1 that carried nothing is a rerun's note.
+        let mut noted = a.clone();
+        noted.revisions = vec![revision(1)];
+        assert_eq!(
+            t.owner_text(
+                &noted,
+                &on_disk(&["/r/1/plan.md", "/r/1/plan.feedback-1.md"])
+            ),
             None
         );
-        // A rerun that carried the revise as its round 1.
+        // A rerun that carried the revise as its round 1, from an
+        // attempt whose own round file is still there.
+        t.attempts.push(a.clone());
         let mut b = review(2, "/r/2/plan.md");
         b.carried_from = Some(("review-plan".into(), 1));
         b.revisions = vec![revision(1)];
+        let both = |extra: &[&'static str]| {
+            let mut files = vec!["/r/1/plan.md", "/r/1/plan.feedback-3.md"];
+            files.extend_from_slice(extra);
+            on_disk(&files)
+        };
         assert_eq!(
-            t.revised_copy(&b, &on_disk(&["/r/2/plan.md", "/r/2/plan.feedback-1.md"]))
-                .map(|r| (r.from, r.round)),
+            t.revised_copy(&b, &both(&["/r/2/plan.md", "/r/2/plan.feedback-1.md"]))
+                .and_then(|r| Some((r.from, r.owner?.round))),
             Some((1, 1))
         );
-        assert_eq!(t.revised_copy(&b, &on_disk(&["/r/2/plan.md"])), None);
+        assert_eq!(t.revised_copy(&b, &both(&["/r/2/plan.md"])), None);
+        // Its source with no round file yields no owner text, so the
+        // rerun's round 1 is not read as one.
+        assert_eq!(
+            t.revised_copy(
+                &b,
+                &on_disk(&["/r/1/plan.md", "/r/2/plan.md", "/r/2/plan.feedback-1.md"])
+            ),
+            None
+        );
         // A note-only rerun has an owner round but carried nothing.
         b.carried_from = None;
         assert_eq!(
-            t.revised_copy(&b, &on_disk(&["/r/2/plan.md", "/r/2/plan.feedback-1.md"])),
+            t.revised_copy(&b, &both(&["/r/2/plan.md", "/r/2/plan.feedback-1.md"])),
             None
         );
         // An open review is not a failed one.
@@ -2746,6 +3006,201 @@ mod tests {
             t.revised_copy(&a, &on_disk(&["/r/1/plan.md", "/r/1/plan.feedback-3.md"])),
             None
         );
+    }
+
+    #[test]
+    fn a_failed_review_with_an_answered_round_is_carried_unless_one_was_cut_short() {
+        let t = blank();
+        let a = plan_review(1, "/r/1/plan.md", failed());
+        let carried = |files: Files| t.revised_copy(&a, &files);
+        let automatic = Some(RevisedCopy {
+            from: 1,
+            copy: "/r/1/plan.md".into(),
+            owner: None,
+        });
+        // An answered round, no owner revise, and round 2's prompt lost
+        // before any feedback: carried.
+        assert_eq!(
+            carried(on_disk(&[
+                "/r/1/plan.md",
+                "/r/1/plan.feedback-1.md",
+                "/r/1/plan.response-1.md",
+            ])),
+            automatic
+        );
+        // Round 2 asked for changes and the planner never answered: cut
+        // short.
+        let cut = on_disk(&[
+            "/r/1/plan.md",
+            "/r/1/plan.feedback-1.md",
+            "/r/1/plan.response-1.md",
+            "/r/1/plan.feedback-2.md",
+        ]);
+        assert_eq!(t.revised_copy(&a, &cut), None);
+        assert_eq!(cut_round(&a, &cut), Some(2));
+        // Converged with the default line: carried, the line is not a
+        // cut-short round.
+        let converged = Files(vec![
+            ("/r/1/plan.md", "plan"),
+            ("/r/1/plan.feedback-1.md", "Change this."),
+            ("/r/1/plan.response-1.md", "Done."),
+            ("/r/1/plan.feedback-2.md", "\n  No further feedback.  \n"),
+        ]);
+        assert_eq!(t.revised_copy(&a, &converged), automatic);
+        // With a custom line, read from the attempt.
+        let mut custom = a.clone();
+        custom.no_feedback = Some("NOTHING MORE".into());
+        let files = Files(vec![
+            ("/r/1/plan.md", "plan"),
+            ("/r/1/plan.feedback-1.md", "Change this."),
+            ("/r/1/plan.response-1.md", "Done."),
+            ("/r/1/plan.feedback-2.md", "NOTHING MORE\n"),
+        ]);
+        assert!(t.revised_copy(&custom, &files).is_some());
+        // ... which the default line does not match.
+        assert_eq!(t.revised_copy(&a, &files), None);
+        // A round 1 that found nothing answered nothing: not carried.
+        let nothing = Files(vec![
+            ("/r/1/plan.md", "plan"),
+            ("/r/1/plan.feedback-1.md", "No further feedback."),
+        ]);
+        assert_eq!(t.revised_copy(&a, &nothing), None);
+        // Rounds past a gap are seen: a notes-box round 2 wrote only its
+        // response, and round 3 was cut short.
+        let gap = on_disk(&[
+            "/r/1/plan.md",
+            "/r/1/plan.response-1.md",
+            "/r/1/plan.feedback-3.md",
+        ]);
+        assert_eq!(cut_round(&a, &gap), Some(3));
+        assert_eq!(t.revised_copy(&a, &gap), None);
+    }
+
+    #[test]
+    fn an_automatic_carry_is_never_read_as_the_owners_revise() {
+        let mut t = blank();
+        // A revise refused or lost: answered, no round file.
+        let mut a = plan_review(1, "/r/1/plan.md", failed());
+        a.revisions = vec![revision(2)];
+        t.decisions
+            .push(answered("finalize", "revise", ("review-plan", 1)));
+        t.attempts.push(a.clone());
+        let mut b = plan_review(2, "/r/2/plan.md", failed());
+        b.carried_from = Some(("review-plan".into(), 1));
+        t.attempts.push(b.clone());
+        let files = on_disk(&[
+            "/r/1/plan.md",
+            "/r/1/plan.feedback-1.md",
+            "/r/1/plan.response-1.md",
+            "/r/2/plan.md",
+            "/r/2/plan.feedback-1.md",
+            "/r/2/plan.response-1.md",
+        ]);
+        // The first attempt is carried for its answered round, with no
+        // owner.
+        assert_eq!(t.revised_copy(&a, &files).map(|r| r.owner), Some(None));
+        // Its failed rerun's `feedback-1` is the new reviewer's, not the
+        // owner's: carried, with no owner.
+        assert_eq!(
+            t.revised_copy(&b, &files).map(|r| (r.from, r.owner)),
+            Some((2, None))
+        );
+        assert_eq!(t.owner_text(&b, &files), None);
+    }
+
+    #[test]
+    fn a_restart_bars_a_discarded_review_and_every_one_before_it() {
+        let files = on_disk(&[
+            "/r/1/plan.md",
+            "/r/1/plan.feedback-1.md",
+            "/r/1/plan.response-1.md",
+            "/r/2/plan.md",
+            "/r/2/plan.feedback-1.md",
+            "/r/2/plan.response-1.md",
+            "/r/3/plan.md",
+            "/r/3/plan.feedback-1.md",
+            "/r/3/plan.response-1.md",
+        ]);
+        let cancelled = |reason: &str| AttemptState::Cancelled {
+            reason: reason.into(),
+        };
+        // An open review a restart's park cancelled is carried.
+        let mut t = blank();
+        let parked = plan_review(1, "/r/1/plan.md", cancelled("restarting at review-plan"));
+        t.attempts.push(parked.clone());
+        assert!(t.revised_copy(&parked, &files).is_some());
+        // A completed one a restart discarded or superseded is not, and
+        // neither is a failed one older than it.
+        for reason in [
+            "discarded by restart at review-plan",
+            "discarded by restart at review-plan: redo it",
+            "superseded by restart at plan",
+            "superseded by rerun from implement",
+        ] {
+            let mut t = blank();
+            let older = plan_review(1, "/r/1/plan.md", failed());
+            let gone = plan_review(2, "/r/2/plan.md", cancelled(reason));
+            let newer = plan_review(3, "/r/3/plan.md", failed());
+            t.attempts = vec![older.clone(), gone.clone(), newer.clone()];
+            assert_eq!(t.revised_copy(&gone, &files), None, "{reason}");
+            assert_eq!(t.revised_copy(&older, &files), None, "{reason}");
+            // A review run after the restart carries normally.
+            assert!(t.revised_copy(&newer, &files).is_some(), "{reason}");
+            assert_eq!(
+                t.carried_review("review-plan", "root", "plan", &files)
+                    .map(|(a, _)| a.n),
+                Some(3)
+            );
+            t.attempts.pop();
+            assert_eq!(
+                t.carried_review("review-plan", "root", "plan", &files),
+                None,
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restart_that_discards_the_plan_bars_the_reviews_copied_from_it() {
+        let files = on_disk(&[
+            "/r/1/plan.md",
+            "/r/1/plan.feedback-2.md",
+            "/r/2/plan.md",
+            "/r/2/plan.response-1.md",
+        ]);
+        let plan = |n, state| {
+            new_attempt(
+                "plan",
+                n,
+                "root",
+                AttemptKind::Agent,
+                state,
+                BTreeMap::from([("plan".to_owned(), PathBuf::from("/plan.md"))]),
+                0,
+            )
+        };
+        let mut revised = plan_review(1, "/r/1/plan.md", failed());
+        revised.revisions = vec![revision(2)];
+        for reason in [
+            "discarded by restart at plan",
+            "superseded by restart at plan",
+        ] {
+            let mut t = blank();
+            t.attempts = vec![plan(1, AttemptState::Complete), revised.clone()];
+            assert!(t.revised_copy(&revised, &files).is_some());
+            t.attempts[0].state = AttemptState::Cancelled {
+                reason: reason.into(),
+            };
+            assert_eq!(t.revised_copy(&revised, &files), None, "{reason}");
+            // Still barred while the new plan is being written.
+            t.attempts.push(plan(2, failed()));
+            assert_eq!(t.revised_copy(&revised, &files), None, "{reason}");
+            // A review of the new plan carries normally.
+            t.attempts[2].state = AttemptState::Complete;
+            let next = plan_review(2, "/r/2/plan.md", failed());
+            t.attempts.push(next.clone());
+            assert!(t.revised_copy(&next, &files).is_some(), "{reason}");
+        }
     }
 
     #[test]
