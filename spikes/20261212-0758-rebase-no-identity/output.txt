@@ -1,0 +1,61 @@
+git version 2.54.0 (Apple Git-157)
+== merge clean, useConfigOnly
+exit=128 unmerged=0 rebasing=yes
+  | Rebasing (1/1)Committer identity unknown
+  | fatal: no email was given and auto-detection is disabled
+== merge conflict, useConfigOnly
+exit=1 unmerged=3 rebasing=yes
+  | CONFLICT (content): Merge conflict in f
+  | error: could not apply d4dca38... lane
+== merge fast-forward, useConfigOnly
+exit=0 unmerged=0 rebasing=no
+== merge clean, committer env
+exit=0 unmerged=0 rebasing=no
+  author=t <t@t> committer=dispatch <dispatch@localhost>
+== apply clean, useConfigOnly
+exit=1 unmerged=0 rebasing=no
+  | Committer identity unknown
+  | fatal: no email was given and auto-detection is disabled
+== apply conflict, useConfigOnly
+exit=1 unmerged=0 rebasing=no
+  | Committer identity unknown
+  | fatal: no email was given and auto-detection is disabled
+== apply fast-forward, useConfigOnly
+exit=0 unmerged=0 rebasing=no
+== apply clean, committer env
+exit=0 unmerged=0 rebasing=no
+  author=t <t@t> committer=dispatch <dispatch@localhost>
+== clean, empty config, no useConfigOnly (hostname guess)
+exit=0 unmerged=0 rebasing=no
+  committer=HOST <user@HOST>
+== git var probe
+useConfigOnly: exit=128
+fatal: no email was given and auto-detection is disabled
+name only: exit=128
+fatal: no email was given and auto-detection is disabled
+both: exit=0
+== seam: empty local user.name/email over a full global identity
+var: exit=128
+fatal: empty ident name (for <>) not allowed
+exit=128 unmerged=0 rebasing=yes
+  | Rebasing (1/1)Committer identity unknown
+  | fatal: empty ident name (for <>) not allowed
+with env:
+exit=0 unmerged=0 rebasing=no
+== conflicting_commits' calls on a clean pick with no identity
+merge-tree exit=0
+commit-tree without env exit=128
+== what abort leaves after an identity failure
+merge: rebase exit=128 HEAD=HEAD
+merge: abort exit=0 HEAD=lane lane-tip=lane
+apply: rebase exit=1 HEAD=HEAD
+apply: abort exit=128 HEAD=HEAD lane-tip=lane
+== conflict with an identity configured
+merge:
+exit=1 unmerged=3 rebasing=yes
+  | CONFLICT (content): Merge conflict in f
+  | error: could not apply 54ab5fc... lane
+apply:
+exit=1 unmerged=3 rebasing=yes
+  | CONFLICT (content): Merge conflict in f
+  | error: Failed to merge in the changes.
