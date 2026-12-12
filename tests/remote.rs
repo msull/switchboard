@@ -5622,8 +5622,11 @@ fn a_secret_across_the_file_cap_is_masked_before_the_cut() {
     // Masked, the value is two bytes shorter, so the kept end starts
     // two bytes into its marker.
     assert!(text.starts_with("EPLOY_KEY>b"), "{}", &text[..16]);
-    assert!(!reply.to_string().contains("Zp"));
-    assert!(!reply.to_string().contains("9041"));
+    // The whole reply is searched only for `Zp`, which no id in it can
+    // spell. `9041` is hex, as the run's `epoch` is, so it is searched
+    // for in the file's text alone.
+    assert!(!reply.to_string().contains("Zp"), "{reply}");
+    assert!(!text.contains("9041"), "{reply}");
     assert_eq!(reply["body"]["truncated"], serde_json::json!(["text"]));
     assert_eq!(reply["body"]["cut"], "start");
 }
