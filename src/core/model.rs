@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump when the on-disk shape changes incompatibly.
-pub const SCHEMA_VERSION: u32 = 22;
+pub const SCHEMA_VERSION: u32 = 23;
 
 /// How the UI picks its colours: follow the system, or force one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1596,6 +1596,16 @@ pub struct Standing {
     /// silent one, so a no-news wake does not move it.
     #[serde(default)]
     pub replied_at: Option<SystemTime>,
+    /// Each launch of a Claude Code agent asks for Remote Control under
+    /// the agent's name. Only asks: an ineligible login starts the
+    /// session without it, and nothing reports that.
+    #[serde(default)]
+    pub remote_control: bool,
+    /// Whether the last prepared launch asked for Remote Control, so
+    /// the card can tell a setting changed since the pane started.
+    /// Persisted because the pane outlives the app.
+    #[serde(default)]
+    pub remote_control_launched: bool,
 }
 
 /// A run of silent replies: how many, and when the last one came.

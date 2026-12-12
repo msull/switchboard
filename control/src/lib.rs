@@ -253,6 +253,11 @@ pub enum Body {
         instructions: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         launch_flags: Vec<String>,
+        /// Each launch asks Claude Code for Remote Control under the
+        /// agent's name; refused for Codex. An app that predates the key
+        /// ignores it and makes the agent without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote_control: bool,
     },
     #[serde(rename = "space.new")]
     SpaceNew { name: String },
@@ -301,6 +306,11 @@ pub enum Body {
     /// so its memory, stays.
     #[serde(rename = "standing.remove")]
     StandingRemove { session: String },
+    /// Whether a standing Claude Code agent asks for Remote Control at
+    /// each launch. It applies at the next launch: nothing is killed.
+    /// `on` is refused for Codex.
+    #[serde(rename = "standing.remote-control")]
+    StandingRemoteControl { session: String, on: bool },
     #[serde(rename = "session.notes")]
     SessionNotes { session: String, text: String },
     #[serde(rename = "session.waiting")]
@@ -551,6 +561,7 @@ impl Body {
             | Self::SessionKill { .. }
             | Self::SessionRemove { .. }
             | Self::StandingRemove { .. }
+            | Self::StandingRemoteControl { .. }
             | Self::SessionNotes { .. }
             | Self::SessionWaiting { .. }
             | Self::SessionAsk { .. }
@@ -2251,16 +2262,38 @@ mod tests {
                 agent: None,
                 instructions: None,
                 launch_flags: Vec::new(),
+                remote_control: false,
             }
         );
         assert_eq!(req.body.class(), Class::Creation);
+        // False is not written, so an older app never sees the key.
+        assert!(
+            !serde_json::to_string(&req.body)
+                .unwrap()
+                .contains("remote_control")
+        );
         let codex = Body::StandingNew {
             name: "rev".into(),
             agent: Some(AgentKind::Codex),
             instructions: Some("Review.".into()),
             launch_flags: vec!["--model".into(), "o4".into()],
+            remote_control: false,
         };
         round_trip_request(codex);
+        round_trip_request(Body::StandingNew {
+            name: "ops".into(),
+            agent: None,
+            instructions: None,
+            launch_flags: Vec::new(),
+            remote_control: true,
+        });
+        let rc = Body::StandingRemoteControl {
+            session: "s".into(),
+            on: true,
+        };
+        assert_eq!(rc.kind(), "standing.remote-control");
+        assert_eq!(rc.class(), Class::Idempotent);
+        round_trip_request(rc);
         let restart = Body::StandingRestart {
             session: "s".into(),
         };

@@ -357,7 +357,7 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing schema_version".to_string())?;
     match version {
-        // v2 to v22 added optional fields and variants only (v8: the
+        // v2 to v23 added optional fields and variants only (v8: the
         // project's space; v9: the control port's operation id, the
         // outside waiting reason, the pending-launch mark and the last
         // stop time; v10: a session's launcher environment; v11: when a
@@ -370,9 +370,11 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         // v19: the conversations a launch replaced; v20: a standing
         // agent's run of silent replies and when it last replied; v21:
         // what Dispatch said a session or a run is for; v22: the owner's
-        // notes a run's reviewer is given), so an older document reads
-        // with their defaults; it is written back at the current version.
-        1..=22 => serde_json::from_value(value)
+        // notes a run's reviewer is given; v23: whether a standing agent
+        // asks for Remote Control, and whether its last launch did), so an
+        // older document reads with their defaults; it is written back at
+        // the current version.
+        1..=23 => serde_json::from_value(value)
             .map(|mut w: Workspace| {
                 w.schema_version = SCHEMA_VERSION;
                 w
@@ -1661,5 +1663,37 @@ mod tests {
             assert_eq!(standing.silent.as_ref().unwrap().count, 3);
             assert_eq!(standing.replied_at, Some(at));
         }
+    }
+
+    #[test]
+    fn v22_standing_reads_without_remote_control_and_both_marks_round_trip() {
+        let mut w = workspace("v22");
+        w.schema_version = 22;
+        for s in &mut w.sessions {
+            s.standing = Some(crate::core::model::Standing::default());
+        }
+        let mut value = serde_json::to_value(&w).unwrap();
+        for s in value["sessions"].as_array_mut().unwrap() {
+            let standing = s["standing"].as_object_mut().unwrap();
+            assert!(standing.remove("remote_control").is_some());
+            assert!(standing.remove("remote_control_launched").is_some());
+        }
+        let loaded = migrate(value).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert!(!loaded.sessions.is_empty());
+        for s in &loaded.sessions {
+            let standing = s.standing.as_ref().unwrap();
+            assert!(!standing.remote_control);
+            assert!(!standing.remote_control_launched);
+        }
+
+        let mut w = workspace("remote");
+        w.sessions[0].standing = Some(crate::core::model::Standing {
+            remote_control: true,
+            remote_control_launched: true,
+            ..Default::default()
+        });
+        let loaded = migrate(serde_json::to_value(&w).unwrap()).unwrap();
+        assert_eq!(loaded, w);
     }
 }

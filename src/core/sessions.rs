@@ -922,6 +922,25 @@ impl AppCore {
                 if let Launch::Argv(extra) = &record.launch {
                     launch.argv.extend(extra.iter().cloned());
                 }
+                // A standing Claude Code agent asks for Remote Control
+                // under its own name. One word with `=`: a bare flag
+                // takes the next word as its name unless it starts with
+                // `-`, and a standing name may. After the record's flags,
+                // so this name wins over a `--remote-control` in them.
+                if record.kind == SessionKind::Agent(AgentKind::ClaudeCode)
+                    && let Some(standing) = &mut record.standing
+                {
+                    let asked = standing.remote_control;
+                    if asked {
+                        launch
+                            .argv
+                            .push(format!("--remote-control={}", record.name));
+                    }
+                    if standing.remote_control_launched != asked {
+                        standing.remote_control_launched = asked;
+                        out.touch(record.project);
+                    }
+                }
                 // A standing agent may run its items helper unprompted:
                 // the rule is its own flag after the owner's, never
                 // merged into theirs, and repeated flags accumulate

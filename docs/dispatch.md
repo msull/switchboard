@@ -3409,7 +3409,8 @@ Commands:
   cloned), reviewers, the round implementer, the message rewriter, lane
   services and its `workflow.start` are `unattended`. A new launch path
   chooses by whether the owner is meant to work in the session
-- `standing.new {name, agent?, instructions?, launch_flags?}` →
+- `standing.new {name, agent?, instructions?, launch_flags?,
+  remote_control?}` →
   `session`: a standing agent in `<Switchboard data dir>/standing/<name>/`
   (`agent` is `claude`, the default, or `codex`), in the "Standing
   agents" project, launched with its launch prompt; `instructions`
@@ -3417,7 +3418,11 @@ Commands:
   file is kept when absent. `standing.restart {session}` kills it and
   starts a fresh session there (never a resume; non-replayable);
   `standing.remove {session}` kills it and removes the record, keeping
-  the directory. Both refuse a session that is not a standing agent
+  the directory. Both refuse a session that is not a standing agent.
+  `remote_control: true` asks Claude Code for Remote Control under the
+  agent's name at every launch, and `standing.remote-control {session,
+  on}` (idempotent) changes it for the next launch; both refuse it for
+  Codex
 - `host.restart` → `persisted`: restart the app's tmux server. Every
   session, shell, command and service ends, approved autostart services
   start again, and no agent is resumed. Refused unless the owner chose

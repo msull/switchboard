@@ -5087,11 +5087,12 @@ chip until a Restart, and a brief still owed when it should have gone
 shows "brief not sent".
 
 The control port gains `standing.new {name, agent?, instructions?,
-launch_flags?}` (a creation; the record is reported once its directory
-is ready, one action later), `standing.restart {session}`
-(non-replayable: it starts a paid turn) and `standing.remove {session}`
-(idempotent; the directory stays, so a standing agent made again under
-the name finds its memory).
+launch_flags?, remote_control?}` (a creation; the record is reported
+once its directory is ready, one action later), `standing.restart
+{session}` (non-replayable: it starts a paid turn), `standing.remove
+{session}` (idempotent; the directory stays, so a standing agent made
+again under the name finds its memory) and `standing.remote-control
+{session, on}` (idempotent; see Remote Control below).
 
 Known gaps:
 
@@ -5211,6 +5212,64 @@ Known gaps:
   installed headset build keeps the old order until it is updated.
 - Whether agents use the token is not settled: in the spike, notification
   turns complied and scheduled turns replied in prose.
+
+### Remote Control
+
+A standing Claude Code agent can ask for Remote Control at every
+launch, so the owner reaches it from the Claude app on a phone or the
+web. The definition's `remote_control` (schema v23, with
+`remote_control_launched`) is set by `standing.new {remote_control:
+true}`, changed by `standing.remote-control {session, on}`, or by the
+script lines `standing-new <name> [claude|codex] [remote-control]` and
+`standing-remote-control <name> on|off`. Codex is refused at creation
+and by the change, with "Remote Control is for Claude Code agents only";
+turning it off on Codex is a no-op.
+
+The flag is read when a launch is prepared (`launch_prepared`), so the
+first start, each Restart and a return by resume all carry it, and a
+change applies at the next launch with nothing killed or typed. It is
+one word, `--remote-control=<name>`, after the record's own flags and
+before `--allowedTools`: a bare flag takes the next word as its name
+unless that word starts with `-`, and a standing name may, so two words
+would misparse; and after the record's flags, the agent's name wins over
+a `--remote-control` left in `launch_flags`. The name is the one
+`--name` already gets.
+
+Switchboard only asks. An ineligible login (an API key, a setup token,
+Bedrock, Vertex, a Team or Enterprise plan whose owner has not enabled
+it) starts the session with Remote Control off, a failed connection
+leaves the local session running, and `disableRemoteControl` refuses the
+flag. Off means only that Switchboard does not ask: the owner's
+`/config` ("Enable Remote Control for all sessions") or an account
+default can still turn it on, and no flag turns it off. The card shows a
+chip from `standing_remote_control`: "remote control requested" when on;
+while a pane runs, "remote control at next launch" when it was turned on
+after the pane started and "remote control off at next launch" when it
+was turned off. The chip never says Remote Control connected or failed,
+and its hover says Switchboard does not check.
+
+Each Restart starts a new conversation, which gets a new Remote Control
+session with a new URL; the owner finds it by name in the session list,
+so no URL is passed on. The old entry may stay listed as offline.
+
+Known gaps:
+
+- No toggle on the card; only the control port and the script lines.
+- No "connected" mark. Possible sources, not yet settled: the
+  transcript's `bridge_status` and `bridge-session` records
+  (undocumented), and `CLAUDE_CODE_BRIDGE_SESSION_ID`, which hook
+  subprocesses have while a connection is active but which is not known
+  to be set at `SessionStart`.
+- A failed start cannot be detected: no hook event fires on connect,
+  disconnect or failure, and there is no documented failure signal.
+- Not watched on a live pane: whether the first start with the flag
+  shows a one-time "Enable Remote Control" question before the brief
+  arrives, whether a refusal under `disableRemoteControl` exits the
+  process or starts without it, and whether an old entry is archived or
+  stays offline after a Restart.
+- The Claude app may replace the agent's name with a generated title
+  after messages are sent from the app or web (a known Claude Code bug),
+  so the name in the phone's list is not guaranteed to stay.
 
 ## Switchboard MCP status (2026-11-09)
 

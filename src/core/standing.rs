@@ -137,6 +137,58 @@ pub fn valid_standing_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// What `StandingPrepared` carries beside the name and agent, kept
+/// together so the functions it passes through stay short.
+struct Prepared {
+    launch_flags: Vec<String>,
+    remote_control: bool,
+    result: Result<PreparedStanding, String>,
+}
+
+/// The refusal for Remote Control on an agent other than Claude Code.
+fn remote_control_refused(name: &str) -> String {
+    format!("{name}: Remote Control is for Claude Code agents only")
+}
+
+/// What a standing agent's card says about Remote Control. Switchboard
+/// only asks for it; whether it connected is not checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteControlChip {
+    /// Each launch asks for it.
+    Requested,
+    /// Turned on while the current session runs without it.
+    AtNextLaunch,
+    /// Turned off while the current session was launched with it.
+    OffAtNextLaunch,
+}
+
+impl RemoteControlChip {
+    /// The chip's text.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Requested => "remote control requested",
+            Self::AtNextLaunch => "remote control at next launch",
+            Self::OffAtNextLaunch => "remote control off at next launch",
+        }
+    }
+
+    /// The chip's hover text.
+    #[must_use]
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Requested => {
+                "Each launch asks Claude Code for Remote Control under the agent's name. \
+                 Switchboard does not check whether it connected; the pane shows that"
+            }
+            Self::AtNextLaunch => "Turned on after this session started; Restart to use it",
+            Self::OffAtNextLaunch => {
+                "This session was launched with it; the next launch does not ask"
+            }
+        }
+    }
+}
+
 impl AppCore {
     /// The standing agents' transitions, split out of `dispatch`.
     pub(super) fn standing_action(&mut self, action: AppAction, now: Clock, out: &mut Out) {
@@ -146,13 +198,35 @@ impl AppCore {
                 agent,
                 instructions,
                 launch_flags,
-            } => self.new_standing(&name, agent, instructions, launch_flags, out),
+                remote_control,
+            } => self.new_standing(
+                &name,
+                agent,
+                instructions,
+                launch_flags,
+                remote_control,
+                out,
+            ),
             AppAction::StandingPrepared {
                 name,
                 agent,
                 launch_flags,
+                remote_control,
                 result,
-            } => self.standing_prepared(&name, agent, launch_flags, result, now, out),
+            } => self.standing_prepared(
+                &name,
+                agent,
+                Prepared {
+                    launch_flags,
+                    remote_control,
+                    result,
+                },
+                now,
+                out,
+            ),
+            AppAction::SetStandingRemoteControl { id, on } => {
+                self.set_standing_remote_control(id, on, out);
+            }
             AppAction::StandingSeen {
                 id,
                 hash,
@@ -249,6 +323,7 @@ impl AppCore {
         agent: AgentKind,
         instructions: Option<String>,
         launch_flags: Vec<String>,
+        remote_control: bool,
         out: &mut Out,
     ) {
         let name = name.trim().to_owned();
@@ -256,6 +331,10 @@ impl AppCore {
             self.error(format!(
                 "{name:?} cannot name a standing agent: use letters, digits, '-', '_' and '.'"
             ));
+            return;
+        }
+        if remote_control && agent != AgentKind::ClaudeCode {
+            self.error(remote_control_refused(&name));
             return;
         }
         if self.standing_named(&name).is_some() {
@@ -284,15 +363,41 @@ impl AppCore {
             agent,
             instructions,
             launch_flags,
+            remote_control,
         });
+    }
+
+    /// Turn a standing agent's Remote Control request on or off. Nothing
+    /// is killed or typed: the setting is read when the next launch is
+    /// prepared.
+    fn set_standing_remote_control(&mut self, id: RecordId, on: bool, out: &mut Out) {
+        let name = self.session_name(id);
+        let Some((agent, _)) = self.standing_record(id) else {
+            self.error(format!("{name} is not a standing agent"));
+            return;
+        };
+        if on && agent != AgentKind::ClaudeCode {
+            self.error(remote_control_refused(&name));
+            return;
+        }
+        let differs = self
+            .session(id)
+            .and_then(|s| s.standing.as_ref())
+            .is_some_and(|st| st.remote_control != on);
+        if differs {
+            self.edit_session(id, out, |s| {
+                if let Some(standing) = &mut s.standing {
+                    standing.remote_control = on;
+                }
+            });
+        }
     }
 
     fn standing_prepared(
         &mut self,
         name: &str,
         agent: AgentKind,
-        launch_flags: Vec<String>,
-        result: Result<PreparedStanding, String>,
+        prepared: Prepared,
         now: Clock,
         out: &mut Out,
     ) {
@@ -304,7 +409,7 @@ impl AppCore {
         // The record is made under the command's operation, so the
         // control port owns it.
         let outer = std::mem::replace(&mut self.quiet_op, op.clone());
-        let made = self.make_standing(name, agent, launch_flags, result, now, out);
+        let made = self.make_standing(name, agent, prepared, now, out);
         self.quiet_op = outer;
         let Some(op) = op else {
             if let Err(e) = made {
@@ -344,8 +449,11 @@ impl AppCore {
         &mut self,
         name: &str,
         agent: AgentKind,
-        launch_flags: Vec<String>,
-        result: Result<PreparedStanding, String>,
+        Prepared {
+            launch_flags,
+            remote_control,
+            result,
+        }: Prepared,
         now: Clock,
         out: &mut Out,
     ) -> Result<RecordId, String> {
@@ -382,7 +490,12 @@ impl AppCore {
                 out,
             )
             .ok_or_else(|| format!("could not make standing agent {name}"))?;
-        self.edit_session(id, out, |s| s.standing = Some(Standing::default()));
+        self.edit_session(id, out, |s| {
+            s.standing = Some(Standing {
+                remote_control,
+                ..Standing::default()
+            });
+        });
         // A remade agent under the same name finds its items.
         out.push(Effect::LoadItems {
             agent: crate::core::items::agent_key(name),
@@ -624,6 +737,21 @@ impl AppCore {
         };
         self.standing_seen_hash(id)
             .is_some_and(|seen| standing.seed_hash.as_deref() != Some(seen))
+    }
+
+    /// What the card says about Remote Control: the setting, and while
+    /// a pane runs, whether it differs from what that pane was launched
+    /// with. `None` when it is off and the pane was not launched with it.
+    #[must_use]
+    pub fn standing_remote_control(&self, id: RecordId) -> Option<RemoteControlChip> {
+        let standing = self.session(id)?.standing.as_ref()?;
+        let running = self.is_running(id);
+        match (standing.remote_control, standing.remote_control_launched) {
+            (true, false) if running => Some(RemoteControlChip::AtNextLaunch),
+            (false, true) if running => Some(RemoteControlChip::OffAtNextLaunch),
+            (true, _) => Some(RemoteControlChip::Requested),
+            (false, _) => None,
+        }
     }
 
     /// Whether the running session should have had its launch prompt

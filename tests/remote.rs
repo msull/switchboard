@@ -6625,6 +6625,7 @@ fn a_standing_agents_items_are_read_masked_and_versioned() {
                 agent: None,
                 instructions: None,
                 launch_flags: Vec::new(),
+                remote_control: false,
             },
         ),
     );

@@ -498,7 +498,9 @@ between the running version and that one appear after the update.
   `prompt-toast <session>` (the session's Prompt Box runs Copy, which
   raises a toast: "Nothing to copy" on an empty prompt, else "Copied"
   with the prompt on the clipboard), `theme`, `sleep`,
-  `standing-new <name> [claude|codex]`, `standing-restart <name>`,
+  `standing-new <name> [claude|codex] [remote-control]`,
+  `standing-restart <name>`, `standing-remote-control <name> on|off`
+  (the agent asks for Remote Control from its next launch),
   `item-open <agent> <title> | <word>=<consequence> ...` (an item on a
   standing agent's board, a to-do when no option is given, saved as
   `switchboard-item open` would save it), `add-items-to-working-set
@@ -686,7 +688,7 @@ src/core/
   action.rs              AppAction, Effect, Clock, AppCore::dispatch, read model for the UI
   reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs; the tmux server restart, what it ends (`restart_cost`, which the local network dialog's counts read too) and its refusal
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
-  standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`); the base text names a ticket event's line as such a wake
+  standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, the Remote Control request (`--remote-control=<name>` at each launch of a Claude Code agent) and its chip (`standing_remote_control`), `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`); the base text names a ticket event's line as such a wake
   items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time, an event or a ticket), a Send of several answers, answers in the owner's own words (`tap_own`, `typed_own`) and a message, recorded in one save before it is typed, held until the agent is between turns and joined with a later Send (`HeldSend`), and refused whole when one part cannot go (`item_send`, `item_send_blocked`, `item_tap_gate`, `item_agent_gate`, `typed_batch`, `SEND_MAX`), the board's groups and "other" choice (`item_board`), the closed list (`closed_items`), the card's history lines (`card_history`), the amended mark and its seen count (`amended_since_seen`, `ItemSeen`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set (on a carousel the shown card, saved on the set; steps along the strip), Z's radial menu, the session C holds open

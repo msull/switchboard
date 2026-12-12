@@ -15742,7 +15742,7 @@ mod window_fit {
 
 mod standing {
     use super::*;
-    use crate::core::standing::{STANDING_PROJECT, launch_prompt};
+    use crate::core::standing::{RemoteControlChip, STANDING_PROJECT, launch_prompt};
     use crate::core::{ControlAction, REPLACED_KEPT};
     use crate::ports::standing::PreparedStanding;
 
@@ -15766,6 +15766,7 @@ mod standing {
             agent,
             instructions: None,
             launch_flags: flags(),
+            remote_control: false,
         }
     }
 
@@ -15774,6 +15775,7 @@ mod standing {
             name: name.into(),
             agent,
             launch_flags: flags(),
+            remote_control: false,
             result: Ok(prepared(name, hash)),
         }
     }
@@ -15798,6 +15800,7 @@ mod standing {
                 agent,
                 instructions: None,
                 launch_flags: flags(),
+                remote_control: false,
             }]
         );
         let effects = core.dispatch(standing_prepared(name, agent, "h1"), Clock::at(at + 1));
@@ -15904,6 +15907,7 @@ mod standing {
                 name: "new".into(),
                 agent: AgentKind::ClaudeCode,
                 launch_flags: vec![],
+                remote_control: false,
                 result: Err("disk full".into()),
             },
             Clock::at(3_000),
@@ -16095,6 +16099,7 @@ mod standing {
                 agent: AgentKind::ClaudeCode,
                 instructions: None,
                 launch_flags: flags(),
+                remote_control: false,
             },
         };
         core.dispatch(new("op-1"), Clock::at(1_000));
@@ -16340,6 +16345,7 @@ mod standing {
                     agent: AgentKind::ClaudeCode,
                     instructions: Some("Watch.".into()),
                     launch_flags: flags(),
+                    remote_control: false,
                 },
             },
             Clock::at(1_000),
@@ -16683,6 +16689,235 @@ mod standing {
             "{effects:?}"
         );
     }
+
+    // --- Remote Control
+
+    fn new_standing_rc(name: &str, agent: AgentKind) -> AppAction {
+        AppAction::NewStanding {
+            name: name.into(),
+            agent,
+            instructions: None,
+            launch_flags: flags(),
+            remote_control: true,
+        }
+    }
+
+    /// A Claude Code standing agent `name` made with Remote Control on.
+    fn make_rc(core: &mut AppCore, name: &str, at: u64) -> RecordId {
+        let effects = core.dispatch(new_standing_rc(name, AgentKind::ClaudeCode), Clock::at(at));
+        assert_eq!(
+            effects,
+            vec![Effect::PrepareStanding {
+                name: name.into(),
+                agent: AgentKind::ClaudeCode,
+                instructions: None,
+                launch_flags: flags(),
+                remote_control: true,
+            }]
+        );
+        core.dispatch(
+            AppAction::StandingPrepared {
+                name: name.into(),
+                agent: AgentKind::ClaudeCode,
+                launch_flags: flags(),
+                remote_control: true,
+                result: Ok(prepared(name, "h1")),
+            },
+            Clock::at(at + 1),
+        );
+        id_of(core, name)
+    }
+
+    /// The argv of the spawn a prepared Claude Code launch makes.
+    fn spawned_argv(core: &mut AppCore, id: RecordId, at: u64) -> Vec<String> {
+        let effects = core.dispatch(
+            AppAction::LaunchPrepared {
+                id,
+                result: Ok(AgentLaunch {
+                    item_allow: Some("Bash(items:*)".into()),
+                    argv: vec!["claude".into()],
+                    env: vec![],
+                    resume: Some(ResumeHandle::ClaudeCode {
+                        session_id: Uuid::new_v4(),
+                        transcript: None,
+                    }),
+                }),
+            },
+            Clock::at(at),
+        );
+        core.dispatch(AppAction::Spawned { id, result: Ok(()) }, Clock::at(at + 1));
+        effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Spawn { spec, .. } => spec.command.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no spawn: {effects:?}"))
+    }
+
+    fn remote_control(core: &AppCore, id: RecordId) -> (bool, bool) {
+        let s = core
+            .session(id)
+            .and_then(|s| s.standing.as_ref())
+            .expect("standing");
+        (s.remote_control, s.remote_control_launched)
+    }
+
+    fn rc_words(argv: &[String]) -> Vec<&str> {
+        argv.iter()
+            .map(String::as_str)
+            .filter(|w| w.starts_with("--remote-control"))
+            .collect()
+    }
+
+    #[test]
+    fn remote_control_is_asked_for_by_name_at_every_launch() {
+        let mut core = fresh();
+        let id = make_rc(&mut core, "ops", 1_000);
+        assert_eq!(remote_control(&core, id), (true, false));
+        // The first start: after the record's flags, before the allow rule.
+        let argv = spawned_argv(&mut core, id, 2_000);
+        assert_eq!(rc_words(&argv), vec!["--remote-control=ops"], "{argv:?}");
+        let at = argv.iter().position(|w| w == "--remote-control=ops");
+        let model = argv.iter().position(|w| w == "haiku");
+        let allow = argv.iter().position(|w| w == "--allowedTools");
+        assert!(model < at && at < allow, "{argv:?}");
+        assert_eq!(remote_control(&core, id), (true, true));
+        // A Restart.
+        core.dispatch(AppAction::RestartSession(id), Clock::at(10_000));
+        let argv = spawned_argv(&mut core, id, 11_000);
+        assert_eq!(rc_words(&argv), vec!["--remote-control=ops"], "{argv:?}");
+        // A return by resume.
+        core.dispatch(AppAction::KillSession(id), Clock::at(12_000));
+        core.dispatch(AppAction::HostListed(vec![]), Clock::at(12_500));
+        core.dispatch(AppAction::ReturnToSession(id), Clock::at(13_000));
+        let effects = core.dispatch(
+            AppAction::TranscriptChecked { id, exists: true },
+            Clock::at(13_500),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::PrepareResume { .. })),
+            "{effects:?}"
+        );
+        let argv = spawned_argv(&mut core, id, 14_000);
+        assert_eq!(rc_words(&argv), vec!["--remote-control=ops"], "{argv:?}");
+    }
+
+    #[test]
+    fn remote_control_off_adds_no_flag() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        assert_eq!(remote_control(&core, id), (false, false));
+        let argv = spawned_argv(&mut core, id, 2_000);
+        assert!(rc_words(&argv).is_empty(), "{argv:?}");
+        assert_eq!(core.standing_remote_control(id), None);
+    }
+
+    #[test]
+    fn remote_control_is_refused_for_codex_and_for_a_plain_record() {
+        let mut core = fresh();
+        let effects = core.dispatch(new_standing_rc("rev", AgentKind::Codex), Clock::at(1_000));
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(core.notice().is_some_and(
+            |n| n.is_error && n.text == "rev: Remote Control is for Claude Code agents only"
+        ));
+        core.dispatch(AppAction::DismissNotice, Clock::at(1_000));
+
+        let (codex, _) = make(&mut core, "rev", AgentKind::Codex, 2_000);
+        let effects = core.dispatch(
+            AppAction::SetStandingRemoteControl {
+                id: codex,
+                on: true,
+            },
+            Clock::at(3_000),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(core.notice().is_some_and(|n| n.is_error));
+        assert_eq!(remote_control(&core, codex), (false, false));
+        core.dispatch(AppAction::DismissNotice, Clock::at(3_000));
+        // Off on Codex is a no-op, not an error.
+        let effects = core.dispatch(
+            AppAction::SetStandingRemoteControl {
+                id: codex,
+                on: false,
+            },
+            Clock::at(3_000),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(core.notice().is_none());
+
+        let (mut core, plain) = resumable_agent();
+        let effects = core.dispatch(
+            AppAction::SetStandingRemoteControl {
+                id: plain,
+                on: true,
+            },
+            Clock::at(4_000),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert!(
+            core.notice()
+                .is_some_and(|n| n.is_error && n.text.contains("is not a standing agent"))
+        );
+    }
+
+    #[test]
+    fn changing_remote_control_saves_and_applies_at_the_next_launch() {
+        let mut core = fresh();
+        let (id, _) = make(&mut core, "ops", AgentKind::ClaudeCode, 1_000);
+        spawned_argv(&mut core, id, 2_000);
+        assert!(core.is_running(id));
+        let effects = core.dispatch(
+            AppAction::SetStandingRemoteControl { id, on: true },
+            Clock::at(3_000),
+        );
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Save(_))),
+            "{effects:?}"
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::Kill(_) | Effect::Spawn { .. } | Effect::SendInput { .. }
+            )),
+            "{effects:?}"
+        );
+        assert_eq!(remote_control(&core, id), (true, false));
+        assert_eq!(
+            core.standing_remote_control(id),
+            Some(RemoteControlChip::AtNextLaunch)
+        );
+        // The same value again changes nothing.
+        let effects = core.dispatch(
+            AppAction::SetStandingRemoteControl { id, on: true },
+            Clock::at(3_500),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+
+        core.dispatch(AppAction::RestartSession(id), Clock::at(4_000));
+        let argv = spawned_argv(&mut core, id, 5_000);
+        assert_eq!(rc_words(&argv), vec!["--remote-control=ops"]);
+        assert_eq!(
+            core.standing_remote_control(id),
+            Some(RemoteControlChip::Requested)
+        );
+
+        core.dispatch(
+            AppAction::SetStandingRemoteControl { id, on: false },
+            Clock::at(6_000),
+        );
+        assert_eq!(
+            core.standing_remote_control(id),
+            Some(RemoteControlChip::OffAtNextLaunch)
+        );
+        core.dispatch(AppAction::RestartSession(id), Clock::at(7_000));
+        let argv = spawned_argv(&mut core, id, 8_000);
+        assert!(rc_words(&argv).is_empty(), "{argv:?}");
+        assert_eq!(remote_control(&core, id), (false, false));
+        assert_eq!(core.standing_remote_control(id), None);
+    }
 }
 
 // --- a standing agent's silent turns
@@ -17008,6 +17243,7 @@ mod silent {
                 agent: AgentKind::ClaudeCode,
                 instructions: None,
                 launch_flags: vec![],
+                remote_control: false,
             },
             Clock::at(1_000),
         );
@@ -17016,6 +17252,7 @@ mod silent {
                 name: "ops".into(),
                 agent: AgentKind::ClaudeCode,
                 launch_flags: vec![],
+                remote_control: false,
                 result: Ok(crate::ports::standing::PreparedStanding {
                     dir: PathBuf::from("/data/standing/ops"),
                     root: PathBuf::from("/data/standing"),
@@ -18762,6 +18999,7 @@ mod items {
                 agent: AgentKind::ClaudeCode,
                 instructions: None,
                 launch_flags: vec!["--model".into(), "haiku".into()],
+                remote_control: false,
             },
             Clock::at(1),
         );
@@ -18770,6 +19008,7 @@ mod items {
                 name: "Ops".into(),
                 agent: AgentKind::ClaudeCode,
                 launch_flags: vec!["--model".into(), "haiku".into()],
+                remote_control: false,
                 result: Ok(crate::ports::standing::PreparedStanding {
                     dir: PathBuf::from("/data/standing/Ops"),
                     root: PathBuf::from("/data/standing"),

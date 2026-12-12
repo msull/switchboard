@@ -1474,6 +1474,7 @@ fn a_standing_agent_keeps_its_items_through_the_port() {
                 agent: None,
                 instructions: None,
                 launch_flags: Vec::new(),
+                remote_control: false,
             },
         ),
     );
@@ -1674,6 +1675,7 @@ fn a_standing_agent_reads_its_items_back_masked() {
                 agent: None,
                 instructions: None,
                 launch_flags: Vec::new(),
+                remote_control: false,
             },
         ),
     );
@@ -1887,6 +1889,7 @@ fn a_removed_standing_agent_keeps_its_items_for_one_remade_under_its_name() {
                 agent: None,
                 instructions: None,
                 launch_flags: Vec::new(),
+                remote_control: false,
             },
         )
     };
@@ -1948,4 +1951,64 @@ fn a_removed_standing_agent_keeps_its_items_for_one_remade_under_its_name() {
     assert!(reply_text(&list).starts_with("D1 [owner_todo]"), "{list:?}");
     let next = call(&mut port, Request::new("i2", item(&remade, &token, todo())));
     assert_eq!(reply_text(&next), "D2");
+}
+
+/// `standing.new` carries the Remote Control request onto the record,
+/// `standing.remote-control` changes it, and Codex is refused with the
+/// reason in the reply.
+#[test]
+fn a_standing_agents_remote_control_is_set_through_the_port() {
+    let host = FakeHost::default();
+    let mut port = port_on(Loaded::default(), FakeOperations::default(), host);
+    let standing_new = |op: &str, name: &str, agent, remote_control| {
+        Request::new(
+            op,
+            Body::StandingNew {
+                name: name.into(),
+                agent,
+                instructions: None,
+                launch_flags: Vec::new(),
+                remote_control,
+            },
+        )
+    };
+    let reply = call(&mut port, standing_new("sn", "ops", None, true));
+    let session = made_id(&reply, RecordKind::Session);
+    let asked = |port: &Port| {
+        port.app
+            .core()
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.id.0.to_string() == session)
+            .and_then(|s| s.standing.as_ref())
+            .map(|s| s.remote_control)
+    };
+    assert_eq!(asked(&port), Some(true));
+    let off = call(
+        &mut port,
+        Request::new(
+            "rc",
+            Body::StandingRemoteControl {
+                session: session.clone(),
+                on: false,
+            },
+        ),
+    );
+    assert!(!matches!(off, Reply::Failed { .. }), "{off:?}");
+    assert_eq!(asked(&port), Some(false));
+
+    let codex = call(
+        &mut port,
+        standing_new(
+            "sc",
+            "rev",
+            Some(switchboard_control::AgentKind::Codex),
+            true,
+        ),
+    );
+    assert!(
+        matches!(&codex, Reply::Failed { reason } if reason.contains("Claude Code agents only")),
+        "{codex:?}"
+    );
 }
