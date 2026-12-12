@@ -189,8 +189,11 @@ fn reopen_clashes(panes: Option<&CardPanes>, card: &PinTarget, slot: PaneSlot) -
 /// Which pane a file link goes into, given the two panes, their bars and
 /// the width the holder was last drawn at (`None`: not yet measured,
 /// read as "fits"): an open document pane (left, then right), else an
-/// open chooser (right, then left), else a closed pane (right, then
-/// left). A pane the view is too narrow to draw is never chosen.
+/// open chooser (right, then left), else a closed empty pane (right,
+/// then left), else a closed pane holding a document (right, then left).
+/// A closed pane keeping anything else (a session, items, edited files)
+/// is never chosen, so a link cannot replace what the owner put away,
+/// and a pane the view is too narrow to draw is never chosen either.
 #[must_use]
 pub fn pane_for_link(
     left: &Pane,
@@ -218,13 +221,15 @@ pub fn pane_for_link(
             PaneSlot::Right => !w.right_folded,
         }
     };
-    let order: [(PaneSlot, Fits); 6] = [
+    let order: [(PaneSlot, Fits); 8] = [
         (PaneSlot::Left, holds_document),
         (PaneSlot::Right, holds_document),
         (PaneSlot::Right, shows_chooser),
         (PaneSlot::Left, shows_chooser),
-        (PaneSlot::Right, is_closed),
-        (PaneSlot::Left, is_closed),
+        (PaneSlot::Right, is_closed_empty),
+        (PaneSlot::Left, is_closed_empty),
+        (PaneSlot::Right, is_closed_document),
+        (PaneSlot::Left, is_closed_document),
     ];
     order
         .iter()
@@ -714,10 +719,21 @@ impl AppCore {
         let Some(card) = self.holder_card(holder) else {
             return false;
         };
-        let (left, right) = self
+        let (mut left, mut right) = self
             .holder_panes(holder, &card)
             .map(|p| (p.left.clone(), p.right.clone()))
             .unwrap_or_default();
+        // A closed pane keeping a removed session opens on the chooser,
+        // so it counts as empty. A removal can still be undone with the
+        // same id, so a trashed session is still kept.
+        let gone = |id: RecordId| {
+            self.session(id).is_none() && self.trashed_sessions().all(|s| s.id != id)
+        };
+        for pane in [&mut left, &mut right] {
+            if !pane.open && matches!(pane.content, Some(PaneContent::Session(id)) if gone(id)) {
+                pane.content = None;
+            }
+        }
         let (left_permille, right_permille) = self.holder_bars(holder);
         let width = self.pane_widths.get(&holder).copied();
         let Some(slot) = pane_for_link(&left, &right, left_permille, right_permille, width) else {
@@ -757,8 +773,12 @@ fn shows_chooser(p: &Pane) -> bool {
     p.open && p.content.is_none()
 }
 
-fn is_closed(p: &Pane) -> bool {
-    !p.open
+fn is_closed_empty(p: &Pane) -> bool {
+    !p.open && p.content.is_none()
+}
+
+fn is_closed_document(p: &Pane) -> bool {
+    !p.open && matches!(p.content, Some(PaneContent::Document(_)))
 }
 
 /// `card`'s panes in `panes`, made empty if it has none yet.

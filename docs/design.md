@@ -927,9 +927,12 @@ session is never drawn twice: the chooser does not offer the card's
 own session and the core refuses it, or the other open pane's. A
 session in a pane never shows the raw pane, whose flag is one for
 every session view. A file link in the shown session goes to the set
-(`OpenFileLink`): an open document pane takes it, else a free pane
-(open on its chooser, then closed; right first) opens with it, else the
-document view as on a grid. Widths are one pure function
+(`OpenFileLink`): an open document pane takes it (left first), else an
+open chooser, else a closed pane that is empty, else a closed one
+holding a document (right first in each of these three), else what a
+grid does. A closed pane keeping a session, items or edited files is
+left alone; one whose session was removed (past the undo window) counts
+as empty. Widths are one pure function
 (`core::carousel::widths`, `MIN_PANE` 200, `MIN_CARD` 320, `BAR` 6): a
 pane folds, its content kept, only when the card and the open panes do
 not fit at their least widths, the right first; otherwise the wider
@@ -6405,9 +6408,11 @@ are in the core and the UI.
   open pane shows are refused, as on a carousel.
 - **Links.** A file path clicked in the session, or in a session shown
   in its pane, goes into a pane by the carousel's order (an open
-  document pane, an open chooser, a closed pane; a folded one never),
-  now with its line, which the pane's text marks and scrolls to once
-  per click. With no pane free it opens the document view as before.
+  document pane, an open chooser, a closed empty pane, a closed one
+  holding a document; a folded one never, nor a closed one keeping a
+  session, items or edited files), now with its line, which the pane's
+  text marks and scrolls to once per click. If no pane takes it, the
+  document view opens as before.
   The carousel's own links keep their line too.
 - **Width.** The measured width is kept per holder, so a set's and a
   session's do not overwrite each other. With the Files side open the
