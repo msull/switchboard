@@ -1,0 +1,8 @@
+== run 1
+test restart_reattaches_to_live_sessions ... FAILED
+thread 'restart_reattaches_to_live_sessions' (26997126) panicked at tests/gate.rs:225:9:
+test result: FAILED. 8 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out; finished in 6.07s
+== run 13
+test restart_reattaches_to_live_sessions ... FAILED
+thread 'restart_reattaches_to_live_sessions' (27016797) panicked at tests/gate.rs:225:9:
+test result: FAILED. 8 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out; finished in 6.01s

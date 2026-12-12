@@ -26,10 +26,9 @@ use crate::ports::store::{Loaded, Store, StoreError};
 #[derive(Debug)]
 pub struct JsonStore {
     dir: PathBuf,
-    /// The lock lives exactly as long as this open file: `flock` releases
-    /// when the descriptor closes, which also happens when the process
-    /// dies, so a crash never leaves a stale lock. `None` until `lock()`
-    /// succeeds.
+    /// The open lock file. `Drop` unlocks it, and the kernel releases it
+    /// when the process dies, so a crash never leaves a stale lock.
+    /// `None` until `lock()` succeeds.
     lock: Option<File>,
 }
 
@@ -102,6 +101,17 @@ impl JsonStore {
                     detail: format!("{detail}; backup: {backup_detail}"),
                 }),
             ),
+        }
+    }
+}
+
+impl Drop for JsonStore {
+    fn drop(&mut self) {
+        // A process spawned on another thread holds a duplicate of the
+        // descriptor until its exec, so closing alone can leave the
+        // lock held past this drop. Unlocking releases every duplicate.
+        if let Some(file) = &self.lock {
+            let _ = file.unlock();
         }
     }
 }
@@ -1146,6 +1156,19 @@ mod tests {
             &loaded.notices[0],
             StoreError::Corrupt { path: p, recovered: false, .. } if *p == other
         ));
+    }
+
+    /// A spawned child shares the open lock file until its exec; the drop
+    /// must release the lock anyway.
+    #[test]
+    fn drop_releases_the_lock_while_a_duplicate_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = locked_store(tmp.path());
+        let duplicate = first.lock.as_ref().unwrap().try_clone().unwrap();
+        drop(first);
+        let mut second = JsonStore::new(tmp.path().to_path_buf());
+        assert_eq!(second.lock(), Ok(true));
+        drop(duplicate);
     }
 
     #[test]
