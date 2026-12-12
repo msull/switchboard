@@ -425,8 +425,9 @@ fn standing_text(standing: &Standing) -> String {
     text
 }
 
-/// A standing agent's chips that say a Restart is due or its launch
-/// prompt never went in, after the state text on the title row.
+/// A standing agent's chips that say a Restart is due, its launch
+/// prompt never went in, or it asks for Remote Control, after the state
+/// text on the title row.
 fn standing_chips(cx: &DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
     let p = theme::palette(ui);
     for (text, hint) in standing_chip_texts(cx, id) {
@@ -448,6 +449,9 @@ fn standing_chip_texts(cx: &DrawCtx<'_>, id: RecordId) -> Vec<(&'static str, &'s
             "brief not sent",
             "Its launch prompt did not go in; Restart, or tell it to read its notes",
         ));
+    }
+    if let Some(chip) = cx.core.standing_remote_control(id) {
+        chips.push((chip.text(), chip.hint()));
     }
     chips
 }

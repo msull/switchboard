@@ -934,12 +934,14 @@ impl SwitchboardApp {
                 agent,
                 instructions,
                 launch_flags,
+                remote_control,
             } => {
                 let result = s.standing.prepare(&name, agent, instructions.as_deref());
                 Some(AppAction::StandingPrepared {
                     name,
                     agent,
                     launch_flags,
+                    remote_control,
                     result,
                 })
             }

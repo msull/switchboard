@@ -136,6 +136,12 @@ pub enum ControlAction {
         agent: AgentKind,
         instructions: Option<String>,
         launch_flags: Vec<String>,
+        remote_control: bool,
+    },
+    /// Whether a standing Claude Code agent asks for Remote Control.
+    SetStandingRemoteControl {
+        id: RecordId,
+        on: bool,
     },
     /// A fresh session for a standing agent; refused for any other.
     RestartStanding(RecordId),
@@ -462,6 +468,7 @@ impl AppCore {
                 agent,
                 instructions,
                 launch_flags,
+                remote_control,
             } => {
                 self.standing_action(
                     AppAction::NewStanding {
@@ -469,10 +476,15 @@ impl AppCore {
                         agent,
                         instructions,
                         launch_flags,
+                        remote_control,
                     },
                     now,
                     out,
                 );
+                Vec::new()
+            }
+            ControlAction::SetStandingRemoteControl { id, on } => {
+                self.standing_action(AppAction::SetStandingRemoteControl { id, on }, now, out);
                 Vec::new()
             }
             ControlAction::RestartStanding(id) => {
@@ -1352,6 +1364,7 @@ fn control_kind(action: &ControlAction) -> String {
         ControlAction::NewStanding { .. } => "standing.new",
         ControlAction::RestartStanding(_) => "standing.restart",
         ControlAction::RemoveStanding(_) => "standing.remove",
+        ControlAction::SetStandingRemoteControl { .. } => "standing.remote-control",
         ControlAction::MoveSession { .. } => "session.move",
         ControlAction::RenameProject { .. } => "project.rename",
         ControlAction::SetProjectRoot { .. } => "project.root",
@@ -1591,6 +1604,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 agent,
                 instructions,
                 launch_flags,
+                remote_control,
             } => Self::NewStanding {
                 name,
                 agent: match agent {
@@ -1599,7 +1613,14 @@ impl TryFrom<wire::Body> for ControlAction {
                 },
                 instructions,
                 launch_flags,
+                remote_control,
             },
+            wire::Body::StandingRemoteControl { session: s, on } => {
+                Self::SetStandingRemoteControl {
+                    id: session(&s)?,
+                    on,
+                }
+            }
             wire::Body::StandingRestart { session: s } => Self::RestartStanding(session(&s)?),
             wire::Body::StandingRemove { session: s } => Self::RemoveStanding(session(&s)?),
             wire::Body::SessionMove {

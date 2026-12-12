@@ -276,6 +276,7 @@ fn a_wait_on_a_paired_host_arms_fires_survives_a_restart_and_ends_on_revocation(
             agent: None,
             instructions: None,
             launch_flags: Vec::new(),
+            remote_control: false,
         },
     );
     let session = reply

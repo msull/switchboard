@@ -739,18 +739,28 @@ pub enum AppAction {
     /// directory `<data dir>/standing/<name>/`, launched there with
     /// `launch_flags` as extra flags. `instructions` is the owner's text
     /// for its instructions file; `None` keeps a file already there.
+    /// `remote_control` asks for Remote Control at each launch (Claude
+    /// Code only).
     NewStanding {
         name: String,
         agent: AgentKind,
         instructions: Option<String>,
         launch_flags: Vec<String>,
+        remote_control: bool,
     },
     /// The directory for `NewStanding` is ready (or could not be made).
     StandingPrepared {
         name: String,
         agent: AgentKind,
         launch_flags: Vec<String>,
+        remote_control: bool,
         result: Result<PreparedStanding, String>,
+    },
+    /// Whether a standing Claude Code agent asks for Remote Control; it
+    /// takes effect at the next launch.
+    SetStandingRemoteControl {
+        id: RecordId,
+        on: bool,
     },
     /// A poll of a standing agent's directory: its instructions file's
     /// hash and `handoff.md`'s modified time.
@@ -1188,6 +1198,7 @@ pub enum Effect {
         agent: AgentKind,
         instructions: Option<String>,
         launch_flags: Vec<String>,
+        remote_control: bool,
     },
     /// Replace the owner's part of a standing agent's instructions file
     /// in `dir` (reports `StandingInstructionsWritten`).
@@ -1801,6 +1812,7 @@ impl AppCore {
             AppAction::TrustFolder(id) => self.trust_folder(id, &mut out),
             AppAction::NewStanding { .. }
             | AppAction::StandingPrepared { .. }
+            | AppAction::SetStandingRemoteControl { .. }
             | AppAction::StandingSeen { .. }
             | AppAction::SaveStandingInstructions { .. }
             | AppAction::StandingInstructionsWritten { .. }

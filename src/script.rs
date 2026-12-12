@@ -194,6 +194,7 @@ const EXTRA_LINES: &[&str] = &[
     "sleep",
     "standing-new",
     "standing-restart",
+    "standing-remote-control",
     "item-open",
     "item-other",
     "item-message",
@@ -752,7 +753,7 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
                 PinTarget::File(id, PathBuf::from(rel)),
             )?;
         }
-        ["standing-new" | "standing-restart", ..] => standing_step(app, w)?,
+        [word, ..] if word.starts_with("standing-") => standing_step(app, w)?,
         [word, ..] if word.starts_with("item-") => item_step(app, w)?,
         [word, ..] if CARD_LINES.contains(word) => card_step(app, w)?,
         _ => return Err(format!("unknown line: {}", w.join(" "))),
@@ -1148,23 +1149,41 @@ fn item_fold(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
 fn standing_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         ["standing-new", n, rest @ ..] => {
+            const USAGE: &str = "standing-new <name> [claude|codex] [remote-control]";
+            let (rest, remote_control) = match rest {
+                [head @ .., "remote-control"] => (head, true),
+                _ => (rest, false),
+            };
+            // `codex remote-control` reaches the core, which refuses it.
             let agent = match rest {
                 [] | ["claude"] => AgentKind::ClaudeCode,
                 ["codex"] => AgentKind::Codex,
-                _ => return Err("standing-new <name> [claude|codex]".into()),
+                _ => return Err(USAGE.into()),
             };
             app.dispatch(AppAction::NewStanding {
                 name: (*n).to_owned(),
                 agent,
                 instructions: None,
                 launch_flags: Vec::new(),
+                remote_control,
             });
         }
         ["standing-restart", n] => {
             let id = session(app, n)?;
             app.dispatch(AppAction::RestartSession(id));
         }
-        _ => return Err("standing-new <name> [claude|codex] | standing-restart <name>".into()),
+        ["standing-remote-control", n, state @ ("on" | "off")] => {
+            let id = session(app, n)?;
+            app.dispatch(AppAction::SetStandingRemoteControl {
+                id,
+                on: *state == "on",
+            });
+        }
+        _ => {
+            return Err("standing-new <name> [claude|codex] [remote-control] \
+                 | standing-restart <name> | standing-remote-control <name> on|off"
+                .into());
+        }
     }
     Ok(())
 }

@@ -9136,6 +9136,18 @@ fn the_stale_chip_shows_only_when_the_instructions_changed() {
 }
 
 #[test]
+fn the_remote_control_chip_shows_only_when_it_is_requested() {
+    let (mut harness, id, _) = standing_harness("Watch.", Some("hash-6"));
+    harness.run_steps(2);
+    assert!(harness.query_by_label("REMOTE CONTROL REQUESTED").is_none());
+    harness
+        .state_mut()
+        .dispatch(AppAction::SetStandingRemoteControl { id, on: true });
+    harness.run_steps(2);
+    harness.get_by_label("REMOTE CONTROL REQUESTED");
+}
+
+#[test]
 fn the_instructions_editor_saves_the_owners_text() {
     let (mut harness, id, _) = standing_harness("Watch.", Some("hash-6"));
     click(&mut harness, "Instructions");
