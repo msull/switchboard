@@ -1,0 +1,130 @@
+   Compiling switchboard v0.26.0 (/private/tmp/claude-501/s/559689374704/scratchpad/w.2OGo/tree)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.15s
+     Running tests/ui.rs (/private/tmp/claude-501/s/559689374704/scratchpad/w.2OGo/target/debug/deps/ui-e23698b11e453ad2)
+
+running 3 tests
+test spike_available ... window 1512x982: session page header 1264, carousel card header 1256
+window 1512x944: session page header 1264, carousel card header 1256
+window 1728x1117: session page header 1480, carousel card header 1472
+ok
+test spike_header_widths ... == standing-all: right group 1079, title extras 150, name 110
+   needed with the name at 120 pt: 1360; with the name whole: 1350
+       224.0..  250.0 Left pane
+       252.0..  362.3 claude-agent
+       364.3..  427.7 Rename
+       439.7..  484.6 starting
+      1896.7.. 2017.7 Open in terminal
+      2019.7.. 2096.5 Stop agent
+      2098.5.. 2193.4 Undo discard
+      2195.4.. 2283.2 Review plan
+      2285.2.. 2341.7 Restart
+      2343.7.. 2431.8 Instructions
+      2433.8.. 2467.6 Kill
+      2469.6.. 2562.2 Working sets
+      2564.2.. 2623.4 Pop out
+      2625.4.. 2667.7 Back
+      2669.7.. 2708.1 Side
+      2710.1.. 2779.2 Terminal
+      2781.2.. 2889.0 Expand activity
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+== claude: right group 834, title extras 150, name 110
+   needed with the name at 120 pt: 1114; with the name whole: 1104
+       224.0..  250.0 Left pane
+       252.0..  362.3 claude-agent
+       364.3..  427.7 Rename
+       439.7..  484.6 starting
+      2142.2.. 2263.2 Open in terminal
+      2265.2.. 2342.0 Stop agent
+      2344.0.. 2431.8 Review plan
+      2433.8.. 2467.6 Kill
+      2469.6.. 2562.2 Working sets
+      2564.2.. 2623.4 Pop out
+      2625.4.. 2667.7 Back
+      2669.7.. 2708.1 Side
+      2710.1.. 2779.2 Terminal
+      2781.2.. 2889.0 Expand activity
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+== claude-plain-box: right group 755, title extras 150, name 110
+   needed with the name at 120 pt: 1035; with the name whole: 1026
+       224.0..  250.0 Left pane
+       252.0..  362.3 claude-agent
+       364.3..  427.7 Rename
+       439.7..  484.6 starting
+      2221.0.. 2342.0 Open in terminal
+      2344.0.. 2431.8 Review plan
+      2433.8.. 2467.6 Kill
+      2469.6.. 2562.2 Working sets
+      2564.2.. 2623.4 Pop out
+      2625.4.. 2667.7 Back
+      2669.7.. 2708.1 Side
+      2710.1.. 2779.2 Terminal
+      2781.2.. 2889.0 Expand activity
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+== codex: right group 680, title extras 175, name 104
+   needed with the name at 120 pt: 985; with the name whole: 969
+       224.0..  250.0 Left pane
+       252.0..  355.9 codex-agent
+       357.9..  421.3 Rename
+       433.3..  502.8 not running
+      2295.8.. 2353.0 Return
+      2355.0.. 2431.8 Stop agent
+      2433.8.. 2467.6 Kill
+      2469.6.. 2562.2 Working sets
+      2564.2.. 2623.4 Pop out
+      2625.4.. 2667.7 Back
+      2669.7.. 2708.1 Side
+      2710.1.. 2779.2 Terminal
+      2781.2.. 2889.0 Expand activity
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+== command: right group 378, title extras 175, name 45
+   needed with the name at 120 pt: 683; with the name whole: 608
+       224.0..  250.0 Left pane
+       252.0..  297.2 build
+       299.2..  362.6 Rename
+       374.6..  444.0 not running
+      2597.5.. 2648.6 ▶ Run
+      2650.6.. 2743.2 Working sets
+      2745.2.. 2804.3 Pop out
+      2806.3.. 2848.6 Back
+      2850.6.. 2889.0 Side
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+== service: right group 382, title extras 175, name 58
+   needed with the name at 120 pt: 687; with the name whole: 625
+       224.0..  250.0 Left pane
+       252.0..  310.0 deploy
+       312.0..  375.4 Rename
+       387.4..  456.9 not running
+      2593.8.. 2648.6 ▶ Start
+      2650.6.. 2743.2 Working sets
+      2745.2.. 2804.3 Pop out
+      2806.3.. 2848.6 Back
+      2850.6.. 2889.0 Side
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+== shell: right group 479, title extras 175, name 54
+   needed with the name at 120 pt: 784; with the name whole: 718
+       224.0..  250.0 Left pane
+       252.0..  306.4 server
+       308.4..  371.8 Rename
+       383.8..  453.3 not running
+      2497.0.. 2554.2 Return
+      2556.2.. 2612.7 Restart
+      2614.7.. 2648.6 Kill
+      2650.6.. 2743.2 Working sets
+      2745.2.. 2804.3 Pop out
+      2806.3.. 2848.6 Back
+      2850.6.. 2889.0 Side
+      2897.0.. 2942.0 More
+      2950.0.. 2976.0 Right pane
+ok
+test spike_same_frame_measure ... probe each (48.75, 48.75, 50.75, 48.75) row 203; real each (48.75, 48.75, 50.75, 48.75) row 203; Button-style text 34.78125, Body-style text 36.75; parent cursor moved by probe: false
+accesskit nodes labelled Alpha: 4 (4 drawn for real)
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 296 filtered out; finished in 0.20s
+

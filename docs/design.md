@@ -6323,12 +6323,21 @@ window. Nothing stored changes; no action, effect or port is added.
   row. An agent's one meta line is its conversation's; a shell,
   command or service page keeps kind, directory and Autostart. The run
   bar stays on the board.
-- **One row or two.** Title and actions share a row from `TIGHT_HEADER`
-  (1295 pt), the width at which the longest set of actions (a standing
-  Claude Code agent with Undo discard and Review plan) still leaves the
-  name 120 pt; below it the actions, toggles and More wrap on a row of
-  their own. A carousel card at 1512 pt is narrower than that, so it
-  draws two rows.
+- **One row or two** (#538). Title and actions share a row when what
+  that row shows (the actions, toggles, More, pane toggles, Rename, the
+  ticket and standing chips) fits with 120 pt of name (320 while this
+  session is being renamed, for the editor) and 120 pt of state text,
+  measured each frame by laying the same widgets out in an invisible
+  sizing-pass child (`spikes/20261212-0732-header-row-widths`).
+  Otherwise the actions, toggles and More wrap on a row of their own;
+  under 700 pt the actions go into More. The state text counts as
+  120 pt whatever it says, so a change of the state text never moves
+  the header; on a tight row it truncates instead. At 1512 pt (a 1264 pt
+  page, a 1256 pt carousel card) plain Claude, Codex, shells, commands
+  and services take one row; the longest set (a standing Claude Code
+  agent with Undo discard and Review plan, about 1435 pt) takes two,
+  and one at 1728 pt. The same rule covers the page, a carousel card,
+  a pane's session and a pop-out, all drawn by `session::show`.
 - **The carousel's top row.** A carousel with cards draws the set's
   name, Grid | Carousel, the count and the strip on one row, with a
   More (Clone, Move to, Add document card, Rename, Delete with its
@@ -6363,18 +6372,27 @@ Measured with `egui_kittest` (`session_view_rows` in `tests/ui.rs`) at
 | 1728 x 1079, session page, no commands | 626 pt, 32.6 lines | 826 pt, 43.0 lines |
 
 #520 alone gave 510 pt (26.6 lines) and 730 pt (38.0); the compact
-Prompt Box (#524) gave the rest. The panel is now 176 pt on the
+Prompt Box (#524) gave the rest. With the header on one row (#538) the
+carousel card's conversation is 644 pt (33.6 lines); the page's is
+unchanged at 826 pt. The panel is now 176 pt on the
 carousel and 172 on the page: the speech-model row, three lines of
 prompt and the compact row.
 
-On the carousel the rows above the conversation went from set name
-(49 pt), count, strip, title with actions (49), meta with toggles, two
+With #520 and #524, before the header went to one row, the rows above
+the carousel's conversation went from set name (49 pt), count, strip, title with actions (49), meta with toggles, two
 run-bar rows and the conversation's meta line, 339 pt in all, to the
 top row, the title, the actions and the conversation's meta line,
 162 pt; the panel went from 320 pt to 272, then to 176 with #524.
 
 Known gaps:
 
+- On one row the header's waiting reason can be truncated (a
+  permission for an MCP tool names it in full); hovering shows it
+  whole.
+- Near the width where the header goes from one row to two, a button
+  or chip appearing or changing (Undo discard, Return, "stale") or
+  opening Rename moves it between the two, and an open More menu
+  closes (its button's id changes).
 - The figures are from the headless harness. Screenshots of the
   running app at those window sizes, in both themes, with a toast and
   with the AI row on (`prompt-toast`, `prompt-ai-row` script lines),
