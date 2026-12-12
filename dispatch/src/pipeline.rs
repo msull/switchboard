@@ -1260,8 +1260,8 @@ pub struct Policy {
     /// Per decision kind: `ask`, `recommend` or `auto`.
     #[serde(default)]
     pub decisions: BTreeMap<String, String>,
-    /// Answer Claude Code's folder trust question for the project's
-    /// agents, which every fresh worktree asks once.
+    /// Answer Claude Code's folder trust question for an agent stage's
+    /// attempt. Claude Code asks it once per clone, not per worktree.
     #[serde(default)]
     pub trust_folders: bool,
     /// How many failed attempts a stage may collect in one context

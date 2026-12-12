@@ -493,9 +493,11 @@ has the recipe. What they leave behind and what goes wrong:
 Measured while building Dispatch's live test, each one looked like a
 hang in the agent pane:
 
-- A fresh git repository is its own workspace for the folder-trust
-  dialog even under a trusted parent, so every new worktree asks once;
-  a plain directory inherits the trust. Switchboard never writes
+- Folder trust is keyed on a repository's main checkout, so a
+  separate repository asks once even under a trusted parent. Claude
+  Code remembers a yes for the clone, so its further worktrees were not
+  asked (Claude Code 2.1.346); a plain directory inherits the
+  trust (`spikes/20261212-0846-worktree-trust`). Switchboard never writes
   `~/.claude.json`.
 - `--add-dir` and `--allowedTools` are variadic and swallow a following
   positional prompt (the pane sits idle at 0 tokens, or shows a trust

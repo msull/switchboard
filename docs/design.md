@@ -1749,8 +1749,8 @@ stay unbuilt; nothing marks Dispatch-owned records as such in the
 window.
 
 Claude Code asks whether to trust a folder before it runs any hook, so
-a launch into a fresh worktree sits at that question with nothing to
-report. The shell reads every Claude Code pane that has reported no
+a launch into a fresh worktree of a clone not yet trusted sits at that
+question with nothing to report. The shell reads every Claude Code pane that has reported no
 hook yet (with the captions, every two seconds) for the question's
 text and tells the core with `PromptSeen`; the card reads as waiting on
 you with the reason, the count includes it even when Dispatch has
@@ -1768,7 +1768,8 @@ folder", `TrustFolder`): down arrow and Enter to the pane, sent only
 while the pane was last seen showing it. The port reports the question
 on the session view (`trust_question`) and answers it with
 `session.trust`, so a pipeline whose policy says `trust_folders = true`
-has Dispatch answer it for that project's agents.
+has Dispatch answer it for the agents of its agent stages, not a review
+stage's sessions.
 
 The `dispatch` crate holds the first slice of `docs/dispatch.md`: the
 Switchboard pipeline through `investigate`, the automatic `lanes`
@@ -2022,11 +2023,13 @@ path is recorded on the project (record v21) and `worktrees --migrate`
 moves it when nothing runs in it.
 `dispatch/tests/first_slice.rs` is the acceptance table, plus a test
 per point above; `dispatch/tests/live.rs` runs the first stage against
-a real Switchboard and a haiku agent. Known gap: Claude Code treats a
-git repository as its own workspace for the folder-trust dialog, so the
-first agent in each lane's worktree blocks on that dialog until it is
-answered in the pane once (a plain directory under a trusted parent
-inherits the trust; a fresh repository does not). Nothing in
+a real Switchboard and a haiku agent. Known gap: Claude Code keys
+folder trust on the main checkout's root, so the first agent in each of
+Dispatch's clones (the project's and each lane's) waits at the question
+until it is answered once; `trust_folders = true` answers it only where
+that agent is an agent stage's, so a review stage that is first in a
+clone waits regardless, and `dispatch` shows nothing for it
+(`spikes/20261212-0846-worktree-trust`). Nothing in
 Switchboard or Dispatch writes Claude's trust file. One more: `close`
 (and `retake`, which closes by it) leaves pending decisions pending.
 And: a ticket's tree with commits of its own whose rebase onto the

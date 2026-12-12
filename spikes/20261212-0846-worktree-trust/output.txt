@@ -1,0 +1,71 @@
+2.1.346 (Claude Code)
+== first ticket tree t1, clone never trusted: ASKS
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+ $W/trees/t1
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ This folder is part of the repository at:
+ │ $W/repos/project
+ Saying yes trusts that whole repository, including anything added there later, and its settings can run commands.
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+ enter to confirm · esc to cancel
+-- recorded as trusted:
+   $W/repos/project
+== same tree t1 again: no trust question
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   $W/trees/t1
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+== second ticket tree t2: no trust question
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   $W/trees/t2
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+== lane worktree t1/lane (another clone): ASKS
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+ $W/trees/t1/lane
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ This folder is part of the repository at:
+ │ $W/repos/lane
+ Saying yes trusts that whole repository, including anything added there later, and its settings can run commands.
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+ enter to confirm · esc to cancel
+-- recorded as trusted:
+   $W/repos/project
+   $W/repos/lane
+== lane worktree t2/lane: no trust question
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   $W/trees/t2/lane
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+== a branch adding hooks and allow rules, clone already trusted: no trust question
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   $W/trees/pr
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+-- the branch's SessionStart hook RAN

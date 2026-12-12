@@ -1190,9 +1190,9 @@ env = ["aws-dev"]             # Switchboard environment sets: added to the stage
 slots = 1                     # tickets with a running attempt or a held resource; read live from <project>.toml on every pass, not from a ticket's copy
 waiting_on_me = 2             # pending decisions across the project before nothing new starts; live as well
 ports = [3100, 3199]          # the range services' ports are allocated from, each tested free before use; required by a stage with services
-rates = { "claude-sonnet-5-5" = [2.0, 10.0, 2.50, 4.0, 0.10], ... }   # $ per million tokens: input, output, 5m cache write, 1h cache write, cache read ([input, output] prices the cache at zero); read live, each row replacing the built-in default for its model
+rates = { "claude-sonnet-5-5" = [2.0, 10.0, 2.50, 4.0, 0.10], ... }   # $ per million tokens: input, output, 5m cache write, 1h cache write, cache read ([input, output] prices the cache at zero); read live from <project>.toml, each row replacing the built-in default for its model
 decisions = { lanes = "ask", finalize = "ask", merge = "ask", budget = "ask", review-code = "ask", resolution = "ask" }
-trust_folders = false         # true: Claude Code's folder trust question, which every fresh worktree asks, is answered for the project's agents
+trust_folders = false         # true: Claude Code's folder trust question is answered for agent stages' agents (held, rebaser and fixer included), not for a review stage's sessions; it is asked once per clone, not once per worktree; read from the ticket's copy
 max_reruns = 3                # failed attempts a stage may collect in one context before the ticket parks instead of asking again
 on_dirty = { nudge = 1 } | "ask"   # an agent that stops with a dirty tree is nudged in its session up to N times, each after a stop, before the question; "ask" asks at once. Read from the ticket's copy; a copy without the key, including one taken before the key existed, nudges once
 min_free_gb = 10              # free space on the worktrees' volume below which nothing new starts; live, like slots
@@ -2984,9 +2984,23 @@ reviews and signs off rather than makes. It is a ticket like any
 other, on a second pipeline file per project, `<project>.pr.toml`,
 whose `[source]` is `kind = "pull-request"` and whose lanes are the
 project's. The queue, the slots and `waiting_on_me` are the project's,
-shared with its issue tickets: the counts in `<project>.toml` govern
-both files' tickets, and the `.pr.toml`'s own `[policy]` counts are
-not read.
+shared with its issue tickets: `slots`, `waiting_on_me`, `min_free_gb`
+and `rates` are read live from `<project>.toml` for both files' tickets
+(a ticket's copy stands in only if that file cannot be read); every
+other `[policy]` key comes from the ticket's copy of the file it was
+taken from, so a `.pr.toml` states its own `trust_folders`,
+`decisions`, `ports` and so on.
+
+Folder trust is a choice for each machine. With `trust_folders =
+false`, an agent started in a clone nobody has trusted waits at Claude
+Code's folder trust question: no decision is raised, `dispatch` shows
+nothing waiting, and it is answered in Switchboard ("Trust this
+folder"). `true` does not reach a review stage's reviewers,
+implementer or rewriter: in an untrusted clone they wait whatever the
+key says, and are answered on the session's card. Claude Code
+remembers a yes for the whole clone, and a `.pr.toml`'s tickets work in
+the same clones as `<project>.toml`'s, so once any ticket or a person
+has said yes there, a pull request's head runs its own hooks unasked.
 
 ```
 dispatch take Orchard pr backend/123 frontend/45     # the lanes' own repositories
