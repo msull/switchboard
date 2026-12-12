@@ -1,0 +1,32 @@
+
+running 1 test
+test git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own has been running for over 60 seconds
+
+thread 'git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own' (48405632) panicked at dispatch/src/git.rs:6010:13:
+never: the group is gone
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/panicking.rs:679:5
+   1: core::panicking::panic_fmt
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/core/src/panicking.rs:80:14
+   2: dispatch::git::tests::until::<dispatch::git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own::{closure#0}>
+             at ./dispatch/src/git.rs:6010:13
+   3: dispatch::git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own
+             at ./dispatch/src/git.rs:6068:9
+   4: dispatch::git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own::{closure#0}
+             at ./dispatch/src/git.rs:6061:75
+   5: <dispatch::git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/core/src/ops/function.rs:250:5
+   6: <fn() -> core::result::Result<(), alloc::string::String> as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/core/src/ops/function.rs:250:5
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+test git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own ... FAILED
+
+failures:
+
+failures:
+    git::tests::a_killed_clone_is_started_again_by_a_new_runner_and_fails_its_own
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 575 filtered out; finished in 60.25s
+
+exit 101

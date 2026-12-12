@@ -1,0 +1,3 @@
+run1: load1 min 26 max 56 mean 45 over 61 samples; busy shells 4 to 38
+run2: load1 min 26 max 48 mean 33 over 159 samples; busy shells 5 to 34
+run3: load1 min 35 max 71 mean 52 over 313 samples; busy shells 7 to 41

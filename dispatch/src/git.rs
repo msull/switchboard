@@ -5983,6 +5983,7 @@ mod tests {
             let state = cli.ensure_clone(&self.url, &self.dir, &self.job);
             if let Some(j) = clone::read_job(&self.job)
                 && j.ours
+                && !self.groups.contains(&j.pid)
             {
                 self.groups.push(j.pid);
             }
@@ -5996,6 +5997,25 @@ mod tests {
 
     impl Drop for Gated {
         fn drop(&mut self) {
+            if std::thread::panicking() {
+                // What a failed test left in each group, seen before the gate
+                // opens. No `unwrap`: a second panic in a drop aborts the binary.
+                if let Ok(out) = command("ps")
+                    .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,state=,command="])
+                    .output()
+                {
+                    let out = String::from_utf8_lossy(&out.stdout);
+                    for pgid in &self.groups {
+                        eprintln!("group {pgid}, asked={}", self.asked.exists());
+                        let pgid = pgid.to_string();
+                        for l in out.lines() {
+                            if l.split_whitespace().nth(2) == Some(pgid.as_str()) {
+                                eprintln!("  member {l}");
+                            }
+                        }
+                    }
+                }
+            }
             let _ = std::fs::write(&self.gate, "");
             for pgid in &self.groups {
                 kill_group(*pgid);
@@ -6063,19 +6083,26 @@ mod tests {
         let mut first = g.cli();
         assert_eq!(g.ensure(&mut first).unwrap(), CloneState::Waiting);
         let pid = clone::read_job(&g.job).unwrap().pid;
+        // A group signal can miss a child being forked, and the gated script
+        // would then keep the group alive, so signal only once it is running.
+        until("git reaches the upload-pack", || g.asked.exists());
         kill_term(pid);
         first.reap(&g.dir);
         until("the group is gone", || !group_alive(pid));
         assert!(
             !clone::exit_file(&g.job).exists(),
-            "TERM takes the wrapper too"
+            "TERM takes the wrapper too, but it wrote exit {:?}",
+            std::fs::read_to_string(clone::exit_file(&g.job)).unwrap_or_default()
         );
+        // The first clone's file would let the next wait pass at once.
+        std::fs::remove_file(&g.asked).unwrap();
         // Under a runner that did not spawn it: cleaned and started again.
         let mut second = g.cli();
         assert_eq!(g.ensure(&mut second).unwrap(), CloneState::Waiting);
         let again = clone::read_job(&g.job).unwrap().pid;
         assert_ne!(again, pid);
         // Under the runner that spawned it: an error, not a loop.
+        until("git reaches the upload-pack again", || g.asked.exists());
         kill_term(again);
         let mut answer = Ok(CloneState::Waiting);
         until("the owner reports it", || {
