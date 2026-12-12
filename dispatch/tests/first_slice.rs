@@ -15140,11 +15140,7 @@ fn with_commits(env: &Env, mode: &str) {
 /// second made.
 fn seed_commits(env: &Env, id: &str) -> PathBuf {
     let tree = env.ticket(id).lanes[0].worktree.clone();
-    let c = |sha: &str, message: &str| Commit {
-        sha: sha.to_owned(),
-        parents: 1,
-        message: message.to_owned(),
-    };
+    let c = |sha: &str, message: &str| authored(sha, message, &author_of(sha));
     env.repo.lock().unwrap().commits.insert(
         tree.clone(),
         vec![
@@ -15269,6 +15265,7 @@ fn fold_completes_with_the_fix_rounds_folded_and_the_checks_run_once() {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: 0,
         })
     );
@@ -15306,6 +15303,205 @@ fn one_completes_with_one_commit() {
     );
 }
 
+// --- a later `one` fold keeps the message an earlier one left (#566)
+
+/// After `inspect` sent the lane back (the caller waited for the new
+/// implement attempt): the fake's branch becomes `branch` at
+/// `impl0002`, the implementer stops, its checks pass, and a review with
+/// no findings completes. The one group the second fold replayed.
+fn the_next_fold(env: &mut Env, id: &str, tree: &std::path::Path, branch: Vec<Commit>) -> Group {
+    let reviews = env.ticket(id).attempts_of("review-code").count();
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.heads.insert(tree.to_path_buf(), "impl0002".into());
+        repo.commits.insert(tree.to_path_buf(), branch);
+    }
+    let t = env.ticket(id);
+    let n = t.attempts_of("implement").last().unwrap().n;
+    let session = session_of(&t, "implement");
+    implementer_stops(env, id, &session);
+    env.steps_until(id, "the checks starting", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(format!("{id}/implement/{n}"), 0);
+    // A review cancelled by a park asks whether to run it again.
+    env.steps_until(id, "the next review or its question", |t, _| {
+        t.attempts_of("review-code").count() == reviews + 1
+            || t.pending_decisions()
+                .iter()
+                .any(|d| d.name == "rerun" && d.stage == "review-code")
+    });
+    if env.ticket(id).attempts_of("review-code").count() == reviews {
+        answer_rerun(env, id, "rerun");
+    }
+    env.steps_until(id, "the next review round", |t, _| {
+        t.attempts_of("review-code").count() == reviews + 1
+            && review_attempt(t).rounds.last().is_some_and(|r| {
+                r.reviewers
+                    .iter()
+                    .all(|x| x.session.is_some() || x.launched)
+            })
+    });
+    lint_exits(env, id, 1, 0, "");
+    style_says(env, id, 1, "No findings.");
+    env.steps_until(id, "the review ending", |t, _| !review_attempt(t).is_open());
+    let a = review_attempt(&env.ticket(id));
+    assert_eq!(a.state, AttemptState::Complete, "{:?}", a.state);
+    let replayed = env.repo.lock().unwrap().replayed.clone();
+    let (_, _, groups) = replayed.last().unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    groups[0].clone()
+}
+
+/// `inspect` answers `rerun` and the new implementer starts.
+fn sent_back(env: &mut Env, id: &str) {
+    let before = env.ticket(id).attempts_of("implement").count();
+    env.inspect(id, "rerun", Some("tighten it"));
+    env.steps_until(id, "the next implementer", |t, _| {
+        t.attempts_of("implement").count() == before + 1
+    });
+}
+
+/// The branch after a bring-up: the earlier fold's commit (`B`, as
+/// `base0000` authored it) under another sha, then the rerun's commit.
+fn rebased_then_rerun() -> Vec<Commit> {
+    vec![
+        authored("rebase01", "B (#428)\n\nwhy B", &author_of("base0000")),
+        authored("rerun001", "rerun: tighten it", &author_of("rerun001")),
+    ]
+}
+
+/// #428's case: a `one` review completes, the branch is brought up
+/// (another sha) and a rerun adds a commit; the next fold keeps the
+/// earlier fold's message and author.
+#[test]
+fn a_one_fold_after_a_rerun_keeps_the_message_the_earlier_fold_left() {
+    let mut env = Env::new();
+    let (id, tree) = at_final_checks(&mut env, Some("one"));
+    let a = final_checks_pass(&mut env, &id);
+    assert_eq!(a.state, AttemptState::Complete, "{:?}", a.state);
+    assert_eq!(
+        a.rewrite.as_ref().unwrap().author,
+        Some(author_of("base0000"))
+    );
+    sent_back(&mut env, &id);
+    let g = the_next_fold(&mut env, &id, &tree, rebased_then_rerun());
+    assert_eq!(g.picks, ["rebase01", "rerun001"]);
+    assert_eq!(g.message, "B (#428)\n\nwhy B");
+    assert_eq!(g.author_of, "rebase01");
+}
+
+/// A one-commit branch is an identity plan: nothing replays, and the
+/// commit is recorded all the same.
+#[test]
+fn a_one_fold_of_a_single_commit_is_recognised_after_a_rerun() {
+    let mut env = Env::new();
+    with_three_rounds(&env);
+    with_commits(&env, "one");
+    let id = at_review(&mut env);
+    let tree = env.ticket(&id).lanes[0].worktree.clone();
+    env.repo.lock().unwrap().commits.insert(
+        tree.clone(),
+        vec![authored("base0000", "B (#428)", &author_of("base0000"))],
+    );
+    lint_exits(&mut env, &id, 1, 0, "");
+    style_says(&mut env, &id, 1, "No findings.");
+    env.steps_until(&id, "the review ending", |t, _| {
+        !review_attempt(t).is_open()
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert_eq!(a.state, AttemptState::Complete, "{:?}", a.state);
+    assert!(env.repo.lock().unwrap().replayed.is_empty());
+    let r = a.rewrite.unwrap();
+    assert_eq!((r.from, r.to), (1, 1));
+    assert_eq!(r.author, Some(author_of("base0000")));
+    sent_back(&mut env, &id);
+    let g = the_next_fold(&mut env, &id, &tree, rebased_then_rerun());
+    assert_eq!(g.message, "B (#428)\n\nwhy B");
+    assert_eq!(g.author_of, "rebase01");
+}
+
+/// A fold that moved the branch and stopped at its `message` question
+/// is never completed: parked there, then restarted at `implement` with
+/// the commits kept. Its commit still leads the next fold.
+#[test]
+fn a_one_fold_left_at_its_message_question_is_recognised_after_a_restart() {
+    let mut env = Env::new();
+    let (id, tree) = at_final_checks(&mut env, Some("one"));
+    env.repo.lock().unwrap().commits.get_mut(&tree).unwrap()[1].message =
+        "B\n\nAdds `old_name`.".into();
+    env.repo
+        .lock()
+        .unwrap()
+        .absent_names
+        .insert(tree.clone(), vec!["old_name".into()]);
+    let t = env.ticket(&id);
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(checks_key(&t, 3), 0);
+    env.steps_until(&id, "the message question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "message")
+    });
+    answer_message(&mut env, &id, "park");
+    env.steps_until(&id, "the park", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let a = review_attempt(&env.ticket(&id));
+    assert!(a.head.is_none(), "never completed: {:?}", a.state);
+    assert!(!a.rewrite.as_ref().unwrap().stale.is_empty());
+    env.repo.lock().unwrap().absent_names.clear();
+    let before = env.ticket(&id).attempts_of("implement").count();
+    let t = restart_keep(&mut env, &id, "implement", None);
+    assert!(t.active(), "{:?}", t.state);
+    env.steps_until(&id, "the next implementer", |t, _| {
+        t.attempts_of("implement").count() == before + 1
+    });
+    let g = the_next_fold(&mut env, &id, &tree, rebased_then_rerun());
+    assert_eq!(g.message, "B (#428)\n\nwhy B");
+    assert_eq!(g.author_of, "rebase01");
+}
+
+/// A skipped rewrite, and one whose attempt ended at another head with
+/// no stale messages, are not folds that left a commit: the rerun's
+/// commit leads as before.
+#[test]
+fn a_skipped_or_unlanded_one_fold_is_not_recognised() {
+    for edit in [
+        (|r: &mut Rewrite, _: &mut Attempt| r.skipped = Some("the branch is published".into()))
+            as fn(&mut Rewrite, &mut Attempt),
+        |_, a| a.head = Some("other001".into()),
+    ] {
+        let mut env = Env::new();
+        let (id, tree) = at_final_checks(&mut env, Some("one"));
+        assert_eq!(
+            final_checks_pass(&mut env, &id).state,
+            AttemptState::Complete
+        );
+        let mut t = env.ticket(&id);
+        let a = t
+            .attempts
+            .iter_mut()
+            .rfind(|a| a.stage == "review-code")
+            .unwrap();
+        let mut r = a.rewrite.take().unwrap();
+        edit(&mut r, a);
+        a.rewrite = Some(r);
+        env.runner.save_ticket(&mut t, env.now).unwrap();
+        sent_back(&mut env, &id);
+        let g = the_next_fold(&mut env, &id, &tree, rebased_then_rerun());
+        assert_eq!(g.message, "rerun: tighten it");
+        assert_eq!(g.author_of, "rerun001");
+    }
+}
+
 // --- the commit count at the stage after the code review
 
 /// `at_final_checks` with an agent `pr` stage after `review-code`, its
@@ -15331,11 +15527,24 @@ fn reviewed_with_pr(env: &mut Env, mode: &str, keeps: bool) -> (String, PathBuf)
     (id, tree)
 }
 
+/// A distinct author line per commit, as `git log --date=raw` reads it.
+fn author_of(sha: &str) -> String {
+    format!("{sha} <{sha}@example.invalid> 1700000000 -0800")
+}
+
+fn authored(sha: &str, message: &str, author: &str) -> Commit {
+    Commit {
+        author: author.to_owned(),
+        ..commit(sha, message)
+    }
+}
+
 fn commit(sha: &str, message: &str) -> Commit {
     Commit {
         sha: sha.to_owned(),
         parents: 1,
         message: message.to_owned(),
+        author: String::new(),
     }
 }
 
@@ -15839,11 +16048,13 @@ fn keep_after_reused_checks_completes_without_running_them() {
                     sha: "impl0001".into(),
                     parents: 1,
                     message: "A".into(),
+                    author: String::new(),
                 },
                 Commit {
                     sha: "base0000".into(),
                     parents: 1,
                     message: "fixup! A".into(),
+                    author: String::new(),
                 },
             ],
         );
@@ -16185,11 +16396,13 @@ fn a_review_converging_at_round_one_with_fold_rewrites_nothing() {
                 sha: "impl0001".into(),
                 parents: 1,
                 message: "A".into(),
+                author: String::new(),
             },
             Commit {
                 sha: "base0000".into(),
                 parents: 1,
                 message: "B".into(),
+                author: String::new(),
             },
         ],
     );
@@ -16211,6 +16424,7 @@ fn a_review_converging_at_round_one_with_fold_rewrites_nothing() {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: 0,
         })
     );
@@ -16465,6 +16679,7 @@ fn folded_history(env: &Env, tree: &std::path::Path) {
         sha: sha.to_owned(),
         parents: 1,
         message: message.to_owned(),
+        author: String::new(),
     };
     env.repo.lock().unwrap().commits.insert(
         tree.to_path_buf(),
@@ -16897,6 +17112,7 @@ fn a_published_branch_an_identity_fold_and_keep_ask_nothing() {
                 sha: "impl0001".into(),
                 parents: 1,
                 message: "A\n\nAdds `old_name`.".into(),
+                author: String::new(),
             }],
         );
         repo.absent_names
@@ -17684,6 +17900,7 @@ fn seed_moved(env: &Env, dir: &std::path::Path) {
         sha: sha.into(),
         parents: 1,
         message: "work".into(),
+        author: String::new(),
     };
     env.repo
         .lock()

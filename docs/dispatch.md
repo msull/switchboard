@@ -488,6 +488,9 @@ mode applies as a discard.
 Version 39 adds a ticket's and a stage entry's `bases`, the bases
 `take --base` recorded (see "A ticket on another base"); they are empty
 in older records, which every context reads as its pipeline's base.
+Version 40 adds a rewrite's `author`, the commit a `one` rewrite left;
+it is absent in older records, whose folds a later `one` fold does not
+recognise.
 
 A runner cannot read a record that a newer build wrote at a higher
 record version, and one record it cannot read takes its whole `status`
@@ -2188,7 +2191,16 @@ author of the last commit that no fix round made and that is not a
 `fixup!` or `squash!` commit (the first commit when every one is), and
 each `squash!` body appended. A fixer's commits are all fix-round or
 autosquash commits, so that is the implementation's last commit, not a
-spike's before it. A `fixup!` or `squash!`
+spike's before it. One exception: the oldest commit whose author
+(name, email and raw date, which a rebase keeps while it changes the
+sha) is the `author` an earlier `one` rewrite of a review attempt in
+the same context recorded leads instead, so a rerun's commits fold
+under the message that fold kept. A rewrite counts when it was not
+skipped and either its attempt completed at its `after` or it found
+stale messages (it moved the branch and stopped at its `message`
+question); the attempt's state is not read, since a rerun cancels it
+and keeps the commit, and a commit no longer on the branch matches
+nothing. A `fixup!` or `squash!`
 commit folds into its target the way git's autosquash finds it (the
 subject, then a sha prefix, then a subject prefix; a `squash!` keeps
 its body). Any other commit a fix round made, from that round's
@@ -2332,7 +2344,9 @@ attempt") and `rewrite` (see "Clean commits": the mode, `before`,
 missing names) and `message` (the answer, the folded head `from`,
 `launched`, the rewriter's session and its settling, `moving`, the
 reworded head `to`, and `failed`); once the branch moves to a reworded
-head, `after` is that head). Artifacts
+head, `after` is that head; and for `one`, `author`, the author name,
+email and raw date of the commit it leaves, read before any replay, so
+a one-commit branch that replays nothing records it too). Artifacts
 per round: each reviewer's file (`r<n>/<reviewer>`), `r<n>/feedback`,
 `r<n>/response`, `r<n>/checks`, and for a rewording `message/input`
 and `message/<sha8>`;
@@ -3698,6 +3712,7 @@ and one against the real one:
 | `keep` taken, then the branch moved before the runner acted | The ticket parks naming both heads; the attempt stays failed (`keep_with_the_branch_moved_after_the_answer_parks`) |
 | `keep` on a tree dirtied since the question | A fresh rerun decision with `rerun`, `keep` and `park` (`keep_on_a_dirty_tree_is_asked_again`) |
 | A ticket parked over a rewrite failure is resumed | The question offers `rerun`, `keep` and `park` (`a_parked_rewrite_failure_offers_keep_on_resume`) |
+| A `one` review completes; the branch is brought up (another sha) and `inspect`'s `rerun` adds a commit (#566) | The next fold keeps the earlier fold's message and author, from a replayed fold or a one-commit branch, and from a fold parked at its `message` question then restarted at `implement` with the commits kept; a skipped rewrite, or one whose attempt ended at another head with no stale messages, is not recognised (`a_one_fold_after_a_rerun_keeps_the_message_the_earlier_fold_left`, `a_one_fold_of_a_single_commit_is_recognised_after_a_rerun`, `a_one_fold_left_at_its_message_question_is_recognised_after_a_restart`, `a_skipped_or_unlanded_one_fold_is_not_recognised`) |
 | `message` answered with the branch moved since the question | `accept` and `rewrite` refused at `decide` naming both heads; the decision still waits; `park` is taken, and after `resume` a `rerun` question is asked (`a_message_answer_for_a_moved_branch_is_refused_and_park_resume_asks_rerun`) |
 | `message` answered, then the branch moved before the runner acted | The ticket parks naming both heads (`a_message_answer_then_the_branch_moved_parks`) |
 | A fold whose message names a name neither the folded commit nor the tree has | The attempt stays open at the folded head and asks `message` with `rewrite`, `accept` and `park`, naming the commit and the name (`a_folded_message_naming_a_removed_name_asks`) |

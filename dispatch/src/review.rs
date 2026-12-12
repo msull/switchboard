@@ -2171,6 +2171,7 @@ impl Runner {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: now_ms,
         };
         if self.is_published(t, p, cwd, lane, key, &base, before)? {
@@ -2188,7 +2189,10 @@ impl Runner {
         let context = record_of(t, &key.0, key.1).context.clone();
         let ranges = fix_ranges(t, &key.0, &context);
         let planned = match mode {
-            Commits::One => history::one_plan(&commits, &base, &ranges),
+            Commits::One => {
+                let folded = folded_authors(t, &context);
+                history::one_plan(&commits, &base, &ranges, &folded)
+            }
             Commits::Fold | Commits::Keep => history::fold_plan(&commits, &base, &ranges),
         };
         let groups = match planned {
@@ -2201,6 +2205,15 @@ impl Runner {
                 return Ok(None);
             }
         };
+        // A one-commit branch replays nothing below and is recorded too,
+        // so its commit still leads after a rerun.
+        if mode == Commits::One {
+            record.author = groups
+                .first()
+                .and_then(|g| commits.iter().find(|c| c.sha == g.author_of))
+                .map(|c| c.author.clone())
+                .filter(|a| !a.is_empty());
+        }
         if history::is_identity(&commits, &groups) {
             record.after = Some(before.to_owned());
             record_of(t, &key.0, key.1).rewrite = Some(record);
@@ -2499,7 +2512,9 @@ impl Runner {
         let context = record_of(t, &key.0, key.1).context.clone();
         let ranges = fix_ranges(t, &key.0, &context);
         let groups = match r.mode {
-            Commits::One => history::one_plan(&commits, &base, &ranges)?,
+            Commits::One => {
+                history::one_plan(&commits, &base, &ranges, &folded_authors(t, &context))?
+            }
             Commits::Fold | Commits::Keep => history::fold_plan(&commits, &base, &ranges)?,
         };
         let n = groups.len();
@@ -4764,6 +4779,29 @@ fn fix_ranges(t: &Ticket, stage: &str, ctx: &str) -> Vec<(String, String)> {
         .filter(|a| a.stage == stage && a.context == ctx && a.kind == AttemptKind::Review)
         .flat_map(|a| &a.rounds)
         .filter_map(|r| Some((r.head.clone(), r.head_after.clone()?)))
+        .collect()
+}
+
+/// The authors of the commits earlier `one` folds in `ctx` left on the
+/// branch, so a later fold keeps the message one of them kept. A fold
+/// counts once it moved the branch: completed at the head it built, or
+/// stopped at its `message` question, which is asked only after the
+/// move. A skipped fold or a refused replay does not; the running
+/// attempt has neither a head nor stale messages yet. Attempt state is
+/// no filter, since a rerun cancels the attempt and keeps the commit;
+/// matching against the commits on the branch drops those gone since.
+fn folded_authors(t: &Ticket, ctx: &str) -> Vec<String> {
+    t.attempts
+        .iter()
+        .filter(|a| a.context == ctx && a.kind == AttemptKind::Review)
+        .filter_map(|a| {
+            let r = a.rewrite.as_ref()?;
+            let after = r.after.as_ref()?;
+            let landed = a.head.as_ref() == Some(after) || !r.stale.is_empty();
+            (r.mode == Commits::One && r.skipped.is_none() && landed)
+                .then(|| r.author.clone())
+                .flatten()
+        })
         .collect()
 }
 

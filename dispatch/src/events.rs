@@ -2550,6 +2550,7 @@ mod tests {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: 1,
         });
         assert_eq!(kinds(Some(&found), &rewrite), [Kind::Rewrite]);
@@ -2601,6 +2602,7 @@ mod tests {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: 1,
         });
         done.attempts.push(a);

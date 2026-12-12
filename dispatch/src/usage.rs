@@ -1307,6 +1307,7 @@ prompt = "go"
                 session: Some("rw".into()),
                 ..MessageFix::default()
             }),
+            author: None,
             at_ms: 0,
         });
         let t = Ticket {

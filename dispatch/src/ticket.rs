@@ -705,6 +705,11 @@ pub struct Rewrite {
     /// What became of the stale messages once the user answered.
     #[serde(default)]
     pub message: Option<MessageFix>,
+    /// The author name, email and raw date of the commit a `one`
+    /// rewrite leaves: what a later fold knows it by once a bring-up has
+    /// given it another SHA.
+    #[serde(default)]
+    pub author: Option<String>,
     pub at_ms: u64,
 }
 
@@ -2800,6 +2805,7 @@ mod tests {
                 failed: failed.map(Into::into),
                 ..MessageFix::default()
             }),
+            author: None,
             at_ms: 1,
         };
         let outcome = |r: Rewrite| r.message_outcome().unwrap();
