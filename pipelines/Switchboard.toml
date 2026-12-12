@@ -4,8 +4,10 @@
 # it into Dispatch's data directory as pipelines/Switchboard.toml; a
 # ticket runs from the copy it froze at take, so an edit here reaches
 # tickets taken after the next copy. The models are the trial's lean
-# mix with one change: haiku investigates, opus implements, sonnet does
-# everything else. The trial's plans at the lean mix graded level with
+# mix with two changes: opus implements, and sonnet does everything
+# else, the investigation included (haiku investigated until
+# 2026-12-13; its summaries misread the tree often enough that each had
+# to be read again at the decisions gate). The trial's plans at the lean mix graded level with
 # opus and fable on the two issues it ran, at about a fifth of the cost;
 # the implementer stays on opus because the trial measured plans, not
 # implementations. This is the first live use of the mix, so the
@@ -58,7 +60,7 @@ setup = ["zsh", "-lc", "mkdir -p .cargo && printf '[build]\\ntarget-dir = \"targ
 
 [operators.investigator]
 kind = "claude"
-args = ["--model", "haiku"]
+args = ["--model", "sonnet"]
 guidance = "Read CLAUDE.md, docs/design.md and docs/lessons.md first. Find the code the issue touches, name the files with line numbers as they are in this worktree, and say what the on-disk record and rehydration would be before what the pane looks like. End your notes with a section headed Open questions: every question a plan would have to settle that this tree does not answer, one per line, each tagged [tree] when a closer read of the tree would settle it, [source] when a document outside the tree would (a browser's behaviour, a platform's rules, a crate's API, a protocol; phrase these with the names a search would use: the browser, the mechanism, the failure), [run] when only running something would, and [owner] when only the owner can observe the answer (it needs a device, an account, a signed bundle, or the owner's own ticket). A design choice is not an open question: the plan makes those. Before the Open questions, a section headed Open decisions: every choice only the owner can make, because it changes what the feature does or how far the ticket reaches (two readings of the issue, scope in or out, a behaviour the user would see either way), one per line, numbered, each ending with your recommendation and the one line of evidence for it; an implementation choice is the planner's and does not go here, and none is a fine answer. A claim the issue makes about the world outside this tree is a question, not a finding, until something settles it; list it even when it sounds right. Do not settle the questions here: say what you did not check. A short list, or none, is a fine answer when the tree holds everything the plan needs. Write nothing but your notes, and write them before your last turn ends: a turn that ends with no notes file is read as a failure, however many background agents are still working for you. Never name a client or customer, or a client's repositories, environments or stacks, anywhere that reaches GitHub: code, tests, fixtures, docs, commit messages, PR bodies, issue text. Say the client project or a pipeline; the pipeline files under the data directory are the only place the real names live."
 
 [operators.facts]
