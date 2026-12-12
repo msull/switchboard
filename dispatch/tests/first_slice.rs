@@ -31874,3 +31874,163 @@ fn a_held_restart_runs_its_park_command_and_keeps_its_holds() {
     env.step();
     assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
 }
+
+#[test]
+fn a_merge_close_runs_its_command_once_and_keeps_the_tree_until_it_ends() {
+    let mut env = Env::new();
+    // `[after]` has to be in the pipeline before the ticket is taken. Not
+    // `after_main`: it takes the issue itself, and `at_ready` would take it again.
+    let text = std::fs::read_to_string(env.data.pipeline(PROJECT)).unwrap();
+    std::fs::write(env.data.pipeline(PROJECT), format!("{text}{AFTER}")).unwrap();
+    let id = at_ready(&mut env);
+    env.at_merge(&id);
+    assert!(after_checks(&env, AfterKind::Close).is_empty());
+    assert!(env.repo.lock().unwrap().removed.is_empty());
+    env.pr_is(&id, "base0000", "merged", Checks::Passed);
+    // The merge is read once a minute.
+    env.wait(PR_POLL_MS);
+    env.steps_until(&id, "the close command", |t, _| t.close.command.is_some());
+    let t = env.ticket(&id);
+    assert!(
+        matches!(&t.state, TicketState::Closing { reason } if reason == "every stage is done"),
+        "{t:#?}"
+    );
+    let d = t.decisions.iter().find(|d| d.name == "merge").unwrap();
+    assert!(
+        matches!(&d.state, dispatch::ticket::DecisionState::Answered { answer, by, .. } if answer == "merged" && by == "dispatch"),
+        "{d:?}"
+    );
+    let tree = env.worktrees.join(&id);
+    let started = after_checks(&env, AfterKind::Close);
+    assert_eq!(started.len(), 1, "{started:#?}");
+    assert_eq!(started[0].argv, vec!["./close.sh"]);
+    assert_eq!(started[0].dir, tree);
+    let run = t.close.command.clone().unwrap();
+    assert!(run.group.is_some() && run.ended_ms.is_none(), "{run:?}");
+    for _ in 0..2 {
+        env.step();
+        let t = env.ticket(&id);
+        assert!(matches!(t.state, TicketState::Closing { .. }), "{t:#?}");
+        assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+        assert!(env.repo.lock().unwrap().removed.is_empty(), "tree kept");
+        assert!(tree.exists());
+        assert!(!t.close.tree_removed);
+        assert!(t.lanes.iter().all(|l| !l.removed), "{:?}", t.lanes);
+    }
+    after_exits(&env, &id, AfterKind::Close, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    let run = t.close.command.unwrap();
+    assert!(run.ended_ms.is_some() && run.failed.is_none(), "{run:?}");
+    assert!(t.close.tree_removed);
+    assert!(!tree.exists());
+    assert_eq!(
+        env.repo.lock().unwrap().removed,
+        vec![(env.data.repo_dir(PROJECT), tree)]
+    );
+    env.step();
+    assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+}
+
+#[test]
+fn a_checks_failure_past_max_reruns_runs_the_park_command_once() {
+    let mut env = Env::new();
+    let (id, implementer) = at_implement(&mut env);
+    let t = env.ticket(&id);
+    with_max_reruns(&env, &t, 0);
+    // `[after]` is read from the ticket's copy.
+    let text = std::fs::read_to_string(&t.pipeline_file).unwrap();
+    std::fs::write(&t.pipeline_file, format!("{text}{AFTER}")).unwrap();
+    implementer_stops(&mut env, &id, &implementer);
+    env.steps_until(&id, "the checks starting", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    let key = format!("{id}/implement/1");
+    env.repo.lock().unwrap().check_exits.insert(key, 1);
+    env.steps_until(&id, "the park command", |t, _| t.park_command.is_some());
+    let t = env.ticket(&id);
+    assert!(
+        matches!(&t.state, TicketState::Parking { reason } if reason.contains("max_reruns")),
+        "{t:#?}"
+    );
+    assert!(matches!(
+        t.attempts_of("implement").last().unwrap().state,
+        AttemptState::Failed { .. }
+    ));
+    assert!(
+        !t.decisions.iter().any(|d| d.name == "rerun"),
+        "the park asked nothing: {t:#?}"
+    );
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    for _ in 0..2 {
+        env.step();
+        assert!(matches!(env.ticket(&id).state, TicketState::Parking { .. }));
+        assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    }
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    let run = t.park_command.unwrap();
+    assert!(run.ended_ms.is_some() && run.failed.is_none(), "{run:?}");
+    env.step();
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+}
+
+#[test]
+fn a_supervisors_park_runs_the_park_command_once() {
+    let (mut env, id) = after_workspace("");
+    env.step();
+    // `dispatch park` from a supervisor: the intent from a runner that
+    // never steps.
+    let mut cli = cli_runner(&env);
+    cli.actor = Some(dispatch::scheduler::BY_SUPERVISOR.into());
+    let now = env.tick();
+    let t = cli.request_park(&id, None, now).unwrap();
+    assert!(matches!(t.state, TicketState::Parking { .. }), "{t:#?}");
+    assert_eq!(t.state_by.as_deref(), Some("supervisor"));
+    assert!(after_checks(&env, AfterKind::Park).is_empty());
+    env.steps_until(&id, "the park command", |t, _| t.park_command.is_some());
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    for _ in 0..2 {
+        env.step();
+        assert!(matches!(env.ticket(&id).state, TicketState::Parking { .. }));
+        assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+    }
+    after_exits(&env, &id, AfterKind::Park, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Parked { .. }), "{t:#?}");
+    assert_eq!(t.state_by.as_deref(), Some("supervisor"));
+    env.step();
+    assert_eq!(after_checks(&env, AfterKind::Park).len(), 1);
+}
+
+#[test]
+fn a_supervisors_close_runs_the_close_command_once_and_keeps_the_trees_until_it_ends() {
+    // From parked: a close is refused while an attempt is open.
+    let (mut env, id) = parked_after_its_command();
+    let mut cli = cli_runner(&env);
+    cli.actor = Some(dispatch::scheduler::BY_SUPERVISOR.into());
+    let now = env.tick();
+    let t = cli.close_by_hand(&id, None, false, now).unwrap();
+    assert!(matches!(t.state, TicketState::Closing { .. }), "{t:#?}");
+    assert_eq!(t.state_by.as_deref(), Some("supervisor"));
+    assert!(after_checks(&env, AfterKind::Close).is_empty());
+    env.step();
+    assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+    env.step();
+    assert!(env.repo.lock().unwrap().removed.is_empty(), "trees kept");
+    assert!(env.worktrees.join(&id).exists());
+    assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+    after_exits(&env, &id, AfterKind::Close, 0);
+    env.step();
+    let t = env.ticket(&id);
+    assert!(matches!(t.state, TicketState::Closed { .. }), "{t:#?}");
+    assert_eq!(t.state_by.as_deref(), Some("supervisor"));
+    assert_eq!(env.repo.lock().unwrap().removed, workspace_trees(&env, &id));
+    assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+}
