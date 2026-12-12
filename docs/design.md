@@ -6792,6 +6792,65 @@ neither, and the observed order was edits first. A round cut short
 leaves that attempt's earlier answered rounds behind too, and the rerun
 falls back to an older carryable attempt or the plan stage's output.
 
+## The host's log file (2026-12-12)
+
+An app started with `open`, as Finder, the Dock and login items start
+it, has stdin, stdout and stderr on `/dev/null` (spike
+`20261212-1214-finder-stdio`), so the log lines the host prints were
+lost for every launch but `cargo run`. `adapters::logfile` now tees
+them into a file. It is a side file nothing reads back: no record, no
+schema change.
+
+- **Where.** `SWITCHBOARD_LOG_FILE` if set; otherwise
+  `~/Library/Logs/Switchboard/Switchboard.log`, where Console finds it,
+  for the installed app, and `<data dir>/Switchboard.log` for a test or
+  dev instance. The installed app is `SWITCHBOARD_DATA_DIR` unset, or
+  set to the default directory by a binary inside a `.app` bundle
+  (`updates::running_bundle`). Every pane carries the variable, set to
+  the spawning app's own directory, and `open` passes the caller's
+  environment on, so the variable alone cannot tell a relaunch from a
+  pane apart from a `cargo run` there.
+- **What.** Exactly what stderr gets, under the same filter: `Tee`
+  asks `env_logger`'s `matches` before writing the file. Each line is
+  `[<UTC>Z LEVEL target] message`, cut at 64 KiB; the first marks each
+  launch with the version and process id. Lines that kept a find's
+  query (`ContentKey::log_id`), a script line, a whole `list-panes` line
+  or a whole Dispatch reply now keep only ids, counts, positions, a path
+  or a failed reply's reason. serde's message, which can quote the file,
+  became its kind and position for item files (`adapters/items.rs`) and
+  the operations log (`adapters/control.rs`) only.
+- **The cap.** 10,000,000 bytes, then a `rename` to `Switchboard.1.log`
+  and a new file: 20 MB at most. Before each line the path is
+  `stat`ed, and a file that was moved or deleted (by another instance's
+  rotation or by the user) is reopened, its directory made again if that
+  went too. Mode 0600, append, no fsync.
+- **Failure.** A file that cannot be opened leaves the app on stderr
+  alone, with a warning there. A failed write drops the line from the
+  file only. The sink never logs itself and recovers a poisoned lock
+  without `sync::lock_recover`, which logs.
+- **Reveal log.** Settings shows it only when the file opened; it reuses
+  `RevealDocument`.
+
+Known gaps:
+
+- A `views.json` or `settings.json` (`adapters/store.rs`), or a
+  `devices.json` or `identity.json` (`adapters/remote.rs`), that does not
+  parse is still logged with serde's message, which can quote a string
+  from the file.
+- Panics, an `expect` in `main` and the error `run_native` returns still
+  reach stderr only. A panic hook that logs would catch the worst case
+  a Finder launch hides.
+- Bytes per hour at the default filter were not measured; the cap
+  bounds the file either way, and only the history's length depends on
+  it.
+- tmux's stderr on a failed spawn is kept as it was. It did not echo an
+  `-e` value in the eight cases of spike `20261212-1215-tmux-errors`,
+  but not every error was tried.
+- A `RUST_LOG` broader than the default puts dependencies' debug and
+  trace lines in the file, unaudited.
+- Two instances sharing one file can, in a narrow race, lose a backup
+  early.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

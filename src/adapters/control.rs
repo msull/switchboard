@@ -40,7 +40,11 @@ impl OperationsLog {
                         // A torn last line from a crash mid-write is the
                         // one expected malformation; anything else is
                         // logged and skipped the same way.
-                        Err(e) => log::warn!("{}: skipping a line: {e}", path.display()),
+                        Err(e) => log::warn!(
+                            "{}: skipping a line: {}",
+                            path.display(),
+                            super::json_error(&e)
+                        ),
                     }
                 }
             }

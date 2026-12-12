@@ -1,0 +1,16 @@
+duplicate session: exit 1, stderr has the value: no | duplicate session: keep
+duplicate session: exit 1, stdout has the value: no | 
+unknown flag: exit 1, stderr has the value: no | 
+unknown flag: exit 1, stdout has the value: no | -:1: command new-session: unknown flag -Z
+missing cwd: exit 0, stderr has the value: no | 
+missing cwd: exit 0, stdout has the value: no | 
+unclosed quote: exit 0, stderr has the value: no | 
+unclosed quote: exit 0, stdout has the value: no | 
+stray brace: exit 1, stderr has the value: no | 
+stray brace: exit 1, stdout has the value: no | -:1: syntax error
+bad -x: exit 1, stderr has the value: no | width invalid
+bad -x: exit 1, stdout has the value: no | 
+value as command: exit 1, stderr has the value: no | 
+value as command: exit 1, stdout has the value: yes | -:1: unknown command: SENTINEL-VALUE
+too long: exit 0, stderr has the value: no | 
+too long: exit 0, stdout has the value: no | 

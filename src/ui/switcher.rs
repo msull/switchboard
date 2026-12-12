@@ -84,6 +84,7 @@ pub fn settings_menu(
             }
             remote_items(cx, ui);
             restart_host_item(cx, ui);
+            reveal_log_item(cx, ui);
             // `switchboard-env`'s setup commands are accepted only while
             // this is open, so an agent cannot grant itself credentials.
             let unlocked = cx.core.env_setup_until().is_some();
@@ -327,6 +328,20 @@ pub fn toasts(cx: &mut DrawCtx<'_>, ctx: &Context, window: Option<RecordId>) {
                 cx.dispatch(AppAction::DismissNotice);
             }
         });
+}
+
+/// Shows the host's log file in Finder; only when it opened.
+fn reveal_log_item(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
+    let Some(path) = cx.state.log_file.clone() else {
+        return;
+    };
+    if theme::ghost(ui, "Reveal log")
+        .on_hover_text("Shows this app's log file in Finder")
+        .clicked()
+    {
+        cx.dispatch(AppAction::RevealDocument(path));
+        ui.close();
+    }
 }
 
 /// Opens the restart confirmation; off while a restart would be refused.

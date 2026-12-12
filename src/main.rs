@@ -173,8 +173,9 @@ fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
 }
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("switchboard=info"))
-        .init();
+    // stderr as before, and the same lines in a file, since a Finder or
+    // Dock launch has stderr on /dev/null.
+    let log_file = switchboard::adapters::logfile::install();
     // A GUI app starts with a soft limit of 256 open files on macOS;
     // embedded terminals, tmux clients, and log pipes each take a few,
     // so the limit is raised to what the system allows.
@@ -280,6 +281,7 @@ fn main() -> eframe::Result {
             };
             let mut app = SwitchboardApp::with_services(services);
             app.ui_state.item_helper = item_helper;
+            app.ui_state.log_file = log_file;
             // Local Network privacy is macOS's; `cfg!` keeps the call
             // compiled everywhere, so the Linux job still checks it.
             if cfg!(target_os = "macos") {

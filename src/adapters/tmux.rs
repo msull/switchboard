@@ -357,7 +357,7 @@ impl ProcessHost for TmuxHost {
         let mut statuses: Vec<HostStatus> = Vec::new();
         for line in out.lines() {
             let Some(status) = parse_status(line) else {
-                log::warn!("unparseable list-panes line: {line:?}");
+                log::warn!("{}", unparseable(line));
                 continue;
             };
             // A session's first pane stands for the session; the app
@@ -665,6 +665,18 @@ fn parse_version(banner: &str) -> Option<(u32, u32)> {
     Some((major, minor.parse().ok()?))
 }
 
+/// The warning for a `list-panes` line `parse_status` refused. A line
+/// holds a pane's title and directory, and a newline in either splits
+/// the record so a piece can start with path text, so only its shape is
+/// told.
+fn unparseable(line: &str) -> String {
+    format!(
+        "unparseable list-panes line: {} tab-separated fields, {} bytes",
+        line.split('\t').count(),
+        line.len()
+    )
+}
+
 /// One `STATUS_FORMAT` line into a status; `None` for a malformed line.
 fn parse_status(line: &str) -> Option<HostStatus> {
     let mut f = line.split('\t');
@@ -809,6 +821,31 @@ mod tests {
         assert_eq!(dead.last_activity, None);
         assert_eq!(dead.title, None);
         assert!(parse_status("garbage").is_none());
+    }
+
+    #[test]
+    fn an_unparseable_line_is_told_by_its_shape_only() {
+        // A pane title with a newline splits one record into two lines;
+        // the second starts with the rest of the title and the path.
+        let record = "s1\t0\t\t123\tzsh\t/Users/someone/private-dir\t17\tsecret\nplan title";
+        for line in record.lines().chain(["no tabs here at all"]) {
+            if parse_status(line).is_some() {
+                continue;
+            }
+            let out = unparseable(line);
+            for word in [
+                "private", "secret", "plan", "title", "someone", "tabs", "here",
+            ] {
+                assert!(!out.contains(word), "{out}");
+            }
+        }
+        let second = "plan title\t/Users/someone/private-dir";
+        assert!(parse_status(second).is_none());
+        assert_eq!(
+            unparseable(second),
+            "unparseable list-panes line: 2 tab-separated fields, 37 bytes"
+        );
+        assert!(unparseable("no tabs here at all").contains("1 tab-separated fields"));
     }
 
     #[test]

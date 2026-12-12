@@ -87,6 +87,9 @@ pub struct UiState {
     /// the app; the instructions preview shows the base text with it.
     /// Set once at startup.
     pub item_helper: Option<std::path::PathBuf>,
+    /// The host's log file, when it opened; Settings offers to reveal
+    /// it. Set once at startup.
+    pub log_file: Option<std::path::PathBuf>,
     /// One-line captions per session (last output), filled by the app.
     pub captions: HashMap<RecordId, String>,
     /// Screen snapshots per session, filled by the app; shown read-only
@@ -394,6 +397,7 @@ impl Default for UiState {
         Self {
             embed_terminals: true,
             item_helper: None,
+            log_file: None,
             captions: HashMap::new(),
             snapshots: HashMap::new(),
             expand_activity: false,

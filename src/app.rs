@@ -2333,7 +2333,11 @@ impl SwitchboardApp {
                         .map_or(self.revision, |v| v.revision);
                     let out = self.envelope_at(revision, &body);
                     let out = if out.body.len() > BODY_CAP {
-                        log::warn!("remote: {} {} is over the body cap", key.kind(), key.id());
+                        log::warn!(
+                            "remote: {} {} is over the body cap",
+                            key.kind(),
+                            key.log_id()
+                        );
                         RemoteReply::new(
                             500,
                             self.error_json("too_large", "the reply is over the body cap"),
@@ -2348,7 +2352,7 @@ impl SwitchboardApp {
             Err(error) => {
                 if let Some(reply) = reply {
                     let (status, code, reason) = error.refusal();
-                    log::debug!("remote: {} {} refused: {code}", key.kind(), key.id());
+                    log::debug!("remote: {} {} refused: {code}", key.kind(), key.log_id());
                     self.count_refusal(code);
                     let _ = reply.try_send(RemoteReply::new(
                         status,
@@ -6230,8 +6234,12 @@ fn caption_of(text: &str) -> Option<String> {
 fn status_of(result: io::Result<Reply>) -> Option<Status> {
     match result {
         Ok(Reply::Status(status)) => Some(status),
-        Ok(other) => {
-            log::warn!("dispatch status answered {other:?}");
+        Ok(Reply::Failed { reason }) => {
+            log::warn!("dispatch status failed: {reason}");
+            None
+        }
+        Ok(_) => {
+            log::warn!("dispatch status answered with another reply");
             None
         }
         Err(e) => {

@@ -218,7 +218,7 @@ fn sha256_hex(path: &Path) -> Result<String, String> {
 /// The bundle the running executable belongs to: `Switchboard.app`
 /// three levels up from `Contents/MacOS/switchboard`. A bare binary
 /// (`cargo run`) has none, and an update cannot replace it.
-fn running_bundle() -> Result<PathBuf, String> {
+pub(super) fn running_bundle() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("the running executable: {e}"))?;
     exe.ancestors()
         .nth(3)
