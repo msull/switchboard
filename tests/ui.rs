@@ -11159,6 +11159,243 @@ fn the_session_header_is_one_row_when_wide_and_two_when_narrow() {
     harness.get_by_label("Back");
 }
 
+/// The topmost node labelled `label` right of the rail, which may name
+/// a session too.
+fn header_node(h: &Harness<'static, SwitchboardApp>, label: &str) -> egui::Rect {
+    h.query_all_by_label(label)
+        .map(|n| n.rect())
+        .filter(|r| r.left() > 200.0)
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap_or_else(|| panic!("{label} in the header"))
+}
+
+/// The session's title right of the rail: not a button, which a
+/// carousel's strip names it with.
+fn header_title(h: &Harness<'static, SwitchboardApp>, name: &str) -> egui::Rect {
+    h.query_all_by_label(name)
+        .filter(|n| n.accesskit_node().role() != Role::Button)
+        .map(|n| n.rect())
+        .filter(|r| r.left() > 200.0)
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap_or_else(|| panic!("{name} on the title row"))
+}
+
+/// Whether the session titled `name` has Back on its title's row.
+fn back_beside_title(h: &Harness<'static, SwitchboardApp>, name: &str) -> bool {
+    let title = header_title(h, name);
+    let back = header_node(h, "Back");
+    (title.center().y - back.center().y).abs() < 4.0
+}
+
+/// A Claude agent made standing, with a discard to undo: the longest
+/// set of header actions.
+fn seed_standing_with_undo(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    ids: &Seeded,
+) -> RecordId {
+    let claude = seed_claude(harness, ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    let core = harness.state_mut().core_mut_for_seeding();
+    let mut workspaces = core.workspaces().to_vec();
+    for s in workspaces
+        .iter_mut()
+        .flat_map(|w| w.sessions.iter_mut())
+        .filter(|s| s.id == claude)
+    {
+        s.standing = Some(switchboard::core::Standing::default());
+        s.discard = Some(switchboard::core::Discarded {
+            previous: s.resume.clone().unwrap(),
+            before: 99,
+            prompt: "p".into(),
+        });
+    }
+    let host = vec![HostStatus {
+        id: HostId(claude.host_name()),
+        liveness: Liveness::Running {
+            pid: 43,
+            command: "claude".into(),
+        },
+        cwd: None,
+        last_activity: None,
+        title: None,
+    }];
+    core.seed(workspaces, host);
+    claude
+}
+
+#[test]
+fn the_shown_set_decides_whether_the_header_is_one_row() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    // A 1052 pt header: a shell's few buttons fit beside its title, a
+    // Claude agent's full set does not.
+    harness.set_size(egui::vec2(1300.0, 900.0));
+    showing(&mut harness, View::Session(ids.server));
+    harness.run_steps(2);
+    assert!(back_beside_title(&harness, "server"), "a shell is one row");
+    showing(&mut harness, View::Session(claude));
+    harness.run_steps(2);
+    let title = header_title(&harness, "claude-agent");
+    let back = header_node(&harness, "Back");
+    assert!(back.top() >= title.bottom(), "{back:?} under {title:?}");
+}
+
+/// `id` waits on a permission whose reason is far longer than the state
+/// text's floor.
+fn wait_on_a_long_tool_name(harness: &mut Harness<'static, SwitchboardApp>, id: RecordId) {
+    harness
+        .state_mut()
+        .dispatch(AppAction::Events(vec![SessionEvent {
+            at: at(5),
+            seq: 0,
+            record_id: Some(id),
+            provider_session_id: None,
+            cwd: None,
+            transcript_path: None,
+            kind: EventKind::PermissionRequested {
+                tool: Some("mcp__switchboard__ask_supervisor".into()),
+            },
+            source: None,
+        }]));
+    harness.run_steps(3);
+}
+
+/// The width of the header's "Session name" field, once focused.
+fn name_field(harness: &mut Harness<'static, SwitchboardApp>) -> egui::Rect {
+    harness.get_by_label("Session name").focus();
+    harness.run_steps(2);
+    harness
+        .query_all_by_role(Role::TextInput)
+        .map(|n| n.rect())
+        .filter(|r| r.left() > 200.0)
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the name's field")
+}
+
+#[test]
+fn a_waiting_reason_truncates_rather_than_moving_the_header_to_two_rows() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    harness.set_size(egui::vec2(1800.0, 982.0));
+    showing(&mut harness, View::Session(claude));
+    let whole = header_title(&harness, "claude-agent").width();
+    harness.set_size(egui::vec2(1512.0, 982.0));
+    wait_on_a_long_tool_name(&mut harness, claude);
+    assert!(harness.state().core().counts_as_waiting(claude));
+    assert!(back_beside_title(&harness, "claude-agent"));
+    let title = header_title(&harness, "claude-agent");
+    let state = harness
+        .query_all_by_label_contains("ask_supervisor")
+        .map(|n| n.rect())
+        .filter(|r| r.left() > 240.0 && (r.center().y - title.center().y).abs() < 6.0)
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("the state text on the title row");
+    let first_action = header_node(&harness, "Open in terminal");
+    assert!(
+        state.right() <= first_action.left(),
+        "the state {state:?} ends left of {first_action:?}"
+    );
+    assert!(
+        title.width() >= whole.min(100.0) - 0.5,
+        "the name keeps {} of {whole}",
+        title.width()
+    );
+}
+
+#[test]
+fn the_longest_set_is_two_rows_at_1512_and_one_at_1728() {
+    let (mut harness, ids) = harness();
+    let claude = seed_standing_with_undo(&mut harness, &ids);
+    harness.set_size(egui::vec2(1512.0, 982.0));
+    showing(&mut harness, View::Session(claude));
+    harness.run_steps(2);
+    harness.get_by_label("Undo discard");
+    harness.get_by_label("Review plan");
+    let title = header_title(&harness, "claude-agent");
+    let back = header_node(&harness, "Back");
+    assert!(back.top() >= title.bottom(), "{back:?} under {title:?}");
+    harness.set_size(egui::vec2(1728.0, 1117.0));
+    harness.run_steps(3);
+    assert!(back_beside_title(&harness, "claude-agent"));
+}
+
+#[test]
+fn a_carousel_card_header_is_one_row_at_1512() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    let core = harness.state_mut().core_mut_for_seeding();
+    core.dispatch(
+        AppAction::NewWorkingSet {
+            name: None,
+            clone_of: None,
+            with: Some(PinTarget::Session(claude)),
+            columns: 30,
+        },
+        switchboard::core::Clock::at(1),
+    );
+    let set = core.working_sets()[0].id;
+    core.dispatch(
+        AppAction::SetSetLayout {
+            set,
+            layout: switchboard::core::SetLayout::Carousel,
+        },
+        switchboard::core::Clock::at(2),
+    );
+    harness.set_size(egui::vec2(1512.0, 944.0));
+    showing(&mut harness, View::WorkingSet(set));
+    harness.run_steps(2);
+    assert!(back_beside_title(&harness, "claude-agent"));
+}
+
+#[test]
+fn renaming_near_the_threshold_takes_two_rows_until_it_ends() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    // A 1252 pt header: room for the name's 120 pt floor, not for the
+    // editor's 320.
+    harness.set_size(egui::vec2(1500.0, 982.0));
+    showing(&mut harness, View::Session(claude));
+    assert!(back_beside_title(&harness, "claude-agent"));
+    click(&mut harness, "Rename");
+    let field = name_field(&mut harness);
+    assert!(
+        field.width() >= 180.0,
+        "the field is {} wide",
+        field.width()
+    );
+    let back = header_node(&harness, "Back");
+    assert!(back.top() >= field.bottom(), "{back:?} under {field:?}");
+    // Enter with the name unchanged ends the rename. (Esc is taken by
+    // the window's "left a field" check before the field sees it.)
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Session name").is_none());
+    assert!(back_beside_title(&harness, "claude-agent"));
+}
+
+#[test]
+fn renaming_on_one_row_truncates_the_waiting_reason_not_the_editor() {
+    let (mut harness, ids) = harness();
+    let claude = seed_claude(&mut harness, &ids);
+    harness.state_mut().conversations.seed(claude, two_turns());
+    harness.set_size(egui::vec2(1750.0, 982.0));
+    showing(&mut harness, View::Session(claude));
+    wait_on_a_long_tool_name(&mut harness, claude);
+    click(&mut harness, "Rename");
+    let field = name_field(&mut harness);
+    assert!(
+        field.width() >= 180.0,
+        "the field is {} wide",
+        field.width()
+    );
+    let back = header_node(&harness, "Back");
+    assert!(back.top() < field.bottom(), "{back:?} beside {field:?}");
+}
+
 /// The working set's More, the topmost one: a carousel's card has a
 /// session header with a More of its own.
 fn set_more(harness: &mut Harness<'static, SwitchboardApp>) {

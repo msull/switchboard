@@ -125,19 +125,26 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
     }
 }
 
-/// Below this width the header's actions, toggles and More get a
-/// wrapped row of their own under the title. Measured: a standing
-/// Claude Code agent's longest set of actions (Stop agent, Undo
-/// discard, Review plan, Restart, Instructions and the rest) with the
-/// toggles and More spans 1045 pt, and the title row's Rename, dot and
-/// state text with the gaps about 125 more, so from this width the name
-/// keeps at least 120 pt on the one row.
-const TIGHT_HEADER: f32 = 1295.0;
-
 /// Below this width even a wrapped row of actions would make the header
 /// three rows, so only the toggles and More take the second row and the
 /// actions go inside More.
 const COMPACT_HEADER: f32 = 700.0;
+
+/// The name's least width on the header's one row. Below it the actions
+/// move to a row of their own instead.
+const NAME_FLOOR: f32 = 120.0;
+
+/// The name's least width on one row while it is being renamed: the
+/// editor is a "Session name" label and a 220 pt field, which
+/// [`NAME_FLOOR`] would squeeze to a sliver.
+const EDITOR_FLOOR: f32 = 320.0;
+
+/// The width the state text counts for when deciding one row or two,
+/// whatever it says. Counted whole, a waiting reason naming a long tool
+/// would move the header to two rows when the agent starts waiting and
+/// back when it is answered; on a tight row the text truncates instead,
+/// down to this width, and shows whole on hover.
+const STATE_FLOOR: f32 = 120.0;
 
 /// The header: the name as a title with the state beside it and the
 /// actions, the view's toggles and More at the right. A shell, command
@@ -148,9 +155,13 @@ const COMPACT_HEADER: f32 = 700.0;
 ///
 /// Every row here can shrink: a row that cannot widens everything drawn
 /// after it, and the conversation would then run under the side panel
-/// instead of wrapping. The title truncates, and when the column is
-/// tight the actions move to a wrapped row of their own, and in a
-/// compact one (under [`COMPACT_HEADER`]) into More: at most two rows.
+/// instead of wrapping. The title truncates. The header is one row when
+/// what that row shows (the actions, toggles, More, pane toggles, Rename,
+/// the ticket and standing chips) fits beside [`NAME_FLOOR`] of name
+/// ([`EDITOR_FLOOR`] while renaming) and [`STATE_FLOOR`] of state text,
+/// measured each frame by laying the same widgets out unseen. Otherwise
+/// the actions move to a wrapped row of their own, and in a compact
+/// column (under [`COMPACT_HEADER`]) into More: at most two rows.
 fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     let state = cx.core.card_state(record.id);
     let running = cx.core.is_running(record.id);
@@ -161,7 +172,7 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
             header_toggles(cx, ui, record, false);
             header_more(cx, ui, record, true);
         });
-    } else if ui.available_width() < TIGHT_HEADER {
+    } else if !fits_one_row(cx, ui, record, &state, running) {
         first_row(cx, ui, record, &state);
         ui.horizontal_wrapped(|ui| {
             header_actions(cx, ui, record, running, false);
@@ -185,6 +196,56 @@ fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     if !matches!(record.kind, SessionKind::Agent(_)) {
         page_meta(cx, ui, record);
     }
+}
+
+/// Whether the header's one row fits: the same functions the row calls,
+/// in the same order so the gaps match, laid out unseen, plus the name's
+/// floor and the 2 pt gap after it.
+fn fits_one_row(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    record: &SessionRecord,
+    state: &CardState,
+    running: bool,
+) -> bool {
+    let probe = measured(ui, "header-probe", |ui| {
+        pane_toggle(cx, ui, record, PaneSlot::Right);
+        header_more(cx, ui, record, false);
+        header_toggles(cx, ui, record, true);
+        header_actions(cx, ui, record, running, true);
+        pane_toggle(cx, ui, record, PaneSlot::Left);
+        title_tail(cx, ui, record, state, Some(STATE_FLOOR));
+    });
+    probe + name_floor(cx, record.id) + 2.0 <= ui.available_width()
+}
+
+/// The least width the title row keeps for `id`'s name or, while it is
+/// being renamed, its editor.
+fn name_floor(cx: &DrawCtx<'_>, id: RecordId) -> f32 {
+    let renaming = cx
+        .state
+        .rename_draft
+        .as_ref()
+        .is_some_and(|(draft, _)| *draft == id);
+    if renaming { EDITOR_FLOOR } else { NAME_FLOOR }
+}
+
+/// The width `draw` takes laid out left to right. The child `Ui` is
+/// invisible, which also disables it so nothing in it can be clicked,
+/// and a sizing pass, so it paints nothing and adds no accessibility
+/// nodes; it is never allocated in `ui`, so the parent's cursor stays
+/// put. `salt` keeps its widgets' ids apart from the real ones, whose
+/// popups hang off them.
+fn measured(ui: &mut Ui, salt: &str, draw: impl FnOnce(&mut Ui)) -> f32 {
+    let mut probe = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(salt)
+            .sizing_pass()
+            .invisible()
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    draw(&mut probe);
+    probe.min_rect().width()
 }
 
 /// The header's first row when the actions go below it: the left pane's
@@ -373,27 +434,6 @@ fn standing_chips(cx: &DrawCtx<'_>, ui: &mut Ui, id: RecordId) {
     }
 }
 
-/// The width [`standing_chips`] takes, so the title row can reserve it.
-/// A chip is the text upper case in the kicker font, with
-/// `extra_letter_spacing(1.0)` after every character, plus the gap before it.
-#[allow(clippy::cast_precision_loss)]
-fn standing_chips_width(cx: &DrawCtx<'_>, ui: &Ui, id: RecordId) -> f32 {
-    let p = theme::palette(ui);
-    let font = theme::kicker_style().resolve(ui.style());
-    standing_chip_texts(cx, id)
-        .iter()
-        .map(|(text, _)| {
-            let upper = text.to_uppercase();
-            let glyphs = ui
-                .painter()
-                .layout_no_wrap(upper.clone(), font.clone(), p.text)
-                .size()
-                .x;
-            glyphs + upper.chars().count() as f32 + ui.spacing().item_spacing.x
-        })
-        .sum()
-}
-
 /// The standing chips `id` shows, with their hover text.
 fn standing_chip_texts(cx: &DrawCtx<'_>, id: RecordId) -> Vec<(&'static str, &'static str)> {
     let mut chips = Vec::new();
@@ -460,31 +500,49 @@ fn id_items(ui: &mut Ui, handle: &ResumeHandle) {
 }
 
 /// The title, Rename, and the state with its dot. The title truncates to
-/// the room the other three leave, measured first: a truncating label in
-/// a row would otherwise take the whole width and push them past the
-/// edge.
+/// the room the rest leaves, measured first: a truncating label in a row
+/// would otherwise take the whole width and push the rest past the edge.
+/// With room to spare the state shows whole; when tight the name keeps
+/// its [`name_floor`] and the state truncates, down to [`STATE_FLOOR`].
 fn title_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, state: &CardState) {
     let p = theme::palette(ui);
-    let state_text = cx.core.state_text(record.id);
-    let meta_font = theme::meta().resolve(ui.style());
-    let measure = |ui: &Ui, text: &str, font: egui::FontId| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font, p.text)
-            .size()
-            .x
-    };
-    let button_font = egui::TextStyle::Button.resolve(ui.style());
-    let chips_width = standing_chips_width(cx, ui, record.id);
-    let reserve = measure(ui, "Rename", button_font)
-        + 2.0 * ui.spacing().button_padding.x
-        + 8.0
-        + measure(ui, &state_text, meta_font)
-        + chips_width
-        + 4.0 * ui.spacing().item_spacing.x;
+    let fixed = measured(ui, "title-tail-probe", |ui| {
+        title_tail(cx, ui, record, state, Some(0.0));
+    }) + ui.spacing().item_spacing.x;
+    let state_w = ui
+        .painter()
+        .layout_no_wrap(
+            cx.core.state_text(record.id),
+            theme::meta().resolve(ui.style()),
+            p.text,
+        )
+        .size()
+        .x;
+    let available = ui.available_width();
+    let whole = available - fixed - state_w;
+    let floored = available - fixed - state_w.min(STATE_FLOOR);
+    let room = whole.max(floored.min(name_floor(cx, record.id))).max(60.0);
     ui.scope(|ui| {
-        ui.set_max_width((ui.available_width() - reserve).max(60.0));
+        ui.set_max_width(room);
         name_or_editor(cx, ui, record);
     });
+    title_tail(cx, ui, record, state, None);
+}
+
+/// What follows the name on the title row: Rename, the ticket chip, the
+/// dot, the state text and the standing chips. `state_slot` of `Some(w)`
+/// leaves `w` blank points where the state text goes, for measuring;
+/// `None` draws the text, truncated to what the row has left once the
+/// standing chips are placed, so a long waiting reason cannot push them
+/// off the row.
+fn title_tail(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    record: &SessionRecord,
+    state: &CardState,
+    state_slot: Option<f32>,
+) {
+    let p = theme::palette(ui);
     if cx.state.rename_draft.is_none() {
         ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
         if theme::ghost_muted(ui, "Rename").clicked() {
@@ -507,14 +565,26 @@ fn title_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, state: &
         }
     }
     theme::status_dot(ui, state, 8.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(state_text)
+    if let Some(width) = state_slot {
+        ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
+    } else {
+        let chips = if standing_chip_texts(cx, record.id).is_empty() {
+            0.0
+        } else {
+            measured(ui, "chips-probe", |ui| standing_chips(cx, ui, record.id))
+                + ui.spacing().item_spacing.x
+        };
+        let label = egui::Label::new(
+            RichText::new(cx.core.state_text(record.id))
                 .text_style(theme::meta())
                 .color(p.state_text(state)),
         )
-        .truncate(),
-    );
+        .truncate();
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - chips).max(0.0));
+            ui.add(label);
+        });
+    }
     standing_chips(cx, ui, record.id);
 }
 
