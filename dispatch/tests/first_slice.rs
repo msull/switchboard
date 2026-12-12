@@ -4444,6 +4444,251 @@ fn a_revise_and_a_rerun_note_make_one_round_carried_again_on_a_second_rerun() {
     assert_eq!((revised.attempt, revised.path), (2, second));
 }
 
+/// A restart at the review stage cancels the `finalize` answer of the
+/// revise a later attempt carries; the next rerun still opens with the
+/// owner's text.
+#[test]
+fn a_restart_at_the_review_keeps_a_carried_revise() {
+    let mut env = Env::new();
+    let (id, _, _, d) = revised_then_gone(&mut env, "Step 3 deletes data.");
+    rerun_review(&mut env, &id, &d, None, 2);
+    let second = artifact_of(&env.ticket(&id), "review", "plan");
+    restart_at(&mut env, &id, Some("review"));
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let paths = dispatch::serve::ticket_paths(&env.ticket(&id), None);
+    assert_eq!(paths.plan, Some(second));
+    assert_eq!(paths.plan_revised.map(|r| r.attempt), Some(1));
+    let d = env.pending(&id)[0].clone();
+    rerun_review(&mut env, &id, &d, None, 3);
+    assert_eq!(starts(&env)[2].2.as_deref(), Some("Step 3 deletes data."));
+}
+
+/// The planner answered round 1 of the latest review: the copy edited,
+/// the reviewer's feedback and the planner's response beside it, and
+/// with `cut` a round 2 asking for changes that got no response.
+/// Returns the copy.
+fn planner_answered(env: &mut Env, id: &str, cut: bool) -> PathBuf {
+    let copy = artifact_of(&env.ticket(id), "review", "plan");
+    std::fs::write(&copy, "# plan, as the planner revised it").unwrap();
+    std::fs::write(dispatch::report::round_file(&copy, 1), "Step 2 is vague.\n").unwrap();
+    std::fs::write(
+        dispatch::report::response_file(&copy, 1),
+        "Made step 2 exact.\n",
+    )
+    .unwrap();
+    if cut {
+        std::fs::write(
+            dispatch::report::round_file(&copy, 2),
+            "Step 4 is missing.\n",
+        )
+        .unwrap();
+    }
+    copy
+}
+
+/// The app pauses the latest review run failed; returns the rerun
+/// question.
+fn review_paused_failed(env: &mut Env, id: &str) -> Decision {
+    let failed = env.ticket(id).attempts_of("review").count();
+    review_run_fails(env);
+    env.steps_until(id, "the review failing", |t, _| {
+        t.attempts_of("review")
+            .filter(|a| matches!(a.state, AttemptState::Failed { .. }))
+            .count()
+            == failed
+    });
+    let pending = env.pending(id);
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+    assert_eq!(pending[0].name, "rerun");
+    pending[0].clone()
+}
+
+/// A review that failed after its planner answered a round is rerun on
+/// that copy, opening with the reviewer and cloning the failed planner;
+/// a second failure before any feedback still carries the first
+/// attempt's edits.
+#[test]
+fn a_failed_review_rerun_carries_the_planners_answered_round() {
+    let mut env = Env::new();
+    env.with_transcripts();
+    let id = at_review_run(&mut env);
+    let failed_copy = planner_answered(&mut env, &id, false);
+    let d = review_paused_failed(&mut env, &id);
+    let carried = format!(
+        "A rerun reviews the copy from attempt 1, revised by the failed review ({}), not the plan stage's original",
+        failed_copy.display()
+    );
+    assert!(d.question.contains(&carried), "{}", d.question);
+    assert!(!d.question.contains("cut short"), "{}", d.question);
+    let t = env.ticket(&id);
+    let planner = t
+        .attempts_of("review")
+        .next()
+        .unwrap()
+        .run_sessions
+        .get("planner")
+        .map(|s| s.session.clone());
+    let paths = dispatch::serve::ticket_paths(&t, None);
+    assert_eq!(paths.plan.as_ref(), Some(&failed_copy));
+    assert_eq!(paths.plan_revised, None, "no owner's revision");
+    rerun_review(&mut env, &id, &d, None, 2);
+    let t = env.ticket(&id);
+    let a = t.attempts_of("review").last().unwrap();
+    let copy = a.artifacts["plan"].clone();
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "# plan, as the planner revised it"
+    );
+    assert_eq!(a.carried_from, Some(("review".into(), 1)));
+    assert!(a.revisions.is_empty());
+    assert_eq!(a.no_feedback.as_deref(), Some("No further feedback."));
+    let sent = starts(&env);
+    assert_eq!(sent[1].1, copy);
+    assert_eq!(sent[1].2, None, "opens with the reviewer");
+    if let Some(planner) = planner {
+        assert_eq!(sent[1].0, planner);
+    }
+    assert!(!dispatch::report::round_file(&copy, 1).exists());
+    assert_eq!(dispatch::serve::ticket_paths(&t, None).plan_revised, None);
+    // The rerun fails before its reviewer wrote anything: the third
+    // attempt still starts from the first one's edits.
+    let d = review_paused_failed(&mut env, &id);
+    assert!(d.question.contains(&carried), "{}", d.question);
+    rerun_review(&mut env, &id, &d, None, 3);
+    let t = env.ticket(&id);
+    let a = t.attempts_of("review").last().unwrap();
+    assert_eq!(a.carried_from, Some(("review".into(), 1)));
+    assert_eq!(
+        std::fs::read_to_string(&a.artifacts["plan"]).unwrap(),
+        "# plan, as the planner revised it"
+    );
+    assert_eq!(starts(&env)[2].2, None);
+}
+
+/// A round whose feedback asked for changes and got no response is cut
+/// short: the plan stage's output is reviewed again, and the question
+/// says why.
+#[test]
+fn a_cut_short_round_reruns_from_the_plan_and_says_why() {
+    let mut env = Env::new();
+    let id = at_review_run(&mut env);
+    let plan = artifact_of(&env.ticket(&id), "plan", "plan");
+    let failed_copy = planner_answered(&mut env, &id, true);
+    let d = review_paused_failed(&mut env, &id);
+    assert!(
+        d.question.contains(&format!(
+            "Round 2 of this attempt was cut short (the planner wrote no response), so its copy ({}) is not carried. A rerun reviews the plan stage's output again",
+            failed_copy.display()
+        )),
+        "{}",
+        d.question
+    );
+    rerun_review(&mut env, &id, &d, None, 2);
+    let t = env.ticket(&id);
+    let a = t.attempts_of("review").last().unwrap();
+    assert_eq!(a.carried_from, None);
+    assert_eq!(
+        std::fs::read_to_string(&a.artifacts["plan"]).unwrap(),
+        std::fs::read_to_string(&plan).unwrap()
+    );
+}
+
+/// A rerun note on an automatic carry is the new attempt's round 1; that
+/// attempt failing in turn is not read as the owner's revise.
+#[test]
+fn a_rerun_note_on_an_automatic_carry_is_never_the_owners_revise() {
+    let mut env = Env::new();
+    let id = at_review_run(&mut env);
+    let failed_copy = planner_answered(&mut env, &id, false);
+    let d = review_paused_failed(&mut env, &id);
+    rerun_review(&mut env, &id, &d, Some("Mind the migration."), 2);
+    let t = env.ticket(&id);
+    let a = t.attempts_of("review").last().unwrap();
+    let copy = a.artifacts["plan"].clone();
+    assert_eq!(a.carried_from, Some(("review".into(), 1)));
+    assert_eq!(starts(&env)[1].2.as_deref(), Some("Mind the migration."));
+    let round = std::fs::read_to_string(dispatch::report::round_file(&copy, 1)).unwrap();
+    assert!(round.contains("Mind the migration."), "{round}");
+    // It fails before the planner answered the note.
+    let d = review_paused_failed(&mut env, &id);
+    assert!(!d.question.contains("by the owner"), "{}", d.question);
+    assert!(
+        d.question.contains(&format!(
+            "Round 1 of this attempt was cut short (the planner wrote no response), so its copy ({}) is not carried. A rerun reviews the copy from attempt 1, revised by the failed review ({})",
+            copy.display(),
+            failed_copy.display()
+        )),
+        "{}",
+        d.question
+    );
+    assert_eq!(
+        dispatch::serve::ticket_paths(&env.ticket(&id), None).plan_revised,
+        None
+    );
+    rerun_review(&mut env, &id, &d, None, 3);
+    let t = env.ticket(&id);
+    let a = t.attempts_of("review").last().unwrap();
+    assert_eq!(a.carried_from, Some(("review".into(), 1)));
+    assert!(a.revisions.is_empty());
+    assert_eq!(starts(&env)[2].2, None);
+}
+
+/// A completed review with answered rounds that a restart at the review
+/// stage discarded is never carried: the new review copies the plan
+/// stage's output, and `show` does not name the discarded copy.
+#[test]
+fn a_review_a_restart_discarded_is_not_carried() {
+    let mut env = Env::new();
+    let id = at_finalize(&mut env);
+    let plan = artifact_of(&env.ticket(&id), "plan", "plan");
+    let discarded = planner_answered(&mut env, &id, false);
+    let decision = env.pending(&id)[0].id.clone();
+    let now = env.tick();
+    env.runner
+        .decide(&id, &decision, "finalize", None, now)
+        .unwrap();
+    env.steps_until(&id, "the implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(Attempt::is_open)
+    });
+    restart_at(&mut env, &id, Some("review"));
+    let t = env.ticket(&id);
+    let first = t.attempts_of("review").next().unwrap();
+    assert!(
+        matches!(&first.state, AttemptState::Cancelled { reason } if reason.starts_with("discarded by restart at review")),
+        "{:?}",
+        first.state
+    );
+    let paths = dispatch::serve::ticket_paths(&t, None);
+    assert_ne!(paths.plan.as_ref(), Some(&discarded));
+    assert_eq!(paths.plan_revised, None);
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let d = env.pending(&id)[0].clone();
+    assert!(
+        d.question
+            .contains("A rerun reviews the plan stage's output again"),
+        "{}",
+        d.question
+    );
+    rerun_review(&mut env, &id, &d, None, 2);
+    let t = env.ticket(&id);
+    let a = t.attempts_of("review").last().unwrap();
+    assert_eq!(a.carried_from, None);
+    assert_eq!(
+        std::fs::read_to_string(&a.artifacts["plan"]).unwrap(),
+        std::fs::read_to_string(&plan).unwrap()
+    );
+    assert_ne!(
+        dispatch::serve::ticket_paths(&t, None).plan.as_ref(),
+        Some(&discarded)
+    );
+}
+
 /// A failed planner that can no longer be cloned leaves the plan
 /// stage's session to plan; the owner's round still goes.
 #[test]

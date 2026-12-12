@@ -5509,6 +5509,33 @@ mod workflow {
         assert!(saves(&effects) > 0);
     }
 
+    /// The lost prompt's reason says what state the session was in, for
+    /// a pane this process spawned and for one it adopted.
+    #[test]
+    fn a_lost_prompts_reason_carries_the_sessions_state() {
+        let reason = |core: &AppCore| match &run_of(core).state {
+            RunState::Failed(why) => why.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (mut core, run, _) = claude_round_two(true);
+        missing(&mut core, run, past_lost(502));
+        assert_eq!(
+            reason(&core),
+            "plan review never started a turn on the round's prompt; the file \
+             /tmp/proj/docs/plan.feedback-2.md was not written (session: last hook 180 s ago, card idle; \
+             waiting on nothing; pane started 181 s ago)"
+        );
+        let (mut core, run, reviewer) = claude_round_two(true);
+        core.spawned_at.retain(|(r, _)| *r != reviewer);
+        missing(&mut core, run, past_lost(502));
+        let why = reason(&core);
+        assert!(failed_unprompted(&core, "plan.feedback-2.md"), "{why}");
+        assert!(
+            why.ends_with("(session: last hook 180 s ago, card idle; waiting on nothing; pane adopted, start time unknown)"),
+            "{why}"
+        );
+    }
+
     #[test]
     fn a_claude_planner_that_never_starts_a_turn_fails_the_run() {
         let (mut core, run, _, _, planner) = started();

@@ -671,18 +671,36 @@ interrupted attempt.
   auditable snapshot. The planner clone's history names the original
   file, so every prompt sent to it names the copy and says to edit
   only that. The copy after finalization is the review stage's `plan`
-  artifact. A rerun after a failed or cancelled attempt copies that
-  attempt's copy when an owner `revise` is recorded on it (the answer,
-  its `Revision`, and its round file still beside the copy), else the
-  plan stage's output; a plan stage rerun since the failure is newer
-  and wins. The owner's revise text, and any note given with the
-  `rerun` answer, become the rerun's round 1 (`plan.feedback-1.md`,
-  sent as `workflow.start`'s `owner_round`): the planner answers it
-  before the reviewer reads the plan, so the objection reaches the
-  reviewer whether or not the failed run's edit landed in the copy. The
-  rerun clones the failed run's planner while its transcript reads,
-  else the plan stage's session, and records the copied attempt in
-  `carried_from`.
+  artifact. A rerun after a failed or cancelled attempt looks back
+  through this stage's ended attempts in the context, newest first,
+  and copies the first one's copy that holds either an owner `revise`
+  (its `Revision` past round 1 with that round's file still beside
+  the copy, whether or not a restart has since cancelled the answer;
+  or a rerun that carried such a revise as its round 1) or a
+  round the planner answered (a `response-n` file) with no round cut
+  short: a feedback file asking for changes with no response to it. A
+  feedback file opening with the review's "nothing further" line asked
+  the planner nothing and is not cut short. With none, the plan stage's
+  output is copied; a plan stage rerun since the failure is newer and
+  wins. A review a restart discarded or superseded (a reason starting
+  `discarded by restart at` or `superseded by`), and every review
+  before it, is never carried: it had completed and stopped the scan,
+  and the restart must not lift that. Nor is a review copied from a
+  plan a restart discarded. An open review the restart's park
+  cancelled is carried like a parked one, so to start over from a
+  fresh plan, restart at the plan stage. An edit half-finished when
+  the planner's response was written may be carried. The owner's
+  revise text, and any note given with the `rerun` answer, become the
+  rerun's round 1 (`plan.feedback-1.md`, sent as `workflow.start`'s
+  `owner_round`): the planner answers it before the reviewer reads the
+  plan, so the objection reaches the reviewer whether or not the failed
+  run's edit landed in the copy. A copy carried for the planner's
+  rounds alone opens with the reviewer, or with the note when one was
+  given. The rerun clones the failed run's planner while its transcript
+  reads, else the plan stage's session, and records the copied attempt
+  in `carried_from`. The rerun question says which copy a rerun
+  reviews, and when the asked attempt's own copy is left because a
+  round was cut short.
 - **Completion is evidence, recorded.** An agent attempt is complete
   when Switchboard has reported the session's Stop event (or a zero
   exit) *and* the artifact exists and has settled; both facts are

@@ -4581,6 +4581,15 @@ nothing into such a pane either; once it reports and has still taken
 no prompt, Continue re-sends as before. A restart loses the spawn time,
 so an adopted pane keeps the plain "has reported" rule.
 
+The failure's reason ends with the session's state at that moment, so a
+lost prompt can be told apart afterwards: `(session: last hook 190 s
+ago, card idle; waiting on nothing; pane started 400 s ago)`, or "pane
+adopted, start time unknown" for a pane this process did not spawn. No
+hook name is kept, so "last hook" is `last_event_at` with the card's
+`activity`; `activity_reason` is free text from a hook and is left out,
+and so is the pane's screen. See "A plan review rerun keeps the
+planner's edits".
+
 Known gaps: Codex agents report no hooks and keep the stall notice
 only, which includes the built-in definition's reviewer. Whether the
 dialog or its Esc writes any hook line is not settled; if a lost prompt
@@ -4629,9 +4638,10 @@ A plan review whose run failed after the owner answered `revise` (the
 app answering `no such run`, say) was rerun from the plan stage's
 original, so the owner's objection and the planner's edits for it were
 lost. `Ticket::revised_copy` now says when a failed or cancelled review
-attempt holds the owner's revision: a `revise` answered about it with
-its `Revision` and round file in place, or a rerun that carried one
-with its round 1 in place. The rerun copies that attempt's copy, writes
+attempt holds the owner's revision: a `Revision` past round 1, which
+only a `revise` records, with its round file in place, or a rerun that
+carried one with its round 1 in place. The decision is not read, since
+a restart cancels it. The rerun copies that attempt's copy, writes
 the revise text (and any `rerun` note) as its `plan.feedback-1.md`, and
 sends it as `workflow.start`'s `owner_round`. The app opens such a run
 with the owner's round: the reviewer launches idle, the planner answers
@@ -4660,6 +4670,9 @@ are kept with the copy, the cost of reviewing the revised copy at all.
 A `Starting` or `AwaitingFeedback` run's state after an app restart is
 not traced, and the workspace `.bak` is a possible, untried source for a
 lost run, left out.
+
+A rerun now also carries a copy the planner revised with no owner
+`revise`; see "A plan review rerun keeps the planner's edits".
 
 ## Poisoned locks recovered (2026-10-26)
 
@@ -6729,6 +6742,55 @@ Known gaps:
 - A server that binds a name between its probe and its `rm` loses the
   file. Harnesses no longer use that directory; a branch without this
   change still does.
+
+## A plan review rerun keeps the planner's edits (2026-12-12)
+
+A review whose agent never started a turn after the planner had
+answered a round was rerun from the plan stage's original, because only
+an owner's `revise` made a copy carryable: the planner's fixes were
+lost and the next reviewer raised the same points again.
+`Ticket::revised_copy` now also carries a failed or cancelled attempt's
+copy on the files beside it, for every `n` with a `feedback-n` or a
+`response-n`, listed rather than counted:
+
+| At round `n` | Meaning |
+|---|---|
+| `response-n` exists | answered; go on |
+| no response; `feedback-n`'s first line is the "nothing further" line | planner not asked; go on |
+| no response; any other `feedback-n` | cut short at `n` |
+
+The copy is carried when at least one round is answered and none is cut
+short. The owner's revise comes first and keeps its rule, half-finished
+round included. A carried revise counts as the owner's only when the
+attempt it came from yields one itself, so a reviewer's or a rerun
+note's `feedback-1` in an automatically carried attempt is never sent
+on as the owner's objection. The scan for a copy (`carried_review`)
+runs newest first and stops at the newest complete attempt that wrote
+the subject; the rerun and its question share it, and the question
+names the copy, or says the asked attempt's round was cut short.
+
+**The restart barrier.** A review cancelled with a reason starting
+`discarded by restart at` or `superseded by` had completed, and while
+it stood it stopped the scan. It is never carried, and neither is any
+attempt older than it (`carry_barred`), a failed review with an owner
+revise included. Nor is a review whose source document a restart
+discarded, the newest earlier completed attempt writing the subject
+that is not a review, so a restart at the plan stage hides the failed
+review's copy while the new plan is written. An open review cancelled
+by `restarting at <stage>` was never completed and is carried as a
+parked one is. A review run after the restart carries normally.
+
+**The record.** `Attempt::no_feedback`, the definition's line, set on
+each plan review attempt; `None` on an older record reads as "No
+further feedback.", mirrored as `NO_FEEDBACK_LINE`. `RECORD_VERSION`
+41; nothing is transformed.
+
+Known gaps: a round opened from the app's notes box writes no feedback
+file, so one cut short is not seen (every later round is). A response
+file does not prove the planner's edits landed: the prompt orders
+neither, and the observed order was edits first. A round cut short
+leaves that attempt's earlier answered rounds behind too, and the rerun
+falls back to an older carryable attempt or the plan stage's output.
 
 ## Open questions
 

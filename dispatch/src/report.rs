@@ -317,15 +317,49 @@ pub fn plan_round_numbers(subject: &Path) -> Vec<u32> {
 /// file names in `subject`'s directory, ascending.
 #[must_use]
 pub fn round_numbers<'a>(subject: &Path, names: impl IntoIterator<Item = &'a str>) -> Vec<u32> {
+    numbers(subject, &["feedback"], names)
+}
+
+/// The plan review round numbers with a feedback or a response file
+/// beside `subject`, ascending: a round the notes box opened has only
+/// its response, and a round cut short only its feedback.
+#[must_use]
+pub fn plan_file_numbers(subject: &Path) -> Vec<u32> {
+    let dir = subject.parent().unwrap_or_else(|| Path::new("/"));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    file_numbers(subject, names.iter().map(String::as_str))
+}
+
+/// `plan_file_numbers` over `names`, the file names in `subject`'s
+/// directory.
+#[must_use]
+pub fn file_numbers<'a>(subject: &Path, names: impl IntoIterator<Item = &'a str>) -> Vec<u32> {
+    numbers(subject, &["feedback", "response"], names)
+}
+
+/// The `n`s of the names `<stem>.<suffix>-<n>.md` among `names`, for
+/// any of `suffixes`, ascending and without repeats.
+fn numbers<'a>(
+    subject: &Path,
+    suffixes: &[&str],
+    names: impl IntoIterator<Item = &'a str>,
+) -> Vec<u32> {
     let stem = subject
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let prefix = format!("{stem}.feedback-");
+    let prefixes: Vec<String> = suffixes.iter().map(|x| format!("{stem}.{x}-")).collect();
     let mut ns: Vec<u32> = names
         .into_iter()
         .filter_map(|name| {
-            name.strip_prefix(&prefix)?
+            prefixes
+                .iter()
+                .find_map(|p| name.strip_prefix(p.as_str()))?
                 .strip_suffix(".md")?
                 .parse()
                 .ok()

@@ -9910,7 +9910,7 @@ impl Runner {
                 now_ms,
             );
         };
-        let source = match review_source(t, &stage.name, ctx, &subject, &|p| p.is_file()) {
+        let source = match review_source(t, &stage.name, ctx, &subject, &crate::ticket::DiskFiles) {
             Ok(found) => found,
             Err(why) => return self.park(t, ps, &format!("stage {}: {why}", stage.name), now_ms),
         };
@@ -9949,7 +9949,7 @@ impl Runner {
             n,
             ctx,
             (&subject, &copy),
-            &source,
+            (&source, &definition.no_feedback),
             now_ms,
         ));
         let name = definition.name.clone();
@@ -12207,8 +12207,11 @@ fn rerun_ask(t: &Ticket, a: &Attempt) -> Option<(String, &'static [&'static str]
 
 /// What a rerun question adds about a review attempt: a code review's
 /// next attempt carries its points unless the note says "start over";
-/// a plan review's reviews the copy the owner revised, when they did,
-/// else the plan stage's output. A resolution review carries nothing.
+/// a plan review's reviews the copy `review_source` would pick (one the
+/// owner revised, else one its planner revised in an answered round),
+/// else the plan stage's output, and says first when this attempt's
+/// own copy is not carried because a round was cut short. A resolution
+/// review carries nothing.
 fn rerun_carries(t: &Ticket, stage: &str, n: u32) -> String {
     const RESOLUTION_AGAIN: &str =
         " A rerun reviews the same resolution again with a fresh reviewer.";
@@ -12221,14 +12224,39 @@ fn rerun_carries(t: &Ticket, stage: &str, n: u32) -> String {
     } else if a.is_some_and(|a| a.kind == AttemptKind::Review) {
         CODE_CARRIES.into()
     } else if let Some(a) = a.filter(|a| a.kind == AttemptKind::Workflow) {
-        match t.revised_copy(a, &|p| p.is_file()) {
-            Some(r) => format!(
+        let files = crate::ticket::DiskFiles;
+        let Some((subject, copy)) = a.artifacts.iter().next() else {
+            return PLAN_AGAIN.into();
+        };
+        let cut = crate::ticket::cut_round(a, &files)
+            .filter(|_| t.revised_copy(a, &files).is_none())
+            .map(|round| {
+                format!(
+                    " Round {round} of this attempt was cut short (the planner wrote no response), so its copy ({}) is not carried.",
+                    copy.display()
+                )
+            })
+            .unwrap_or_default();
+        let carried = match t.carried_review(stage, &a.context, subject, &files) {
+            Some((found, r)) if r.owner.is_some() && found.n == a.n => format!(
                 " A rerun reviews this attempt's copy, the revised copy from attempt {} by the owner ({}), not the plan stage's original; a note goes to its first round.",
                 r.from,
                 r.copy.display()
             ),
+            Some((found, r)) if r.owner.is_some() => format!(
+                " A rerun reviews the copy from attempt {}, revised by the owner in attempt {} ({}), not the plan stage's original; a note goes to its first round.",
+                found.n,
+                r.from,
+                r.copy.display()
+            ),
+            Some((_, r)) => format!(
+                " A rerun reviews the copy from attempt {}, revised by the failed review ({}), not the plan stage's original; a note goes to its first round.",
+                r.from,
+                r.copy.display()
+            ),
             None => PLAN_AGAIN.into(),
-        }
+        };
+        format!("{cut}{carried}")
     } else {
         String::new()
     }
@@ -13788,6 +13816,7 @@ pub(crate) fn new_attempt(
         held: BTreeMap::new(),
         evidence: None,
         run_sessions: BTreeMap::new(),
+        no_feedback: None,
         agent: None,
         settle: BTreeMap::new(),
         stop_at_ms: None,
@@ -14007,14 +14036,16 @@ fn definition_of(
 }
 
 /// A plan review's new attempt on `copy` of `subject`: one that opens
-/// with the owner's round records it as round 1's revision, and one
-/// that copied a revised copy names the attempt it came from.
+/// with the owner's round records it as round 1's revision, one that
+/// copied a revised copy names the attempt it came from, and each keeps
+/// its definition's `no_feedback` line, which tells a converged round
+/// from one cut short.
 fn review_attempt(
     stage: &str,
     n: u32,
     ctx: &str,
     (subject, copy): (&str, &Path),
-    source: &ReviewSource,
+    (source, no_feedback): (&ReviewSource, &str),
     now_ms: u64,
 ) -> Attempt {
     let mut attempt = new_attempt(
@@ -14027,6 +14058,7 @@ fn review_attempt(
         now_ms,
     );
     attempt.carried_from = source.from.map(|from| (stage.to_owned(), from));
+    attempt.no_feedback = Some(no_feedback.to_owned());
     if let Some(owner) = &source.owner {
         attempt.revisions.push(crate::ticket::Revision {
             round: 1,
@@ -14094,23 +14126,30 @@ fn answered(
     })
 }
 
-/// The owner's `revise` text in `r`: its round file, else the note the
-/// answer carried when the file cannot be read.
-fn revise_round(t: &Ticket, stage: &str, r: &crate::ticket::RevisedCopy) -> Option<OwnerRound> {
-    let from_file = std::fs::read_to_string(&r.text_file).ok().and_then(|body| {
-        let body = body.trim_start();
-        non_blank(
-            body.strip_prefix(crate::OWNER_ROUND_HEADING)
-                .unwrap_or(body),
-        )
-    });
+/// The owner's `revise` text in `owner`: its round file, else the note
+/// the answer to attempt `from` carried when the file cannot be read.
+fn revise_round(
+    t: &Ticket,
+    stage: &str,
+    from: u32,
+    owner: &crate::ticket::OwnerText,
+) -> Option<OwnerRound> {
+    let from_file = std::fs::read_to_string(&owner.text_file)
+        .ok()
+        .and_then(|body| {
+            let body = body.trim_start();
+            non_blank(
+                body.strip_prefix(crate::OWNER_ROUND_HEADING)
+                    .unwrap_or(body),
+            )
+        });
     let text = from_file.or_else(|| {
-        let (note, _) = answered(t, stage, ("finalize", "revise"), r.from)?;
+        let (note, _) = answered(t, stage, ("finalize", "revise"), from)?;
         non_blank(&note?)
     })?;
     Some(OwnerRound {
         text,
-        by: r.by.clone(),
+        by: owner.by.clone(),
     })
 }
 
@@ -14151,38 +14190,35 @@ fn write_owner_round(source: &ReviewSource, copy: &Path) -> Result<PathBuf> {
     Ok(owner_file)
 }
 
-/// What a plan review in `ctx` reviews: the newer of the latest
-/// complete attempt that wrote `subject` and a failed or cancelled
-/// attempt of this stage in `ctx` the owner revised
-/// (`Ticket::revised_copy`). The revised copy wins when no complete
-/// attempt came after it, so a plan stage rerun after the failure wins
-/// over it. A revised copy carries the owner's text as the first round,
-/// and a note given with the `rerun` answer joins it.
+/// What a plan review in `ctx` reviews: the copy of a failed or
+/// cancelled attempt of this stage in `ctx` that `Ticket::carried_review`
+/// finds, else the latest complete attempt that wrote `subject`. A copy
+/// the owner revised carries the owner's text as the first round; one
+/// carried for its planner's answered rounds opens with the reviewer.
+/// A note given with the `rerun` answer joins the first round, or is it.
 fn review_source(
     t: &Ticket,
     stage: &str,
     ctx: &str,
     subject: &str,
-    exists: &dyn Fn(&Path) -> bool,
+    files: &dyn crate::ticket::ReviewFiles,
 ) -> Result<ReviewSource, String> {
-    let complete =
-        |a: &Attempt| a.state == AttemptState::Complete && a.artifacts.contains_key(subject);
-    let newest = t.attempts.iter().rev().find(|a| complete(a));
-    let revised = t
+    let newest = t
         .attempts
         .iter()
         .rev()
-        .take_while(|a| !complete(a))
-        .filter(|a| a.stage == stage && a.context == ctx && a.artifacts.contains_key(subject))
-        .find_map(|a| t.revised_copy(a, exists).map(|r| (a, r)));
+        .find(|a| a.state == AttemptState::Complete && a.artifacts.contains_key(subject));
+    let revised = t.carried_review(stage, ctx, subject, files);
     let path = match (&revised, newest) {
         (Some((_, r)), _) => r.copy.clone(),
         (None, Some(a)) => a.artifacts[subject].clone(),
         (None, None) => return Err(format!("nothing wrote {subject}")),
     };
-    let revise = revised
-        .as_ref()
-        .and_then(|(_, r)| revise_round(t, stage, r));
+    let revise = revised.as_ref().and_then(|(_, r)| {
+        r.owner
+            .as_ref()
+            .and_then(|owner| revise_round(t, stage, r.from, owner))
+    });
     let owner = match (revise, rerun_round(t, stage, ctx)) {
         (Some(revise), Some(rerun)) => Some(OwnerRound {
             text: format!("{}\n\nNote with the rerun:\n{}", revise.text, rerun.text),

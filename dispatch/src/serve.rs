@@ -28,8 +28,8 @@ use crate::pipeline::{DeployWait, NoteRoute, Pipeline, Source};
 use crate::scheduler::{Runner, lane_files, shown_lane_files};
 use crate::store::DataDir;
 use crate::ticket::{
-    Attempt, AttemptKind, AttemptState, Decision, DecisionState, PullRequestSource, SourceSnapshot,
-    Ticket, TicketState,
+    Attempt, AttemptKind, AttemptState, Decision, DecisionState, DiskFiles, PullRequestSource,
+    SourceSnapshot, Ticket, TicketState,
 };
 use crate::usage;
 
@@ -776,7 +776,7 @@ pub fn ticket_paths(t: &Ticket, p: Option<&Pipeline>) -> PathsView {
     // whatever review was started since.
     let revised_shown = shown
         .map(|(a, _)| a)
-        .filter(|a| t.revised_copy(a, &|p| p.is_file()).is_some());
+        .filter(|a| t.revised_copy(a, &DiskFiles).is_some());
     let review = revised_shown.or_else(|| {
         t.attempts
             .iter()
@@ -810,29 +810,34 @@ pub fn ticket_paths(t: &Ticket, p: Option<&Pipeline>) -> PathsView {
     }
 }
 
-/// The revised copy the plan review attempt `a` is, or a rerun of it
-/// carried, so `show` names where the owner's revision is.
+/// The copy the owner revised that the plan review attempt `a` is, or
+/// a rerun of it carried, so `show` names where the owner's revision
+/// is. A copy carried for its planner's rounds alone is no owner's
+/// revision and is not named.
 fn plan_revision(t: &Ticket, a: &Attempt) -> Option<PlanRevision> {
     if a.kind != AttemptKind::Workflow {
         return None;
     }
-    if let Some(r) = t
-        .revised_copy(a, &|p| p.is_file())
+    if let Some((r, owner)) = t
+        .revised_copy(a, &DiskFiles)
         .filter(|r| r.from == a.n)
+        .and_then(|r| r.owner.clone().map(|owner| (r, owner)))
     {
         return Some(PlanRevision {
             attempt: r.from,
-            by: r.by,
+            by: owner.by,
             path: r.copy,
         });
     }
     // A rerun whose round file is gone is not a `revised_copy`, but it
-    // still names the copy it was started from.
+    // still names the copy it was started from, when that one holds the
+    // owner's revise.
     let (stage, from) = a.carried_from.as_ref()?;
     let earlier = t
         .attempts
         .iter()
         .find(|x| &x.stage == stage && x.n == *from)?;
+    t.owner_text(earlier, &DiskFiles)?;
     Some(PlanRevision {
         attempt: *from,
         by: a.round_one_by(),
@@ -2147,7 +2152,7 @@ slots = 1
     #[test]
     #[allow(clippy::too_many_lines)]
     fn the_paths_name_a_revised_failed_copy_and_the_rerun_that_carries_it() {
-        use crate::ticket::{Decision, DecisionKind, DecisionState, Revision};
+        use crate::ticket::Revision;
         let dir = tempfile::tempdir().unwrap();
         let p = Pipeline::parse(PIPELINE).unwrap();
         let failed = dir.path().join("review/1/plan.md");
@@ -2175,7 +2180,7 @@ slots = 1
             AttemptState::Complete,
             Path::new("/plan/1/plan.md"),
         ));
-        let mut review = attempt(
+        let review = attempt(
             "review-plan",
             1,
             AttemptKind::Workflow,
@@ -2187,36 +2192,17 @@ slots = 1
             },
             &failed,
         );
-        review.revisions.push(Revision {
-            round: 2,
-            by: "you".into(),
-            at_ms: 5,
-        });
         t.attempts.push(review);
         fs::write(crate::report::round_file(&failed, 1), "feedback").unwrap();
         fs::write(crate::report::round_file(&failed, 2), "objection").unwrap();
-        // No `revise` answered: the plan stage's file.
+        // No `revise` recorded: the plan stage's file.
         let paths = ticket_paths(&t, Some(&p));
         assert_eq!(paths.plan, Some(PathBuf::from("/plan/1/plan.md")));
         assert_eq!(paths.plan_revised, None);
-        t.decisions.push(Decision {
-            id: "d1".into(),
-            stage: "review-plan".into(),
-            name: "finalize".into(),
-            kind: DecisionKind::Permission,
-            question: String::new(),
-            options: Vec::new(),
-            recommendation: None,
-            attempt: Some(("review-plan".into(), 1)),
-            state: DecisionState::Answered {
-                answer: "revise".into(),
-                note: Some("objection".into()),
-                by: "you".into(),
-                at_ms: 5,
-                acted: true,
-            },
-            made_ms: 0,
-            refusals: Vec::new(),
+        t.attempts.last_mut().unwrap().revisions.push(Revision {
+            round: 2,
+            by: "you".into(),
+            at_ms: 5,
         });
         let paths = ticket_paths(&t, Some(&p));
         assert_eq!(paths.plan, Some(failed.clone()));
