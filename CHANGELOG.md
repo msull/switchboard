@@ -10,6 +10,47 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-12
+
+### Added
+
+- The web page has a Tickets section listing Dispatch's tickets, with each pending decision's question and options, read only.
+- The web page has a Pins view that lists the files pinned in your sets, by path and project.
+- The app keeps a log in ~/Library/Logs/Switchboard (two files of 10 MB at most), and Settings has Reveal log.
+- The plan reviewer is given the owner's notes and reports each point; a point not done keeps the plan review from converging, and the finalize question lists what was not done or not reported.
+- `dispatch decide`, `dispatch show`, the `answered` event and the Dispatch page say which points a fix note selected, or that all points were passed.
+- A Dispatch pipeline can name a command to run when a ticket is parked and when it is closed (`[after]`); a failure shows in `dispatch show` and undoes neither. With a close command, a hand `dispatch close` returns `closing` and the runner finishes it.
+- A `SWITCHBOARD_SCRIPT` line `screenshot <file>` writes the main window's own rendered frame to a PNG, with no screen or Screen Recording grant needed.
+- A window-size <w> <h> line for SWITCHBOARD_SCRIPT sets the main window's outer size for that run (dev aid).
+- The app logs which Keychain item it is about to read at startup, so a start stuck behind a password prompt can be explained.
+- Dev script lines take names in double quotes, and there are new lines to place a file card, set a working set's pane widths and dismiss the local network notice.
+- A standing Claude Code agent can ask for Remote Control at every launch, under its own name (standing.new, standing.remote-control, or the script lines); its card shows that it is requested.
+
+### Changed
+
+- The pipeline guide says which shell starts a service, that `setup`, gates and command reviewers start no login shell, and how to set up a Node version manager inside a command.
+- The pipeline guide and examples say which `[policy]` keys a `.pr.toml` reads for itself, and what `trust_folders` does: Claude Code asks once per clone, and after a yes a pull request's own hooks run unasked.
+- A note given with `finalize` or `continue` is now accepted when a plan review follows, and it also opens the prompt of the first later agent stage, though no code review holds that stage's work to it.
+- Under a review fix note that names no point number, the fixer can skip the points the note leaves out, with a reason; they are closed, listed in the next review or rerun question, the summary and `dispatch show`, and can be sent back by id.
+- Dispatch takes a note on `proceed` or `done` when a later agent stage can read it, and on a `refresh` or merge `recheck` for the rebaser a conflict starts, and says who reads it.
+- A review that fails because its agent never started a turn now says when the session last reported, what it waited on and when its pane started.
+
+### Fixed
+
+- Dispatch brings lanes up on a machine with no git identity, and a rebase that fails for another reason than a conflict now asks with git's message instead of starting a rebaser.
+- Dispatch refuses an answer to a question whose branch has moved since it was asked, naming both heads and what to do next, instead of accepting it and parking the ticket later.
+- Rerunning a failed plan review starts from the copy its planner had already revised, unless a round was cut short, and the rerun question says which plan it will review.
+- Arming a wait on a ticket on a paired host now takes one command: it waits up to 5 seconds for the ticket to be read instead of asking to be run again.
+- A session's header stays on one row whenever the buttons it shows fit, including on a 1512-point window and its carousel cards.
+- In a working set's carousel, a standing agent's items card with a question or to-do for you is now marked on the strip, and next-waiting (Y) stops on it.
+- A clicked file link no longer replaces a session, items or edited files kept in a closed side pane.
+- On a narrow working-set card the action row wraps instead of drawing "Terminal" over "View" and "Dismiss question".
+- A dev script no longer cuts a set name to its first word when adding a card, and a failing set-secret line no longer logs the secret.
+- Escape now cancels renaming a session or a working set and keeps the old name.
+- After a rerun from try, a Dispatch ticket's squashed commit keeps its own message instead of taking the later fix commit's.
+- A clone killed for waiting on a terminal prompt now parks its ticket with that reason even on a busy machine, instead of failing to remove its half-made job directory.
+- The test suite no longer leaves tmux socket files behind; scripts/clean-test-sockets.sh removes the stale ones already there.
+
 ## [0.26.0] - 2026-12-11
 
 ### Added
