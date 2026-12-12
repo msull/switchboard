@@ -4894,7 +4894,7 @@ fn the_page_is_served_to_anyone_with_its_headers() {
 /// the script is outside the table, so the check covers them all.
 #[test]
 fn the_page_calls_only_routes_the_host_serves() {
-    let mut port = port();
+    let mut port = port_dispatching(tickets_status());
     let (space, project, session) = seed(&mut port, "");
     let token = pair(&mut port, "ABCD2345", Scope::Control, "Pad");
     let script = include_str!("../web/app.js");
@@ -4922,7 +4922,10 @@ fn the_page_calls_only_routes_the_host_serves() {
         } else {
             &session
         };
-        let path = path.replace("{id}", id).replace("{n}", "1");
+        let path = path
+            .replace("{id}", id)
+            .replace("{ticket}", "t1")
+            .replace("{n}", "1");
         assert!(
             !path.contains('{'),
             "{path}: a placeholder this test does not fill"
@@ -5164,7 +5167,11 @@ fn page_requests_have_their_own_rate_window() {
 /// entry moved and once more after a turn's boundary, one polling chain
 /// across tab switches, a send typed once, a finished command's runs
 /// and the chosen run's output, a running command's screen with its
-/// runs beneath, and the identity-changed and removed notices. `tests/browser/page.mjs` is the browser half; this
+/// runs beneath, the Tickets section (read only, its host text shown as
+/// text, a gate's decision with the files of the stage before, idle
+/// with nothing moving, a failed listing and a lost poll recovered, an
+/// answered decision and a runner gone), and the identity-changed and
+/// removed notices. `tests/browser/page.mjs` is the browser half; this
 /// side pumps the host and does each step's part when the script asks.
 /// Not run by `cargo test`: it needs node and a Chromium download.
 /// CI's `browser` job runs it on Linux with the same test command.
@@ -5183,7 +5190,7 @@ fn the_page_works_in_a_real_browser() {
          cd tests/browser && npm ci && npx playwright install chromium\n  \
          cargo test --locked --test remote -- --ignored the_page_works_in_a_real_browser --nocapture"
     );
-    let mut port = port();
+    let mut port = port_dispatching(browser_tickets(0));
     port.transcripts.set(Some(conversation(3)));
     let (space, project, session) = seed(&mut port, "");
     let record = launched(&mut port, &session);
@@ -5357,6 +5364,16 @@ fn browser_step(
             pins_step(port, step, space, project, record, helper);
             "go".into()
         }
+        "tickets-move" | "tickets-answer" => {
+            let moves = if step == "tickets-move" { 1 } else { 2 };
+            port.app
+                .dispatch(AppAction::DispatchStatus(Some(browser_tickets(moves))));
+            "go".into()
+        }
+        "tickets-no-runner" => {
+            port.app.dispatch(AppAction::DispatchStatus(None));
+            "go".into()
+        }
         "changed-and-removed" => {
             revoke_all(port);
             "go".into()
@@ -5421,6 +5438,50 @@ fn pins_step(
         }
     }
     port.app.poll_now();
+}
+
+/// Markup in host text the page must show as text: an element that
+/// ran would set `window.__pwned`.
+const MARKUP_IMG: &str = "<img src=x onerror=\"window.__pwned=1\">";
+
+/// The browser test's tickets: `tickets_status` with markup in a title,
+/// a question, an option, a parked reason and an artifact's name, and a
+/// gate-only attempt at `plan`, where `t1`'s lanes decision waits, so
+/// the files it is about are the investigation's. `moves` 1 answers
+/// `t2`'s rerun question; 2 also answers the lanes question.
+fn browser_tickets(moves: u8) -> switchboard::ports::dispatch::Status {
+    use switchboard::ports::dispatch::AttemptView;
+    let mut status = tickets_status();
+    // The runner's order: t2, t1, t3.
+    let t1 = &mut status.tickets[1];
+    t1.title = format!("One file per entry <b>bold</b>{MARKUP_IMG}");
+    t1.decisions[0].question = format!("lanes? <b>which</b>{MARKUP_IMG}");
+    t1.decisions[0]
+        .options
+        .push(format!("both <b>at once</b>{MARKUP_IMG}"));
+    t1.attempts[0].artifacts.push((
+        format!("summary <b>{MARKUP_IMG}</b>.md"),
+        "/dispatch/tickets/t1/investigate/1/root/summary.md".into(),
+    ));
+    t1.attempts.push(AttemptView {
+        stage: "plan".into(),
+        n: 1,
+        context: "root".into(),
+        kind: "gate-only".into(),
+        state: "running".into(),
+        started_ms: 5,
+        ..AttemptView::default()
+    });
+    if moves >= 2 {
+        t1.decisions[0].state = "answered".into();
+        t1.decisions[0].answer = Some("frontend".into());
+    }
+    status.tickets[2].reason = Some(format!("owner's <b>call</b>{MARKUP_IMG}"));
+    if moves >= 1 {
+        status.tickets[0].decisions[1].state = "answered".into();
+        status.tickets[0].decisions[1].answer = Some("rerun".into());
+    }
+    status
 }
 
 /// A set's secret, with a quote in it so a mask after serialization

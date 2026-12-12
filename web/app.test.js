@@ -313,3 +313,89 @@ test('the pins list the files of listed projects, as the Mac places them', () =>
   assert.deepStrictEqual(groups[1].rows, [{ path: 'global.md', project: { id: 'p2', name: 'alpha' } }]);
   assert.deepStrictEqual(page.pinGroups(spaces, {}, projects), [], 'a space whose sets failed');
 });
+
+test('a ticket route fills its ticket and nothing else does', () => {
+  assert.deepStrictEqual(page.route(page.API.ticket, 't 1'), { method: 'GET', path: '/api/v1/dispatch/tickets/t%201' });
+  assert.deepStrictEqual(page.route(page.API.tickets), { method: 'GET', path: '/api/v1/dispatch/tickets' });
+  assert.deepStrictEqual(page.route(page.API.sessions, 'p'), { method: 'GET', path: '/api/v1/projects/p/sessions' });
+});
+
+test('only a frame about the tickets is tickets only', () => {
+  assert.ok(page.ticketsOnly({ type: 'changed', resource: { kind: 'tickets', id: '' }, revision: 4 }));
+  assert.ok(!page.ticketsOnly({ type: 'changed', resource: { kind: 'session', id: 'x' }, revision: 4 }));
+  assert.ok(!page.ticketsOnly({ type: 'resync_required' }));
+  assert.ok(!page.ticketsOnly(null));
+});
+
+test('a hint brings the next poll forward, no sooner than 3 s after the last began', () => {
+  assert.strictEqual(page.nextDelay(1000, 0, false, 20000), 20000, 'no hint: the cadence');
+  assert.strictEqual(page.nextDelay(1000, 0, true, 20000), 2000, 'inside the window: the rest of it');
+  assert.strictEqual(page.nextDelay(5000, 0, true, 20000), 0, 'past the window: at once');
+  assert.strictEqual(page.nextDelay(5000, null, true, 3000), 0, 'never polled');
+});
+
+test('the tickets are stale when the mark moved or another ticket is open', () => {
+  const held = { epoch: 'e', revision: 5, ticket: null };
+  const mark = { epoch: 'e', revision: 5 };
+  assert.ok(page.ticketsStale(null, mark, null), 'nothing held');
+  assert.ok(!page.ticketsStale(held, mark, null));
+  assert.ok(!page.ticketsStale(held, mark, undefined));
+  assert.ok(page.ticketsStale(held, { epoch: 'e', revision: 6 }, null), 'another revision');
+  assert.ok(page.ticketsStale(held, { epoch: 'f', revision: 5 }, null), 'another epoch');
+  assert.ok(page.ticketsStale(held, mark, 't1'), 'a ticket opened');
+  assert.ok(!page.ticketsStale({ ...held, ticket: 't1' }, mark, 't1'));
+  assert.ok(page.ticketsStale({ ...held, ticket: 't1' }, mark, 't2'), 'another ticket');
+});
+
+test('open tickets group by project in host order; closed ones apart, newest first', () => {
+  const t = (id, project, state, updated) => ({ id, project, state, updated_ms: updated });
+  const result = page.ticketGroups({
+    tickets: [
+      t('a', 'Zed', 'active', 1),
+      t('b', 'Alpha', 'parked', 2),
+      t('c', 'Zed', 'closed', 3),
+      t('d', 'Zed', 'queued', 4),
+      t('e', 'Alpha', 'closed', 9),
+    ],
+  });
+  assert.deepStrictEqual(result.groups.map((g) => [g.project, g.tickets.map((x) => x.id)]), [['Zed', ['a', 'd']], ['Alpha', ['b']]]);
+  assert.deepStrictEqual(result.closed.map((x) => x.id), ['e', 'c']);
+  assert.deepStrictEqual(page.ticketGroups(null), { groups: [], closed: [] });
+});
+
+test('pending decisions are those not settled', () => {
+  const d = (id, state) => ({ id, state });
+  const detail = { decisions: [d('a', 'pending'), d('b', 'answered'), d('c', 'acted'), d('e', 'cancelled'), d('f', 'cancelling'), d('g', 'new-word')] };
+  assert.deepStrictEqual(page.pendingDecisions(detail).map((x) => x.id), ['a', 'f', 'g']);
+  assert.deepStrictEqual(page.pendingDecisions({}), []);
+});
+
+test('a decision shows the files of its stage, or the nearest earlier stage with some', () => {
+  const file = (stage, n, name) => ({ stage, n, name, key: `${stage}-${n}-${name}` });
+  const attempt = (stage, n, context, names) => ({ stage, n, context, files: names.map((x) => file(stage, n, x)) });
+  const stages = ['investigate', 'plan', 'implement', 'review'];
+  const attempts = [
+    attempt('investigate', 1, 'root', ['notes']),
+    attempt('implement', 1, 'frontend', ['old']),
+    attempt('implement', 2, 'backend', ['b2']),
+    attempt('implement', 3, 'frontend', ['f3']),
+    attempt('implement', 4, 'frontend', []),
+    attempt('review', 1, 'root', []),
+  ];
+  const names = (files) => files.map((f) => `${f.stage} ${f.n} ${f.name}`);
+  assert.deepStrictEqual(names(page.decisionFiles(attempts, stages, 'implement')), ['implement 3 f3', 'implement 2 b2'], 'per lane, the newest attempt with files');
+  assert.deepStrictEqual(names(page.decisionFiles(attempts, stages, 'review')), ['implement 3 f3', 'implement 2 b2'], 'a gate with none: the stage before');
+  assert.deepStrictEqual(names(page.decisionFiles(attempts, stages, 'plan')), ['investigate 1 notes'], 'a stage with no attempt: the one before');
+  assert.deepStrictEqual(names(page.decisionFiles(attempts, stages, 'merge')), [], 'not among the stages: only itself');
+  assert.deepStrictEqual(names(page.decisionFiles([attempt('merge', 1, 'root', ['m'])], stages, 'merge')), ['merge 1 m']);
+  assert.deepStrictEqual(page.decisionFiles([], stages, 'review'), [], 'no file anywhere');
+  assert.deepStrictEqual(page.decisionFiles(undefined, undefined, 'plan'), []);
+});
+
+test('the tickets notice says when no runner answers or there are none', () => {
+  const one = [{ id: 't1' }];
+  assert.strictEqual(page.ticketsNotice({ connected: false, tickets: one }), 'Dispatch is not running on the host. These are the tickets as last seen.');
+  assert.strictEqual(page.ticketsNotice({ connected: false, tickets: [] }), 'Dispatch is not running on the host, and Switchboard has seen no tickets since it started.');
+  assert.strictEqual(page.ticketsNotice({ connected: true, tickets: [] }), 'No tickets.');
+  assert.strictEqual(page.ticketsNotice({ connected: true, tickets: one }), '');
+});

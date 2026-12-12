@@ -107,6 +107,11 @@ try {
   const serverId = new URL(url).hash.match(/id=([^&]+)/)[1];
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
   reportFailures(ctx);
+  // Every request from here on, for the Tickets step's checks.
+  const requests = [];
+  ctx.on('request', (r) => requests.push({ method: r.method(), path: new URL(r.url()).pathname }));
+  const requestsTo = (path) => requests.filter((r) => r.path === path).length;
+  const ticketReads = () => requests.filter((r) => r.path.startsWith('/api/v1/dispatch/')).length;
   await ctx.addInitScript(recordSockets);
   const page = await ctx.newPage();
   await page.goto(url);
@@ -382,6 +387,133 @@ try {
     assert.equal(sets.length, before, 'a closed section walks no sets');
     assert.ok(await page.isHidden('#session') && await page.isVisible('#list'), 'opening Pins closed the session');
     assert.deepEqual(files, [], 'no file is read');
+  }
+
+  // 6d. The Tickets section reads only, and nothing of it before it is
+  //     opened. Host text is shown as text. The lanes decision waits at
+  //     a gate whose attempt wrote nothing, so the files it is about are
+  //     the investigation's, listed by name. Idle, nothing is read; a
+  //     failed listing and a lost poll recover unaided; an answered
+  //     decision leaves the open ticket; a runner gone keeps the tickets.
+  {
+    current = 'tickets';
+    const markup = '<img src=x onerror="window.__pwned=1">';
+    assert.equal(ticketReads(), 0, 'no ticket read before Tickets is clicked');
+    await page.locator('#sessions .row', { hasText: 'live build' }).click();
+    await page.locator('#session').waitFor({ state: 'visible', timeout: 15000 });
+    await step('tickets');
+    await page.click('#to-tickets');
+    const t1 = page.locator('#ticket-groups .ticket-row', { hasText: 'One file per entry' });
+    await t1.waitFor({ timeout: 15000 });
+    assert.ok(await page.isHidden('#session'), 'the open session closed');
+    assert.equal(await page.getAttribute('#to-tickets', 'aria-current'), 'page');
+    const index = await text(page, '#tickets');
+    for (const s of ['Orchard', 'github #104', '1 waiting on you', `One file per entry <b>bold</b>${markup}`, `parked: owner's <b>call</b>${markup}`]) {
+      assert.ok(index.includes(s), `${s} in ${index}`);
+    }
+    await fitsWidth(page);
+    await t1.click();
+    await page.locator('#decisions', { hasText: 'lanes' }).waitFor({ timeout: 15000 });
+    const shown = await text(page, '#ticket');
+    for (const s of [
+      `lanes? <b>which</b>${markup}`,
+      `both <b>at once</b>${markup}`,
+      '(recommended)',
+      'Any number of these',
+      'stage plan',
+      'https://example.invalid/issues/104',
+      `summary <b>${markup}</b>.md`,
+      'Open it on the Mac or the headset.',
+      'Answer on the Mac or the headset.',
+    ]) {
+      assert.ok(shown.includes(s), `${s} in ${shown}`);
+    }
+    const notes = page.locator('#decisions .files li', { hasText: /^notes/ });
+    assert.ok((await notes.textContent()).includes('investigate 1'), 'the gate shows the investigation\'s notes');
+    assert.equal(await page.locator('#tickets img').count(), 0);
+    assert.equal(await page.locator('#tickets b').count(), 0);
+    assert.equal(await page.evaluate(() => window.__pwned), undefined);
+    assert.equal(await page.locator('#tickets input, #tickets textarea, #tickets select').count(), 0, 'read only');
+    assert.equal(await page.locator('#tickets a').count(), 0, 'the address is text');
+    await fitsWidth(page);
+
+    // Idle: polls, but no ticket read. The second forced poll is queued
+    // behind all of the first one's work.
+    const idlePolls = async () => {
+      const before = ticketReads();
+      for (let i = 0; i < 2; i += 1) {
+        const polls = requestsTo('/api/v1/waiting');
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await until(() => requestsTo('/api/v1/waiting') > polls, 'a poll');
+      }
+      assert.equal(ticketReads(), before, 'nothing moved, nothing read');
+    };
+    await idlePolls();
+
+    const refuse = (status, code, message) => (route) => route.fulfill({
+      status,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code, message } }),
+    });
+    const statusIs = (said) => until(async () => (await text(page, '#tickets-status')) === said, `the status reads '${said}'`);
+
+    // A click's read that fails is read again with nothing moved.
+    await page.click('#ticket-back');
+    await page.click('#to-sessions');
+    const listings = requestsTo('/api/v1/dispatch/tickets');
+    await page.route('**/api/v1/dispatch/tickets', refuse(503, 'busy', 'the host is busy'), { times: 1 });
+    await page.click('#to-tickets');
+    await until(() => requestsTo('/api/v1/dispatch/tickets') >= listings + 2, 'the listing was read again');
+    await statusIs('');
+
+    // A reply over the cap is not read again until the host moves; Back
+    // reads the index.
+    await page.route('**/api/v1/dispatch/tickets/*', refuse(500, 'too_large', 'over the cap'), { times: 1 });
+    await t1.click();
+    await statusIs('over the cap');
+    await idlePolls();
+    await page.click('#ticket-back');
+    await statusIs('');
+    await t1.click();
+    await page.locator('#decisions', { hasText: 'lanes' }).waitFor({ timeout: 15000 });
+
+    // A busy listing says so, and the next poll recovers.
+    await page.route('**/api/v1/dispatch/tickets', refuse(503, 'busy', 'the host is busy <b>now</b>'));
+    await step('tickets-move');
+    await page.locator('#tickets-status', { hasText: 'the host is busy <b>now</b>' }).waitFor({ timeout: 15000 });
+    await page.unroute('**/api/v1/dispatch/tickets');
+    await until(async () => (await text(page, '#tickets-status')) === '', 'the next poll read the tickets');
+
+    // A poll that gets no answer says so; the next answer takes it down.
+    await page.route('**/api/v1/waiting', (route) => route.abort(), { times: 1 });
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await noticeTitle(page, 'Can’t reach the host');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.locator('#ticket-title').waitFor({ state: 'visible', timeout: 15000 });
+    assert.ok(await page.isHidden('#notice'));
+
+    // An answer on the host leaves the open ticket.
+    await step('tickets-answer');
+    await page.locator('#decisions', { hasText: 'Nothing waits on a decision.' }).waitFor({ timeout: 15000 });
+
+    // No runner: the tickets as last seen, said so.
+    const gone = 'Dispatch is not running on the host. These are the tickets as last seen.';
+    await step('tickets-no-runner');
+    await page.locator('#ticket-notice', { hasText: gone }).waitFor({ timeout: 15000 });
+    await page.click('#ticket-back');
+    await page.locator('#tickets-notice', { hasText: gone }).waitFor({ timeout: 15000 });
+    assert.ok(await t1.isVisible(), 'the tickets are kept');
+    await fitsWidth(page);
+
+    await page.click('#to-sessions');
+    await page.locator('#sessions .row').first().waitFor({ timeout: 15000 });
+    assert.ok(await page.isHidden('#tickets'));
+    const tickets = requests.filter((r) => r.path.startsWith('/api/v1/dispatch/'));
+    assert.ok(tickets.length > 0);
+    for (const r of tickets) {
+      assert.equal(r.method, 'GET', `${r.method} ${r.path}`);
+      assert.ok(!r.path.includes('/files/'), `no file is read: ${r.path}`);
+    }
   }
 
   // 7. A 401 from a host under another identity says so; from the

@@ -13,7 +13,11 @@
 <header id="header" hidden>
   <h1 id="host-name">Switchboard</h1>
   <span id="scope" class="meta"></span>
-  <button id="pins-open" type="button">Pins</button>
+  <nav id="sections" aria-label="Sections">
+    <button id="to-sessions" type="button" aria-current="page">Sessions</button>
+    <button id="to-tickets" type="button">Tickets</button>
+    <button id="pins-open" type="button">Pins</button>
+  </nav>
 </header>
 
 <main>
@@ -98,6 +102,29 @@
     <p id="pins-status" class="meta" role="status"></p>
     <div id="pins-errors"></div>
     <div id="pin-groups"></div>
+  </section>
+
+  <section id="tickets" hidden>
+    <p id="tickets-status" class="meta" role="status"></p>
+    <div id="tickets-index">
+      <p id="tickets-notice" class="meta" hidden></p>
+      <div id="ticket-groups"></div>
+      <details id="tickets-closed" hidden>
+        <summary id="tickets-closed-title"></summary>
+        <div id="tickets-closed-list"></div>
+      </details>
+      <p id="tickets-dropped" class="meta" hidden></p>
+    </div>
+    <div id="ticket" hidden>
+      <button id="ticket-back" type="button">Back</button>
+      <h2 id="ticket-title"></h2>
+      <div id="ticket-meta"></div>
+      <p id="ticket-url" class="meta" hidden></p>
+      <p id="ticket-notice" class="meta" hidden></p>
+      <p id="ticket-gone" class="meta" hidden>This ticket is no longer on the host.</p>
+      <div id="decisions"></div>
+      <p class="meta">Answer on the Mac or the headset.</p>
+    </div>
   </section>
 </main>
 </body>
