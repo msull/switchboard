@@ -9332,8 +9332,9 @@ fn a_commit_that_lands_after_the_response_settles_is_not_a_dirty_tree() {
     assert!(env.sb().sent.is_empty());
 }
 
-/// A head that moved while a question was pending makes the answer
-/// stale: the ticket parks with both heads named.
+/// A head that moved after an answer was taken, before the runner
+/// acted on it, makes the answer stale: the ticket parks with both
+/// heads named.
 #[test]
 fn an_answer_for_a_moved_head_is_stale_and_parks_the_ticket() {
     let mut env = Env::new();
@@ -9346,14 +9347,14 @@ fn an_answer_for_a_moved_head_is_stale_and_parks_the_ticket() {
             .any(|d| d.name == "review-code")
     });
     let t = env.ticket(&id);
+    let d = env.pending(&id)[0].clone();
+    let now = env.tick();
+    env.runner.decide(&id, &d.id, "fix", None, now).unwrap();
     env.repo
         .lock()
         .unwrap()
         .heads
         .insert(t.lanes[0].worktree.clone(), "moved001".into());
-    let d = env.pending(&id)[0].clone();
-    let now = env.tick();
-    env.runner.decide(&id, &d.id, "fix", None, now).unwrap();
     env.steps_until(&id, "the ticket parking", |t, _| !t.active());
     let t = env.ticket(&id);
     assert!(
@@ -9365,6 +9366,114 @@ fn an_answer_for_a_moved_head_is_stale_and_parks_the_ticket() {
         review_attempt(&t).rounds[0].implementer.is_none(),
         "nothing launched"
     );
+}
+
+/// `answer` to decision `d` refused at `decide` because the head moved
+/// from `asked` to `head`: the error (as the control port sends it)
+/// names both heads and the route, and the ticket file is unchanged.
+fn refused_for_a_moved_head(
+    env: &mut Env,
+    id: &str,
+    d: &Decision,
+    answer: &str,
+    asked: &str,
+    head: &str,
+) {
+    let path = env.data.ticket_file(id);
+    let before = std::fs::read(&path).unwrap();
+    let now = env.tick();
+    let e = env.runner.decide(id, &d.id, answer, None, now).unwrap_err();
+    let e = format!("{e:#}");
+    for part in [
+        asked,
+        head,
+        &format!("`{answer}` is not taken"),
+        &format!("dispatch decide {id} {} park", d.id),
+        &format!("dispatch resume {id}`"),
+        "`rerun`",
+        "--no-rerun",
+    ] {
+        assert!(e.contains(part), "{part:?} missing from: {e}");
+    }
+    assert!(!e.starts_with("no such"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+}
+
+/// The route the refusal names: `park` on `d` is taken at the moved
+/// head, the ticket parks, `resume` brings it back, and a `rerun`
+/// question about `d`'s attempt is asked. That question.
+fn parked_and_resumed_to_a_rerun_question(env: &mut Env, id: &str, d: &Decision) -> Decision {
+    let now = env.tick();
+    env.runner.decide(id, &d.id, "park", None, now).unwrap();
+    env.steps_until(id, "parked", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let now = env.tick();
+    env.runner.resume(id, now).unwrap();
+    let attempt = d.attempt.clone();
+    env.steps_until(id, "the rerun question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|q| q.name == "rerun" && q.attempt == attempt)
+    });
+    let again = env
+        .pending(id)
+        .into_iter()
+        .find(|q| q.name == "rerun")
+        .unwrap();
+    assert_eq!(again.options, vec!["rerun", "park"]);
+    again
+}
+
+/// An answer to a round's question for a head that moved since it was
+/// asked is refused at `decide`: nothing is written or launched, and
+/// the route the refusal names (`park`, `resume`, `rerun`) reviews the
+/// new head.
+#[test]
+fn a_review_answer_for_a_moved_head_is_refused_and_park_resume_rerun_reviews_it() {
+    let mut env = Env::new();
+    let id = at_review(&mut env);
+    lint_exits(&mut env, &id, 1, 0, "");
+    style_says(&mut env, &id, 1, "- a point\n");
+    env.steps_until(&id, "the round question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|d| d.name == "review-code")
+    });
+    let tree = env.ticket(&id).lanes[0].worktree.clone();
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "moved001".into());
+    let d = env.pending(&id)[0].clone();
+    refused_for_a_moved_head(&mut env, &id, &d, "fix", "base0000", "moved001");
+    refused_for_a_moved_head(&mut env, &id, &d, "accept", "base0000", "moved001");
+    let sessions = env.sb().calls.len();
+    env.step();
+    let t = env.ticket(&id);
+    assert!(t.active(), "{:?}", t.state);
+    assert!(
+        t.pending_decisions().iter().any(|p| p.id == d.id),
+        "still waits"
+    );
+    assert!(
+        review_attempt(&t).rounds[0].implementer.is_none(),
+        "nothing launched"
+    );
+    assert_eq!(env.sb().calls.len(), sessions, "nothing launched");
+    let again = parked_and_resumed_to_a_rerun_question(&mut env, &id, &d);
+    let now = env.tick();
+    env.runner
+        .decide(&id, &again.id, "rerun", None, now)
+        .unwrap();
+    env.steps_until(&id, "a review at the new head", |t, _| {
+        t.attempts_of("review-code").count() == 2
+            && review_attempt(t)
+                .rounds
+                .first()
+                .is_some_and(|r| r.head == "moved001")
+    });
 }
 
 /// A command reviewer the runner lost (a restart) is failed, never
@@ -10911,6 +11020,27 @@ fn resolution_fixed(env: &mut Env, id: &str, tree: &std::path::Path) {
     let t = env.ticket(id);
     let key = format!("{id}/{RESOLUTION}/{}/r1/checks", resolution_attempt(&t).n);
     env.repo.lock().unwrap().check_exits.insert(key, 0);
+}
+
+/// A resolution answer for a head that moved since the question is
+/// refused at `decide`; `park` and `resume` bring a `rerun` question
+/// about the resolution attempt, as the refusal says.
+#[test]
+fn a_resolution_answer_for_a_moved_head_is_refused_and_park_resume_asks_rerun() {
+    let mut env = Env::new();
+    let (id, tree) = resolution_findings(&mut env);
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "moved001".into());
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == RESOLUTION)
+        .unwrap();
+    refused_for_a_moved_head(&mut env, &id, &d, "fix", "resolv01", "moved001");
+    parked_and_resumed_to_a_rerun_question(&mut env, &id, &d);
 }
 
 /// A point is a question of its own even with `review-code` on auto: a
@@ -15544,16 +15674,18 @@ fn keep_after_a_move_back_on_a_tree_left_dirty_is_asked_again_and_kept_once_clea
     kept_by_hand_at_the_reviewed_head(&mut env, &id, &tree, checks);
 }
 
+/// The branch moved after `keep` was taken, before the runner acted on
+/// it: the ticket parks with both heads named.
 #[test]
-fn keep_with_the_branch_moved_since_parks() {
+fn keep_with_the_branch_moved_after_the_answer_parks() {
     let mut env = Env::new();
     let (id, tree) = a_fold_that_conflicts(&mut env);
+    answer_rerun(&mut env, &id, "keep");
     env.repo
         .lock()
         .unwrap()
         .heads
         .insert(tree.clone(), "other001".into());
-    answer_rerun(&mut env, &id, "keep");
     env.steps_until(&id, "the park", |t, _| {
         matches!(t.state, TicketState::Parked { .. })
     });
@@ -15569,6 +15701,52 @@ fn keep_with_the_branch_moved_since_parks() {
         review_attempt(&t).state,
         AttemptState::Failed { .. }
     ));
+}
+
+/// `keep` for a branch that moved since the question is refused at
+/// `decide`, naming both heads and `rerun`; the decision still waits,
+/// and `rerun` is taken and starts a new attempt.
+#[test]
+fn keep_for_a_moved_branch_is_refused_and_rerun_is_taken() {
+    let mut env = Env::new();
+    let (id, tree) = a_fold_that_conflicts(&mut env);
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "other001".into());
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "rerun")
+        .unwrap();
+    let before = std::fs::read(env.data.ticket_file(&id)).unwrap();
+    let now = env.tick();
+    let e = env
+        .runner
+        .decide(&id, &d.id, "keep", None, now)
+        .unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("fix00002")
+            && e.contains("other001")
+            && e.contains(&format!("dispatch decide {id} {} rerun", d.id))
+            && !e.starts_with("no such"),
+        "{e}"
+    );
+    assert_eq!(
+        std::fs::read(env.data.ticket_file(&id)).unwrap(),
+        before,
+        "nothing written"
+    );
+    env.step();
+    assert!(env.pending(&id).iter().any(|p| p.id == d.id), "still waits");
+    assert!(env.ticket(&id).active());
+    answer_rerun(&mut env, &id, "rerun");
+    env.steps_until(&id, "a new attempt", |t, _| {
+        t.attempts_of("review-code").count() == 2
+    });
+    assert!(env.ticket(&id).active());
 }
 
 #[test]
@@ -16747,16 +16925,18 @@ fn a_published_branch_an_identity_fold_and_keep_ask_nothing() {
     );
 }
 
+/// The branch moved after a `message` answer was taken, before the
+/// runner acted on it: the ticket parks with both heads named.
 #[test]
-fn a_message_answer_after_the_branch_moved_parks() {
+fn a_message_answer_then_the_branch_moved_parks() {
     let mut env = Env::new();
     let (id, tree) = a_stale_fold(&mut env);
+    answer_message(&mut env, &id, "accept");
     env.repo
         .lock()
         .unwrap()
         .heads
         .insert(tree.clone(), "other001".into());
-    answer_message(&mut env, &id, "accept");
     env.steps_until(&id, "the park", |t, _| {
         matches!(t.state, TicketState::Parked { .. })
     });
@@ -16767,6 +16947,35 @@ fn a_message_answer_after_the_branch_moved_parks() {
         reason.contains("fold0001") && reason.contains("other001"),
         "{reason}"
     );
+}
+
+/// A `message` answer for a branch that moved since the question is
+/// refused at `decide` and the decision still waits; `park` and
+/// `resume` bring a `rerun` question, as the refusal says.
+#[test]
+fn a_message_answer_for_a_moved_branch_is_refused_and_park_resume_asks_rerun() {
+    let mut env = Env::new();
+    let (id, tree) = a_stale_fold(&mut env);
+    env.repo
+        .lock()
+        .unwrap()
+        .heads
+        .insert(tree.clone(), "other001".into());
+    let d = env
+        .pending(&id)
+        .into_iter()
+        .find(|d| d.name == "message")
+        .unwrap();
+    refused_for_a_moved_head(&mut env, &id, &d, "accept", "fold0001", "other001");
+    refused_for_a_moved_head(&mut env, &id, &d, "rewrite", "fold0001", "other001");
+    env.step();
+    let t = env.ticket(&id);
+    assert!(t.active(), "{:?}", t.state);
+    assert!(
+        t.pending_decisions().iter().any(|p| p.id == d.id),
+        "still waits"
+    );
+    parked_and_resumed_to_a_rerun_question(&mut env, &id, &d);
 }
 
 /// The fixer followed its guidance and wrote a `squash!` body about

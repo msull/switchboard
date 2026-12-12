@@ -840,6 +840,35 @@ and read back by the scheduler. `dispatch decisions` lists what is
 pending. A choice card in Switchboard can replace the command later
 without changing the record.
 
+Three answers are good only at the head they were asked at, and
+`decide` refuses them when the context's tree has moved since:
+`fix`, `accept` or `more` to a `review-code`, `review-cap` or
+`resolution` question whose last round has findings (asked at that
+round's head); `accept` or `rewrite` to `message` (asked at the
+rewritten head); and `keep` to the `rerun` question of a failed
+rewrite (asked at the head its checks passed at). The refusal names
+both heads in full and exits 1; nothing is written, so the decision
+still waits, with no refusal entry and no event. `park` and every
+other answer are taken at any head. Nothing asks a review question
+again in place, so the route the refusal names for the review
+questions and `message` is: answer `park` (it parks the whole ticket,
+every lane), once `dispatch status` reads `parked` run `dispatch
+resume <ticket>`, then answer the new `rerun` question with `rerun`,
+a new paid review. That review is not the only paid run on the way: a
+plain `resume` also reruns, unasked, what the park cancelled mid-run,
+other lanes included; `dispatch resume <ticket> --no-rerun` asks about
+those instead, and only the CLI has it (a resume from the app or a
+device always reruns them). A `resolution` question is the exception
+to the new `rerun`: if the resume brings its lane up to a moved base
+again, none is asked; a conflict resolved in that bring-up is reviewed
+unasked, and a clean bring-up gets no resolution review. For `keep` the refusal names `rerun` on
+the same decision, which starts again from the branch as it is. Only
+the lane's local `HEAD` is read: a commit that is only on the remote
+is not seen, here or by the runner. When the pipeline, the tree or
+the head cannot be read, `decide` takes the answer and the runner
+compares again when it acts on it; a head that moves after an answer
+was taken still parks the ticket there, naming both heads.
+
 Two kinds of human gate are kept apart:
 
 - *permission*: "may Dispatch do this" (cut these lanes, spend past
@@ -2075,8 +2104,10 @@ default 3, counting review passes) the question is `review-cap`:
 `accept`, `more` (exactly one fix pass, the checks, then one more
 review pass, after which the cap question is asked again if points
 remain) or `park`; it has no dial. A head no reviewer has seen is
-never offered. An answer whose head no longer matches the round's is
-stale: the ticket parks with both heads named.
+never offered. An answer given after the head moved from the round's
+is refused at `decide`, naming both heads and the route (Decisions);
+a head that moves after an answer was taken is stale when the runner
+acts on it: the ticket parks with both heads named.
 
 **The fix pass** is a fresh implementer session in the lane with the
 plan, the branch and `feedback.md`, asked to address each point on the
@@ -2278,8 +2309,9 @@ rewriter that stops without a file, leaves an empty file or subject
 line, or whose swap is refused asks again with `accept | park` only,
 the branch where it was; a second agent run is never spent unless the
 user chooses it. A tree that is dirty, or a head that moved, while the
-rewriter ran parks with both heads named, and so does an answer given
-after the branch moved. `launched` is saved before the rewriter's
+rewriter ran parks with both heads named. An answer given after the
+branch moved is refused at `decide` (Decisions); a branch that moves
+after an answer was taken parks with both heads named. `launched` is saved before the rewriter's
 `session.new`, so a lost reply is found again by recovery and never
 sent twice; `moving` is saved before git writes the reworded commits,
 and a restart reads it as a rewrite's intent is read, against
@@ -3662,9 +3694,12 @@ and one against the real one:
 | A review's fold whose replay conflicts | A failed attempt and a rerun decision with `rerun`, `keep` and `park`, the branch at the reviewed head; `keep` completes the stage there with `skipped = "the user kept them after the rewrite failed"` and no check run (`a_fold_whose_replay_conflicts_is_kept_by_hand`) |
 | Checks reused from `implement`, then the fold fails | `keep` completes the same way on the reused checks, with none run (`keep_after_reused_checks_completes_without_running_them`) |
 | A move undone over a tree the move left dirty | `keep` fails the attempt again with `rerun`, `keep` and `park` while the tree is dirty; once the tree is cleaned, before or after that, `keep` completes at the reviewed head (`keep_after_a_move_back_on_a_tree_left_dirty_is_asked_again_and_kept_once_cleaned`, `keep_after_a_move_back_completes_once_the_tree_is_cleaned`) |
-| `keep` with the branch moved since the question | The ticket parks naming both heads; the attempt stays failed (`keep_with_the_branch_moved_since_parks`) |
+| `keep` with the branch moved since the question | Refused at `decide` naming both heads and `rerun`; nothing written, the decision still waits; `rerun` is taken and starts a new attempt (`keep_for_a_moved_branch_is_refused_and_rerun_is_taken`) |
+| `keep` taken, then the branch moved before the runner acted | The ticket parks naming both heads; the attempt stays failed (`keep_with_the_branch_moved_after_the_answer_parks`) |
 | `keep` on a tree dirtied since the question | A fresh rerun decision with `rerun`, `keep` and `park` (`keep_on_a_dirty_tree_is_asked_again`) |
 | A ticket parked over a rewrite failure is resumed | The question offers `rerun`, `keep` and `park` (`a_parked_rewrite_failure_offers_keep_on_resume`) |
+| `message` answered with the branch moved since the question | `accept` and `rewrite` refused at `decide` naming both heads; the decision still waits; `park` is taken, and after `resume` a `rerun` question is asked (`a_message_answer_for_a_moved_branch_is_refused_and_park_resume_asks_rerun`) |
+| `message` answered, then the branch moved before the runner acted | The ticket parks naming both heads (`a_message_answer_then_the_branch_moved_parks`) |
 | A fold whose message names a name neither the folded commit nor the tree has | The attempt stays open at the folded head and asks `message` with `rewrite`, `accept` and `park`, naming the commit and the name (`a_folded_message_naming_a_removed_name_asks`) |
 | A fold whose message's names all exist | The attempt completes at the folded head; nothing is asked (`a_folded_message_whose_names_all_exist_completes`) |
 | `rewrite` answered | The implementer operator writes the new message to a file; the folded commits are replayed one for one with it, the tree unchanged, the branch moved, the rewriter killed, nothing pushed, and the stage completes at the reworded head (`rewrite_rewords_the_folded_commit_and_keeps_the_tree`) |
@@ -3863,7 +3898,9 @@ and one against the real one:
 | A command reviewer exits 1 with nothing on stdout | A failed reviewer (`a_command_reviewers_exit_codes_are_read_as_the_protocol_says`) |
 | The tree is dirty when reviewers finish; the implementer leaves it dirty | The round's evidence is void, a `rerun` question naming the change; the fixer is nudged once past the commit wait, and a second dirty stop fails the round with `after 1 nudge` (`a_changed_tree_voids_the_round_and_a_dirty_implementer_fails_it`) |
 | The implementer's response settles while its commit's hook still runs (the project's `.githooks`, which a lane runs through the clone's `core.hooksPath`) | The round waits for the tree while the session lives, then goes on from the committed head (`a_commit_that_lands_after_the_response_settles_is_not_a_dirty_tree`) |
-| The head moved while `review-code` was pending | The answer is stale: the ticket parks with both heads named and nothing launches (`an_answer_for_a_moved_head_is_stale_and_parks_the_ticket`) |
+| The head moved while `review-code` was pending | `fix` and `accept` refused at `decide`, the error naming both heads, `park`, `resume`, `rerun` and `--no-rerun`; the ticket file unchanged and nothing launches. `park` is taken at the moved head, the ticket parks, and after `resume` the `rerun` question's `rerun` reviews the new head (`a_review_answer_for_a_moved_head_is_refused_and_park_resume_rerun_reviews_it`) |
+| `resolution` answered with the head moved since the question | `fix` refused at `decide`; `park` and `resume` bring a `rerun` question (`a_resolution_answer_for_a_moved_head_is_refused_and_park_resume_asks_rerun`) |
+| A `review-code` answer taken, then the head moved before the runner acted | The answer is stale: the ticket parks with both heads named and nothing launches (`an_answer_for_a_moved_head_is_stale_and_parks_the_ticket`) |
 | The runner lost a running command reviewer | Failed on the next pass, not started again (`a_lost_command_reviewer_is_failed_not_started_again`) |
 | The socket fails mid-pass (Switchboard quit or restarted under the runner) | Nothing is parked; the pass ends with a log line and the next one goes on; the port remakes its connection and sends the request again, which the operations log makes safe |
 | `close` on a parked ticket; on an active one with an open attempt; on a dirty tree; a ticket past its last stage | Each lane with its own repository, then the ticket's tree, is removed with `git worktree remove`; the branch, the ticket directory, the record and the Switchboard projects stay; the ticket leaves the queue and its card the set; pending decisions are cancelled and the session unmarked. Refused before anything is written while an attempt is open (park first) or a tree has changes, the files listed by worktree and status; `--allow-untracked` copies a tree's files aside when all are untracked and still refuses a tracked change (`closing_over_untracked_files_copies_them_aside_and_removes_the_trees`, `closing_over_untracked_files_still_refuses_a_modified_tracked_file`, `a_plain_retry_never_inherits_an_earlier_untracked_flag`). At the pipeline's end a refusal is recorded as the tree kept and the ticket still closes (`closing_by_hand_removes_the_lanes_then_the_tree_and_keeps_the_rest`, `a_close_is_refused_while_anything_runs_or_a_tree_has_changes`, `a_dirty_tree_at_the_pipelines_end_is_kept_and_removed_by_hand_later`) |
