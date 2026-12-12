@@ -1,1 +1,0 @@
-Changed: Under a review fix note that names no point number, the fixer can skip the points the note leaves out, with a reason; they are closed, listed in the next review or rerun question, the summary and `dispatch show`, and can be sent back by id.
