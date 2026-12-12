@@ -179,7 +179,7 @@ directory, and the source layout.
 | --- | --- |
 | `docs/design.md` | The spec: durable store, trust boundary, milestones and their status |
 | `docs/lessons.md` | Why the architecture is shaped this way |
-| `docs/live-app.md` | Working on the running app and the headset: relaunching, releases, throwaway hosts, lessons |
+| `docs/live-app.md` | Working on the running app and the headset: relaunching, releases, test instances from ssh, throwaway hosts, lessons |
 | `docs/dispatch.md` | Dispatch's design and the pipeline file reference |
 | `docs/dispatch-pipeline-guide.md` | Writing a pipeline file, step by step, with `pipelines/examples/` |
 | `docs/dispatch-agent-guide.md` | The command-line guide for agents that take tickets |

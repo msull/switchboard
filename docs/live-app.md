@@ -203,6 +203,100 @@ same Team ID required, swap helper with rollback). A Mac that is only an
 agent box gets changes this way and no other, so a feature the headset
 needs from that host is not done until it is released.
 
+## A test instance from ssh
+
+A GUI app started from an ssh shell goes through launchd: a job in the
+user's `gui/<uid>` domain, so the user must be logged in at the Mac's
+console. Run these from the worktree under test after `cargo build
+--locked`. Starting and cleanup are written for the ssh shell; the
+screenshot commands run from a pane (below). Give each instance its own
+`NAME`, and keep it short (the wake socket path has a 104-byte limit).
+
+```sh
+NAME=a; T=/tmp/sbt-$NAME; mkdir -p "$T/data"
+cat > "$T/job.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.switchboard-test.$NAME</string>
+  <key>ProgramArguments</key><array><string>$PWD/target/debug/switchboard</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>SWITCHBOARD_DATA_DIR</key><string>$T/data</string>
+    <key>SWITCHBOARD_TMUX_SOCKET</key><string>switchboard-test-$NAME</string>
+    <key>SWITCHBOARD_CONTROLLER</key><string>/dev/cu.none</string>
+    <key>SWITCHBOARD_REMOTE_PORT</key><string>0</string>
+    <key>DISPATCH_DATA_DIR</key><string>$T/dispatch</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardErrorPath</key><string>$T/app.log</string>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) "$T/job.plist"
+```
+
+For a known state, add `SWITCHBOARD_SCRIPT` with the script's full path
+to the variables. Let the app start the tmux server: one already on the
+socket when the app starts raises the local network notice over the
+header. The app's pid is the holder of the data directory's lock (give
+it a few seconds): `lsof -t "$T/data/lock"`.
+
+**Screenshots.** The screen must be unlocked: locked, every capture
+comes out blank white or wallpaper only, with no error, which says
+nothing about the UI. On the agent box `screencapture -l` was refused
+from an ssh shell and from Terminal, and worked from a pane inside the
+installed Switchboard app, which holds the Screen Recording grant. If a
+pane is refused too, stop and tell the owner; the grant and the screen
+lock are theirs. Run the whole block below from that pane. On the agent
+box the window list itself was readable from a plain ssh shell too (the
+script below printed the test instance's window over ssh on 2026-12-11);
+only the capture was refused there. If the block ends in `no window`,
+the script got no window list or found no window, which says nothing
+about the UI.
+
+```sh
+NAME=a; T=/tmp/sbt-$NAME
+cat > "$T/winid.swift" <<'EOF'
+import CoreGraphics
+
+guard CommandLine.arguments.count > 1, let pid = Int(CommandLine.arguments[1]) else {
+    fatalError("usage: swift winid.swift <pid>")
+}
+let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+for w in windows where w[kCGWindowOwnerPID as String] as? Int == pid && w[kCGWindowLayer as String] as? Int == 0 {
+    print(w[kCGWindowNumber as String] as? Int ?? 0)
+}
+EOF
+WIN=$(swift "$T/winid.swift" "$(lsof -t "$T/data/lock")" | head -n 1)
+screencapture -l "${WIN:?no window}" "$T/shot.png"
+```
+
+**Prompts.** A Keychain or Local Network prompt on the box's screen is
+the owner's to answer. A launchd job, unlike a command run over ssh, is
+subject to Local Network privacy, which matters once a script says
+`remote-listen lan`.
+
+**Afterwards**, all four, in this order: stop the job, stop its tmux
+server (it outlives the job), delete its Keychain item while
+`identity.json` still names it, remove the files.
+
+```sh
+NAME=a; T=/tmp/sbt-${NAME:?}
+launchctl bootout gui/$(id -u)/local.switchboard-test.$NAME
+while lsof -t "$T/data/lock" >/dev/null; do sleep 1; done
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" tmux -L switchboard-test-$NAME kill-server
+ID=$(plutil -extract server_id raw -o - "$T/data/identity.json") &&
+  security delete-generic-password -s com.sadburger.switchboard -a "remote-key:$ID" \
+    "$HOME/Library/Keychains/login.keychain-db" >/dev/null &&
+  rm -rf "$T"
+```
+
+On the agent box the delete was seen working from a plain ssh shell:
+without the keychain file named, it returned 0 several times on
+2026-12-11. If the delete fails, `$T` stays, so the id is not lost. Set
+`NAME` and `T` as above in a pane and run the `ID=...` command there; if
+it fails there too, tell the owner. Unlocking the keychain is theirs.
+
 ## Throwaway hosts and two-host tests
 
 The remote port's end-to-end checks run debug instances on the LAN from
