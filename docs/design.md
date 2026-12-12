@@ -2389,6 +2389,13 @@ writes after that setup, because a deadline after the action cannot
 order the action behind it: the check kill test waits for the inner
 shell's `ready` after its `trap "" TERM`, and the long typing test waits
 for the pane's `ready` after `stty -icanon` before it writes.
+A test that says something does not wait for slow work holds that work
+at a gate and asserts the order, not a duration: Dispatch's two take
+tests stop a tree removal at a `Gate` that only the taker releases,
+after its take returns, so a take that waited would leave the gate shut
+and fail the test without a speed cap (#310). The `shell running` waits
+in `tests/gate.rs` report the pane's status and the notices when they
+time out, which tells a failed spawn from a pane tmux does not list.
 
 Known gap: tmux 3.4 on the Linux runner can leave a pane dead without
 a status. The exit-code test accepts that on a tmux older than 3.5,
