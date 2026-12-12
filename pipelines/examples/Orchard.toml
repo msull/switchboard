@@ -347,3 +347,10 @@ evidence_keep_days = 30      # days after close before a ticket's evidence is re
 ports = [3100, 3199]         # for services; one per service per ticket, tested free before use
 rates = { "claude-haiku-5-5" = [0.10, 0.50, 0.125, 0.20, 0.01], "claude-sonnet-5-5" = [2.0, 10.0, 2.50, 4.0, 0.10], "claude-opus-5-5" = [4.0, 20.0, 5.0, 8.0, 0.20], "gpt-5-codex" = [1.25, 10.0] }   # $ per million tokens: input, output, 5m cache write, 1h cache write, cache read; read live
 decisions = { lanes = "ask", finalize = "ask", budget = "ask", review-code = "auto" }   # lanes stays ask: the auto answer reads only the labels snapshotted at take, so it cannot follow a decision
+
+# Commands after a park and before a close's tree removal, run by the
+# runner in the ticket's tree with DISPATCH_TREE and DISPATCH_WORKTREES
+# set; a failure is shown by `dispatch show` and undoes neither.
+# [after]
+# park = ["./scripts/park.sh"]
+# close = ["./scripts/close.sh"]

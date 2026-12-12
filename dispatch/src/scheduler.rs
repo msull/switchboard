@@ -13,6 +13,7 @@ use dispatch_control as wire_dispatch;
 use switchboard_control::{self as wire, Body, Reply, Request, RunState};
 
 use crate::UsageError;
+use crate::after::AfterKind;
 use crate::base::{Lookup, Verdict};
 use crate::bitbucket::{Bitbucket, bitbucket_repo};
 use crate::clone::CloneState;
@@ -164,6 +165,10 @@ pub struct Runner {
     /// its first pass; the status reply carries it. Blank for a runner
     /// made for a one-off command.
     pub build: dispatch_control::BuildId,
+    /// Set by `step_all`: this process is the runner that steps tickets,
+    /// so an `[after]` command it starts is one it can poll. A CLI or the
+    /// port's runner never steps, and leaves the command to the runner.
+    pub(crate) stepping: bool,
 }
 
 /// The runner's own Switchboard record and launch token, from
@@ -347,6 +352,7 @@ impl Runner {
             credentials: None,
             last_evidence_sweep_ms: None,
             build: dispatch_control::BuildId::default(),
+            stepping: false,
         }
     }
 
@@ -749,6 +755,8 @@ impl Runner {
             close: CloseProgress::default(),
             restarts: Vec::new(),
             restart: None,
+            park_command: None,
+            park_held: false,
             entered: Vec::new(),
             holds: Vec::new(),
             services: Vec::new(),
@@ -876,7 +884,13 @@ impl Runner {
                 if p.project.worktrees.is_some() {
                     continue;
                 }
-                if t.attempts.iter().any(Attempt::is_open) {
+                // A park command has no attempt, and would have the tree
+                // moved under it.
+                if t.attempts.iter().any(Attempt::is_open)
+                    || t.park_command
+                        .as_ref()
+                        .is_some_and(|c| c.ended_ms.is_none())
+                {
                     view.skipped
                         .push((t.id.clone(), "something is running in it".into()));
                     continue;
@@ -2658,14 +2672,14 @@ impl Runner {
         }
         // A ticket at `try` with no tester yet is closable while its
         // services start, so their `before` may still run.
-        let mut stopped = true;
-        for i in 0..t.services.len() {
-            if t.services[i].state != ServiceState::Stopped {
-                stopped &= self.stop_service(t, ps, i, now_ms)?;
-            }
-        }
-        if !stopped {
+        if !self.stop_services(t, ps, now_ms)? {
             log::info!("ticket {} closing: a service is still stopping", t.id);
+            return Ok(());
+        }
+        // Then the close command, with the holds, secrets and trees still
+        // there; only the stepping runner starts it.
+        if !self.after_done(t, AfterKind::Close, now_ms)? {
+            log::info!("ticket {} closing: waiting on its close command", t.id);
             return Ok(());
         }
         let p = self.pipeline_of(t).ok();
@@ -3369,6 +3383,8 @@ impl Runner {
             reason: reason.into(),
         };
         t.state_by = by;
+        t.park_command = None;
+        t.park_held = false;
         Self::withdraw_open_decisions(t, false);
     }
 
@@ -3382,6 +3398,17 @@ impl Runner {
         let TicketState::Parking { reason } = t.state.clone() else {
             return Ok(());
         };
+        // A held restart already stopped everything; it waits only on its
+        // park command, and keeps its holds as a held restart does.
+        if t.park_held {
+            if self.after_done(t, AfterKind::Park, now_ms)? {
+                log::warn!("ticket {} parked: {reason}", t.id);
+                t.state = TicketState::Parked { reason };
+                t.park_held = false;
+                self.save_ticket(t, now_ms)?;
+            }
+            return Ok(());
+        }
         // A launch Switchboard is still working on would bring up a
         // session after its attempt was cancelled, owned by nothing: it
         // is resolved first, and parking waits while one is in flight.
@@ -3418,12 +3445,14 @@ impl Runner {
             settled &= self.cancel_attempt(t, ps, &a, &reason, now_ms)?;
         }
         settled &= self.retire_processes(t, ps, &t.processes.clone(), now_ms)?;
-        for i in 0..t.services.len() {
-            if t.services[i].state != ServiceState::Stopped {
-                settled &= self.stop_service(t, ps, i, now_ms)?;
-            }
-        }
+        settled &= self.stop_services(t, ps, now_ms)?;
         if settled && unmarked {
+            // The park command runs once everything is stopped and before
+            // the ticket reads `parked`, so no resume can race it. A
+            // restart passing through runs none.
+            if t.restart.is_none() && !self.after_done(t, AfterKind::Park, now_ms)? {
+                return Ok(());
+            }
             // Nothing runs any more, so a secret the ticket holds is
             // deleted with the park, a restart riding on it or not: the
             // stack it was for is stopped.
@@ -10677,6 +10706,7 @@ impl Runner {
 
     /// One pass over every project.
     pub fn step_all(&mut self, now_ms: u64) -> Result<()> {
+        self.stepping = true;
         if self
             .last_evidence_sweep_ms
             .is_none_or(|last| now_ms >= last.saturating_add(DAY_MS))
@@ -15747,6 +15777,8 @@ network = "deny"
             close: crate::ticket::CloseProgress::default(),
             restarts: Vec::new(),
             restart: None,
+            park_command: None,
+            park_held: false,
             entered: Vec::new(),
             holds: Vec::new(),
             services: Vec::new(),
@@ -15904,6 +15936,8 @@ gate = { kind = "human", decision = "inspect" }
             close: crate::ticket::CloseProgress::default(),
             restarts: Vec::new(),
             restart: None,
+            park_command: None,
+            park_held: false,
             entered: Vec::new(),
             holds: Vec::new(),
             services: Vec::new(),
@@ -16318,6 +16352,8 @@ gate = { kind = "human", decision = "each" }
             close: CloseProgress::default(),
             restarts: vec![],
             restart: None,
+            park_command: None,
+            park_held: false,
             entered: vec![],
             holds: vec![],
             services: vec![],

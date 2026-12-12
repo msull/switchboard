@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::after::AfterKind;
 use crate::pipeline::{Gate, Lane, Pipeline, StageKind};
 use crate::scheduler::{
     REFRESH, RESOLUTION, Runner, previous_notes, rework_key, tree_branch, tree_pr,
@@ -744,8 +745,19 @@ impl Runner {
             Some(to) => format!("restart at {to} held: {why}"),
             None => format!("restart held: {why}"),
         };
-        log::warn!("ticket {} parked: {reason}", t.id);
-        t.state = TicketState::Parked { reason };
+        // A park command still to run holds the ticket at `parking`;
+        // the next pass runs it and writes `parked`.
+        let command = self
+            .pipeline_of(t)
+            .is_ok_and(|p| p.after.argv(AfterKind::Park).is_some());
+        if command {
+            log::warn!("ticket {} parking for its park command: {reason}", t.id);
+            t.state = TicketState::Parking { reason };
+            t.park_held = true;
+        } else {
+            log::warn!("ticket {} parked: {reason}", t.id);
+            t.state = TicketState::Parked { reason };
+        }
         self.save_ticket(t, now_ms)
     }
 
@@ -1593,7 +1605,7 @@ fn refuse_unrestartable(t: &Ticket) -> Result<()> {
             "ticket {ticket} is {}; that is a retake: close it and take the issue again",
             t.state.label()
         ),
-        TicketState::Parking { .. } if t.restart.is_none() => {
+        TicketState::Parking { .. } if t.restart.is_none() || t.park_held => {
             bail!("ticket {ticket} is still parking; try again when it is parked")
         }
         _ => Ok(()),

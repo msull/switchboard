@@ -273,6 +273,14 @@ pub trait Repo: Send {
     /// SIGKILL to the group of a check `kill_check` stopped, sent once and
     /// only if the group still has a member; the group is forgotten after.
     fn escalate_check(&mut self, key: &str);
+    /// SIGKILL to the whole group of a check this runner started or an
+    /// `adopt_check` took up, the leader reaped if it is this runner's
+    /// child, and then a short blocking wait for the group to empty.
+    /// True once it is empty, or when this runner holds nothing under
+    /// `key`; false when members are still there after the wait. Unlike
+    /// `kill_check` and `escalate_check`, it returns only after the wait,
+    /// so the caller may record the command as ended.
+    fn destroy_check(&mut self, key: &str) -> bool;
     /// The process group of a check or reviewer this runner started.
     fn check_group(&self, key: &str) -> Option<CheckGroup>;
     /// A check or command reviewer a previous runner started and left
@@ -1667,6 +1675,24 @@ impl Repo for GitCli {
                 .args(["-KILL", "--", &format!("-{pgid}")])
                 .output();
         }
+    }
+
+    fn destroy_check(&mut self, key: &str) -> bool {
+        let (pgid, child) = match self.checks.remove(key) {
+            Some(child) => (child.id(), Some(child)),
+            None => match self.killed.remove(key) {
+                Some(pgid) => (pgid, None),
+                None => return true,
+            },
+        };
+        // The group id cannot have been handed on: either the leader is
+        // this runner's unreaped child, or `adopt_check` just proved the
+        // group ours and `killed` is swept of groups with no member.
+        kill_group(pgid);
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+        wait_group_gone(pgid, KILLED_GROUP_WAIT)
     }
 
     fn poll_check(&mut self, key: &str) -> Option<Result<i32>> {
@@ -3238,6 +3264,12 @@ impl Repo for FakeRepo {
         self.orphans.remove(key);
         self.escalated_checks.push(key.to_owned());
     }
+    fn destroy_check(&mut self, key: &str) -> bool {
+        self.checks.retain(|c| c.key != key);
+        self.orphans.remove(key);
+        self.killed_checks.push(key.to_owned());
+        true
+    }
     fn check_group(&self, key: &str) -> Option<CheckGroup> {
         if !self.checks.iter().any(|c| c.key == key) {
             return None;
@@ -3645,6 +3677,9 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     fn escalate_check(&mut self, key: &str) {
         self.lock().unwrap().escalate_check(key);
     }
+    fn destroy_check(&mut self, key: &str) -> bool {
+        self.lock().unwrap().destroy_check(key)
+    }
     fn check_group(&self, key: &str) -> Option<CheckGroup> {
         self.lock().unwrap().check_group(key)
     }
@@ -3929,6 +3964,32 @@ mod tests {
         cli.kill_check("k");
         poll_to("the check gone", || cli.check_gone("k").then_some(()));
         assert!(!alive(sleep));
+    }
+
+    #[test]
+    fn a_destroyed_check_leaves_no_group_before_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cli = GitCli::default();
+        cli.start_check(
+            "k",
+            dir.path(),
+            &[
+                "sh".into(),
+                "-c".into(),
+                "sleep 60 & echo $! > pid; wait".into(),
+            ],
+            &[],
+            &dir.path().join("command.log"),
+            &[],
+        )
+        .unwrap();
+        let sleep = written_pid(dir.path());
+        let pgid = cli.check_group("k").unwrap().pgid;
+        assert!(cli.destroy_check("k"), "the group emptied within the wait");
+        assert!(!group_alive(pgid));
+        assert!(!alive(sleep));
+        assert!(cli.poll_check("k").unwrap().is_err(), "no longer held");
+        assert!(cli.destroy_check("k"), "nothing held reads as gone");
     }
 
     /// A `sleep` check started in one runner, its group as recorded, and

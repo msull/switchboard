@@ -675,7 +675,8 @@ fn restart(a: &dispatch::restart::RestartArgs, note: Option<&str>) -> Result<()>
     }
     let mut runner = runner()?;
     let t = runner.restart(ticket, stage, note, a.mode, now_ms())?;
-    let standing = if matches!(t.state, TicketState::Parking { .. }) {
+    // A held restart waiting on its park command reads as what it is.
+    let standing = if matches!(t.state, TicketState::Parking { .. }) && !t.park_held {
         "restarting (the runner finishes it on its next pass)".to_owned()
     } else {
         t.state.label()
@@ -1234,6 +1235,14 @@ fn show(args: &[&str]) -> Result<()> {
         say!("stages: {}", stages_line(&view));
     }
     say!("state {}", t.state.label());
+    for (name, c) in [
+        ("park command", &view.park_command),
+        ("close command", &view.close_command),
+    ] {
+        if let Some(c) = c {
+            say!("{}", c.line(name, &local_time(c.started_ms)));
+        }
+    }
     for r in &view.restarts {
         say!(
             "restarted {} at {} from {} ({} → {})",

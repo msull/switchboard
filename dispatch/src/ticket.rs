@@ -1393,6 +1393,28 @@ pub struct CloseProgress {
     /// before any original is deleted. Kept until a person deletes it:
     /// neither the evidence sweep nor `--drop-evidence` touches it.
     pub untracked_kept: Vec<PathBuf>,
+    /// The pipeline's `[after] close` command, once started: the close
+    /// waits for it before removing the trees.
+    pub command: Option<CommandRun>,
+}
+
+/// One run of an `[after]` command. Saved before the spawn, so a crash
+/// between the two leaves a record that is never started again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRun {
+    pub argv: Vec<String>,
+    pub log: PathBuf,
+    pub started_ms: u64,
+    /// Its process group, so a later runner can wait on it or kill it.
+    #[serde(default)]
+    pub group: Option<CheckGroup>,
+    /// When it ended (exited, failed to start, was killed at the limit
+    /// or was found lost); `None` while it may run.
+    #[serde(default)]
+    pub ended_ms: Option<u64>,
+    /// Why it failed; `None` once ended is exit 0.
+    #[serde(default)]
+    pub failed: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1457,6 +1479,14 @@ pub struct Ticket {
     /// A restart asked for and not yet applied; it rides on `Parking`.
     #[serde(default)]
     pub restart: Option<RestartIntent>,
+    /// The pipeline's `[after] park` command of the latest park, once
+    /// started. Cleared by each park's intent, so each park runs it once.
+    #[serde(default)]
+    pub park_command: Option<CommandRun>,
+    /// A held restart is waiting on its park command before the ticket
+    /// reads `parked`. Cleared by each park's intent.
+    #[serde(default)]
+    pub park_held: bool,
     /// What each branch stood at as the ticket advanced into a stage,
     /// oldest first; the newest entry for a stage name is the one a
     /// ranged restart resets to.
@@ -2546,6 +2576,8 @@ pub(crate) fn blank() -> Ticket {
         close: CloseProgress::default(),
         restarts: vec![],
         restart: None,
+        park_command: None,
+        park_held: false,
         entered: vec![],
         holds: Vec::new(),
         services: Vec::new(),

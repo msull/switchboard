@@ -6976,6 +6976,46 @@ Known gaps:
 - A review already started when the runner updates gets no notes; a
   `rerun` is a new start and does.
 
+## After a park and a close (2026-12-12)
+
+A pipeline's `[after]` table names a `park` command, run once a park has
+stopped everything and before the ticket reads `parked`, and a `close`
+command, run once a close has stopped everything and before its trees
+are removed: a teardown of what the ticket's stages brought up. Both
+are read from the ticket's copy, run as the ticket's own command in its
+primary tree (the project's `root` in place, else the log directory),
+with `DISPATCH_TREE` and `DISPATCH_WORKTREES` set even when empty, and
+confined as a root-context check is when `confine` is on. A failure is
+recorded and undoes neither.
+
+**Who runs it.** Only the process that spawned a check can read its
+exit, and `dispatch close` and `dispatch restart` run the finishers in
+the CLI. So `Runner::stepping`, set by `step_all`, marks the one
+process that may start and poll the command (`after::after_done`); any
+other leaves the ticket `closing` or `parking` for the runner's next
+pass. A restart passing through its park runs nothing; a held one
+writes `parking` with `park_held`, and the next pass runs the command
+and writes `parked` with its holds kept.
+
+**The record.** `ticket::CommandRun` (argv, log, start, process group,
+end, why it failed) as `Ticket::park_command` and
+`CloseProgress::command`, saved before the spawn so a crash between
+never starts it twice; `Ticket::park_held`. Each park's intent clears
+both park fields. `RECORD_VERSION` 43; nothing is transformed.
+
+**The limit.** At 10 minutes `Repo::destroy_check` sends SIGKILL to the
+group, reaps the leader and waits for the group to empty before the end
+is written. A command lost with a runner restart is recorded as such,
+waited for while its recorded group runs (as a lost deploy is) and
+adopted and destroyed at the limit.
+
+Known gaps: the limit reaches the process group only, so work the
+command detaches, and a container daemon's containers, outlive it. A
+lost group whose leader has exited cannot be proved ours, so it is not
+signalled and is left running past the limit. There is no `dispatch`
+verb that runs an `[after]` command again, and a failure raises no event of its
+own: it shows in `dispatch show` and the ticket view.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

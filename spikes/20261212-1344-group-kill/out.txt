@@ -1,0 +1,12 @@
+background: pgid == leader
+nohup_bg: pgid == leader
+subshell: pgid == leader
+job_control: pgid != leader
+setsid: pgid != leader
+after SIGKILL of the group, leader not yet reaped: group_alive = False
+after reaping the leader: group_alive = False
+background: dead
+nohup_bg: dead
+subshell: dead
+job_control: SURVIVES
+setsid: SURVIVES

@@ -1875,6 +1875,71 @@ run `dispatch restart <ticket>`, then answer its `rerun` question
 `check` to run the new checks on the same work. Answering `check`
 without the restart runs the old copy.
 
+### Commands after a park and a close
+
+`[after]` names a command to run when a ticket is parked and one to run
+when it is closed, such as a script that tears down what the ticket's
+stages brought up. Each is one argv. Either may be left out.
+
+```toml fragment
+[after]
+park = ["./scripts/park.sh"]
+close = ["./scripts/close.sh"]
+```
+
+- **When.** `park` runs once a park has stopped every attempt, session
+  and service, before the ticket reads `parked`; the ticket reads
+  `parking` while it runs and keeps its holds. `close` runs once a close
+  has stopped everything, before the ticket's trees are removed; the
+  ticket reads `closing`. Each park runs `park` once. A restart that
+  goes straight through runs none; a held restart runs `park` for its
+  park and keeps its holds, as a held restart does.
+- **Who starts it.** Only the runner. A hand `dispatch close` of a
+  ticket with a `close` command comes back `closing`, and the runner
+  finishes it on its next pass; with no runner up it stays `closing`.
+  `dispatch restart` that holds comes back `parking` the same way.
+- **Where.** In the ticket's tree, or the project's `root` for a
+  pipeline that works in place. A ticket with neither (closed before
+  its tree was cut) runs it in its log directory, where a relative
+  program such as `./scripts/close.sh` is not found.
+- **Environment.** `DISPATCH_TICKET`; `DISPATCH_BRANCH` when every lane
+  is on one branch; `DISPATCH_TREE`, the directory above; and
+  `DISPATCH_WORKTREES`, one `<lane>=<path>` line per lane. Both path
+  variables are set, empty when there is nothing to name. No
+  `DISPATCH_LANE`, and no environment sets. A pipeline that works in
+  place cuts no lane trees: `DISPATCH_WORKTREES` is empty, there is no
+  `DISPATCH_BRANCH`, and `DISPATCH_TREE` is the `root`, your own
+  checkout, so a script there must not loop over the lanes.
+- **Sandbox.** Under `confine` it may write the ticket's trees, its log
+  directory, and the `writable` paths of each lane at `path = "."` or
+  with a tree cut for the ticket, as a root-context check may. In place
+  no tree is cut, so only a lane at `.` counts. A tool that writes
+  elsewhere (a container client's or a cloud tool's state under `~`) is
+  refused; add the path to the `writable` of a lane that counts.
+- **Output.** `tickets/<id>/after/<park|close>-<ms>/command.log`.
+  `dispatch show` prints a `park command:` or `close command:` line
+  with how it ended and the log.
+- **Failure never undoes.** A non-zero exit, a program that cannot
+  start, or the limit below is recorded on the ticket and shown by
+  `dispatch show`; the park or close completes all the same.
+- **The limit.** After 10 minutes its process group is killed and
+  `timed out after 10 minutes` recorded. The kill reaches the process
+  group only: work the command detaches (`setsid`, `set -m`, a daemon
+  of its own) outlives it, and the containers a container daemon runs
+  are not stopped by it. Once the command exits, anything it left in
+  the background is not waited for.
+- **A lost command is not run again.** A runner restart, or a
+  `dispatch run --once` that exits, loses the command's exit. It is
+  recorded as `lost with a runner restart; it may have run`. One whose
+  process group is still running is waited for up to the limit, then
+  killed; one whose group leader has already exited cannot be shown to
+  be ours and is left running.
+- **On close, keep the tree clean.** A command that writes into the
+  tree can leave a change that keeps the tree from being removed.
+- **While it runs**, `dispatch park` and `dispatch close` refuse the
+  `parking` ticket, and so does a second `dispatch restart` of a held
+  one.
+
 ## 9. The supervisor block
 
 A project may have one supervisor: a long-lived Claude Code session

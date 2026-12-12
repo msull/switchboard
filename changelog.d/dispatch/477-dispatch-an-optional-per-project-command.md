@@ -1,0 +1,1 @@
+Added: A Dispatch pipeline can name a command to run when a ticket is parked and when it is closed (`[after]`); a failure shows in `dispatch show` and undoes neither. With a close command, a hand `dispatch close` returns `closing` and the runner finishes it.

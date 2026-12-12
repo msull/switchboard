@@ -828,6 +828,38 @@ pub struct TicketView {
     pub paths: PathsView,
     /// Every restart, oldest first.
     pub restarts: Vec<RestartView>,
+    /// The pipeline's `[after] park` command of the latest park, once
+    /// started.
+    pub park_command: Option<CommandView>,
+    /// The pipeline's `[after] close` command, once a close started it.
+    pub close_command: Option<CommandView>,
+}
+
+/// One run of a pipeline's `[after]` command.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandView {
+    /// Its output.
+    pub log: PathBuf,
+    pub started_ms: u64,
+    /// `None` while it may still run.
+    pub ended_ms: Option<u64>,
+    /// Why it failed; `None` once ended is exit 0.
+    pub failed: Option<String>,
+}
+
+impl CommandView {
+    /// How `show` reads it after `park command` or `close command`:
+    /// `: running since <when>`, `: ok` or ` failed: <why>`, then the log.
+    #[must_use]
+    pub fn line(&self, name: &str, since: &str) -> String {
+        let log = self.log.display();
+        match (&self.ended_ms, &self.failed) {
+            (None, _) => format!("{name}: running since {since}; {log}"),
+            (Some(_), None) => format!("{name}: ok; {log}"),
+            (Some(_), Some(why)) => format!("{name} failed: {why}; {log}"),
+        }
+    }
 }
 
 /// A restart: the ticket put at a stage under a fresh copy of the live

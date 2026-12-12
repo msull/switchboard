@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 42;
+pub const RECORD_VERSION: u32 = 43;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -706,6 +706,12 @@ pub fn migrate(mut value: Value) -> Value {
         // record, or a held round (first line "No further feedback.", a
         // `not done` under it) would read to its `cut_round` as
         // answered, and `finalize` would no longer list the report.
+        //
+        // 42 to 43: a ticket gains `park_command` and `park_held`, and its
+        // close progress gains `command`, all absent from their serde
+        // defaults. Nothing is transformed. A build that would drop them
+        // must refuse the record, or a runner would start a pipeline's
+        // `[after]` command a second time.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }

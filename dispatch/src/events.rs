@@ -2026,6 +2026,8 @@ mod tests {
             close: CloseProgress::default(),
             restarts: Vec::new(),
             restart: None,
+            park_command: None,
+            park_held: false,
             entered: Vec::new(),
             holds: Vec::new(),
             services: Vec::new(),
