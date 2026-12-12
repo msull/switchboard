@@ -44,7 +44,10 @@ pub trait Repo: Send {
     /// A clone of `url` at `dir`, started off the pass if it is not
     /// there yet: `Waiting` while a clone runs, `Ready` once `dir` is
     /// complete. `job` is the clone's job directory (`crate::clone`).
-    /// It spawns, reads and renames; it never waits for a clone.
+    /// It spawns, reads and renames; it never waits on a clone that runs.
+    /// A clone it kills (stopped, or with a job file it could not write)
+    /// makes it wait up to `KILLED_GROUP_WAIT` for that process group to
+    /// be gone.
     fn ensure_clone(&mut self, url: &str, dir: &Path, job: &Path) -> Result<CloneState>;
     /// `core.hooksPath=.githooks` stored in the clone at `dir` when its
     /// checkout has a `.githooks` directory and the clone has no value of
@@ -458,9 +461,7 @@ impl GitCli {
             },
         );
         if let Err(e) = written {
-            kill_group(pid);
-            self.reap(dir);
-            let _ = clone::remove_job(job);
+            self.discard_clone(pid, dir, job);
             return Err(e.context("write the clone's job"));
         }
         log::info!("{}: cloning {url} (process group {pid})", dir.display());
@@ -499,6 +500,32 @@ impl GitCli {
     fn reap(&mut self, dir: &Path) {
         if let Some(mut child) = self.clones.remove(dir) {
             let _ = child.wait();
+        }
+    }
+
+    /// A clone's group killed and its job removed, warning (naming the
+    /// job) on what could not be done. The wrapper is reaped before the
+    /// wait because on Linux an unreaped child still counts as a member
+    /// of its group. The removal waits for the group to be gone: `kill`
+    /// only sends, and a `git clone` still dying keeps writing into
+    /// `repo/`, which fails the removal (spike
+    /// `20261212-1227-clone-kill-race`). It is tried even when the wait
+    /// runs out.
+    fn discard_clone(&mut self, pid: u32, dir: &Path, job: &Path) {
+        kill_group(pid);
+        self.reap(dir);
+        if !wait_group_gone(pid, KILLED_GROUP_WAIT) {
+            log::warn!(
+                "{}: the killed clone's process group {pid} outlived {} ms; removing its job anyway",
+                job.display(),
+                KILLED_GROUP_WAIT.as_millis()
+            );
+        }
+        if let Err(e) = clone::remove_job(job) {
+            log::warn!(
+                "{}: the killed clone's job is left for the next look: {e:#}",
+                job.display()
+            );
         }
     }
 
@@ -702,6 +729,26 @@ fn kill_group(pgid: u32) {
         .output();
 }
 
+/// How long a killed clone's group is waited for before its job is
+/// removed: about nine times the longest wait measured under load
+/// (220 ms; spike `20261212-1227-clone-kill-race`).
+const KILLED_GROUP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether process group `pgid` has no member left within `limit`,
+/// polled every 10 ms.
+fn wait_group_gone(pgid: u32, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if !group_alive(pgid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// The pid of a live `git clone` into `dir` or `staging` that nothing
 /// recorded, from the process listing.
 fn unrecorded_clone(dir: &Path, staging: &Path) -> Result<Option<u32>> {
@@ -886,9 +933,10 @@ impl Repo for GitCli {
         if let Some(j) = clone::read_job(job) {
             if clone::alive(&j) {
                 if j.ours && group_stopped(j.pid) {
-                    kill_group(j.pid);
-                    self.reap(dir);
-                    clone::remove_job(job)?;
+                    // A job that cannot be removed now is removed by the
+                    // next call for this directory; the reason the
+                    // ticket parks with stays the prompt.
+                    self.discard_clone(j.pid, dir, job);
                     bail!(
                         "the clone stopped waiting on a terminal prompt (a passphrase, a host key or a password) and was killed; \
                          a clone runs with no terminal, so use an ssh agent, a keychain or a credential helper"
@@ -6101,6 +6149,50 @@ mod tests {
         until("the group is gone", || !group_alive(pid));
         assert!(!g.job.exists());
         assert!(!g.dir.exists());
+    }
+
+    #[test]
+    fn a_killed_group_is_waited_for_until_it_has_no_member() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let early = wait_group_gone(pid, std::time::Duration::from_millis(50));
+        kill_group(pid);
+        child.wait().unwrap();
+        // Asserted after the kill, so a failure leaves no `sleep`.
+        assert!(!early, "a live group is not gone");
+        assert!(wait_group_gone(pid, std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_stopped_clone_whose_job_cannot_be_removed_still_fails_with_the_prompt_reason() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut g = Gated::new();
+        let mut cli = g.cli();
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        let pid = clone::read_job(&g.job).unwrap().pid;
+        command("kill")
+            .args(["-STOP", "--", &format!("-{pid}")])
+            .status()
+            .unwrap();
+        until("the group shows stopped", || group_stopped(pid));
+        // A directory whose entries cannot be unlinked: `remove_dir_all`
+        // fails on it (needs a non-root user).
+        let held = g.job.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("f"), "").unwrap();
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let answer = g.ensure(&mut cli);
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = answer.unwrap_err().to_string();
+        assert!(e.contains("terminal prompt"), "{e}");
+        assert!(g.job.exists(), "the job could not be removed");
+        // The next call for the directory cleans it up and starts again.
+        assert_eq!(g.ensure(&mut cli).unwrap(), CloneState::Waiting);
+        assert!(!held.exists());
     }
 
     #[test]
