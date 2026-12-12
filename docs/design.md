@@ -5968,7 +5968,10 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   older than `READ_FRESH` (30 s) or a live follow already watching it;
   without one it starts a read (`Effect::ReadHostTicket`) and refuses
   with "run the same command again", and the rerun arms on what the read
-  found. The saved wait adds the ticket to the host's follow
+  found. `switchboard-item` reruns it itself while that refusal
+  (`switchboard_control::ARM_STILL_READING`) comes back, after 0.5, 1,
+  1.5 and 2 s, so an arm whose read lands within about 5 s takes one
+  command. The saved wait adds the ticket to the host's follow
   (`Effect::FollowHosts`).
 - **Firing** (`ticket_waits::fires`) reads the `Status` the app already
   polls every 2 s, only a fresh one, never the stale one kept while the
@@ -6067,6 +6070,11 @@ Known gaps:
 - The other host's silent runner shows only a chip on the card; no
   notice is raised for it.
 - Waits are per ticket; a project-wide wait is a follow-up.
+- An arm on a paired host whose read takes longer than about 5 s (a
+  silent stored address ahead of a live one costs 3 s on each of the
+  read's three requests) still takes two commands, and a silence
+  recorded in the last 30 s refuses with "is not answering" without a
+  retry, though that refusal starts a read a later command arms from.
 - The status is state, not history: stages passed while the app was
   shut read as the stage the ticket is on now, and a gate opened and
   answered meanwhile is not reported.

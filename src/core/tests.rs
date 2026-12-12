@@ -20517,6 +20517,11 @@ mod items {
                     reply.contains("reading ticket t1 on studio; no wait was armed yet"),
                     "{reply}"
                 );
+                // `switchboard-item` resends while the refusal carries this.
+                assert!(
+                    reply.contains(switchboard_control::ARM_STILL_READING),
+                    "{reply}"
+                );
                 assert!(asked, "the refusal starts a read");
                 let (_, asked) = try_arm(&mut core, id, None, 20);
                 assert!(!asked, "one read at a time");
@@ -20553,12 +20558,20 @@ mod items {
                 read(&mut core, Some(ticket("t1", "active", 0)), false, 1_000);
                 let (reply, asked) = try_arm(&mut core, id, None, 1_100);
                 assert!(
+                    !reply.contains(switchboard_control::ARM_STILL_READING),
+                    "{reply}"
+                );
+                assert!(
                     reply.contains("studio's Dispatch runner is not answering"),
                     "{reply}"
                 );
                 assert!(asked);
                 read(&mut core, None, true, 2_000);
                 let (reply, _) = try_arm(&mut core, id, None, 2_100);
+                assert!(
+                    !reply.contains(switchboard_control::ARM_STILL_READING),
+                    "{reply}"
+                );
                 assert!(reply.contains("studio has no ticket t1"), "{reply}");
                 report(
                     &mut core,
@@ -20566,6 +20579,10 @@ mod items {
                     3_000,
                 );
                 let (reply, _) = try_arm(&mut core, id, None, 3_100);
+                assert!(
+                    !reply.contains(switchboard_control::ARM_STILL_READING),
+                    "{reply}"
+                );
                 assert!(
                     reply.contains("studio is not answering (connection refused)"),
                     "{reply}"
@@ -20579,6 +20596,10 @@ mod items {
                     4_000,
                 );
                 let (reply, asked) = try_arm(&mut core, id, None, 4_100);
+                assert!(
+                    !reply.contains(switchboard_control::ARM_STILL_READING),
+                    "{reply}"
+                );
                 assert!(reply.contains("too old to serve tickets"), "{reply}");
                 assert!(asked, "it may have been updated since");
                 report(
