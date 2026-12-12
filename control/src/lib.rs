@@ -108,6 +108,12 @@ pub const CARD_IDLE: &str = "idle";
 /// not a refusal.
 pub const NO_ANSWER: &str = "the app did not answer in time";
 
+/// Part of `Reply::Failed`'s reason when an arm on a paired host found
+/// no fresh read of the ticket and one is under way, started by that arm
+/// or an earlier one. `switchboard-item` matches on it to send the same
+/// call again while the read runs.
+pub const ARM_STILL_READING: &str = "no wait was armed yet, run the same command again";
+
 /// One request line. `body` is flattened beside `op`, so a line reads
 /// `{"op":"...","kind":"session.new",...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

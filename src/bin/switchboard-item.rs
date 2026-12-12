@@ -19,15 +19,26 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use switchboard_control::{
-    Body, Client, ItemCall, ItemOptionView, ItemRead, Reply, Request, SOCKET_FILE, credentials,
-    data_dir, op_id,
+    ARM_STILL_READING, Body, Client, ItemCall, ItemOptionView, ItemRead, Reply, Request,
+    SOCKET_FILE, credentials, data_dir, op_id,
 };
 
 /// The largest detail file read. The store keeps far less; this only
 /// stops a wrong path from sending a whole disk image.
 const DETAIL_FILE_MAX: u64 = 1024 * 1024;
+
+/// The pauses before each resend of an arm the app refused because it is
+/// still reading the ticket on a paired host: five tries, 5 s of waiting.
+/// A read slower than that ends in the app's own "run it again" refusal.
+const READING_PAUSES: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
+    Duration::from_millis(2000),
+];
 
 /// `sysexits.h`'s `EX_USAGE`.
 const USAGE_EXIT: u8 = 64;
@@ -49,7 +60,7 @@ const USAGE: &str = "usage:
 An option's <word> is one word, with no spaces or commas. Anything longer
 than one line goes in a file passed with --detail-file. Only --on-ticket
 fires: --on is a note. --host names a Mac paired in Settings > Paired
-hosts; an arm there may ask you to run the same command again.";
+hosts; an arm there may take a few seconds.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]
@@ -117,11 +128,33 @@ fn run(args: &[String]) -> Result<String, Stop> {
             read,
         },
     };
-    match call(body)? {
+    match retried(|| call(body.clone()), std::thread::sleep)? {
         Reply::Failed { reason } => Err(Stop::Failed(reason)),
         Reply::Text { text } => Ok(checked(opened_with_detail, text)),
         other => Err(Stop::Failed(format!("unexpected reply: {other:?}"))),
     }
+}
+
+/// The reply to `send`, sent again after each of [`READING_PAUSES`] while
+/// the app refuses because it is still reading a paired host's ticket.
+/// Each send is a fresh call with its own op, since the app holds an item
+/// call's op as not replayable. `send` and `sleep` are arguments so a
+/// test can script the replies and record the pauses without sleeping.
+fn retried(
+    mut send: impl FnMut() -> Result<Reply, Stop>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<Reply, Stop> {
+    let mut reply = send()?;
+    for pause in READING_PAUSES {
+        let reading =
+            matches!(&reply, Reply::Failed { reason } if reason.contains(ARM_STILL_READING));
+        if !reading {
+            break;
+        }
+        sleep(pause);
+        reply = send()?;
+    }
+    Ok(reply)
 }
 
 /// A detail file's text: UTF-8, at most [`DETAIL_FILE_MAX`] bytes.
@@ -491,9 +524,70 @@ fn call(body: Body) -> Result<Reply, Stop> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ItemCall, ItemOptionView, ItemRead, Parsed, checked, parse, read_detail, with_detail,
+        ARM_STILL_READING, ItemCall, ItemOptionView, ItemRead, Parsed, Reply, checked, parse,
+        read_detail, retried, with_detail,
     };
     use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn reading() -> Reply {
+        Reply::Failed {
+            reason: format!("reading ticket t1 on studio; {ARM_STILL_READING} in a few seconds"),
+        }
+    }
+
+    fn armed() -> Reply {
+        Reply::Text {
+            text: "D1 waiting on ticket t1 on studio (decision)".into(),
+        }
+    }
+
+    /// `retried` over `replies` in order: the reply, the sends and the
+    /// pauses. Past the script's end it repeats the last reply.
+    fn scripted(replies: &[Reply]) -> (Reply, usize, Vec<Duration>) {
+        let mut sends = 0;
+        let mut pauses = Vec::new();
+        let reply = retried(
+            || {
+                let r = replies[sends.min(replies.len() - 1)].clone();
+                sends += 1;
+                Ok(r)
+            },
+            |d| pauses.push(d),
+        );
+        let Ok(reply) = reply else {
+            panic!("no send failed")
+        };
+        (reply, sends, pauses)
+    }
+
+    #[test]
+    fn a_reading_refusal_is_sent_again_until_it_arms() {
+        let (reply, sends, pauses) = scripted(&[reading(), armed()]);
+        assert_eq!(reply, armed());
+        assert_eq!(sends, 2);
+        assert_eq!(pauses, vec![Duration::from_millis(500)]);
+    }
+
+    #[test]
+    fn a_read_that_never_lands_ends_in_the_fifth_refusal() {
+        let (reply, sends, pauses) = scripted(&[reading()]);
+        assert_eq!(reply, reading());
+        assert_eq!(sends, 5);
+        assert_eq!(pauses.len(), 4);
+        assert_eq!(pauses.iter().sum::<Duration>(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn any_other_refusal_is_sent_once() {
+        let other = Reply::Failed {
+            reason: "studio has no ticket t1; no wait was armed".into(),
+        };
+        let (reply, sends, pauses) = scripted(&[other.clone(), armed()]);
+        assert_eq!(reply, other);
+        assert_eq!(sends, 1);
+        assert_eq!(pauses, Vec::<Duration>::new());
+    }
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| (*w).to_owned()).collect()

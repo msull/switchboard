@@ -432,7 +432,8 @@ impl AppCore {
                 )),
                 _ => Err((
                     format!(
-                        "reading ticket {ticket} on {name}; no wait was armed yet, run the same command again in a few seconds"
+                        "reading ticket {ticket} on {name}; {} in a few seconds",
+                        wire::ARM_STILL_READING
                     ),
                     read,
                 )),
