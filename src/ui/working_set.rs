@@ -1827,10 +1827,11 @@ fn kind_group_label(kind: KindGroup) -> &'static str {
 /// The name field while a rename is under way: Enter commits, Escape
 /// cancels.
 fn name_editor(cx: &mut DrawCtx<'_>, ui: &mut Ui, set: SetId) {
+    let cancel = cx.state.cancel_rename;
     let Some((_, draft)) = cx.state.set_rename.as_mut() else {
         return;
     };
-    match super::rename_field(ui, "Working set name", draft, 280.0) {
+    match super::rename_field(ui, "Working set name", draft, 280.0, cancel) {
         Renaming::Done(name) => {
             cx.state.set_rename = None;
             if !name.is_empty() {

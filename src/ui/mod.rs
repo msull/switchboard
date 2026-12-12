@@ -363,6 +363,13 @@ pub struct UiState {
     /// drops focus on Escape before the frame runs, so this is how the
     /// Escape that left a text field is told from one meant as Back.
     pub had_focus: Option<egui::Id>,
+    /// The field an Escape left in this frame, set by `keyboard` on
+    /// every main-window frame so it never outlives its frame. A
+    /// [`rename_field`] with this id cancels; egui has already blurred
+    /// it, and the gate has spent the key. It names the field that had
+    /// focus rather than following an open draft, because a draft
+    /// outlives its editor (navigating away, a pop-out).
+    pub cancel_rename: Option<egui::Id>,
     /// The main window's zoom factor as of the end of the last frame,
     /// put back before its next pass (see `ui/zoom.rs`).
     pub main_zoom: Option<f32>,
@@ -492,6 +499,7 @@ impl Default for UiState {
             first_frame: None,
             window_size: None,
             had_focus: None,
+            cancel_rename: None,
             main_zoom: None,
             zoom_under_pointer: None,
         }
@@ -855,8 +863,10 @@ fn side_tab_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, session: bool) {
 /// "Send a line" field (Esc leaves it), v starts and stops listening
 /// into it, and o opens it. A carousel has its own keys
 /// (`CAROUSEL_KEYS`), whose chords work with a field focused too.
-/// Esc is left alone while a text field, a dialog, or the terminal has
-/// focus.
+/// In the main window, an Escape with a text field or the terminal
+/// focused is spent (a rename field also cancels on it); with a dialog
+/// open it is the dialog's; in a session view Cmd+. is how Escape
+/// reaches the pane.
 fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
     const DIGITS: [Key; 9] = [
         Key::Num1,
@@ -936,13 +946,12 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
     // The Escape that just left a text field is spent: egui blurred the
     // field already, and Back would be a second step the user did not
     // ask for. A dialog's field is different: its Escape closes the
-    // dialog, and the dialog takes it itself.
-    let left_a_field = cx.state.had_focus.is_some()
-        && !has_dialog
-        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    // dialog, and the dialog takes it itself. The field left is kept as
+    // `cancel_rename`, so a rename field can tell its Escape was spent.
+    cx.state.cancel_rename = escape_left(ctx, cx.state.had_focus, has_dialog);
     if nothing_focused
         && !has_dialog
-        && !left_a_field
+        && cx.state.cancel_rename.is_none()
         && *view != View::Switchboard
         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
     {
@@ -1233,6 +1242,20 @@ pub fn action_spacing(ui: &mut Ui) {
     ui.spacing_mut().button_padding = egui::vec2(0.0, 4.0);
 }
 
+/// The field that had focus when an Escape came, with the key consumed;
+/// `None`, and the key left in the input, when nothing had focus or a
+/// dialog is open (a dialog takes its own Escape).
+fn escape_left(
+    ctx: &egui::Context,
+    had_focus: Option<egui::Id>,
+    has_dialog: bool,
+) -> Option<egui::Id> {
+    let left_a_field = had_focus.is_some()
+        && !has_dialog
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    if left_a_field { had_focus } else { None }
+}
+
 /// What a [`rename_field`] did this frame.
 pub enum Renaming {
     /// The user is still typing.
@@ -1243,12 +1266,32 @@ pub enum Renaming {
     Cancelled,
 }
 
-/// A labelled single-line field that holds focus while it is drawn.
-pub fn rename_field(ui: &mut Ui, label: &str, draft: &mut String, width: f32) -> Renaming {
+/// A labelled single-line field that holds focus while it is drawn,
+/// except when `cancel` names it.
+///
+/// `cancel` is [`UiState::cancel_rename`]: the field an Escape left this
+/// frame. The main window's key gate spends that Escape before anything
+/// is drawn, so the field cannot see the key itself; when `cancel` names
+/// this field it returns `Cancelled` and does not take focus back, so
+/// the next Escape is Back rather than another blur (with a terminal
+/// pane on screen, the pane takes the free focus and that Escape leaves
+/// it instead). A pop-out passes the main window's value, which never
+/// names its field, so there the field keeps its own reading of the
+/// key.
+pub fn rename_field(
+    ui: &mut Ui,
+    label: &str,
+    draft: &mut String,
+    width: f32,
+    cancel: Option<egui::Id>,
+) -> Renaming {
     let label = ui.label(label).id;
     let response = ui
         .add(egui::TextEdit::singleline(draft).desired_width(width))
         .labelled_by(label);
+    if cancel == Some(response.id) {
+        return Renaming::Cancelled;
+    }
     response.request_focus();
     let (enter, escape) = ui.input(|i| {
         (

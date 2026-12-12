@@ -507,8 +507,8 @@ Every binding in the main window, the pop-out windows and the
 carousel:
 
 - Anywhere: Cmd+K the quick-switcher, Cmd+0 the switchboard, Cmd+1..9
-  a project's board, Esc back (once nothing has focus), Cmd+=, Cmd++
-  and Cmd+- zoom.
+  a project's board, Esc back (once nothing has focus; in a rename
+  field Esc cancels the rename), Cmd+=, Cmd++ and Cmd+- zoom.
 - Board and session: Cmd+B Files, Cmd+R Run, Cmd+N Notes (session
   only).
 - Session: Cmd+Shift+P its own window, Cmd+. Escape to the agent,
