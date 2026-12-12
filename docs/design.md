@@ -5454,7 +5454,7 @@ test (spike 31: it is there from the start, and after SIGKILL nothing
 was checked out).
 
 `Repo::ensure_clone(url, dir, job)` returns `Ready` or `Waiting` and
-never waits: a marked clone is Ready; the runner's own finished child
+never waits on a clone that runs: a marked clone is Ready; the runner's own finished child
 is reaped; an `exit` file is taken up (0 completes, anything else fails
 with git's stderr, so a failed checkout is no longer accepted); a live
 job is Waiting, unless a member of its group is stopped (state `T`, a
@@ -5467,6 +5467,16 @@ with no marker is accepted and marked when `HEAD` names a commit, a
 local branch exists or a worktree is registered, removed and cloned
 again when none holds (a SIGKILL-shaped leftover), and left alone with
 an error when git cannot read it; then a new clone is started.
+
+A killed group (a stopped clone, or a clone whose `job.json` could not
+be written) is waited for, at most 2 s, before its job is removed:
+`kill` only sends, and a dying `git clone` still creating
+`repo/.git/config` made the removal fail with ENOTEMPTY, so a stopped
+clone parked its ticket with `remove <job>` instead of the prompt reason
+(#568, spike `20261212-1227-clone-kill-race`: the wait measured a median
+of about 2 ms and at most 220 ms under load). The removal is tried even
+when the wait runs out, and a failed removal is a warning: the stopped
+clone still fails with the prompt reason.
 
 `cut_trees` asks for each context's clone in order before `survey`, and
 returns at the first `Waiting`: one clone at a time, and nothing is
@@ -5512,6 +5522,13 @@ Known gaps:
 - Why the issue's clone outlived a restart is unresolved (spike 31: not
   after `kill-session` of a runner leading its pane; yes when the runner
   does not lead it). It is handled whatever made it.
+- A killed clone's job that could not be removed stays until the next
+  `ensure_clone` for that directory (a `resume`, or another ticket
+  asking for the same clone), which removes it; the parked ticket is
+  not stepped meanwhile. Once its `job.json` is gone, `dispatch health`
+  does not name it.
+- On Linux a zombie still counts as a group member until it is reaped,
+  so the wait may run out there (not run); the removal is tried anyway.
 - A cheaper first clone is #421.
 
 ## A note on an answer reaches the work or is refused (2026-12-04)

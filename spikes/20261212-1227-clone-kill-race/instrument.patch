@@ -1,0 +1,43 @@
+--- a/dispatch/src/git.rs
++++ b/dispatch/src/git.rs
+@@ -886,9 +886,39 @@
+         if let Some(j) = clone::read_job(job) {
+             if clone::alive(&j) {
+                 if j.ours && group_stopped(j.pid) {
++                    let snap = |pg: u32| -> Vec<String> {
++                        let o = command("ps").args(["-A", "-o", "pgid=,pid=,state=,command="]).output().unwrap();
++                        String::from_utf8_lossy(&o.stdout).lines()
++                            .filter(|l| l.split_whitespace().next().and_then(|g| g.parse::<u32>().ok()) == Some(pg))
++                            .map(|l| l.chars().take(90).collect()).collect()
++                    };
++                    fn tree(p: &Path, out: &mut Vec<String>, base: &Path) {
++                        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
++                            out.push(e.path().strip_prefix(base).unwrap().display().to_string());
++                            tree(&e.path(), out, base);
++                        }
++                    }
++                    let before = snap(j.pid);
+                     kill_group(j.pid);
+                     self.reap(dir);
+-                    clone::remove_job(job)?;
++                    if std::env::var_os("RACE_WAIT").is_some() {
++                        let t = std::time::Instant::now();
++                        while group_alive(j.pid) {
++                            assert!(t.elapsed() < std::time::Duration::from_secs(10));
++                            std::thread::sleep(std::time::Duration::from_millis(2));
++                        }
++                        eprintln!("WAITED_US {}", t.elapsed().as_micros());
++                    }
++                    if let Err(e) = clone::remove_job(job) {
++                        let alive = group_alive(j.pid);
++                        let now = snap(j.pid);
++                        let mut left = Vec::new();
++                        tree(job, &mut left, job);
++                        eprintln!("RACE err={e:#}\nRACE before_kill={before:?}\nRACE alive_after={alive} now={now:?}\nRACE left={left:?}");
++                        while group_alive(j.pid) {}
++                        eprintln!("RACE retry_after_gone={:?}", clone::remove_job(job));
++                        return Err(e);
++                    }
+                     bail!(
+                         "the clone stopped waiting on a terminal prompt (a passphrase, a host key or a password) and was killed; \
+                          a clone runs with no terminal, so use an ssh agent, a keychain or a credential helper"
