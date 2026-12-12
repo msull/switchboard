@@ -5503,33 +5503,69 @@ Known gaps:
 
 ## A note on an answer reaches the work or is refused (2026-12-04)
 
-Built (#447, spike `20261204-0515-note-heading`): a note given with an
-answer is either read by an agent or refused at `decide`, never saved
-for no one. The rule is one function, `note_use(name, answer)` in
-`dispatch/src/lib.rs`, which follows the arms of the runner's answer
-loop: `Read` (a `revise`, a `rerun` or send-back, a review's
-`fix`/`accept`/`more`: the answer's own action carries the note),
-`Forward` (`finalize`, `continue`, `proceed`, `done`: the action reads
-no note), `Park`, and `Unread` (`lanes`, `rerun` answered
-`check`/`keep`/`accept`, `recheck`, `reuse`/`fresh`, `message`
-answers, `retry`, `relaunch`, `stuck`). `Pipeline::note_route` turns it
-into where the note goes, read off the ticket's frozen copy alone, so
-nothing is stored and no record changed: a forward note is accepted
-only when a later stage's templates name `{decisions.<name>.note}` or a
-code review stage follows the gate, and then goes to those stages and
-to the first later agent stage when it does not name it; an agent stage
-after the gate does not by itself accept a note, because nobody would
-hold the branch to it. A refused note is refused with the alternative
-the decision offers (`revise --note`, `rerun --note` naming the stage it
-sends back to, or no note). An unread answer's note is refused; a
-`park` takes its note and says no agent reads it. A blank note is no
-note; an unreadable pipeline copy refuses nothing.
+Built (#447 and #526, spike `20261204-0515-note-heading`): a note
+given with an answer is either read by an agent or refused at `decide`,
+never saved for no one. The rule is one function, `note_use(name,
+answer)` in `dispatch/src/lib.rs`, which follows the arms of the
+runner's answer loop: `Read` (a `revise`, a `rerun` or send-back, a
+review's `fix`/`accept`/`more`: the answer's own action carries the
+note), `Forward` (`finalize`, `continue`, `proceed`, `done`: the action
+reads no note), `Rebase` (`recheck` on `refresh` or on a merge decision
+under whatever name the pipeline gives it: a rebaser reads the note if
+a conflict starts one), `Park`, and `Unread` (`lanes`, `rerun` answered
+`check`/`keep`/`accept`, `recheck` on `pr` or `base`, `reuse`/`fresh`,
+`message` answers, `retry`, `relaunch`, `stuck`). `Pipeline::note_route`
+turns it into where the note goes, read off the ticket's frozen copy
+alone, so nothing is stored and no record changed.
+
+A forward note is accepted when a later stage's templates name
+`{decisions.<name>.note}`, when a code review stage follows the gate,
+or, for `proceed` and `done`, when a later agent stage exists; it goes
+to the naming stages, the code reviews, and the first later agent stage
+when that stage does not name it. A `proceed` or `done` with no code
+review after the gate says so in its route, `(no review holds the
+branch to it)` after the last stage. A `finalize` or `continue` is not
+accepted by an agent stage alone: the next agent there reads the work
+the answer approved, and nobody would hold it to the note. A refused
+note is refused with the alternative the decision offers (`revise
+--note`, `rerun --note` naming the stage it sends back to, or no note).
+An unread answer's note is refused; a `pr` `recheck`'s refusal names
+`dispatch restart <ticket> <stage> --keep --note <text>` at the nearest
+agent stage at or before the gate. A `park` takes its note and says no
+agent reads it. A blank note is no note; an unreadable pipeline copy
+refuses nothing.
+
+A rebase note's route is `a rebaser, only if one starts on a conflict`
+with why a clean rebase reads nothing; a `refresh` one adds that the
+refresh starts none for a lane past `max_rebases` and that any lane's
+rebaser may read it. It is refused when the file shows no rebaser can
+follow: no `rebaser` or a `max_rebases` of 0 (both rebasers are capped
+by it), or a merge decision asked at a stage that is not a `pr-merged`
+watch, or whose `pr-checks` stage before it has a stage between that is
+not gate-only (`back_to_checks` refuses that trip). A watch with no
+checks stage before it is accepted, since `recheck` reads the pull
+request again and a conflict starts its rebaser; `refresh = false` rules
+out only the refresh's rebaser. Two rebasers read it, the refresh's
+(`start_refresh_rebaser`) and the pull request's (`Remedy::Rebase` in
+`start_remedy`, never the fixer), each with the notes at the very top of
+the prompt under the same opening line. `rebase_notes` picks them: per
+decision name, the newest decision the lane sees in any state, kept if
+it is answered with a non-blank rebase note. The refresh's rebaser
+reads it until the lane is brought up after the answer; the pull
+request's reads it after a clean bring-up on the same trip, a `refresh`
+answer only while the ticket is still at the stage it was asked at. A
+merge note is spent when `merge` is asked again. A `refresh` question
+has no lane, so its note carries the question it answered, which names
+the lane.
 
 Delivery: the default stage's prompt opens with `The owner said, when
 answering <name>:` and the note, the placement the spike tested (3/3
 at the top of a short and of a ~3,000-word plan, 0/3 for the control),
 recomputed from the decisions at every launch, so it holds until a
-newer answer to the same decision replaces it. A stage that names the
+newer answer to the same decision replaces it. A root or joined stage
+also reads each chosen lane's answers, since it does not see a gate
+asked about a per-lane attempt; such a note's line names the lane,
+`The owner said, when answering <name> (<lane>):`. A stage that names the
 note gets it where it names it and no paragraph. Code reviewers get
 every newest non-blank note but a `park`'s and the review's own
 (`review-code`, `review-cap`, `resolution`, whose notes scope the fix
@@ -5563,7 +5599,8 @@ Status: built and tested with fakes and invented pipelines. Not run
 against a real review: whether a reviewer, or an implementer under a
 real pipeline prompt, follows a note is unresolved; the ignored
 `a_reviewer_reports_on_the_owners_note` in `dispatch/tests/live.rs` is
-that check.
+that check. No real `pr` agent or rebaser has been run with a note:
+what is promised is delivery, not that either acts on it.
 
 Known gaps:
 
@@ -5574,7 +5611,23 @@ Known gaps:
 - A note given before this build with an answer now refused stays
   saved; `show` and the event print no route clause for it.
 - The delivery reaches attempts not yet launched; the decide-time parts
-  reach a running ticket once the runner restarts on this build.
+  reach a running ticket once the runner restarts on this build. A note
+  saved before #447 on a `proceed` can now be delivered to a stage not
+  yet launched.
+- A `proceed` note does not reach a rebaser at a later stage's entry:
+  the rebase at `pr`'s start, for one, runs before the `pr` agent that
+  reads the note.
+- A lane that is up to date after a `refresh` `recheck`, with no new
+  question, keeps its note until its next bring-up.
+- A `refresh` answer is not scoped to a lane: any lane's rebaser may
+  read it, and a later `refresh` question about another lane spends it.
+- A `recheck` on a question asked because `max_rebases` is spent asks
+  again, and no refresh rebaser reads the note.
+- A watch that reads the pull request as conflicting before it asks
+  `merge` again sends the ticket back with the older merge note still
+  live.
+- A named-lane agent stage does not see another lane's gate note.
+- A `proceed` note is unread if the next agent stage is skipped.
 
 ## Standing items (2026-12-04)
 

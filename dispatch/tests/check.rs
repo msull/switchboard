@@ -58,8 +58,9 @@ fn a_broken_file_lists_every_problem_and_exits_one_changing_nothing() {
         stdout.contains("error: the pipeline file names project \"Orchard\", not \"P\""),
         "{stdout}"
     );
-    // The example's own note warnings stand beside the broken key's.
-    assert!(stdout.contains("2 errors, 3 warnings"), "{stdout}");
+    // The example draws no note warning: each gate's `proceed` or `done`
+    // has an agent stage after it.
+    assert!(stdout.contains("2 errors, 1 warning"), "{stdout}");
     assert!(stdout.contains("warning: stages["), "{stdout}");
     assert!(
         stdout.contains(".gates is not a key the parser keeps"),
@@ -83,25 +84,23 @@ fn a_clean_example_exits_zero() {
 
 #[test]
 fn an_example_whose_gate_notes_nobody_reads_warns_and_exits_zero() {
-    // `pr` after `tried` is an agent stage, but nothing after either gate
-    // names its note and no code review follows, so both notes are refused.
+    // Nothing after the pull request ticket's `tried` gate names its note,
+    // reviews the work, or is an agent stage, so a note on `done` is
+    // refused. Its `inspect` gate has the `try` agent after it.
     let dir = tempfile::tempdir().unwrap();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../pipelines/examples/Orchard.toml"
+        "/../pipelines/examples/Orchard.pr.toml"
     );
     let out = cli(dir.path(), &["check", path]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
     assert!(
-        stdout.contains("warning: stage inspect: a note on `proceed` is refused"),
-        "{stdout}"
-    );
-    assert!(
         stdout.contains("warning: stage tried: a note on `done` is refused"),
         "{stdout}"
     );
-    assert!(stdout.trim_end().ends_with("ok, 2 warnings"), "{stdout}");
+    assert!(!stdout.contains("stage inspect:"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("ok, 1 warning"), "{stdout}");
 }
 
 #[test]

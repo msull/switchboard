@@ -144,6 +144,9 @@ pub enum NoteUse {
     /// The answer moves the ticket on and its action reads no note; the
     /// note goes forward to the stages after the gate, if any reads it.
     Forward,
+    /// The answer reads the pull request or the base again; a rebaser
+    /// reads the note, if what follows starts one on a conflict.
+    Rebase,
     /// The ticket parks; no agent reads the note.
     Park,
     /// Nothing reads the note.
@@ -156,9 +159,14 @@ pub enum NoteUse {
 #[must_use]
 #[allow(clippy::match_same_arms)] // the loop's order, arm for arm
 pub fn note_use(name: &str, answer: &str) -> NoteUse {
-    use NoteUse::{Forward, Park, Read, Unread};
+    use NoteUse::{Forward, Park, Read, Rebase, Unread};
     match (name, answer) {
-        ("lanes", _) | ("rerun", "check" | "keep" | "accept") | (_, "recheck") => Unread,
+        ("lanes", _)
+        | ("rerun", "check" | "keep" | "accept")
+        | ("pr" | crate::base::BASE, "recheck") => Unread,
+        // `refresh`, and a merge decision under whatever name the
+        // pipeline gives it.
+        (_, "recheck") => Rebase,
         ("finalize", "finalize") | ("paused", "continue") => Forward,
         ("finalize", "revise") => Read,
         (
@@ -263,7 +271,7 @@ mod tests {
     /// answer, or a new list, shows here as a row to decide.
     #[test]
     fn every_answer_dispatch_offers_has_a_note_use() {
-        use super::NoteUse::{Forward, Park, Read, Unread};
+        use super::NoteUse::{Forward, Park, Read, Rebase, Unread};
         use super::note_use;
         let table: &[(&str, &[(&str, super::NoteUse)])] = &[
             (
@@ -282,8 +290,18 @@ mod tests {
                 ],
             ),
             ("pr", &[("recheck", Unread), ("park", Park)]),
-            ("refresh", &[("recheck", Unread), ("park", Park)]),
-            ("merge", &[("recheck", Unread), ("park", Park)]),
+            ("refresh", &[("recheck", Rebase), ("park", Park)]),
+            ("merge", &[("recheck", Rebase), ("park", Park)]),
+            ("landed", &[("recheck", Rebase), ("park", Park)]),
+            (
+                "base",
+                &[
+                    ("move", Unread),
+                    ("keep", Unread),
+                    ("recheck", Unread),
+                    ("park", Park),
+                ],
+            ),
             (
                 "branch",
                 &[("reuse", Unread), ("fresh", Unread), ("park", Park)],

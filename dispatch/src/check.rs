@@ -293,13 +293,17 @@ mod tests {
                 path.display(),
                 report.warnings
             );
-            // Neither the inspect gate's nor the tried gate's note is named
-            // by a later stage, and no code review follows either: the
-            // `try` agent after `inspect` does not by itself accept it.
-            if path.ends_with("Orchard.pr.toml") || path.ends_with("Orchard.toml") {
-                assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
-                assert!(report.warnings[0].starts_with("stage inspect: a note on `proceed`"));
-                assert!(report.warnings[1].starts_with("stage tried: a note on `done`"));
+            // No later stage names the inspect gate's or the tried gate's
+            // note and no code review follows either, but a `proceed` or
+            // `done` with an agent stage after it (`try`, and in Orchard
+            // `pr`) is read at the top of that stage's prompt. A pull
+            // request ticket's `tried` has no agent stage after it.
+            if path.ends_with("Orchard.toml") {
+                assert_eq!(report.warnings, Vec::<String>::new());
+            }
+            if path.ends_with("Orchard.pr.toml") {
+                assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+                assert!(report.warnings[0].starts_with("stage tried: a note on `done`"));
             }
             checked += 1;
         }
