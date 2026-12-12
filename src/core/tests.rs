@@ -23006,6 +23006,69 @@ mod carousel {
     }
 
     #[test]
+    fn a_link_leaves_a_session_kept_in_a_closed_pane() {
+        let (mut core, set, ids) = three();
+        let card = PinTarget::Session(ids[0]);
+        let panes = |core: &AppCore| ws(core, set).panes_of(&card).cloned().unwrap();
+        let put = |core: &mut AppCore, slot, id| {
+            core.dispatch(
+                AppAction::SetPaneContent {
+                    set,
+                    card: card.clone(),
+                    slot,
+                    content: Some(PaneContent::Session(id)),
+                },
+                Clock::at(30),
+            );
+            if panes(core).slot(slot).open {
+                core.dispatch(AppAction::TogglePane { set, slot }, Clock::at(31));
+            }
+        };
+        // The right pane keeps a session, closed: the empty left takes
+        // the link.
+        put(&mut core, PaneSlot::Right, ids[1]);
+        let right = panes(&core).right;
+        assert!(!right.open);
+        link(&mut core, set, card.clone(), "/work/p/a.md");
+        assert_eq!(
+            panes(&core).left.content,
+            Some(document(&core, "/work/p/a.md"))
+        );
+        assert_eq!(panes(&core).right, right);
+        // Both closed on sessions: the document view, panes unchanged.
+        put(&mut core, PaneSlot::Left, ids[2]);
+        let before = panes(&core);
+        assert!(!before.left.open && !before.right.open);
+        link(&mut core, set, card.clone(), "/work/p/b.md");
+        assert!(
+            matches!(core.view(), View::Document(_, p) if p == std::path::Path::new("/work/p/b.md"))
+        );
+        assert_eq!(panes(&core), before);
+        // With an active document card the card takes it instead, and
+        // the panes still keep their sessions.
+        core.dispatch(AppAction::ShowWorkingSet(set), Clock::at(41));
+        core.dispatch(
+            AppAction::AddToWorkingSet {
+                set,
+                target: PinTarget::ActiveDocument,
+                columns: 40,
+            },
+            Clock::at(42),
+        );
+        assert_eq!(shown(&core, set), Some(card.clone()));
+        link(&mut core, set, card.clone(), "/work/p/c.md");
+        assert_eq!(core.view(), View::WorkingSet(set));
+        assert_eq!(
+            ws(&core, set)
+                .active_document
+                .as_ref()
+                .map(|d| d.path.clone()),
+            Some(PathBuf::from("/work/p/c.md"))
+        );
+        assert_eq!(panes(&core), before);
+    }
+
+    #[test]
     fn a_closed_pane_cannot_reopen_beside_the_same_content() {
         let (mut core, set, ids) = three();
         let card = PinTarget::Session(ids[0]);
@@ -23329,6 +23392,57 @@ mod session_panes {
     }
 
     #[test]
+    fn a_link_leaves_a_closed_session_pane_until_its_session_is_gone() {
+        let (mut core, ids) = two_projects();
+        let set_closed = |core: &mut AppCore, slot, content| {
+            core.dispatch(
+                AppAction::SetSessionPaneContent {
+                    record: ids[0],
+                    slot,
+                    content: Some(content),
+                },
+                Clock::at(20),
+            );
+            if panes(core, ids[0]).slot(slot).open {
+                core.dispatch(
+                    AppAction::ToggleSessionPane {
+                        record: ids[0],
+                        slot,
+                    },
+                    Clock::at(21),
+                );
+            }
+        };
+        set_closed(&mut core, PaneSlot::Left, PaneContent::Edited);
+        set_closed(&mut core, PaneSlot::Right, PaneContent::Session(ids[1]));
+        let before = panes(&core, ids[0]);
+        assert!(!before.left.open && !before.right.open);
+        link(&mut core, ids[0], "/work/p/a.rs", Some(3));
+        assert!(
+            matches!(core.view(), View::Document(_, p) if p == std::path::Path::new("/work/p/a.rs"))
+        );
+        assert_eq!(panes(&core, ids[0]), before);
+        // Removed but still undoable: the pane keeps it.
+        core.dispatch(AppAction::ShowSession(ids[0]), Clock::at(41));
+        core.dispatch(AppAction::RemoveSession(ids[1]), Clock::at(42));
+        link(&mut core, ids[0], "/work/p/b.rs", Some(5));
+        assert_eq!(
+            panes(&core, ids[0]).right.content,
+            Some(PaneContent::Session(ids[1]))
+        );
+        // Once the undo window has closed the pane counts as empty.
+        let after = 42 + u64::try_from(UNDO_WINDOW.as_millis()).unwrap() + 1_000;
+        core.dispatch(AppAction::Tick, Clock::at(after));
+        core.dispatch(AppAction::ShowSession(ids[0]), Clock::at(after + 1));
+        link(&mut core, ids[0], "/work/p/b.rs", Some(5));
+        let right = panes(&core, ids[0]).right;
+        assert!(right.open);
+        assert_eq!(right.content, Some(doc(&core, "/work/p/b.rs")));
+        assert_eq!(right.line, Some(5));
+        assert_eq!(panes(&core, ids[0]).left, before.left);
+    }
+
+    #[test]
     fn toggle_content_and_bars_change_the_session_panes_and_save_once() {
         let (mut core, ids) = two_projects();
         let e = core.dispatch(
@@ -23491,6 +23605,34 @@ mod session_panes {
         ];
         for (left, right, width, want) in cases {
             assert_eq!(pane_for_link(left, right, 250, 250, width), want);
+        }
+        // Closed panes: an empty one, then one holding a document; one
+        // keeping anything else is never taken.
+        let shut = |content| Pane {
+            open: false,
+            content: Some(content),
+            line: None,
+        };
+        let closed_doc = Pane {
+            open: false,
+            ..holding.clone()
+        };
+        let closed_session = shut(PaneContent::Session(RecordId::new()));
+        let closed_items = shut(PaneContent::Items("a".into()));
+        let closed_edited = shut(PaneContent::Edited);
+        let closed_cases: [(&Pane, &Pane, Option<PaneSlot>); 9] = [
+            (&closed, &closed_doc, Some(PaneSlot::Left)),
+            (&closed_doc, &closed, Some(PaneSlot::Right)),
+            (&closed_doc, &closed_doc, Some(PaneSlot::Right)),
+            (&closed_doc, &closed_session, Some(PaneSlot::Left)),
+            (&closed_session, &closed_doc, Some(PaneSlot::Right)),
+            (&closed_session, &closed_items, None),
+            (&closed_edited, &closed_session, None),
+            (&document, &closed_session, None),
+            (&closed_session, &closed_session, None),
+        ];
+        for (left, right, want) in closed_cases {
+            assert_eq!(pane_for_link(left, right, 250, 250, None), want);
         }
     }
 
