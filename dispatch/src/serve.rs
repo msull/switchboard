@@ -544,47 +544,54 @@ fn pull_request_source(
 }
 
 /// A code review attempt's rounds, for the page.
-fn round_views(a: &crate::ticket::Attempt) -> Vec<dispatch_control::ReviewRoundView> {
+fn round_views(t: &Ticket, a: &crate::ticket::Attempt) -> Vec<dispatch_control::ReviewRoundView> {
     a.rounds
         .iter()
-        .map(|r| dispatch_control::ReviewRoundView {
-            n: r.n,
-            base: r.base.clone(),
-            head: r.head.clone(),
-            state: match &r.state {
-                crate::ticket::RoundState::Reviewing => "reviewing".to_owned(),
-                crate::ticket::RoundState::Converged => "converged".to_owned(),
-                crate::ticket::RoundState::Findings => "findings".to_owned(),
-                crate::ticket::RoundState::Fixing => "fixing".to_owned(),
-                crate::ticket::RoundState::Fixed => "fixed".to_owned(),
-                crate::ticket::RoundState::Accepted => "accepted".to_owned(),
-                crate::ticket::RoundState::Failed { reason } => {
-                    format!("failed: {reason}")
-                }
-            },
-            open_points: r.open_points,
-            head_after: r.head_after.clone(),
-            feedback: r.feedback.clone(),
-            response: r.response.clone(),
-            nudges: r.nudges.clone(),
-            reviewers: r
-                .reviewers
-                .iter()
-                .map(|x| {
-                    (
-                        x.name.clone(),
-                        match &x.result {
-                            None if x.session.is_some() || x.launched => "running".to_owned(),
-                            None => "starting".to_owned(),
-                            Some(crate::ticket::ReviewerResult::Clean) => "clean".to_owned(),
-                            Some(crate::ticket::ReviewerResult::Findings) => "findings".to_owned(),
-                            Some(crate::ticket::ReviewerResult::Failed { reason }) => {
-                                format!("failed: {reason}")
-                            }
-                        },
-                    )
-                })
-                .collect(),
+        .map(|r| {
+            let (fix_note, fix_selection) = crate::review::round_fix(t, a, r).unzip();
+            dispatch_control::ReviewRoundView {
+                n: r.n,
+                base: r.base.clone(),
+                head: r.head.clone(),
+                state: match &r.state {
+                    crate::ticket::RoundState::Reviewing => "reviewing".to_owned(),
+                    crate::ticket::RoundState::Converged => "converged".to_owned(),
+                    crate::ticket::RoundState::Findings => "findings".to_owned(),
+                    crate::ticket::RoundState::Fixing => "fixing".to_owned(),
+                    crate::ticket::RoundState::Fixed => "fixed".to_owned(),
+                    crate::ticket::RoundState::Accepted => "accepted".to_owned(),
+                    crate::ticket::RoundState::Failed { reason } => {
+                        format!("failed: {reason}")
+                    }
+                },
+                open_points: r.open_points,
+                head_after: r.head_after.clone(),
+                feedback: r.feedback.clone(),
+                response: r.response.clone(),
+                nudges: r.nudges.clone(),
+                fix_note,
+                fix_selection,
+                reviewers: r
+                    .reviewers
+                    .iter()
+                    .map(|x| {
+                        (
+                            x.name.clone(),
+                            match &x.result {
+                                None if x.session.is_some() || x.launched => "running".to_owned(),
+                                None => "starting".to_owned(),
+                                Some(crate::ticket::ReviewerResult::Clean) => "clean".to_owned(),
+                                Some(crate::ticket::ReviewerResult::Findings) => {
+                                    "findings".to_owned()
+                                }
+                                Some(crate::ticket::ReviewerResult::Failed { reason }) => {
+                                    format!("failed: {reason}")
+                                }
+                            },
+                        )
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -964,7 +971,7 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
                 made_at_head: t
                     .head_when(&a.context, a.ended_ms.unwrap_or(a.started_ms))
                     .map(str::to_owned),
-                ..attempt_view(a)
+                ..attempt_view(t, a)
             })
             .collect(),
         decisions: t.decisions.iter().map(|d| decision_view(t, p, d)).collect(),
@@ -995,7 +1002,7 @@ fn evidence_views(ev: &crate::ticket::Evidence) -> Vec<dispatch_control::Evidenc
 }
 
 /// One attempt as the port shows it: secret artifacts by name only.
-fn attempt_view(a: &crate::ticket::Attempt) -> AttemptView {
+fn attempt_view(t: &Ticket, a: &crate::ticket::Attempt) -> AttemptView {
     let (state, reason) = attempt_state(&a.state);
     // An attempt ended by a send-back or a hand merge may keep a wait
     // that never released; it holds nothing once the attempt is over.
@@ -1012,7 +1019,7 @@ fn attempt_view(a: &crate::ticket::Attempt) -> AttemptView {
             AttemptKind::Review => "review",
         }
         .into(),
-        rounds: round_views(a),
+        rounds: round_views(t, a),
         nudges: a.nudges.clone(),
         secret: a.secret.iter().cloned().collect(),
         forgotten: a.forgotten.keys().cloned().collect(),
@@ -1184,6 +1191,7 @@ fn decision_view(t: &Ticket, p: Option<&Pipeline>, d: &Decision) -> DecisionView
         made_at_head: decision_made_at(t, d),
         note_routes: note_routes(p, d, waiting),
         head: decision_head(t, d),
+        fix_selection: crate::review::answered_fix(t, d),
     }
 }
 
@@ -1649,7 +1657,7 @@ slots = 1
         let mut h = handler(dir.path());
         let (id, ev) = with_evidence(&mut h);
         let t = h.runner.load_ticket(&id).unwrap();
-        let view = attempt_view(&t.attempts[0]);
+        let view = attempt_view(&t, &t.attempts[0]);
         assert_eq!(view.evidence.len(), 1);
         assert_eq!(view.evidence[0].path, ev.join("shots/home.png"));
         assert!(view.evidence[0].path.is_absolute());
@@ -2648,6 +2656,87 @@ slots = 1
         assert_eq!(head(Some(("plan", 2))), None);
         assert_eq!(head(Some(("plan", 9))), None);
         assert_eq!(head(None), None);
+    }
+
+    #[test]
+    fn an_acted_fix_answer_reads_the_round_it_scoped() {
+        use crate::scheduler::new_attempt;
+        use crate::ticket::{AttemptKind, AttemptState, ReviewRound, RoundState};
+        let round = |n: u32, started_ms: u64, open_points: u32, note: Option<&str>| ReviewRound {
+            n,
+            base: "base0000".into(),
+            head: format!("head000{n}"),
+            reviewers: vec![],
+            state: RoundState::Fixed,
+            feedback: None,
+            open_points,
+            fix_authorised: note.is_some(),
+            implementer: None,
+            response: None,
+            head_after: None,
+            stop_at_ms: None,
+            polls_since_stop: 0,
+            settle: None,
+            dirty_polls: 0,
+            dirty_since_ms: None,
+            nudges: Vec::new(),
+            fix_note: note.map(str::to_owned),
+            out_of_scope: Vec::new(),
+            started_ms,
+            ended_ms: None,
+        };
+        let mut t = crate::ticket::blank();
+        let mut a = new_attempt(
+            "review-code",
+            1,
+            "root",
+            AttemptKind::Review,
+            AttemptState::Running,
+            std::collections::BTreeMap::new(),
+            0,
+        );
+        a.rounds = vec![
+            round(1, 10, 5, Some("take points 1 and 3")),
+            round(2, 30, 4, None),
+        ];
+        a.rounds[1].state = RoundState::Findings;
+        t.attempts = vec![a];
+        let answered = |note: &str, at_ms: u64| Decision {
+            id: "d1".into(),
+            stage: "review-code".into(),
+            name: "review-code".into(),
+            kind: crate::ticket::DecisionKind::Permission,
+            question: "?".into(),
+            options: vec!["fix".into(), "accept".into()],
+            recommendation: None,
+            attempt: Some(("review-code".into(), 1)),
+            state: DecisionState::Answered {
+                answer: "fix".into(),
+                note: Some(note.into()),
+                by: "you".into(),
+                at_ms,
+                acted: true,
+            },
+            made_ms: 0,
+            refusals: Vec::new(),
+        };
+        let view = decision_view(&t, None, &answered("take points 1 and 3", 20));
+        assert_eq!(
+            view.fix_selection.as_deref(),
+            Some("fix note selects points 1, 3 of 5")
+        );
+        // The round that was last when it was answered took no note: the
+        // runner ignored the answer, so nothing was selected.
+        let view = decision_view(&t, None, &answered("take point 2", 40));
+        assert_eq!(view.fix_selection, None);
+        // The round view says it too, from the note the round took.
+        let rounds = round_views(&t, &t.attempts[0]);
+        assert_eq!(rounds[0].fix_note.as_deref(), Some("take points 1 and 3"));
+        assert_eq!(
+            rounds[0].fix_selection.as_deref(),
+            Some("fix note selects points 1, 3 of 5")
+        );
+        assert_eq!(rounds[1].fix_selection, None);
     }
 
     #[test]

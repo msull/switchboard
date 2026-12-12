@@ -330,6 +330,10 @@ pub fn ticket(detail: &Value) -> Value {
                 for k in ["id", "stage", "name", "state", "answer", "answered_by"] {
                     short.insert(k.into(), d[k].clone());
                 }
+                // What a fix note selected is part of the outcome.
+                if !d["fix_selection"].is_null() {
+                    short.insert("fix_selection".into(), d["fix_selection"].clone());
+                }
                 short.insert("cut".into(), json!(true));
                 *d = Value::Object(short);
             }
@@ -677,9 +681,10 @@ fn ticket_head(t: &Value) -> Value {
     })
 }
 
-/// A decision as a wait returns it: what answering it takes.
+/// A decision as a wait returns it: what answering it takes, and what
+/// a fix note was read as when the decision carries that.
 fn decision_head(d: &Value) -> Value {
-    json!({
+    let mut head = json!({
         "id": d["id"],
         "stage": d["stage"],
         "name": d["name"],
@@ -688,7 +693,11 @@ fn decision_head(d: &Value) -> Value {
         "recommendation": d["recommendation"],
         "multiple": d["multiple"],
         "needs_note": d["needs_note"],
-    })
+    });
+    if !d["fix_selection"].is_null() {
+        head["fix_selection"] = d["fix_selection"].clone();
+    }
+    head
 }
 
 /// Decide a ticket wait from the record `ticket` and its `events` (none
@@ -1045,6 +1054,19 @@ mod tests {
             .flat_map(|a| a["files"].as_array().unwrap().clone())
             .map(|f| f["key"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_settled_decision_keeps_its_fix_selection_through_the_trim() {
+        let mut ds: Vec<Value> = (0..30).map(settled).collect();
+        ds[0]["fix_selection"] = json!("fix note selects points 1, 3 of 5");
+        let out = ticket(&detail(vec![attempt_of("plan", 1, 1)], ds, 10));
+        assert_eq!(out["decisions"][0]["cut"], true);
+        assert_eq!(
+            out["decisions"][0]["fix_selection"],
+            "fix note selects points 1, 3 of 5"
+        );
+        assert!(out["decisions"][1].get("fix_selection").is_none());
     }
 
     #[test]

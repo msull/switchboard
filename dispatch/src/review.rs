@@ -4073,6 +4073,154 @@ fn chosen_points(round: &ReviewRound, points: &[Numbered]) -> Option<Vec<u32>> {
     }
 }
 
+/// How the fix pass reads `note` over a round of `count` open points,
+/// said in one line: the points it selects, or that every point
+/// passes; then any numbers beyond the count; then, on a pull request,
+/// the file-shaped words the note names, which the file check reads
+/// only after the fix commit exists.
+#[must_use]
+pub fn fix_line(note: &str, count: u32, pull_request: bool) -> String {
+    let mut line = match scope::selected(note, count) {
+        scope::Selection::Selected(ns) if ns.len() == 1 => {
+            format!("fix note selects point {} of {count}", ns[0])
+        }
+        scope::Selection::Selected(ns) => {
+            format!(
+                "fix note selects points {} of {count}",
+                runs(&ns).join(", ")
+            )
+        }
+        scope::Selection::Whole if count == 1 => {
+            "fix note names no clear selection: the only point passed".to_owned()
+        }
+        scope::Selection::Whole => {
+            format!("fix note names no clear selection: all {count} points passed")
+        }
+    };
+    let past = scope::beyond(note, count);
+    if !past.is_empty() {
+        let rs = runs(&past);
+        let verb = if past.len() == 1 { "is" } else { "are" };
+        let _ = write!(line, "; {} {verb} beyond the count", and_list(&rs));
+    }
+    if pull_request {
+        let files = scope::named_files(note);
+        if !files.is_empty() {
+            const SHOWN: usize = 5;
+            let mut names = files.iter().take(SHOWN).cloned().collect::<Vec<_>>();
+            if files.len() > SHOWN {
+                names.push(format!("{} more", files.len() - SHOWN));
+            }
+            let _ = write!(line, "; names {}, checked after the fix", and_list(&names));
+        }
+    }
+    line
+}
+
+/// Ascending numbers as runs: three or more consecutive ones as `a-b`,
+/// so a note naming `1-500` stays short.
+fn runs(ns: &[u32]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < ns.len() {
+        let mut j = i;
+        while j + 1 < ns.len() && ns[j + 1] == ns[j] + 1 {
+            j += 1;
+        }
+        if j - i >= 2 {
+            out.push(format!("{}-{}", ns[i], ns[j]));
+        } else {
+            out.extend(ns[i..=j].iter().map(u32::to_string));
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// For a decision whose `fix` or `more` note scopes a fix pass: the
+/// trimmed note, whether the runner has acted on the answer, and when it
+/// was given. `None` for any other decision.
+fn scopes_fix(d: &crate::ticket::Decision) -> Option<(&str, bool, u64)> {
+    let crate::ticket::DecisionState::Answered {
+        answer,
+        note,
+        at_ms,
+        acted,
+        ..
+    } = &d.state
+    else {
+        return None;
+    };
+    if !matches!(d.name.as_str(), "review-code" | "review-cap" | RESOLUTION)
+        || !matches!(answer.as_str(), "fix" | "more")
+    {
+        return None;
+    }
+    let note = note.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+    Some((note, *acted, *at_ms))
+}
+
+/// The line `fix_line` says for an answered decision's note, read over
+/// the round it scopes; `None` for any other decision. A decision
+/// names its attempt but no round, so an unacted answer reads the
+/// attempt's last round while it waits, and an acted one the round that
+/// was last when it was given, only if the note reached that round: an
+/// answer the runner ignored or found stale put no note anywhere.
+#[must_use]
+pub fn answered_fix(t: &Ticket, d: &crate::ticket::Decision) -> Option<String> {
+    let (note, acted, at_ms) = scopes_fix(d)?;
+    let (stage, n) = d.attempt.as_ref()?;
+    let a = find_attempt(t, stage, *n)?;
+    let round = if acted {
+        a.rounds
+            .iter()
+            .rev()
+            .find(|r| r.started_ms <= at_ms)
+            .filter(|r| r.fix_note.as_deref() == Some(note))?
+    } else {
+        a.rounds
+            .last()
+            .filter(|r| r.state == RoundState::Findings)?
+    };
+    (round.open_points > 0).then(|| fix_line(note, round.open_points, t.source.is_pull_request()))
+}
+
+/// A round's fix note and the line `fix_line` says for it: the note the
+/// round took, or, for the attempt's last round while it waits, the
+/// note of an answer the runner has not acted on yet.
+#[must_use]
+pub fn round_fix(t: &Ticket, a: &Attempt, round: &ReviewRound) -> Option<(String, String)> {
+    if round.open_points == 0 {
+        return None;
+    }
+    let note = if let Some(n) = &round.fix_note {
+        n.clone()
+    } else {
+        let last = a.rounds.last().is_some_and(|r| r.n == round.n);
+        if !last || round.state != RoundState::Findings {
+            return None;
+        }
+        t.decisions
+            .iter()
+            .filter(|d| d.attempt.as_ref() == Some(&(a.stage.clone(), a.n)))
+            .filter_map(scopes_fix)
+            .find(|(_, acted, _)| !acted)?
+            .0
+            .to_owned()
+    };
+    let line = fix_line(&note, round.open_points, t.source.is_pull_request());
+    Some((note, line))
+}
+
 /// A gathered round's open points, each with how its fix pass left it.
 /// A point is skipped when it is not answered fixed and the round's fix
 /// note, read again over the round's numbered points, selected others.
@@ -5168,6 +5316,58 @@ fn reviewer_launch(
 mod tests {
     use super::*;
     use crate::ticket::{Decision, DecisionState};
+
+    #[test]
+    fn a_fix_line_says_what_the_note_selects() {
+        assert_eq!(
+            fix_line("take points 1, 3 and 5", 10, false),
+            "fix note selects points 1, 3, 5 of 10"
+        );
+        assert_eq!(
+            fix_line("take point 3", 10, false),
+            "fix note selects point 3 of 10"
+        );
+        assert_eq!(
+            fix_line("take 1 and 3 or maybe 2", 10, false),
+            "fix note names no clear selection: all 10 points passed"
+        );
+        assert_eq!(
+            fix_line("be careful", 1, false),
+            "fix note names no clear selection: the only point passed"
+        );
+        assert_eq!(
+            fix_line("points 1-500", 10, false),
+            "fix note names no clear selection: all 10 points passed; 11-500 are beyond the count"
+        );
+        assert_eq!(
+            fix_line("points 1, 2, 3, 5, 12 and 14-16", 20, false),
+            "fix note selects points 1-3, 5, 12, 14-16 of 20"
+        );
+        assert_eq!(
+            fix_line("points 1, 12 and 14-16", 10, false),
+            "fix note selects point 1 of 10; 12 and 14-16 are beyond the count"
+        );
+        assert_eq!(
+            fix_line("points 2 and 12", 10, false),
+            "fix note selects point 2 of 10; 12 is beyond the count"
+        );
+    }
+
+    #[test]
+    fn a_fix_line_names_files_on_a_pull_request_only() {
+        assert_eq!(
+            fix_line("take point 1; also update c.rs", 3, true),
+            "fix note selects point 1 of 3; names c.rs, checked after the fix"
+        );
+        assert_eq!(
+            fix_line("take point 1; also update c.rs", 3, false),
+            "fix note selects point 1 of 3"
+        );
+        assert_eq!(
+            fix_line("also update a.rs b.rs c.rs d.rs e.rs f.rs g.rs", 3, true),
+            "fix note names no clear selection: all 3 points passed; names a.rs, b.rs, c.rs, d.rs, e.rs and 2 more, checked after the fix"
+        );
+    }
 
     #[test]
     fn the_decisions_section_is_found_by_its_heading() {

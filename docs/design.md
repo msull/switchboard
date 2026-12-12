@@ -6868,6 +6868,34 @@ Known gaps:
 - Two instances sharing one file can, in a narrow race, lose a backup
   early.
 
+## A fix note's reading is said (2026-12-12)
+
+A note on `fix` or `more` scopes the fix pass, and the owner could not
+see how it was read until the fixer ran. Now `dispatch decide`, `dispatch
+show`, the `answered` event, the port's decision and round views, the
+MCP wait and the ticket page's Timeline say it: the points the note
+selects of the round's open points, or that all pass, then any numbers
+beyond the count, and on a pull request the file-shaped words it names,
+checked after the fix.
+
+- **Derived, never stored.** `review::fix_line` reads the note with
+  `scope::selected`, `scope::beyond` and `scope::named_files` over
+  `ReviewRound.open_points`, which equals the points `feedback.md`
+  numbers, so nothing is read from disk and no record changes.
+- **Which round.** A decision names its attempt, not its round: an
+  answer the runner has not acted on reads the attempt's last round
+  while it waits, and an acted one the round that was last when it was
+  answered, only if that round took the note.
+
+Known gaps:
+
+- A note that selects every point reads as "no clear selection", since
+  `scope::selected` returns the whole file for it.
+- An extensionless file name (`Makefile`) is not listed, though the
+  file check may still allow it.
+- The device client does not draw the line; adding it needs a signed
+  build.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

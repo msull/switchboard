@@ -2174,6 +2174,32 @@ closed: the next round lists it under "Left out by the fix note",
 counted in neither its open points nor its numbering, and no rerun
 carries it. Point numbers are derived from the file, never stored.
 
+**The note's reading is said.** `dispatch decide` prints, under the
+line that says the answer was taken, how the fix pass reads the note
+over the round's open points (`review::fix_line`): `fix note selects
+points 1, 3, 5 of 10` (`point 3 of 10` for one), or `fix note names no
+clear selection: all 10 points passed` (`the only point passed` for a
+round of one), which is also the line for a note that names neither a
+point nor a file. Then `; 12 and 14-16 are beyond the count` when the
+note names numbers no point has, and, on a ticket of pull requests,
+`; names c.rs, checked after the fix` for the path-shaped words of
+clauses with no negative word (at most five, then `and N more`): the
+file check reads the fix commit, which does not exist yet, so the
+names are listed by shape only and an extensionless name such as
+`Makefile` is not listed though the check may still allow it. Runs of
+three or more numbers read `a-b`. The same line is the `answered`
+event's clause after the answer, `review-code by you: fix (<line>) —
+<note>`, so a cut from the end reaches the note first; the port's
+`DecisionView.fix_selection` and the Timeline's answered decision row;
+and `dispatch show` under the round, `note: <note>` then the line, from
+the answer until the round takes the note and for as long as it keeps
+it. Nothing is stored: the line is derived from the decision's note
+and the round's `open_points` each time it is read. A decision names
+no round, so an answered one that has been acted on is read against
+the round that was last when it was answered, and only when that
+round took the note; an ignored or stale answer says no selection. An
+`accept` note says none: no fix pass reads it.
+
 **A pull request's fix is checked against the reviewed files.** On a
 ticket taken from pull requests, the prompt says the branch is someone
 else's and only the reviewed files, plus any the fix note names, may
@@ -3903,6 +3929,10 @@ and one against the real one:
 | The same rerun noted "start over please" | No carry; the note is on the attempt, off the ticket, and opens the first fix pass's prompt; the rerun question names the phrase (`a_rerun_noted_start_over_reviews_the_whole_branch`) |
 | Five points over two reviewers; `fix --note "take points 1, 3 and 5; skip the rest; do not touch the changelog"`; a restart before the launch | The question lists the points numbered; the note is on the round and opens the fixer's prompt; `{feedback}` is `fix-points.md` holding points 1, 3 and 5 only; the other two appear nowhere the fixer reads (`a_fix_note_naming_points_passes_only_those_and_opens_the_prompt`) |
 | A fix note naming no point, or naming them in doubt | The whole `feedback.md`; the note still opens the prompt (`a_fix_note_without_a_clear_selection_passes_the_whole_file`) |
+| `dispatch decide ... fix --note "take points 1, 3 and 5"` over five points | `decide` prints `fix note selects points 1, 3, 5 of 5`; `show` prints the note and the line under round 1 before the runner's pass and after (`decide_and_show_say_which_points_a_fix_note_selects`) |
+| The same with "take 1 and 3 or maybe 2" | Both say `fix note names no clear selection: all 5 points passed` (`decide_and_show_say_a_doubtful_fix_note_passes_every_point`) |
+| "also update c.rs" on a pull request's round, then on an issue's | The first names `c.rs, checked after the fix`; the second names no file (`a_fix_note_on_a_pull_request_names_its_files`) |
+| `accept` with a note | No line (`an_accept_note_says_no_selection`) |
 | The fix answers the selected points `fixed` | Round two lists the other two under "Left out by the fix note", none open, none carried (`the_points_a_fix_note_left_out_are_listed_apart_and_not_carried`) |
 | A pull request's fix commit touches a file outside the reviewed diff | The round fails naming it, `out_of_scope` recorded, no checks; `rerun accept park`; a listing error fails the round too (`a_pull_requests_fix_outside_the_reviewed_files_fails_the_round`, `a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round`) |
 | The same with a note naming the file, or forbidding it | "also update c.rs" lets it through and the checks start; "do not touch c.rs" does not (`a_fix_note_naming_the_extra_file_lets_it_through`) |

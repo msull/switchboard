@@ -1219,6 +1219,12 @@ pub struct ReviewRoundView {
     pub response: Option<PathBuf>,
     /// When each nudge was typed into the implementer's session, in ms.
     pub nudges: Vec<u64>,
+    /// The owner's note scoping the round's fix pass: the one the round
+    /// took, or an answer's not yet acted on while the round waits.
+    pub fix_note: Option<String>,
+    /// How the fix pass reads `fix_note`: the points it selects, or that
+    /// all pass. `None` from an older runner.
+    pub fix_selection: Option<String>,
 }
 
 /// How an attempt's or a round's nudges read on the page: `None` for
@@ -1463,6 +1469,10 @@ pub struct DecisionView {
     /// The head of the attempt the decision is about, when it has one
     /// and that attempt recorded a head. `None` from an older runner.
     pub head: Option<String>,
+    /// For a review's `fix` or `more` answered with a note, which points
+    /// the note selects, or that all pass. `None` for any other decision
+    /// and from an older runner.
+    pub fix_selection: Option<String>,
 }
 
 /// Where a note given with `answer` goes. Neither `goes_to` nor

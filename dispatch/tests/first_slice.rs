@@ -28646,14 +28646,98 @@ fn as_pull_request(env: &mut Env, id: &str) {
     env.runner.save_ticket(&mut t, now).unwrap();
 }
 
+/// A pull request's round with five points, its question pending.
+fn pull_request_asked() -> (Env, String) {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    as_pull_request(&mut env, &id);
+    (env, id)
+}
+
+/// `dispatch decide <id> <the round question> <answer> --note <note>`,
+/// its standard output.
+fn decide_text(env: &Env, id: &str, answer: &str, note: &str) -> String {
+    let d = env
+        .pending(id)
+        .into_iter()
+        .find(|d| d.name == "review-code")
+        .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        .args(["decide", id, &d.id, answer, "--note", note])
+        .env("DISPATCH_DATA_DIR", &env.data.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `decide` says which points a fix note selects, and `show` says it
+/// under the round both before the runner puts the note on the round
+/// and after.
+#[test]
+fn decide_and_show_say_which_points_a_fix_note_selects() {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    let said = decide_text(&env, &id, "fix", "take points 1, 3 and 5");
+    let line = "fix note selects points 1, 3, 5 of 5";
+    assert!(said.contains(line), "{said}");
+    let shown = show_text(&env, &id);
+    assert!(shown.contains(line), "{shown}");
+    assert!(shown.contains("note: take points 1, 3 and 5"), "{shown}");
+    env.steps_until(&id, "the note on the round", |t, _| {
+        review_attempt(t).rounds[0].fix_note.is_some()
+    });
+    let shown = show_text(&env, &id);
+    assert!(shown.contains(line), "{shown}");
+}
+
+/// A doubtful note is said to pass every point.
+#[test]
+fn decide_and_show_say_a_doubtful_fix_note_passes_every_point() {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    let said = decide_text(&env, &id, "fix", "take 1 and 3 or maybe 2");
+    let line = "fix note names no clear selection: all 5 points passed";
+    assert!(said.contains(line), "{said}");
+    let shown = show_text(&env, &id);
+    assert!(shown.contains(line), "{shown}");
+}
+
+/// On a pull request the files a note names are said, as checked after
+/// the fix; an issue's ticket has no file check and no such clause.
+#[test]
+fn a_fix_note_on_a_pull_request_names_its_files() {
+    let (env, id) = pull_request_asked();
+    let said = decide_text(&env, &id, "fix", "also update c.rs");
+    assert!(
+        said.contains("; names c.rs, checked after the fix"),
+        "{said}"
+    );
+
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    let said = decide_text(&env, &id, "fix", "also update c.rs");
+    assert!(said.contains("all 5 points passed"), "{said}");
+    assert!(!said.contains("c.rs"), "{said}");
+}
+
+/// `accept` with a note says no selection: no fix pass reads it.
+#[test]
+fn an_accept_note_says_no_selection() {
+    let mut env = Env::new();
+    let (id, _) = five_points_asked(&mut env);
+    let said = decide_text(&env, &id, "accept", "take points 1 and 3");
+    assert!(!said.contains("fix note"), "{said}");
+    let shown = show_text(&env, &id);
+    assert!(!shown.contains("fix note"), "{shown}");
+}
+
 /// A pull request's round with points, answered `fix` with `note`, and
 /// the fake's file lists: the reviewed diff holds `a.rs` and `b.rs`, the
 /// fix commit `fix00001` touches `a.rs` and `c.rs` (when `lists`). The
 /// implementer commits and answers.
 fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
-    let mut env = Env::new();
-    let (id, _) = five_points_asked(&mut env);
-    as_pull_request(&mut env, &id);
+    let (mut env, id) = pull_request_asked();
     fix_noted(&mut env, &id, note);
     env.steps_until(&id, "the implementer", |t, _| {
         review_attempt(t).rounds[0].implementer.is_some()

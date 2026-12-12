@@ -1042,6 +1042,8 @@ fn decision_events(
         && !answered_before
     {
         let goes = p.map_or(String::new(), |p| p.note_clause(d, answer, note.as_deref()));
+        // Before the note, so the cut from the end reaches the note first.
+        let line = crate::review::answered_fix(t, d).map_or(String::new(), |l| format!(" ({l})"));
         let note = note.as_ref().map_or(String::new(), |n| format!(" — {n}"));
         out.push(Event {
             actor: scheduler::bound_by_table(by).then(|| by.clone()),
@@ -1050,7 +1052,7 @@ fn decision_events(
                 at_ms,
                 Kind::Answered,
                 d,
-                format!("{} by {by}: {answer}{note}{goes}", d.name),
+                format!("{} by {by}: {answer}{line}{note}{goes}", d.name),
             )
         });
     }
@@ -2396,6 +2398,71 @@ mod tests {
         let mut cancelled = raised.clone();
         cancelled.decisions[0].state = DecisionState::Cancelled;
         assert_eq!(kinds(Some(&raised), &cancelled), [Kind::DecisionCancelled]);
+    }
+
+    #[test]
+    fn an_answered_fix_note_says_what_it_selects_before_the_note() {
+        let mut t = ticket();
+        let mut a = running("review-code", 1);
+        a.kind = AttemptKind::Review;
+        a.rounds.push(ReviewRound {
+            n: 1,
+            base: "base0000".into(),
+            head: "head0001".into(),
+            reviewers: vec![],
+            state: RoundState::Findings,
+            feedback: None,
+            open_points: 5,
+            fix_authorised: false,
+            implementer: None,
+            response: None,
+            head_after: None,
+            stop_at_ms: None,
+            polls_since_stop: 0,
+            settle: None,
+            dirty_polls: 0,
+            dirty_since_ms: None,
+            nudges: Vec::new(),
+            fix_note: None,
+            out_of_scope: Vec::new(),
+            started_ms: 1,
+            ended_ms: None,
+        });
+        t.attempts.push(a);
+        let before = Decision {
+            stage: "review-code".into(),
+            name: "review-code".into(),
+            options: vec!["fix".into(), "accept".into(), "park".into()],
+            attempt: Some(("review-code".into(), 1)),
+            ..decision("d1")
+        };
+        let text = |note: &str| {
+            let mut d = before.clone();
+            d.state = DecisionState::Answered {
+                answer: "fix".into(),
+                note: Some(note.into()),
+                by: "you".into(),
+                at_ms: 4,
+                acted: false,
+            };
+            let mut out = Vec::new();
+            decision_events(&mut out, &t, &d, Some(&before), 5, None);
+            capped(out.pop().unwrap().text)
+        };
+        assert_eq!(
+            text("take points 1, 3 and 5"),
+            "review-code by you: fix (fix note selects points 1, 3, 5 of 5) — take points 1, 3 and 5"
+        );
+        let long = format!("take points 1, 3 and 5; {}", "x".repeat(600));
+        let cut = text(&long);
+        assert!(cut.len() <= TEXT_CAP, "{cut}");
+        assert!(
+            cut.starts_with(
+                "review-code by you: fix (fix note selects points 1, 3, 5 of 5) — take"
+            ),
+            "{cut}"
+        );
+        assert!(cut.ends_with('…'), "{cut}");
     }
 
     #[test]

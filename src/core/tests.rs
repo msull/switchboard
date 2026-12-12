@@ -10972,6 +10972,25 @@ mod dispatch_page {
         );
     }
 
+    /// A fix note's reading reaches a device's decision, and is left out
+    /// of its JSON when there is none.
+    #[test]
+    fn a_ticket_decision_copies_the_fix_selection() {
+        let d = DecisionView {
+            id: "d1".into(),
+            fix_selection: Some("fix note selects points 1, 3 of 5".into()),
+            ..DecisionView::default()
+        };
+        let copied = crate::core::tickets::TicketDecision::from(&d);
+        assert_eq!(
+            copied.fix_selection.as_deref(),
+            Some("fix note selects points 1, 3 of 5")
+        );
+        let none = crate::core::tickets::TicketDecision::from(&DecisionView::default());
+        let json = serde_json::to_value(&none).unwrap();
+        assert!(json.get("fix_selection").is_none(), "{json}");
+    }
+
     /// The plan tab's feedback block, and the card's Revise…, apply to a
     /// pending `finalize` that offers `revise` on a stage reviewing the
     /// plan, and to nothing else.
