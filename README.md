@@ -344,7 +344,11 @@ between the running version and that one appear after the update.
   `--text`; the owner answers on the card, and the answer comes back
   as the session's next prompt, `Owner answered "<question>": <answer>`,
   once its turn has ended.
-- `SWITCHBOARD_TMUX_SOCKET=<name>`: use another tmux socket name.
+- `SWITCHBOARD_TMUX_SOCKET=<name or path>`: use another tmux socket. A
+  value containing `/` is a socket path (`tmux -S`), a relative one taken
+  from the directory the app was launched in, 103 bytes at most on macOS
+  once absolute; anything else is a name under tmux's default directory
+  (`-L`).
 - `SWITCHBOARD_REMOTE_PORT=<port>`: bind the remote port there instead
   of the port in `identity.json`, so two instances can run on one
   machine; `0` picks a free one. The port answers `/api/v1/info` to
@@ -692,7 +696,7 @@ src/adapters/
   agents.rs              Claude Code / Codex launch, resume, preflight, discovery
   transcript.rs          Claude Code transcript (JSONL) -> Conversation turns and token totals per model, one per `message.id`, `<synthetic>` skipped; `read_masked` runs the mask over every text before the parser's caps; `read_standing` folds a standing agent's wakes that ended in `NO_UPDATE` into the turn before, by the records' `turnOrigin` or a ticket event's line, which both reads show as a System row on the turn before
   ghostty.rs             open, reveal, Ghostty window launch and raise
-  fakes.rs               test doubles for every port
+  fakes.rs               test doubles for every port, and `test_tmux_socket`
 src/app.rs               SwitchboardApp: owns core + adapters; runs effects; polls events and asks `hostwork` for host polls and pane writes, draining its answers each `logic` pass; answers control-port queries (`session.screen` with the project's secret values redacted); serves the remote port (the views on the frame, a screen through the content worker with the policy resolved on the frame, the watch set, the revision per content key, and the control scope's `send`, `resume`, `trust`, a command's `run` and a new project below the home directory through the control socket's `serve` so the op is the idempotency key; for a device the owner paired as an agent, the owner channel to a supervisor and its decisions, closes and parks stamped `mcp:<device>`; a project's brief and a ticket's report from Dispatch, masked; a browser's token as the cookie named for the server id, a cookie-only write or upgrade held to the page's `Origin`, `/pair` with `transport: "cookie"`, and `/me`)
 src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel, and a server shutdown on a thread of its own; answers wait on a channel for `logic`
 src/cadence.rs           when the frame loop ticks and polls: every call and once a second while visible, every 5 s while hidden, a hook wake reading the event log at once and listing the host at most once a second (pure, times injected)
@@ -749,12 +753,14 @@ tests/live.rs            ignored: real claude / codex / Ghostty runs, and an own
 tests/gate.rs            Milestone 1 gate: real store, tmux, hooks; agents ignored
 tests/changelog_fold.rs  scripts/fold-changelog.sh on a scratch changelog: the old insertion with no fragments, the groups' order, Unreleased lines kept, fragments removed, a bad line changing nothing
 tests/spikes_script.rs   scripts/spikes.sh on a scratch spikes/: both lines printed, numbered spikes before dated ones, a spike lacking the lines still listed, spikes/README.md skipped
+tests/clean_sockets_script.rs  scripts/clean-test-sockets.sh on a scratch `TMUX_TMPDIR`: a stale test socket removed; a live server's socket, a stale `switchboard` socket and a regular file kept; no directory is nothing to do
 scripts/test-times.sh    every test's time, serially, through libtest's `--report-time`; the slowest ten, each binary's total, the 5 s budget
 scripts/ci-apt.sh        CI's apt step: the two Linux packages the build links that the runner image lacks, from the image's own lists first, each call bounded by `timeout` and retried
 scripts/ci-test.sh       CI's test step: the workspace, then one retry of the failed tests, warning `flaky:` for each that passes on it
 scripts/bump.sh          the next version into Cargo.toml and Cargo.lock, and the changelog fragments and Unreleased section dated under it
 scripts/fold-changelog.sh  the fold bump.sh runs: `changelog.d/` fragments grouped Added, Changed, Fixed into a new version section of CHANGELOG.md, then removed; every line checked before anything is written
 scripts/spikes.sh        every spike as directory, question and answer, read from the first two lines of its README; numbered spikes first
+scripts/clean-test-sockets.sh  manual: removes stale `switchboard-test*` sockets from tmux's default directory, only those whose probe answers `no server running on`; kills no server
 .github/workflows/ci.yml  CI on every pull request and non-docs push to main (caches saved from main only, so branches never evict them): `check` (Linux, the hook's commands with `ci-test.sh`), `msrv` (the tests on 1.95), `deny` (`cargo deny`: advisories apart from bans, licenses and sources), `browser` (the web page in headless Chromium on Linux, the `#[ignore]`d test run with `--ignored`, advisory); actions pinned to a commit
 .github/workflows/macos.yml  the `macos` job: the hook's commands on a macOS runner, `--no-fail-fast`, the only job compiling the `cfg(target_os = "macos")` code and the only one with tmux; on every non-docs push to main, on pull requests touching the macOS-only files, the Cargo files or the vendored widget, and by hand; advisory
 .github/workflows/release.yml  the `release` job, run by hand from `main` only and gated on the owner's approval of the `release` environment (signing identity, notarization key): a throwaway keychain, then `scripts/release.sh`; `dry_run` stops before the tag and uploads the zip as an artifact

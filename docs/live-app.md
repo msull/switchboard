@@ -324,6 +324,11 @@ while lsof -t "$T/data/lock" >/dev/null; do sleep 1; done
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" tmux -L switchboard-test-$NAME kill-server
 ```
 
+`kill-server` leaves the socket file behind: tmux never unlinks it when
+a server exits. `./scripts/clean-test-sockets.sh` removes the stale
+ones from tmux's default directory, only `switchboard-test*` names with
+no server answering; it kills nothing and keeps any file it is unsure of.
+
 Then, if this test directory made its identity, delete the item and the
 files:
 

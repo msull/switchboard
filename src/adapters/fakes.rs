@@ -30,6 +30,32 @@ use crate::ports::remote::{Advertisement, Advertiser, Identity, PairedDevice, Re
 use crate::ports::store::{Loaded, Store, StoreError};
 use crate::ports::transcript::{Conversation, TranscriptReader, TranscriptVersion};
 
+/// The tmux socket path for a test whose temp folder is `dir`:
+/// `dir/switchboard-test-s`. The socket lives in the folder so the
+/// folder's removal takes the file with it (tmux never unlinks its socket
+/// when the server exits). The folder is already unique, so the name needs
+/// no pid or counter.
+///
+/// # Panics
+///
+/// When the path is over 103 bytes, the macOS limit for a socket path. A
+/// path that long makes tmux's smoke test fail, which the harnesses treat
+/// as "tmux unusable here" and skip; failing here keeps a long `TMPDIR`
+/// from silently hiding tests.
+#[must_use]
+pub fn test_tmux_socket(dir: &Path) -> String {
+    let path = dir
+        .join("switchboard-test-s")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        path.len() <= 103,
+        "test tmux socket path is {} bytes, over the 103-byte limit: {path}",
+        path.len()
+    );
+    path
+}
+
 /// Every port as its fake's default, Dispatch included, and no wake
 /// socket. Tests name the fields they script and take the rest from
 /// here with struct update syntax.

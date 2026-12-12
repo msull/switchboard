@@ -84,9 +84,9 @@ fn controller(ctx: &egui::Context) -> SerialController {
     })
 }
 
-/// The private tmux server, on `SWITCHBOARD_TMUX_SOCKET` or the
-/// default socket, with the app's configuration written beside the
-/// data; and the socket's name.
+/// The private tmux server, on `SWITCHBOARD_TMUX_SOCKET` (a socket name,
+/// or a path when it contains `/`) or the default socket, with the app's
+/// configuration written beside the data; and that socket name or path.
 fn tmux_host(data_dir: &std::path::Path) -> (TmuxHost, String) {
     let tmux_conf = data_dir.join("tmux.conf");
     TmuxHost::write_default_config(&tmux_conf).expect("write tmux config");

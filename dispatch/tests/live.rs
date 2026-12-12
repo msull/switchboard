@@ -8,8 +8,8 @@
 //! ```
 //!
 //! It starts the debug `switchboard` beside the `dispatch` binary on a
-//! temp data directory and a `switchboard-test-<pid>-dispatch` tmux
-//! socket, takes a one-stage pipeline whose root is a throwaway git
+//! temp data directory and a `switchboard-test-s` tmux socket inside
+//! the temp folder, takes a one-stage pipeline whose root is a throwaway git
 //! repository under `$HOME/code_repos`, and steps the scheduler until
 //! the investigator has written its notes and been killed. The root is
 //! a plain directory under `$HOME/code_repos`, which is trusted by
@@ -18,7 +18,7 @@
 //! dialog), so the stage here cuts no lane. The notes go into Dispatch's
 //! directory under an allow rule, so no permission prompt. The window is
 //! closed by killing the child by pid; the tmux server is killed by
-//! socket name.
+//! socket path.
 //!
 //! The evidence check alone:
 //!
@@ -70,7 +70,7 @@ impl Drop for App {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = Command::new("tmux")
-            .args(["-L", &self.socket, "kill-server"])
+            .args(["-S", &self.socket, "kill-server"])
             .status();
     }
 }
@@ -118,7 +118,19 @@ fn live(writes: &str, prompt: &str) -> Run {
     std::fs::create_dir_all(&repo.0).unwrap();
     std::fs::write(repo.0.join("README.md"), "throwaway\n").unwrap();
 
-    let socket = format!("switchboard-test-{}-dispatch", std::process::id());
+    // Inside the temp folder, so the folder's removal takes the socket
+    // file (tmux never unlinks it). Over 103 bytes tmux cannot bind it on
+    // macOS, so fail here rather than later.
+    let socket = tmp
+        .path()
+        .join("switchboard-test-s")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        socket.len() <= 103,
+        "test tmux socket path is {} bytes, over the 103-byte limit: {socket}",
+        socket.len()
+    );
     let bin = Path::new(env!("CARGO_BIN_EXE_dispatch")).with_file_name("switchboard");
     assert!(bin.exists(), "build the workspace first: {}", bin.display());
     let mut cmd = Command::new(&bin);

@@ -13,13 +13,14 @@
 //! ```
 //!
 //! `item_helper_live` starts an interactive haiku session in a tmux pane
-//! on a private `switchboard-test-*` socket, in a throwaway directory
-//! under the already trusted `$HOME/code_repos`, with the flags a standing
-//! launch carries (`--allowedTools "Bash(<abs>/switchboard-item:*)"`), and
-//! a first prompt asking it to run a stub `switchboard-item` as a plain
-//! command. It asserts the stub ran and the pane shows no permission
-//! prompt: what the `-p` spike `20261204-0135-item-helper-allow` could not
-//! measure for an interactive pane.
+//! on a private `switchboard-test-s` socket in a temp folder, in a
+//! throwaway directory under the already trusted `$HOME/code_repos`, with
+//! the flags a standing launch carries
+//! (`--allowedTools "Bash(<abs>/switchboard-item:*)"`), and a first prompt
+//! asking it to run a stub `switchboard-item` as a plain command. It
+//! asserts the stub ran and the pane shows no permission prompt: what the
+//! `-p` spike `20261204-0135-item-helper-allow` could not measure for an
+//! interactive pane.
 //!
 //! `batch_answer_live` starts the same kind of pane with the standing
 //! base text as its `CLAUDE.md`, three open questions behind a stub
@@ -296,10 +297,7 @@ fn batch_answer_live() {
         .join("code_repos")
         .join(format!("sb-batch-live-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let pane = LivePane {
-        socket: format!("switchboard-test-{}-batch", std::process::id()),
-        dir: dir.clone(),
-    };
+    let pane = LivePane::new(dir.clone());
     let ran = dir.join("ran.txt");
     let helper = dir.join("bin/switchboard-item");
     // Each item was answered on the board before the line was typed, so
@@ -331,7 +329,7 @@ fn batch_answer_live() {
         .into_owned();
     let mut cmd = Command::new("tmux");
     cmd.args([
-        "-L",
+        "-S",
         &pane.socket,
         "new-session",
         "-d",
@@ -355,7 +353,7 @@ fn batch_answer_live() {
     assert!(cmd.status().expect("tmux").success());
     let screen = || {
         let out = Command::new("tmux")
-            .args(["-L", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .args(["-S", &pane.socket, "capture-pane", "-p", "-S", "-200"])
             .output()
             .expect("capture");
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -396,10 +394,7 @@ fn ticket_event_live() {
         .join("code_repos")
         .join(format!("sb-ticket-live-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let pane = LivePane {
-        socket: format!("switchboard-test-{}-ticket", std::process::id()),
-        dir: dir.clone(),
-    };
+    let pane = LivePane::new(dir.clone());
     let ran = dir.join("ran.txt");
     let helper = dir.join("bin/switchboard-item");
     let event = "Switchboard ticket event, not the owner: D1 ticket 8a0dd2c1 asks decision d3 (approve-plan) at head 1a2b3c4d5e6f. This wait has fired and is no longer armed: arm it again or close D1. Then: write one line to ledger.md saying the plan of ticket 8a0dd2c1 waits on the owner";
@@ -432,7 +427,7 @@ fn ticket_event_live() {
         .into_owned();
     let mut cmd = Command::new("tmux");
     cmd.args([
-        "-L",
+        "-S",
         &pane.socket,
         "new-session",
         "-d",
@@ -459,7 +454,7 @@ fn ticket_event_live() {
     assert!(cmd.status().expect("tmux").success());
     let screen = || {
         let out = Command::new("tmux")
-            .args(["-L", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .args(["-S", &pane.socket, "capture-pane", "-p", "-S", "-200"])
             .output()
             .expect("capture");
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -507,16 +502,30 @@ fn write_standing_files(dir: &Path, helper: &Path) {
     std::fs::write(dir.join("ledger.md"), "# Ledger\n").unwrap();
 }
 
-/// Kills the private tmux server and removes the directory on drop.
+/// Kills the private tmux server and removes the directory on drop. The
+/// socket lives in its own temp folder, not the agent's working
+/// directory, and goes with that folder when the fields drop.
 struct LivePane {
     socket: String,
     dir: std::path::PathBuf,
+    _socket_dir: tempfile::TempDir,
+}
+
+impl LivePane {
+    fn new(dir: std::path::PathBuf) -> Self {
+        let socket_dir = tempfile::tempdir().expect("temp dir");
+        Self {
+            socket: switchboard::adapters::fakes::test_tmux_socket(socket_dir.path()),
+            dir,
+            _socket_dir: socket_dir,
+        }
+    }
 }
 
 impl Drop for LivePane {
     fn drop(&mut self) {
         let _ = Command::new("tmux")
-            .args(["-L", &self.socket, "kill-server"])
+            .args(["-S", &self.socket, "kill-server"])
             .status();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -530,10 +539,7 @@ fn item_helper_live() {
         .join("code_repos")
         .join(format!("sb-item-live-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let pane = LivePane {
-        socket: format!("switchboard-test-{}-item", std::process::id()),
-        dir: dir.clone(),
-    };
+    let pane = LivePane::new(dir.clone());
     let ran = dir.join("ran.txt");
     let helper = dir.join("bin/switchboard-item");
     std::fs::write(
@@ -556,7 +562,7 @@ fn item_helper_live() {
     );
     let mut cmd = Command::new("tmux");
     cmd.args([
-        "-L",
+        "-S",
         &pane.socket,
         "new-session",
         "-d",
@@ -581,7 +587,7 @@ fn item_helper_live() {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     let screen = || {
         let out = Command::new("tmux")
-            .args(["-L", &pane.socket, "capture-pane", "-p"])
+            .args(["-S", &pane.socket, "capture-pane", "-p"])
             .output()
             .expect("capture");
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -613,10 +619,7 @@ fn items_typed_send_live() {
         .join("code_repos")
         .join(format!("sb-typed-live-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let pane = LivePane {
-        socket: format!("switchboard-test-{}-typed", std::process::id()),
-        dir: dir.clone(),
-    };
+    let pane = LivePane::new(dir.clone());
     let ran = dir.join("ran.txt");
     let helper = dir.join("bin/switchboard-item");
     // D1 and D2 were recorded by the board's Send before the text was
@@ -661,7 +664,7 @@ fn items_typed_send_live() {
     let name = "typed";
     let mut cmd = Command::new("tmux");
     cmd.args([
-        "-L",
+        "-S",
         &pane.socket,
         "new-session",
         "-d",
@@ -687,7 +690,7 @@ fn items_typed_send_live() {
     assert!(cmd.status().expect("tmux").success());
     let screen = || {
         let out = Command::new("tmux")
-            .args(["-L", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .args(["-S", &pane.socket, "capture-pane", "-p", "-S", "-200"])
             .output()
             .expect("capture");
         String::from_utf8_lossy(&out.stdout).into_owned()

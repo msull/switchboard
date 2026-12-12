@@ -6621,6 +6621,47 @@ Known gaps:
   drops focus, the rename field takes it back, and the rename stays
   open.
 
+## Test tmux sockets (2026-12-12)
+
+tmux never unlinks its socket file when a server exits, so every test
+server started by name left a file in `tmux-<uid>`. Each harness now
+puts its server's socket inside its own temp folder, as
+`<tmp>/switchboard-test-s` with `tmux -S`, and the folder's removal
+takes the file with it.
+
+- **The rule.** `TmuxHost::new` takes a socket name (`-L`) or, when the
+  string contains `/`, a path (`-S`); so does `SWITCHBOARD_TMUX_SOCKET`.
+  A relative path is made absolute when the host is built, since attach
+  commands run in the session's working directory.
+  `adapters::fakes::test_tmux_socket` builds the path and panics past
+  103 bytes (macOS `sun_path`), because a path tmux cannot bind fails
+  the smoke test and the harnesses would skip and pass instead.
+  `TMUX_TMPDIR` is not used: tmux realpaths it and adds `tmux-<uid>/`,
+  which overflows the limit for the longer names.
+- **The cost.** None added. The guards keep `kill-server` and wait for
+  nothing: `drop` runs before the fields, so the server is told to exit
+  before its folder goes, and 100 of 100 `kill-server` then `rm -rf`
+  runs left nothing (spike `20261212-1036-socket-in-tempdir`).
+- **The files already there.** `scripts/clean-test-sockets.sh`, run by
+  hand, removes a `switchboard-test*` socket in
+  `${TMUX_TMPDIR:-/tmp}/tmux-<uid>` only when `tmux list-sessions` on it
+  answers `no server running on`; every other answer keeps the file. The
+  probe runs under `timeout 5` where there is one, since a stopped
+  server makes it wait without end.
+
+Known gaps:
+
+- A killed test binary runs no `Drop`, so its socket stays, now under
+  `$TMPDIR/.tmp*/`, where the script does not look. A killed
+  `tests/live.rs` run also leaves the agent's working directory,
+  `~/code_repos/sb-*-live-*`.
+- A live server with 128 connects pending answers `no server running`,
+  so the script would remove its file. An idle or abandoned test server
+  has no such queue.
+- A server that binds a name between its probe and its `rm` loses the
+  file. Harnesses no longer use that directory; a branch without this
+  change still does.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

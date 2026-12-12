@@ -63,7 +63,7 @@ const ENTER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 /// long"), so a long message goes over in pieces.
 const SEND_CHUNK: usize = 512;
 
-/// A handle to one private tmux server, addressed by socket name.
+/// A handle to one private tmux server, addressed by socket name or path.
 #[derive(Debug, Clone)]
 pub struct TmuxHost {
     socket: String,
@@ -72,13 +72,22 @@ pub struct TmuxHost {
 }
 
 impl TmuxHost {
-    /// `config_path` is passed as `-f`; `None` means `/dev/null`, which
-    /// keeps the user's `~/.tmux.conf` out. The binary is `SWITCHBOARD_TMUX`
-    /// when set (a bundled copy, say), otherwise `tmux` from `PATH`.
+    /// `socket` is a name under tmux's default directory (`-L`) or, when it
+    /// contains `/`, a socket path (`-S`). A relative path is made absolute
+    /// here, because the attach command runs in the session's working
+    /// directory. `config_path` is passed as `-f`; `None` means `/dev/null`,
+    /// which keeps the user's `~/.tmux.conf` out. The binary is
+    /// `SWITCHBOARD_TMUX` when set (a bundled copy, say), otherwise `tmux`
+    /// from `PATH`.
     #[must_use]
-    pub fn new(socket_name: &str, config_path: Option<PathBuf>) -> Self {
+    pub fn new(socket: &str, config_path: Option<PathBuf>) -> Self {
+        let absolute = socket
+            .contains('/')
+            .then(|| std::path::absolute(socket).ok())
+            .flatten()
+            .and_then(|path| path.into_os_string().into_string().ok());
         Self {
-            socket: socket_name.to_owned(),
+            socket: absolute.unwrap_or_else(|| socket.to_owned()),
             config: config_path.unwrap_or_else(|| PathBuf::from("/dev/null")),
             bin: std::env::var_os("SWITCHBOARD_TMUX").map_or_else(locate_tmux, PathBuf::from),
         }
@@ -183,10 +192,22 @@ impl TmuxHost {
         }
     }
 
-    /// A `Command` for this server: `tmux -L <socket> -f <config> ...`.
+    /// The flag that addresses the socket: `-S` for a path, `-L` for a name.
+    fn socket_flag(&self) -> &'static str {
+        if self.socket.contains('/') {
+            "-S"
+        } else {
+            "-L"
+        }
+    }
+
+    /// A `Command` for this server: `tmux -L|-S <socket> -f <config> ...`.
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
-        cmd.arg("-L").arg(&self.socket).arg("-f").arg(&self.config);
+        cmd.arg(self.socket_flag())
+            .arg(&self.socket)
+            .arg("-f")
+            .arg(&self.config);
         // The server inherits this process's environment on first start,
         // and every pane inherits the server's. An app launched from the
         // Dock gets launchd's minimal PATH, so add the usual tool dirs.
@@ -502,7 +523,7 @@ impl ProcessHost for TmuxHost {
     fn attach_command(&self, id: &HostId) -> Vec<String> {
         vec![
             self.bin.to_string_lossy().into_owned(),
-            "-L".into(),
+            self.socket_flag().into(),
             self.socket.clone(),
             "-f".into(),
             self.config.to_string_lossy().into_owned(),
@@ -850,6 +871,57 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_path_is_passed_as_dash_s() {
+        let host = TmuxHost::new("/x/switchboard-test-s", None);
+        let attach = host.attach_command(&HostId("abc".into()));
+        assert_eq!(attach[1..3], ["-S", "/x/switchboard-test-s"]);
+        let cmd = host.command();
+        let path_flags: Vec<_> = cmd.get_args().take(2).collect();
+        assert_eq!(path_flags, ["-S", "/x/switchboard-test-s"]);
+
+        let named = TmuxHost::new("switchboard-test-n", None);
+        let name_flags: Vec<_> = named
+            .command()
+            .get_args()
+            .take(2)
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(name_flags, ["-L", "switchboard-test-n"]);
+    }
+
+    #[test]
+    fn a_relative_socket_path_is_made_absolute() {
+        let host = TmuxHost::new("tmp/switchboard-test-s", None);
+        let expected = std::env::current_dir()
+            .unwrap()
+            .join("tmp/switchboard-test-s");
+        let attach = host.attach_command(&HostId("abc".into()));
+        assert_eq!(Path::new(&attach[2]), expected);
+    }
+
+    #[test]
+    fn test_socket_lives_in_the_guard_folder_and_goes_with_it() {
+        let Some(s) = server() else { return };
+        let socket = PathBuf::from(&s.host.socket);
+        let folder = socket.parent().expect("socket in a folder").to_owned();
+        assert!(folder.join("tmux.conf").exists(), "{}", socket.display());
+        let id = HostId("sock".into());
+        s.host
+            .spawn(&SpawnSpec {
+                id: id.clone(),
+                cwd: std::env::temp_dir(),
+                command: Some(vec!["sleep".into(), "30".into()]),
+                env: Vec::new(),
+                scrollback: None,
+            })
+            .unwrap();
+        assert!(socket.exists(), "socket missing while a session runs");
+        drop(s);
+        assert!(!socket.exists(), "socket left after the guard dropped");
+        assert!(!folder.exists(), "folder left after the guard dropped");
+    }
+
+    #[test]
     fn command_carries_tool_dirs_and_a_utf8_locale() {
         let host = TmuxHost::new("switchboard-test-env", None);
         let cmd = host.command();
@@ -879,7 +951,9 @@ mod tests {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     /// A host on a fresh test socket whose server dies with the guard,
-    /// even when the test panics. `_dir` keeps the temp config alive.
+    /// even when the test panics. `_dir` holds the config and the socket;
+    /// `drop` runs before the fields drop, so the server is told to exit
+    /// before its folder, and with it the socket file, is removed.
     struct Server {
         host: TmuxHost,
         _dir: tempfile::TempDir,
@@ -893,9 +967,8 @@ mod tests {
 
     /// `None` when tmux is unusable here, so CI without tmux stays green.
     fn server() -> Option<Server> {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let socket = format!("switchboard-test-{}-{n}", std::process::id());
         let dir = tempfile::tempdir().expect("temp dir");
+        let socket = crate::adapters::fakes::test_tmux_socket(dir.path());
         let config = dir.path().join("tmux.conf");
         TmuxHost::write_default_config(&config).expect("write config");
         let host = TmuxHost::new(&socket, Some(config));
