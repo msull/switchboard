@@ -374,6 +374,9 @@ fn timeline_row(ui: &mut Ui, t: &TicketView, row: &TimelineRow, now: u64) {
                     let note = d.note.as_ref().map_or(String::new(), |n| format!(" — {n}"));
                     ui.label(theme::meta_text(ui, format!("→ {answer}{by}{note}")));
                 }
+                if let Some(line) = &d.fix_selection {
+                    ui.label(theme::meta_text(ui, line));
+                }
             }
             _ => {
                 ui.add(egui::Label::new(&row.text).wrap());

@@ -448,6 +448,14 @@ fn decide(ticket: &str, decision: &str, answer: &str, note: Option<&str>) -> Res
         "{ticket} {}: {answer} (the runner acts on it on its next pass){goes}",
         d.id
     );
+    if let Some(line) = t
+        .decisions
+        .iter()
+        .find(|x| x.id == d.id)
+        .and_then(|x| dispatch::review::answered_fix(&t, x))
+    {
+        say!("  {line}");
+    }
     Ok(())
 }
 
@@ -1440,6 +1448,13 @@ fn print_attempts(view: &dispatch_control::TicketView) -> Result<()> {
                 r.open_points,
                 nudged_clause(r.nudges.len())
             );
+            if let (Some(note), Some(line)) = (&r.fix_note, &r.fix_selection) {
+                say!(
+                    "      note: {}",
+                    note.split_whitespace().collect::<Vec<_>>().join(" ")
+                );
+                say!("      {line}");
+            }
         }
     }
     Ok(())

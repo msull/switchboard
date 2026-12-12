@@ -6722,6 +6722,29 @@ fn a_decision_answered_by_the_supervisor_says_so() {
     harness.get_by_label("→ frontend by supervisor");
 }
 
+/// An answered fix note's reading is drawn under the answer in the
+/// ticket's timeline.
+#[test]
+fn an_answered_fix_note_says_what_it_selects_in_the_timeline() {
+    let (mut harness, _) = harness();
+    let mut status = dispatch_status();
+    let d = &mut status.tickets[0].decisions[0];
+    d.state = "answered".into();
+    d.answer = Some("fix".into());
+    d.answered_by = Some("user".into());
+    d.note = Some("take points 1 and 3".into());
+    d.fix_selection = Some("fix note selects points 1, 3 of 5".into());
+    harness
+        .state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(status)));
+    harness
+        .state_mut()
+        .dispatch(AppAction::ShowTicket("t1".into()));
+    harness.run_steps(2);
+    harness.get_by_label("→ fix by user — take points 1 and 3");
+    harness.get_by_label("fix note selects points 1, 3 of 5");
+}
+
 /// Close is behind a confirmation that names the paths the runner says
 /// it removes; only the dialog's button sends the call, and Cancel
 /// sends nothing.

@@ -39,6 +39,10 @@ pub struct TicketDecision {
     /// left out when none, so a reader of an older host sees the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// For a review's `fix` or `more` answered with a note, which points
+    /// the note selects, or that all pass; left out when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_selection: Option<String>,
 }
 
 /// Where a note given with `answer` goes: the stages that read it, or
@@ -100,6 +104,7 @@ impl From<&DecisionView> for TicketDecision {
                 })
                 .collect(),
             head: d.head.clone(),
+            fix_selection: d.fix_selection.clone(),
         }
     }
 }

@@ -65,18 +65,7 @@ pub fn selected(note: &str, count: u32) -> Selection {
     let mut every = false;
     for clause in clauses(&note.to_lowercase()) {
         let ws = words(&clause);
-        let names_points = ws
-            .iter()
-            .any(|w| w.starts_with("point") || matches!(w.as_str(), "everything" | "all"))
-            || ws.split_first().is_some_and(|(first, rest)| {
-                VERBS.contains(&first.as_str())
-                    && rest.iter().all(|w| {
-                        numbers(w).is_some()
-                            || NEGATIVE.contains(&w.as_str())
-                            || JOINERS.contains(&w.as_str())
-                    })
-            });
-        if !names_points {
+        if !names_points(&ws) {
             continue;
         }
         let numbered = ws.iter().any(|w| numbers(w).is_some());
@@ -115,6 +104,95 @@ pub fn selected(note: &str, count: u32) -> Selection {
     } else {
         Selection::Selected(chosen)
     }
+}
+
+/// The numbers above `count` that `note` names in clauses about points,
+/// ascending and without repeats. Doubt and negatives do not matter
+/// here, so unlike `selected` this reads past `DOUBT` words and a
+/// trailing `?`: "take 1, 12 or maybe 3" still names 12, which no round
+/// of 10 points has.
+#[must_use]
+pub fn beyond(note: &str, count: u32) -> Vec<u32> {
+    let mut out = BTreeSet::new();
+    for clause in clauses(&note.to_lowercase()) {
+        let ws: Vec<String> = words(&clause)
+            .iter()
+            .map(|w| w.trim_end_matches('?').to_owned())
+            .filter(|w| !DOUBT.contains(&w.as_str()))
+            .collect();
+        if !names_points(&ws) {
+            continue;
+        }
+        for w in &ws {
+            if let Some(ns) = numbers(w) {
+                out.extend(ns.into_iter().filter(|n| *n > count));
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The words of `note` shaped like a file or directory, from clauses
+/// with no negative word (as `allows` reads them), in the note's order
+/// and without repeats. Only the shape is read, since the fix commit's
+/// files do not exist yet: a word ending in `/`, a dot file such as
+/// `.gitignore`, or a name with an extension that holds a letter. An
+/// extensionless name such as `Makefile` looks like prose and is left
+/// out, though `allows` may still let a fix touch it.
+#[must_use]
+pub fn named_files(note: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for clause in clauses(note) {
+        let ws = words(&clause);
+        if ws
+            .iter()
+            .any(|w| NEGATIVE.contains(&w.to_lowercase().as_str()))
+        {
+            continue;
+        }
+        for w in ws {
+            if file_shaped(&w) && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a word reads as a path: see `named_files`.
+fn file_shaped(w: &str) -> bool {
+    if w.contains("://") || matches!(w.to_lowercase().as_str(), "e.g" | "i.e") {
+        return false;
+    }
+    if w.len() > 1 && w.ends_with('/') {
+        return true;
+    }
+    let last = w.rsplit('/').next().unwrap_or(w);
+    if last.starts_with('.') && last.chars().any(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    last.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// Whether a clause's words name points: a `point` word, `everything`
+/// or `all`, or a verb from `VERBS` followed only by numbers,
+/// negatives and `JOINERS`.
+fn names_points(ws: &[String]) -> bool {
+    ws.iter()
+        .any(|w| w.starts_with("point") || matches!(w.as_str(), "everything" | "all"))
+        || ws.split_first().is_some_and(|(first, rest)| {
+            VERBS.contains(&first.as_str())
+                && rest.iter().all(|w| {
+                    numbers(w).is_some()
+                        || NEGATIVE.contains(&w.as_str())
+                        || JOINERS.contains(&w.as_str())
+                })
+        })
 }
 
 /// Whether `note` lets a fix commit touch `path`: a clause with no
@@ -295,6 +373,39 @@ mod tests {
         let twins = ["a/mod.rs".to_owned(), "b/mod.rs".to_owned()];
         assert!(!allows("also update mod.rs", "a/mod.rs", &twins));
         assert!(allows("also update a/mod.rs", "a/mod.rs", &twins));
+    }
+
+    #[test]
+    fn beyond_lists_the_numbers_past_the_count_in_points_clauses() {
+        assert_eq!(beyond("take points 1 and 12", 10), vec![12]);
+        assert_eq!(beyond("points 9-12, and 3", 10), vec![11, 12]);
+        assert_eq!(beyond("take points 1, 12 or maybe 3", 10), vec![12]);
+        assert_eq!(beyond("take 1, 12 or maybe 3", 10), vec![12]);
+        assert_eq!(beyond("take 1 and 12?", 10), vec![12]);
+        assert_eq!(beyond("fix the 12 failing tests", 10), Vec::<u32>::new());
+        assert_eq!(beyond("points 1 and 3", 10), Vec::<u32>::new());
+        assert_eq!(beyond("points 12; skip 12", 10), vec![12]);
+    }
+
+    #[test]
+    fn named_files_lists_path_shaped_words_of_positive_clauses() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(named_files("also update c.rs"), s(&["c.rs"]));
+        assert_eq!(
+            named_files("you may edit src/auth/ as needed"),
+            s(&["src/auth/"])
+        );
+        assert_eq!(named_files("add it to .gitignore"), s(&[".gitignore"]));
+        assert_eq!(named_files("do not touch d.rs; update c.rs"), s(&["c.rs"]));
+        assert!(named_files("fix and/or test it").is_empty());
+        assert!(named_files("tidy it, e.g. the imports").is_empty());
+        assert!(named_files("bump to 1.5").is_empty());
+        assert!(named_files("see https://example.com/a.html").is_empty());
+        assert!(named_files("update the Makefile").is_empty());
+        assert_eq!(
+            named_files("touch `src/lib.rs` and src/lib.rs too."),
+            s(&["src/lib.rs"])
+        );
     }
 
     #[test]

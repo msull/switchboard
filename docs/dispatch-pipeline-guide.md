@@ -335,7 +335,9 @@ points 1 and 3; skip the rest"` gives the fixer only those points, and
 the note opens its prompt. The points left out are closed, listed in
 the next round under "Left out by the fix note". A note in doubt ("1
 and 3 or maybe 2") passes every point and still reaches the fixer
-verbatim. On a ticket of someone else's pull requests, a fix commit
+verbatim. `decide`, `show`, the `answered` event and the ticket page
+say which points the note selected, or that all were passed. On a
+ticket of someone else's pull requests, a fix commit
 that touches a file the review did not read fails the round, naming
 the file, unless the note names it ("also update CHANGELOG.md"); the
 question offers `accept` to keep the commit. Dispatch never resets it:

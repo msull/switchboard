@@ -508,7 +508,7 @@ What a note does depends on the answer it is given with:
 | `recheck` on `refresh` or a merge decision | reaches only a rebaser, and only if a conflict starts one: the refresh's when the bring-up stops, or the pull request's when the provider reads it as conflicting; it opens that rebaser's prompt. A clean rebase reads nothing. A `refresh` question names no lane, so any lane's rebaser may read it. Refused when the pipeline has no `rebaser`, `max_rebases` is 0, or a merge decision's `recheck` cannot go back through its `pr-checks` stage (an agent stage lies between) |
 | `revise` on `finalize` | is the objection the planner gets |
 | `rerun` on any decision | goes into the rerun or send-back's prompt |
-| `fix`, `accept`, `more` on a review | scopes the fix pass |
+| `fix`, `accept`, `more` on a review | scopes the fix pass; on `fix` or `more` a note can select points by number (`take points 1 and 3`), a doubtful one (`1 and 3 or maybe 2`) passes all of them, and `decide` prints which it read: `fix note selects points 1, 3 of 5` or `fix note names no clear selection: all 5 points passed` |
 | `park` | is saved; no agent reads it |
 | `lanes`, `check`, `keep`, `accept` on `rerun`, `recheck` on `pr` or `base`, `reuse`, `fresh`, `rewrite` and `accept` on `message`, `retry`, `relaunch`, `wait`, `released` | is refused (exit 64): nothing reads it. On `pr` the refusal names `dispatch restart <ticket> <stage> --keep --note <text>`, which does send a note to an agent |
 
