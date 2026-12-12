@@ -6535,6 +6535,28 @@ Known gaps:
 - Names are not unique; a line resolves a duplicate to the first.
 - No line sets the session view's pane widths.
 
+## Service shell and PATH (2026-12-12)
+
+The pipeline guide says what starts a service (a non-interactive login
+shell, which must be POSIX-compatible) and what starts `setup`, command
+gates, command reviewers and `before` (no login shell, the runner's
+environment), with the in-command fix for a version manager and,
+under `confine`, the `writable` entry fnm needs
+(`spikes/20261212-0854-service-shell-path`). No code changed.
+
+Known gaps:
+
+- No per-lane `init` command: the line is written in each command that
+  needs it.
+- A service that exits at once reads `the service exited` with a
+  `ready` probe. Without one, a single `serve` table can show nothing
+  and a process of a list reads `<name> exited`. The pane's message is
+  never on the ticket.
+- fish as the login shell cannot run a service.
+- The exit 127 text does not cover a missing first word of `argv`.
+- A confined command whose `fnm env` cannot write its link still
+  passes that step; only the guide and the command's output say why.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
