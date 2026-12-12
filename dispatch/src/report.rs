@@ -859,6 +859,7 @@ mod tests {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: 20_000,
         });
         let mut merge = attempt("merge", 1, AttemptKind::GateOnly, 20_000, 30_000);

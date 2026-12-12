@@ -2007,7 +2007,12 @@ park`, and `keep` completes the review at the reviewed head with the
 history as it is, once the head, the checks and a clean tree say it may.
 A `one` fold takes the message and author of the last commit no fix
 round made that is not a `fixup!` or `squash!` commit, so a spike's
-commit no longer leads; this project's pipeline folds with `one`. The
+commit no longer leads; this project's pipeline folds with `one`. A
+later `one` fold of the same context keeps the commit an earlier one
+left leading, known by its author name, email and raw date, which a
+bring-up's rebase keeps (dispatch `RECORD_VERSION` 40, a rewrite's
+`author`; spike `20261212-1019-rebase-identity`), so a rerun from
+`try` no longer takes the rerun commit's message. The
 agent stage right after a review that folds to `one`, or folds with a
 stage declared `keeps_commit`, counts the branch's commits in the lane
 before its agent starts and fails with `rerun | park`, listing each,

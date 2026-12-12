@@ -44,6 +44,10 @@ pub struct Commit {
     pub parents: u32,
     /// The whole message; its first line is the subject.
     pub message: String,
+    /// `name <email> date`, the date raw: what a rebase keeps while it
+    /// changes the sha, so a later fold can know a commit an earlier one
+    /// left. Empty when unknown.
+    pub author: String,
 }
 
 impl Commit {
@@ -128,15 +132,23 @@ pub fn fold_plan(
 }
 
 /// The one-commit plan: every commit in one group, with the message and
-/// author of the last commit that no fix round made and that is not a
-/// `fixup!` or `squash!` commit (the first when every one is). The last,
-/// not the first, leads because a spike's commit can precede the
+/// author of the lead. The lead is the oldest commit whose `author` is
+/// in `folded`, the commits earlier `one` folds of the branch left: a
+/// rerun's later commits fold under the message that fold kept. With
+/// none, it is the last commit that no fix round made and that is not
+/// a `fixup!` or `squash!` commit (the first when every one is); the
+/// last, not the first, because a spike's commit can precede the
 /// implementation's. Each `squash!` body is appended as [`fold_plan`]
 /// appends it.
 ///
 /// # Errors
 /// A merge (or a root) among `commits`.
-pub fn one_plan(commits: &[Commit], base: &str, ranges: &[(String, String)]) -> Result<Vec<Group>> {
+pub fn one_plan(
+    commits: &[Commit],
+    base: &str,
+    ranges: &[(String, String)],
+    folded: &[String],
+) -> Result<Vec<Group>> {
     refuse_merges(commits, base)?;
     let Some(first) = commits.first() else {
         return Ok(Vec::new());
@@ -144,10 +156,16 @@ pub fn one_plan(commits: &[Commit], base: &str, ranges: &[(String, String)]) -> 
     let anchors = fix_anchors(commits, base, ranges);
     let lead = commits
         .iter()
-        .zip(&anchors)
-        .rev()
-        .find(|(c, a)| a.is_none() && autosquash_target(c.subject()).is_none())
-        .map_or(first, |(c, _)| c);
+        .find(|c| !c.author.is_empty() && folded.contains(&c.author))
+        .or_else(|| {
+            commits
+                .iter()
+                .zip(&anchors)
+                .rev()
+                .find(|(c, a)| a.is_none() && autosquash_target(c.subject()).is_none())
+                .map(|(c, _)| c)
+        })
+        .unwrap_or(first);
     let mut message = lead.message.clone();
     for c in commits.iter().filter(|c| c.sha != lead.sha) {
         if autosquash_target(c.subject()).is_some_and(|(_, squash)| squash) {
@@ -395,6 +413,7 @@ mod tests {
             sha: sha.to_owned(),
             parents: 1,
             message: message.to_owned(),
+            author: String::new(),
         }
     }
 
@@ -504,8 +523,11 @@ mod tests {
         let mut merge = c("mmmm1", "Merge main");
         merge.parents = 2;
         let commits = [c("aaaa1", "A"), merge];
-        for plan in [fold_plan, one_plan] {
-            let e = plan(&commits, "base0000", &[]).unwrap_err().to_string();
+        for e in [
+            fold_plan(&commits, "base0000", &[]),
+            one_plan(&commits, "base0000", &[], &[]),
+        ] {
+            let e = e.unwrap_err().to_string();
             assert_eq!(
                 e,
                 "commit mmmm1 is a merge; the commits since base0000 cannot be folded"
@@ -520,20 +542,20 @@ mod tests {
             c("aaaa1", "A\n\nwhy A"),
             c("bbbb2", "B"),
         ];
-        let groups = one_plan(&commits, "base", &[r("base", "pppp1")]).unwrap();
+        let groups = one_plan(&commits, "base", &[r("base", "pppp1")], &[]).unwrap();
         assert_eq!(picks(&groups), [vec!["pppp1", "aaaa1", "bbbb2"]]);
         assert_eq!(groups[0].message, "B");
         assert_eq!(groups[0].author_of, "bbbb2");
         // Every commit a fix: the first one's.
-        let groups = one_plan(&commits, "base", &[r("base", "bbbb2")]).unwrap();
+        let groups = one_plan(&commits, "base", &[r("base", "bbbb2")], &[]).unwrap();
         assert_eq!(groups[0].author_of, "pppp1");
         // One commit, or none: nothing to replay.
         let single = [c("aaaa1", "A")];
         assert!(is_identity(
             &single,
-            &one_plan(&single, "base", &[]).unwrap()
+            &one_plan(&single, "base", &[], &[]).unwrap()
         ));
-        assert!(one_plan(&[], "base", &[]).unwrap().is_empty());
+        assert!(one_plan(&[], "base", &[], &[]).unwrap().is_empty());
         assert!(is_identity(&[], &[]));
     }
 
@@ -548,7 +570,7 @@ mod tests {
             c("ffff1", "fixup! Implement the thing"),
         ];
         let ranges = [r("impl1", "ffff1")];
-        let groups = one_plan(&commits, "base", &ranges).unwrap();
+        let groups = one_plan(&commits, "base", &ranges, &[]).unwrap();
         assert_eq!(picks(&groups), [vec!["spik1", "impl1", "ffff1"]]);
         assert_eq!(groups[0].message, "Implement the thing\n\nwhy");
         assert_eq!(groups[0].author_of, "impl1");
@@ -564,13 +586,75 @@ mod tests {
         ];
         // The plain fix came from a round; the autosquash commits from
         // no recorded round at all.
-        let groups = one_plan(&commits, "base", &[r("ssss1", "pppp1")]).unwrap();
+        let groups = one_plan(&commits, "base", &[r("ssss1", "pppp1")], &[]).unwrap();
         assert_eq!(groups[0].author_of, "aaaa1");
         assert_eq!(groups[0].message, "A\n\nwhy A\n\nsquash body");
         // Every commit an autosquash or a fix: the first one's.
         let only = [c("ffff1", "fixup! A"), c("pppp1", "plain fix")];
-        let groups = one_plan(&only, "base", &[r("ffff1", "pppp1")]).unwrap();
+        let groups = one_plan(&only, "base", &[r("ffff1", "pppp1")], &[]).unwrap();
         assert_eq!(groups[0].author_of, "ffff1");
+    }
+
+    fn by(sha: &str, message: &str, author: &str) -> Commit {
+        Commit {
+            author: author.to_owned(),
+            ..c(sha, message)
+        }
+    }
+
+    /// #566: the commit an earlier `one` fold left, under the sha a
+    /// bring-up gave it, then a rerun's plain commit: the fold keeps the
+    /// earlier message; with no earlier fold the rerun's commit leads.
+    #[test]
+    fn one_keeps_the_message_of_the_commit_an_earlier_fold_left() {
+        let x = "x <x@example.invalid> 1700000000 -0800";
+        let commits = [
+            by("aaaa2", "Do the thing (#428)\n\nwhy", x),
+            by(
+                "bbbb1",
+                "rerun: tweak",
+                "y <y@example.invalid> 1700000500 -0800",
+            ),
+        ];
+        let groups = one_plan(&commits, "base", &[], &[x.to_owned()]).unwrap();
+        assert_eq!(picks(&groups), [vec!["aaaa2", "bbbb1"]]);
+        assert_eq!(groups[0].message, "Do the thing (#428)\n\nwhy");
+        assert_eq!(groups[0].author_of, "aaaa2");
+        let groups = one_plan(&commits, "base", &[], &[]).unwrap();
+        assert_eq!(groups[0].message, "rerun: tweak");
+        assert_eq!(groups[0].author_of, "bbbb1");
+    }
+
+    /// A spike's commit before the recognised one does not lead; a later
+    /// `squash!` adds its body and a `fixup!` adds nothing.
+    #[test]
+    fn one_keeps_the_recognised_commit_after_a_spike_and_appends_squash_bodies() {
+        let x = "x <x@example.invalid> 1700000000 -0800";
+        let commits = [
+            by("spik1", "Spike: measure", "s <s@example.invalid> 1 +0000"),
+            by("aaaa2", "Do the thing", x),
+            by(
+                "ssss1",
+                "squash! Do the thing\n\nsquash body",
+                "y <y@e> 2 +0000",
+            ),
+            by(
+                "ffff1",
+                "fixup! Do the thing\n\nfixup body",
+                "y <y@e> 3 +0000",
+            ),
+            by("pppp1", "plain", "y <y@e> 4 +0000"),
+        ];
+        let groups = one_plan(&commits, "base", &[], &[x.to_owned()]).unwrap();
+        assert_eq!(groups[0].author_of, "aaaa2");
+        assert_eq!(groups[0].message, "Do the thing\n\nsquash body");
+    }
+
+    #[test]
+    fn an_empty_author_is_never_recognised() {
+        let commits = [c("aaaa1", "A"), c("bbbb2", "B")];
+        let groups = one_plan(&commits, "base", &[], &[String::new()]).unwrap();
+        assert_eq!(groups[0].author_of, "bbbb2");
     }
 
     #[test]
@@ -578,7 +662,7 @@ mod tests {
         // The fixer's commit is the branch's first: its round opened at
         // the base.
         let commits = [c("pppp1", "plain fix"), c("aaaa1", "A")];
-        let groups = one_plan(&commits, "base", &[r("base", "pppp1")]).unwrap();
+        let groups = one_plan(&commits, "base", &[r("base", "pppp1")], &[]).unwrap();
         assert_eq!(picks(&groups), [vec!["pppp1", "aaaa1"]]);
         assert_eq!(groups[0].author_of, "aaaa1");
     }

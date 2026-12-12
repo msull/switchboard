@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 39;
+pub const RECORD_VERSION: u32 = 40;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -687,6 +687,12 @@ pub fn migrate(mut value: Value) -> Value {
         // them must refuse the record, or a ticket taken on another base
         // would be refreshed, diffed and merged against the default
         // branch.
+        //
+        // 39 to 40: a rewrite gains `author`, absent from its serde
+        // default: a fold made before reads as unrecognised, and a later
+        // `one` fold takes its lead as before. Nothing is transformed. A
+        // build that would drop it must refuse the record, or a rerun's
+        // fold would take the later commit's message again.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1297,6 +1303,7 @@ mod tests {
             skipped: None,
             stale: Vec::new(),
             message: None,
+            author: None,
             at_ms: 3000,
         });
         write_ticket(&path, &t).unwrap();
@@ -1926,6 +1933,29 @@ mod tests {
         // An empty map is not written, so the record reads as before.
         write_ticket(&path, &t).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("\"bases\""));
+    }
+
+    #[test]
+    fn a_version_thirty_nine_rewrite_reads_with_no_author() {
+        let rewrite = r#"{"mode": "one", "before": "fix00002", "after": "fold0001", "from": 4, "to": 1, "at_ms": 3000}"#;
+        let attempt = format!(
+            r#"{{"stage": "review-code", "n": 1, "context": "backend", "kind": "review", "state": "complete", "project": null, "session": null, "run": null, "artifacts": {{}}, "settle": {{}}, "stop_at_ms": null, "head": "fold0001", "carried_from": null, "rework": null, "rewrite": {rewrite}, "started_ms": 1000, "ended_ms": 2000}}"#
+        );
+        let text = TICKET_V0
+            .replacen('{', "{\n  \"version\": 39,", 1)
+            .replacen(
+                r#""attempts": [],"#,
+                &format!(r#""attempts": [{attempt}],"#),
+                1,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, text).unwrap();
+        let t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        let r = t.attempts[0].rewrite.as_ref().unwrap();
+        assert_eq!(r.after.as_deref(), Some("fold0001"));
+        assert_eq!(r.author, None);
     }
 
     #[test]

@@ -1,0 +1,20 @@
+before (A = the folded commit)
+  ea22738 a <a@example.invalid> 1700000000 -0800 | Plan subject (#1)
+  17853b3 c <c@example.invalid> 1797070816 -0800 | rerun commit B
+  oldest body: Plan subject (#1)//body line//
+after a clean rebase
+  c8e8d27 a <a@example.invalid> 1700000000 -0800 | Plan subject (#1)
+  3f65a0f c <c@example.invalid> 1797070816 -0800 | rerun commit B
+  oldest body: Plan subject (#1)//body line//
+conflict rebase exit: 1
+continue exit: 0
+after a resolved conflict
+  38f6ded a <a@example.invalid> 1700000000 -0800 | Plan subject (#1)
+  2b9c347 c <c@example.invalid> 1797070816 -0800 | rerun commit B
+  oldest body: Plan subject (#1)//body line//
+old A still readable by sha: 1700000000 -0800 | Plan subject (#1)
+after commit --amend -m
+  b324dfa a <a@example.invalid> 1700000000 -0800 | reworded by hand
+  oldest body: reworded by hand//
+old A after expire+prune: fatal: git cat-file: could not get object info
+git version 2.54.0 (Apple Git-157)

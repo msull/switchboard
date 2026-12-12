@@ -1711,7 +1711,8 @@ impl Repo for GitCli {
         let out = output(git_in(dir).args([
             "log",
             "--reverse",
-            "--format=%H%x00%P%x00%B%x1e",
+            "--date=raw",
+            "--format=%H%x00%P%x00%an <%ae> %ad%x00%B%x1e",
             &format!("{base}..{head}"),
         ]))?;
         Ok(parse_log(&out))
@@ -1969,20 +1970,23 @@ fn commit_tree(
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The commits in `git log --format=%H%x00%P%x00%B%x1e` output.
+/// The commits in `git log --date=raw
+/// --format=%H%x00%P%x00%an <%ae> %ad%x00%B%x1e` output.
 fn parse_log(text: &str) -> Vec<Commit> {
     text.split('\x1e')
         .map(|entry| entry.trim_start_matches('\n'))
         .filter(|entry| !entry.is_empty())
         .filter_map(|entry| {
-            let mut fields = entry.splitn(3, '\0');
+            let mut fields = entry.splitn(4, '\0');
             let sha = fields.next()?.trim().to_owned();
             let parents = fields.next()?.split_whitespace().count();
+            let author = fields.next()?.trim().to_owned();
             let message = fields.next().unwrap_or("").trim().to_owned();
             Some(Commit {
                 sha,
                 parents: u32::try_from(parents).unwrap_or(u32::MAX),
                 message,
+                author,
             })
         })
         .collect()
@@ -5116,7 +5120,7 @@ mod tests {
         let tree_before = cli.tree(&wt, "HEAD").unwrap();
         let commits = cli.commits(&wt, &base, &head).unwrap();
         let ranges = [(a.clone(), head.clone())];
-        let groups = crate::history::one_plan(&commits, &base, &ranges).unwrap();
+        let groups = crate::history::one_plan(&commits, &base, &ranges, &[]).unwrap();
         let after = cli.replay(&wt, &base, &groups).unwrap();
         cli.set_head(&wt, &after, &head).unwrap();
         let count = sh(&wt, &["rev-list", "--count", &format!("{base}..HEAD")]);
@@ -5127,6 +5131,80 @@ mod tests {
             sh(&wt, &["log", "-1", "--format=%an <%ae> %ad", &a])
         );
         assert_eq!(cli.tree(&wt, "HEAD").unwrap(), tree_before);
+    }
+
+    /// #566: a `one` fold's commit, rebased onto a moved base (a new
+    /// sha), then a rerun's plain commit: the next fold, told the author
+    /// read before the rebase, keeps the earlier message and author.
+    #[test]
+    fn the_real_git_keeps_an_earlier_folds_commit_leading_after_a_rebase() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        let a = commit(
+            &wt,
+            "a",
+            "a1\n",
+            &[
+                "--author",
+                "Ann <ann@example.com>",
+                "--date",
+                "1700000000 -0800",
+                "-m",
+                "A (#428)",
+                "-m",
+                "why A",
+            ],
+        );
+        let f = commit(&wt, "a", "a2\n", &["--fixup", &a]);
+        let mut cli = GitCli::default();
+        let commits = cli.commits(&wt, &base, &f).unwrap();
+        let groups = crate::history::one_plan(&commits, &base, &[(a, f.clone())], &[]).unwrap();
+        let folded = cli.replay(&wt, &base, &groups).unwrap();
+        cli.set_head(&wt, &folded, &f).unwrap();
+        let author = cli.commits(&wt, &base, &folded).unwrap()[0].author.clone();
+        assert_eq!(author, "Ann <ann@example.com> 1700000000 -0800");
+        // The base moves and the branch is brought up to it.
+        sh(&wt, &["checkout", "-q", "--detach", &base]);
+        let onto = commit(&wt, "m", "m1\n", &["-m", "moved"]);
+        sh(&wt, &["checkout", "-q", "dispatch/1-x"]);
+        sh(&wt, &["rebase", "-q", "--merge", &onto]);
+        let rebased = cli.head(&wt).unwrap();
+        assert_ne!(rebased, folded, "the rebase gave it another sha");
+        let head = commit(
+            &wt,
+            "b",
+            "b1\n",
+            &["--author", "Bob <bob@example.com>", "-m", "B"],
+        );
+        let commits = cli.commits(&wt, &onto, &head).unwrap();
+        let groups =
+            crate::history::one_plan(&commits, &onto, &[], std::slice::from_ref(&author)).unwrap();
+        assert_eq!(groups[0].author_of, rebased);
+        let after = cli.replay(&wt, &onto, &groups).unwrap();
+        cli.set_head(&wt, &after, &head).unwrap();
+        let count = sh(&wt, &["rev-list", "--count", &format!("{onto}..HEAD")]);
+        assert_eq!(count.trim(), "1");
+        assert_eq!(
+            sh(&wt, &["log", "-1", "--format=%B"]).trim(),
+            "A (#428)\n\nwhy A"
+        );
+        assert_eq!(
+            sh(&wt, &["log", "-1", "--date=raw", "--format=%an <%ae> %ad"]).trim(),
+            author
+        );
+    }
+
+    /// The summary the inspect question shows names every commit's
+    /// subject since the base, not only the last.
+    #[test]
+    fn the_summary_lists_every_subject_since_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        commit(&wt, "a", "a1\n", &["-m", "First subject"]);
+        commit(&wt, "b", "b1\n", &["-m", "Second subject"]);
+        let summary = GitCli::default().summary(&wt, &base).unwrap();
+        assert!(summary.contains("First subject"), "{summary}");
+        assert!(summary.contains("Second subject"), "{summary}");
     }
 
     #[test]
