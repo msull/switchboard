@@ -1178,6 +1178,17 @@ fn window_size(w: &str, h: &str) -> Result<(i32, i32), String> {
         .ok_or_else(|| "window-size <w> <h>".to_owned())
 }
 
+/// The request from a `screenshot <file>` line. Every line runs before
+/// the first frame, so a second one would take the same picture.
+fn screenshot(app: &SwitchboardApp, path: &str) -> Result<crate::screenshot::Pending, String> {
+    if app.ui_state.screenshot.is_some() {
+        return Err("one screenshot line per script".into());
+    }
+    let path = PathBuf::from(path);
+    crate::screenshot::check_path(&path)?;
+    Ok(crate::screenshot::Pending::new(path))
+}
+
 fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         ["add-project", name, root] => app.dispatch(AppAction::AddProject {
@@ -1222,6 +1233,8 @@ fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         ["side-position", at] => app.dispatch(AppAction::SetSideLeft(*at == "left")),
         ["terminal", on] => app.ui_state.terminal_open = *on == "on",
         ["window-size", w, h] => app.ui_state.window_size = Some(window_size(w, h)?),
+        ["screenshot", path] => app.ui_state.screenshot = Some(screenshot(app, path)?),
+        ["screenshot", ..] => return Err("screenshot <file>".into()),
         ["select-file", p, rel] => {
             let (id, root) = project(app, p)?;
             app.ui_state.files.entry(id).or_default().selected = Some(root.join(rel));

@@ -7054,6 +7054,56 @@ Known gaps:
 - A reviewer can raise a skipped matter again under a new id.
 - No real fixer run has shown the line is written.
 
+## A screenshot drawn by the app (2026-12-12)
+
+Built (#527, spike `20261212-1453-screenshot-locked`): a
+`SWITCHBOARD_SCRIPT` line `screenshot <file>` writes the main window's
+own rendered frame to a PNG. With the screen locked and the display
+asleep, a test instance captured its window through
+`Context::request_screenshot`, reading its own texture: no screen,
+grant or second process.
+
+No record, action, effect or port: like `window-size`, the request is
+transient UI state (`UiState::screenshot`, a `screenshot::Pending`), a
+relaunch does not repeat it, and the PNG is the only trace. The line
+refuses at once a relative path (`~` included; a launchd job's working
+directory is not relied on), a missing parent folder, a `.claude` or
+`.switchboard` component (any case, in the path as written or its
+parent's real path, so a test instance cannot write into a project it
+does not know), and a second `screenshot` line, since every line runs
+before the first frame.
+
+eframe paints nothing for a minimized or covered window unless asked,
+and egui-wgpu hands a capture over only when a later paint submits to
+the GPU queue: the one paint a pending screenshot forces takes the
+picture and never delivers it. So `screenshot::pass` sends
+`ViewportCommand::RequestPaintWhileHidden` on every call while a picture
+is pending, and runs from `App::logic`, never `ui`, which such a window
+may not run. It sends the request `SETTLE` (3 s) after the first pass that follows a
+drawn frame, because a request inside the 1.5 s launch hold captures
+the window before it reaches its size and still reports success; it
+asks for a repaint, as egui does not repaint for the reply. The reply
+is written on the frame thread with `Color32::to_srgba_unmultiplied`
+and the `image` crate to a new temporary sibling that is renamed over
+the target, so a waiter never reads half a file. At `DEADLINE` (10 s
+after the first pass, asked or not) the line gives up and drops the
+receiver, so a late frame writes nothing. stderr names the path; the
+log file keeps the outcome without it.
+
+Known gaps:
+
+- Main window only: pop-outs are not captured (in egui 0.37.0 a
+  screenshot of an immediate viewport never completes).
+- One picture per run, taken once; slower work the script started may
+  not have finished.
+- A minimized window gives its picture (measured locked). A window
+  covered on an unlocked screen, one minimized there and an app hidden
+  with Cmd+H were not run; with no picture, each ends in the timeout.
+- The picture has no title bar or shadow; `screencapture -l` stays the
+  way to get them, with its own screen and grant needs.
+- Only a debug build on a 1x display was run; on a 2x display the
+  picture is expected in physical pixels.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

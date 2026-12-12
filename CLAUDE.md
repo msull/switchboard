@@ -169,11 +169,14 @@ rollout id).
 There is no keystroke injection. Put the running app into a state with
 `SWITCHBOARD_SCRIPT=<file>` (one action per line, see `src/script.rs`)
 while `SWITCHBOARD_DATA_DIR` and `SWITCHBOARD_TMUX_SOCKET` point at test
-locations, then screenshot the window with `screencapture -l <window
-id>`. Keep the data dir path short: the wake socket path has a 104-byte
-limit. Hook events can be injected by running `switchboard-hook <EventName>`
-by hand with the hook JSON on stdin and `SWITCHBOARD_RECORD_ID` and
-`SWITCHBOARD_DATA_DIR` set, for example
+locations, then screenshot the window: a script line `screenshot <full
+path>` makes the app write its own main window to a PNG (no screen or
+grant needed; set `DISPATCH_DATA_DIR` too, or the picture can show real
+tickets), or use `screencapture -l <window id>`. Keep the data dir path
+short: the wake socket path has a 104-byte limit. Hook events can be
+injected by running `switchboard-hook <EventName>` by hand with the hook
+JSON on stdin and `SWITCHBOARD_RECORD_ID` and `SWITCHBOARD_DATA_DIR`
+set, for example
 `echo '{"error":"rate_limit"}' | switchboard-hook StopFailure` or
 `echo '{"tool_name":"AskUserQuestion"}' | switchboard-hook PermissionRequest`.
 

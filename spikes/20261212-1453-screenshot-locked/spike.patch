@@ -1,0 +1,149 @@
+diff --git a/src/app.rs b/src/app.rs
+index c50f6c4..8fe71cc 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -2019,6 +2019,7 @@ impl eframe::App for SwitchboardApp {
+     /// window raises they ask for) lives here rather than in `ui`.
+     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+         self.host_work.wake(ctx);
++        spike::logic(self.ui_state.spike_shot.as_deref(), ctx);
+         // `take` swaps in `false` and returns the old value, so the flag
+         // means "since the previous `logic`".
+         let visible = std::mem::take(&mut self.shown.ui_ran);
+@@ -2087,6 +2088,7 @@ impl eframe::App for SwitchboardApp {
+             ui.ctx().request_repaint();
+         }
+         crate::ui::draw(self, ui);
++        spike::ui(self.ui_state.spike_shot.as_deref(), ui.ctx());
+         // A click drawn just now can have started a read, after this
+         // frame's `logic` looked.
+         if self.conversations.any_reading() {
+@@ -7254,3 +7256,84 @@ mod tests {
+         );
+     }
+ }
++
++/// Spike only: request one screenshot and report what happened.
++mod spike {
++    use std::path::Path;
++    use std::sync::Mutex;
++    use std::time::{Duration, Instant};
++
++    #[derive(Default)]
++    struct State { start: Option<Instant>, logic: u32, ui: u32, asked: Option<(Instant, u32, u32)>, done: bool, counts: (u32, u32) }
++    static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++    fn var(name: &str, default: &str) -> String { std::env::var(name).unwrap_or_else(|_| default.into()) }
++
++    fn info(ctx: &egui::Context) -> String {
++        ctx.input(|i| { let v = i.viewport(); format!("occluded={:?} minimized={:?} focused={:?} ppp={} inner={:?}", v.occluded, v.minimized, v.focused, i.pixels_per_point(), v.inner_rect.map(|r| r.size())) })
++    }
++
++    pub fn logic(path: Option<&Path>, ctx: &egui::Context) {
++        let Some(path) = path else { return };
++        let mut guard = STATE.lock().unwrap();
++        let s = guard.get_or_insert_with(State::default);
++        let start = *s.start.get_or_insert_with(Instant::now);
++        s.logic += 1;
++        s.counts.0 = s.logic;
++        if s.logic == 1 {
++            eprintln!("SPIKE first logic: {}", info(ctx));
++            match var("SPIKE_STATE", "normal").as_str() {
++                "minimized" => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
++                "invisible" => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
++                _ => {}
++            }
++        }
++        if var("SPIKE_FROM", "logic") == "logic" { ask(s, path, ctx, start); }
++        if !s.done && start.elapsed() > Duration::from_secs(12) {
++            s.done = true;
++            eprintln!("SPIKE TIMEOUT: no frame; asked={} logic={} ui={} {}", s.asked.is_some(), s.logic, s.ui, info(ctx));
++        }
++        if !s.done { ctx.request_repaint_after(Duration::from_millis(100)); }
++    }
++
++    pub fn ui(path: Option<&Path>, ctx: &egui::Context) {
++        let Some(path) = path else { return };
++        let mut guard = STATE.lock().unwrap();
++        let s = guard.get_or_insert_with(State::default);
++        let start = *s.start.get_or_insert_with(Instant::now);
++        s.ui += 1;
++        if s.ui == 1 { eprintln!("SPIKE first ui: {}", info(ctx)); }
++        if var("SPIKE_FROM", "logic") == "ui" { ask(s, path, ctx, start); }
++    }
++
++    fn ask(s: &mut State, path: &Path, ctx: &egui::Context, start: Instant) {
++        if s.asked.is_some() || s.done || start.elapsed() < Duration::from_millis(var("SPIKE_DELAY_MS", "0").parse().unwrap()) { return; }
++        s.asked = Some((Instant::now(), s.logic, s.ui));
++        eprintln!("SPIKE request at {} ms, logic={} ui={} {}", start.elapsed().as_millis(), s.logic, s.ui, info(ctx));
++        let path = path.to_path_buf();
++        let (again, repaint) = (ctx.clone(), var("SPIKE_REPAINT", "1"));
++        ctx.request_screenshot(move |image| {
++            let mut pixels = Vec::new();
++            let (mut lo, mut hi) = (255u8, 0u8);
++            let mut colours = std::collections::HashSet::new();
++            for p in &image.pixels {
++                let c = p.to_srgba_unmultiplied();
++                lo = lo.min(c[3]); hi = hi.max(c[3]);
++                colours.insert(c);
++                pixels.extend_from_slice(&c);
++            }
++            let [w, h] = image.size;
++            let wrote = image::save_buffer(&path, &pixels, w as u32, h as u32, image::ExtendedColorType::Rgba8);
++            // The state lock may be held by the caller's thread; report from another.
++            std::thread::spawn(move || {
++                let mut guard = STATE.lock().unwrap();
++                let s = guard.as_mut().unwrap();
++                let (at, logic, ui) = s.asked.unwrap();
++                s.done = true;
++                eprintln!("SPIKE CAPTURED {w}x{h} after {} ms, passes since request logic={} ui={}, distinct colours={}, alpha {lo}..{hi}, write={wrote:?}", at.elapsed().as_millis(), s.logic - logic, s.ui - ui, colours.len());
++            });
++        });
++        // egui does not repaint for the reply by itself.
++        if repaint == "1" { again.request_repaint(); }
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 2f7d6f1..1d7d66c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -228,6 +228,7 @@ fn main() -> eframe::Result {
+             // surface is configured before this runs, so the fit above
+             // is what protects the first frame.
+             if let Some(render) = &cc.wgpu_render_state {
++                eprintln!("SPIKE surface format {:?}", render.target_format);
+                 render
+                     .device
+                     .on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+diff --git a/src/script.rs b/src/script.rs
+index 359baf1..99ca427 100644
+--- a/src/script.rs
++++ b/src/script.rs
+@@ -1221,6 +1221,7 @@ fn step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+         ["files", on] => app.dispatch(AppAction::SetFilesOpen(*on == "on")),
+         ["side-position", at] => app.dispatch(AppAction::SetSideLeft(*at == "left")),
+         ["terminal", on] => app.ui_state.terminal_open = *on == "on",
++        ["screenshot", path] => app.ui_state.spike_shot = Some(path.into()),
+         ["window-size", w, h] => app.ui_state.window_size = Some(window_size(w, h)?),
+         ["select-file", p, rel] => {
+             let (id, root) = project(app, p)?;
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index ad35243..404e4bb 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -362,6 +362,7 @@ pub struct UiState {
+     /// points, that a script line asked for: held during the launch
+     /// hold, and the run then saves no main window frame.
+     pub window_size: Option<(i32, i32)>,
++    pub spike_shot: Option<std::path::PathBuf>,
+     /// The widget that had focus at the end of the last frame. egui
+     /// drops focus on Escape before the frame runs, so this is how the
+     /// Escape that left a text field is told from one meant as Back.
+@@ -502,6 +503,7 @@ impl Default for UiState {
+             main_frame: None,
+             first_frame: None,
+             window_size: None,
++            spike_shot: None,
+             had_focus: None,
+             cancel_rename: None,
+             main_zoom: None,

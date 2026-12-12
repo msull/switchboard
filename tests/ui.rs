@@ -10972,6 +10972,179 @@ fn window_size_line_refuses_sizes_that_are_not_positive_whole_numbers() {
     }
 }
 
+// ---- the screenshot script line ------------------------------------------
+
+/// A folder for a picture, resolved, so the line's checks pass.
+fn shot_dir() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    (dir, root)
+}
+
+/// The screenshot callbacks the last frame sent to the root viewport;
+/// the harness has no renderer, so they are left for the test.
+fn screenshot_requests(
+    harness: &Harness<'static, SwitchboardApp>,
+) -> Vec<egui::ScreenshotCallback> {
+    harness
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|out| {
+            out.commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::ViewportCommand::Screenshot(cb) => Some(cb.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the last frame asked for the root window to be painted even
+/// if hidden, without which a covered window never delivers its picture.
+fn asks_paint_while_hidden(harness: &Harness<'static, SwitchboardApp>) -> bool {
+    harness
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|out| {
+            out.commands
+                .contains(&egui::ViewportCommand::RequestPaintWhileHidden)
+        })
+}
+
+fn ago(secs: u64) -> Option<Instant> {
+    Instant::now().checked_sub(Duration::from_secs(secs))
+}
+
+#[test]
+fn screenshot_line_asks_once_settled_and_writes_the_reply() {
+    let (_dir, root) = shot_dir();
+    let path = root.join("shot.png");
+    let (mut harness, _) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        &format!("screenshot {}", path.display()),
+    );
+    // `logic` itself must report the drawn frame, or the app never asks.
+    harness.run_steps(2);
+    let pending = harness.state_mut().ui_state.screenshot.as_mut().unwrap();
+    assert!(pending.drawn_since.is_some(), "a drawn frame was seen");
+    assert!(pending.reply.is_none(), "not before it has settled");
+    pending.drawn_since = ago(4);
+    assert!(asks_paint_while_hidden(&harness), "while settling");
+    harness.step();
+    let requests = screenshot_requests(&harness);
+    assert_eq!(requests.len(), 1);
+    assert!(
+        harness
+            .state()
+            .ui_state
+            .screenshot
+            .as_ref()
+            .unwrap()
+            .reply
+            .is_some()
+    );
+    harness.step();
+    assert!(screenshot_requests(&harness).is_empty(), "asked only once");
+    assert!(
+        asks_paint_while_hidden(&harness),
+        "while awaiting the reply"
+    );
+    let image = egui::ColorImage::new([3, 2], vec![egui::Color32::DARK_GRAY; 6]);
+    requests
+        .into_iter()
+        .next()
+        .unwrap()
+        .complete(Arc::new(image));
+    harness.step();
+    assert!(harness.state().ui_state.screenshot.is_none());
+    let read = image::open(&path).unwrap().to_rgba8();
+    assert_eq!(read.dimensions(), (3, 2));
+}
+
+#[test]
+fn screenshot_line_gives_up_at_the_deadline_and_ignores_a_late_reply() {
+    let (_dir, root) = shot_dir();
+    let path = root.join("shot.png");
+    let (mut harness, _) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        &format!("screenshot {}", path.display()),
+    );
+    harness
+        .state_mut()
+        .ui_state
+        .screenshot
+        .as_mut()
+        .unwrap()
+        .drawn_since = ago(4);
+    harness.step();
+    let requests = screenshot_requests(&harness);
+    assert_eq!(requests.len(), 1);
+    harness
+        .state_mut()
+        .ui_state
+        .screenshot
+        .as_mut()
+        .unwrap()
+        .started = ago(11);
+    harness.step();
+    assert!(harness.state().ui_state.screenshot.is_none());
+    let image = egui::ColorImage::new([1, 1], vec![egui::Color32::RED]);
+    requests
+        .into_iter()
+        .next()
+        .unwrap()
+        .complete(Arc::new(image));
+    harness.run_steps(2);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn screenshot_line_refuses_bad_paths_and_a_second_line() {
+    let (_dir, root) = shot_dir();
+    std::fs::create_dir(root.join(".claude")).unwrap();
+    for line in [
+        "screenshot".to_owned(),
+        "screenshot shot.png".to_owned(),
+        format!("screenshot {}/missing/shot.png", root.display()),
+        format!("screenshot {}/.claude/shot.png", root.display()),
+        format!(
+            "screenshot {}/a.png {}/b.png",
+            root.display(),
+            root.display()
+        ),
+    ] {
+        let (mut harness, _) = harness();
+        switchboard::script::run(harness.state_mut(), &line);
+        assert!(harness.state().ui_state.screenshot.is_none(), "{line}");
+    }
+    let first = root.join("first.png");
+    let (mut harness, _) = harness();
+    switchboard::script::run(
+        harness.state_mut(),
+        &format!(
+            "screenshot {}\nscreenshot {}/second.png",
+            first.display(),
+            root.display()
+        ),
+    );
+    assert_eq!(
+        harness
+            .state()
+            .ui_state
+            .screenshot
+            .as_ref()
+            .map(|p| p.path.clone()),
+        Some(first)
+    );
+}
+
 // ---- the session view's height ------------------------------------------
 
 /// Commands and services added to beta, enough that its run bar wraps

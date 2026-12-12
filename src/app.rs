@@ -2023,6 +2023,7 @@ impl eframe::App for SwitchboardApp {
         // means "since the previous `logic`".
         let visible = std::mem::take(&mut self.shown.ui_ran);
         self.shown.last_visible = visible;
+        crate::screenshot::pass(&mut self.ui_state.screenshot, ctx, Instant::now(), visible);
         let step = self.cadence.map(|prev| {
             let woken = self
                 .services

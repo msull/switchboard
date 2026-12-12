@@ -12,6 +12,8 @@
 //!   writes on, off the frame.
 //! - `content`: what the app read from outside and keeps between
 //!   frames, with its version (parsed transcripts); shared by the views.
+//! - `script`, `screenshot`: dev aids driven by `SWITCHBOARD_SCRIPT`;
+//!   `screenshot` writes the main window's own rendered frame.
 //! - `sync`: locks that outlive a panic on another thread.
 //! - `ui`: egui drawing and input -> actions.
 
@@ -26,6 +28,7 @@ pub mod content;
 pub mod core;
 pub mod hostwork;
 pub mod ports;
+pub mod screenshot;
 pub mod script;
 pub mod sync;
 pub mod ui;
