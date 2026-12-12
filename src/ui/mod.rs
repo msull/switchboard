@@ -362,6 +362,9 @@ pub struct UiState {
     /// points, that a script line asked for: held during the launch
     /// hold, and the run then saves no main window frame.
     pub window_size: Option<(i32, i32)>,
+    /// The `screenshot <file>` line's request, taken in `App::logic`;
+    /// not kept across a relaunch.
+    pub screenshot: Option<crate::screenshot::Pending>,
     /// The widget that had focus at the end of the last frame. egui
     /// drops focus on Escape before the frame runs, so this is how the
     /// Escape that left a text field is told from one meant as Back.
@@ -502,6 +505,7 @@ impl Default for UiState {
             main_frame: None,
             first_frame: None,
             window_size: None,
+            screenshot: None,
             had_focus: None,
             cancel_rename: None,
             main_zoom: None,

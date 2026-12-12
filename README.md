@@ -444,6 +444,16 @@ between the running version and that one appear after the update.
   `window-size <w> <h>` (the main window's outer size in points, title
   bar included, fitted to the display; for this run only, and the run
   saves no main window frame),
+  `screenshot <file>` (an absolute path, quoted if it has spaces; one per
+  script; refused under a `.claude` or `.switchboard` folder or with no
+  parent folder. Writes a PNG of the main window's own rendered pixels,
+  with no title bar or shadow, unlike `screencapture -l`, and needs no
+  screen or Screen Recording grant, so it works with the screen locked.
+  Taken about 3 s after the first frame, so after every script line, but
+  not after slower work those lines started. Success is the stderr line
+  `screenshot written to <path> (<w>x<h>)`; a failure, such as no
+  picture within 10 s, says so and leaves any older file at the path
+  untouched),
   `set-env`, `set-secret`, `dotenv`, `environment`, `config`,
   `env-setup unlock|lock`, `restart-tmux-server` (the confirmation),
   `restart-tmux-server confirm` (restarts the server and waits for the old
@@ -735,6 +745,7 @@ src/app.rs               SwitchboardApp: owns core + adapters; runs effects; pol
 src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel, and a server shutdown on a thread of its own; answers wait on a channel for `logic`
 src/cadence.rs           when the frame loop ticks and polls: every call and once a second while visible, every 5 s while hidden, a hook wake reading the event log at once and listing the host at most once a second (pure, times injected)
 src/content.rs           the app's content caches and the port's content worker: parsed transcripts with the handle and file time each was read at (`ConversationCache`), read by the views through `DrawCtx`; `ContentWorker`, the one thread that reads content for a device (a pane's full window hashed as the source version; a Claude Code transcript parsed masked and kept on the worker by handle, file version and policy, served as a page of turns by number with the head of each tool call's text, as one turn whole, or as the last response, the three sharing one key; a run's log tail with the overlap that masks a value on the window's edge; a pinned file whole, cached by its version; a session's edited files with their counts against the checkout's base, made once per transcript version, and one file's diff, masked line by line; a ticket's text handed over as JSON, masked in every string before it is serialized under the union of its holders' policies, cached by its input and policy) and polls the watched keys every two seconds; the policy resolved on the worker from what the frame hands it (`PolicySpec`, `resolve_policy`), cached per spec; `redact`, the content keys, the policy with its fingerprint, the page, turn, tail and file caps, the versions and the watch set's bounds (128 keys, a minute idle); a path under another project's root placed there (`Roots::place`), and the search over every project's files (`files.find`), each root's listing kept half a minute
+src/screenshot.rs        the dev script's `screenshot <file>` line: waits for the main window to settle, asks egui for its own frame, writes it as a PNG through a temporary sibling, gives up after 10 s
 src/script.rs            SWITCHBOARD_SCRIPT dev aid
 src/sync.rs              `lock_recover`: takes a mutex poisoned by another thread's panic back, logs the site once and clears the poison
 src/ui/

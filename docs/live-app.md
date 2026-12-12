@@ -244,7 +244,7 @@ A GUI app started from an ssh shell goes through launchd: a job in the
 user's `gui/<uid>` domain, so the user must be logged in at the Mac's
 console. Run these from the worktree under test after `cargo build
 --locked`. Starting and cleanup are written for the ssh shell; the
-screenshot commands run from a pane (below). Give each instance its own
+`screencapture` commands run from a pane (below). Give each instance its own
 `NAME`, and keep it short (the wake socket path has a 104-byte limit).
 
 ```sh
@@ -276,7 +276,21 @@ socket when the app starts raises the local network notice over the
 header. The app's pid is the holder of the data directory's lock (give
 it a few seconds): `lsof -t "$T/data/lock"`.
 
-**Screenshots.** The screen must be unlocked: locked, every capture
+**Screenshots drawn by the app.** A script line `screenshot <full
+path>` makes the instance write its own main window to a PNG about 3 s
+after its first frame: no screen, no Screen Recording grant and no
+second process. It has been run from a launchd job like the one above,
+with the screen locked and the display asleep, including with the window
+minimized. The `switchboard script: screenshot written to <path>
+(<w>x<h>)` line on stderr, in the plist's `StandardErrorPath`, is the
+success signal, not the file's existence (a failure leaves an older file
+in place). The picture is the window's rendered pixels, without the
+title bar. Keep `DISPATCH_DATA_DIR` set (the plist above does), or the
+Dispatch view can show real tickets. The line gives up after 10 s; use
+`screencapture` below for the title bar, a pop-out or anything outside
+the main window.
+
+**Screenshots with `screencapture`.** The screen must be unlocked: locked, every capture
 comes out blank white or wallpaper only, with no error, which says
 nothing about the UI. On the agent box `screencapture -l` was refused
 from an ssh shell and from Terminal, and worked from a pane inside the

@@ -1,0 +1,71 @@
+== logic-now from=logic state=normal delay=0 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 0 ms, logic=1 ui=0 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE CAPTURED 3440x1288 after 895 ms, passes since request logic=1 ui=2, distinct colours=1247, alpha 0..255, write=Ok(())
+file bytes 120148
+after: "IOConsoleLocked" = Yes
+== ui-now from=ui state=normal delay=0 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 2 ms, logic=1 ui=1 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE CAPTURED 3440x1288 after 907 ms, passes since request logic=1 ui=1, distinct colours=1247, alpha 0..255, write=Ok(())
+file bytes 120148
+after: "IOConsoleLocked" = Yes
+== logic-3s from=logic state=normal delay=3000 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 3018 ms, logic=40 ui=39 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([900.0 568.0])
+SPIKE CAPTURED 900x568 after 305 ms, passes since request logic=3 ui=4, distinct colours=1246, alpha 255..255, write=Ok(())
+file bytes 41838
+after: "IOConsoleLocked" = Yes
+== ui-3s from=ui state=normal delay=3000 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 3021 ms, logic=40 ui=40 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([900.0 568.0])
+SPIKE CAPTURED 900x568 after 226 ms, passes since request logic=3 ui=3, distinct colours=1246, alpha 255..255, write=Ok(())
+file bytes 41838
+after: "IOConsoleLocked" = Yes
+== minimized-logic from=logic state=minimized delay=2000 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 2021 ms, logic=8 ui=1 occluded=None minimized=Some(true) focused=Some(false) ppp=1 inner=None
+SPIKE TIMEOUT: no frame; asked=true logic=97 ui=2 occluded=None minimized=Some(true) focused=Some(false) ppp=1 inner=None
+no file
+after: "IOConsoleLocked" = Yes
+== invisible-logic from=logic state=invisible delay=2000 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 2017 ms, logic=23 ui=22 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([900.0 568.0])
+SPIKE CAPTURED 900x568 after 338 ms, passes since request logic=2 ui=3, distinct colours=1246, alpha 255..255, write=Ok(())
+file bytes 41838
+after: "IOConsoleLocked" = Yes
+== minimized-ui from=ui state=minimized delay=2000 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE TIMEOUT: no frame; asked=false logic=97 ui=1 occluded=None minimized=Some(true) focused=Some(false) ppp=1 inner=None
+no file
+after: "IOConsoleLocked" = Yes
+== nosize-now from=ui state=normal delay=0 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 8 ms, logic=1 ui=1 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE CAPTURED 3440x1288 after 854 ms, passes since request logic=1 ui=1, distinct colours=1249, alpha 255..255, write=Ok(())
+file bytes 120040
+after: "IOConsoleLocked" = Yes
+== nosize-3s from=ui state=normal delay=3000 | before: "IOConsoleLocked" = Yes
+SPIKE surface format Bgra8Unorm
+SPIKE first logic: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE first ui: occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE request at 3027 ms, logic=40 ui=40 occluded=None minimized=Some(false) focused=Some(false) ppp=1 inner=Some([3440.0 1288.0])
+SPIKE CAPTURED 3440x1288 after 944 ms, passes since request logic=3 ui=3, distinct colours=1249, alpha 255..255, write=Ok(())
+file bytes 120040
+after: "IOConsoleLocked" = Yes
