@@ -336,9 +336,15 @@ the note opens its prompt. The points left out are closed, listed in
 the next round under "Left out by the fix note". A note in doubt ("1
 and 3 or maybe 2") passes every point and still reaches the fixer
 verbatim. `decide`, `show`, the `answered` event and the ticket page
-say which points the note selected, or that all were passed. On a
-ticket of someone else's pull requests, a fix commit
-that touches a file the review did not read fails the round, naming
+say which points the note selected, or that all were passed. A note
+that names no number at all ("only the error handling points") lets the
+fixer answer a point it leaves out `- <id>: skipped <the note's words,
+and why they cover it>`; with a reason the point is closed, and the
+next review or `rerun` question, `summary.md` and `dispatch show` list
+it. Ask for it by id in a later `fix` or `more` note ("also fix
+r1/lint-2") to send it back. On a ticket of someone else's pull
+requests, a fix commit that touches a file the review did not read
+fails the round, naming
 the file, unless the note names it ("also update CHANGELOG.md"); the
 question offers `accept` to keep the commit. Dispatch never resets it:
 to undo it, reset the branch yourself and answer `rerun`.

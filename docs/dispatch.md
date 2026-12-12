@@ -2222,6 +2222,49 @@ closed: the next round lists it under "Left out by the fix note",
 counted in neither its open points nor its numbering, and no rerun
 carries it. Point numbers are derived from the file, never stored.
 
+**The fixer may skip what an unnumbered note leaves out.** A note
+that names no number at all (`scope::names_no_number`: no word,
+split at whitespace, `,` and `;`, holds a digit unless it is a point id
+such as `r1/lint-2`)
+leaves points out in words Dispatch cannot read as a selection ("only
+the error handling points"). Under such a note the fixer's prompt
+says, after the note, that it may answer a point the note leaves out
+`- <id>: skipped <the words of the note it relied on, and why they
+cover it>`. The point is then closed, as one a numbered selection left
+out, when the round's fix pass finished (`head_after` set) and did not
+fail at a pull request's file check, the line carries a reason (a
+letter or digit after `skipped` and any `:`, `-`, dash or `,`), and the
+response does not also answer it `fixed`. A skip with no reason, any
+`skipped` line under no note, a note naming a number ("skip 2, it is
+wrong", "only point no.2", even "skip the 2 flaky tests") or a numbered
+selection, and a skip in a pass that failed at the file check leave the
+point open; `accept` on that failure makes the pass good and closes it.
+Nothing is stored: skips and their reasons are read again from the
+round's note, `head_after`, `out_of_scope`, `state`, `feedback.md` and
+`response.md` (`review::skips_of`, which walks the carried attempts
+too, qualifying their ids, and drops a skip a later round answers
+`fixed`). The skips are listed, each with its text and reason, in the
+next `review-code`, `review-cap` and resolution questions after the
+numbered points (with how to send one back: `fix --note "also fix
+<id>"`, or `more` on the cap question, whose numbered hint says `more
+--note` too), in a `rerun` question (which says `check` and `rerun`
+cannot send one back), in `summary.md` under "Skipped by the fixer
+under the fix note", and in `dispatch show` as `skipped by the fixer:
+<id>: <reason>` under the round (`ReviewRoundView.fix_skipped`). From
+round 2, reviewers are told the points fix notes closed, the skips and
+the numbered left-outs, and not to raise them again. **Sending one
+back:** a later `fix` or `more` note that asks for a skipped point by id
+(`scope::sends_back`: `fix`, `address`, `handle` or `take`, then the id,
+with only other ids, `and`, `also`, `just` or `&` between, no negative
+word reaching the verb and no `?`; "skip the naming ones, fix
+r1/lint-2" asks, since `skip`, `leave`, `ignore`, `drop` and `exclude`
+stop at a `,` or `and` after what they set aside, while "do not ..., fix"
+does not ask) reopens it and hands the fixer its
+text with the ask to fix it and answer it `fixed`. A note that only
+mentions the id ("leave r1/lint-2 skipped") changes nothing. A
+reopened point the fixer does not answer `fixed` is open in the next
+round and in a rerun.
+
 **The note's reading is said.** `dispatch decide` prints, under the
 line that says the answer was taken, how the fix pass reads the note
 over the round's open points (`review::fix_line`): `fix note selects
@@ -3984,6 +4027,14 @@ and one against the real one:
 | "also update c.rs" on a pull request's round, then on an issue's | The first names `c.rs, checked after the fix`; the second names no file (`a_fix_note_on_a_pull_request_names_its_files`) |
 | `accept` with a note | No line (`an_accept_note_says_no_selection`) |
 | The fix answers the selected points `fixed` | Round two lists the other two under "Left out by the fix note", none open, none carried (`the_points_a_fix_note_left_out_are_listed_apart_and_not_carried`) |
+| `fix --note "only the error handling points"`; the fixer fixes 1, 3, 5, skips 2 with a reason and 4 without | The prompt offers the skip; round two lists 2 under "Left out by the fix note" and carries 4; its reviewers are told not to raise 2; the cap question names 2 with its reason, unnumbered, and says `more --note`, never `fix --note` (`a_point_the_fixer_skips_under_an_unnumbered_note_is_closed_and_listed`) |
+| The same response with no note, a numbered note, or "skip 2, it is wrong" | 2 and 4 stay open; the prompt offers no skip (`a_skip_without_an_unnumbered_note_leaves_the_point_open`) |
+| Every point fixed or skipped | Round two converges with no question; `summary.md` and `show` list the skip with its reason (`a_converged_review_lists_the_fixers_skips_in_its_summary_and_show`) |
+| A skip, then failed checks; park, resume, `rerun` | Both `rerun` questions name it with its reason and say they cannot send it back; the new attempt's summary lists it as `a1/...` (`a_skip_before_failed_checks_is_named_by_the_rerun_question_and_kept`) |
+| A skip named in the cap question's `more` note | The fixer is handed its text; round three's reviewers are not told to drop it; its `fixed` answer takes it off the summary (`a_skipped_point_named_in_a_later_note_is_sent_back_to_the_fixer`) |
+| A sent-back point the fixer disputes or leaves out | Open in round three, under "Still open from earlier rounds"; its reviewers are not told to drop it (`a_sent_back_point_the_fixer_does_not_fix_is_open_again`) |
+| A skip in a pull request's fix outside the reviewed files | Not listed; `rerun` carries the point open; `accept` closes it and `show` lists it (`a_skip_in_a_fix_outside_the_reviewed_files_counts_only_once_accepted`) |
+| A resolution fixer's skip | Listed in the resolution's summary (`a_resolution_fixers_skip_reaches_its_summary`) |
 | A pull request's fix commit touches a file outside the reviewed diff | The round fails naming it, `out_of_scope` recorded, no checks; `rerun accept park`; a listing error fails the round too (`a_pull_requests_fix_outside_the_reviewed_files_fails_the_round`, `a_pull_requests_fix_whose_files_cannot_be_listed_fails_the_round`) |
 | The same with a note naming the file, or forbidding it | "also update c.rs" lets it through and the checks start; "do not touch c.rs" does not (`a_fix_note_naming_the_extra_file_lets_it_through`) |
 | `accept` on that question, after a park and resume | The resume asks `rerun accept park` again; `accept` runs the checks at the commit on the same attempt (`accepting_a_fix_outside_the_reviewed_files_runs_the_checks_at_it`) |

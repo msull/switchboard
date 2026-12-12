@@ -1257,6 +1257,10 @@ pub struct ReviewRoundView {
     /// How the fix pass reads `fix_note`: the points it selects, or that
     /// all pass. `None` from an older runner.
     pub fix_selection: Option<String>,
+    /// The points the fixer skipped under a fix note that names no
+    /// number, once its pass finished: `<id>: <reason>` each. Empty from
+    /// an older runner.
+    pub fix_skipped: Vec<String>,
 }
 
 /// How an attempt's or a round's nudges read on the page: `None` for

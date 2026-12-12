@@ -571,6 +571,7 @@ fn round_views(t: &Ticket, a: &crate::ticket::Attempt) -> Vec<dispatch_control::
                 nudges: r.nudges.clone(),
                 fix_note,
                 fix_selection,
+                fix_skipped: crate::review::skipped_lines(r),
                 reviewers: r
                     .reviewers
                     .iter()

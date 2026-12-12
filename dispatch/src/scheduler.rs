@@ -9738,9 +9738,10 @@ impl Runner {
                 name: "rerun",
                 kind: DecisionKind::Permission,
                 question: format!(
-                    "{stage} ({ctx}) attempt {n} failed: {reason}. Run it again?{}{}{choices}",
+                    "{stage} ({ctx}) attempt {n} failed: {reason}. Run it again?{}{}{choices}{}",
                     self.mid_rebase_note(t, stage, &ctx),
-                    rerun_carries(t, stage, n)
+                    rerun_carries(t, stage, n),
+                    crate::review::rerun_skips(t, stage, n)
                 ),
                 options,
                 recommendation: None,
@@ -12248,12 +12249,13 @@ fn rerun_ask(t: &Ticket, a: &Attempt) -> Option<(String, &'static [&'static str]
         AttemptState::Starting | AttemptState::Running | AttemptState::Complete => return None,
     };
     let question = format!(
-        "{} ({}) attempt {} {what}. Run it again?{}{}",
+        "{} ({}) attempt {} {what}. Run it again?{}{}{}",
         a.stage,
         a.context,
         a.n,
         rerun_carries(t, &a.stage, a.n),
-        rewrite_choices(a, options)
+        rewrite_choices(a, options),
+        crate::review::rerun_skips(t, &a.stage, a.n)
     );
     Some((question, options))
 }
