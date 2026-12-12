@@ -1070,6 +1070,63 @@ naming it starts, and `{services.<lane>}` and `{ports.<lane>}` of a
 listed lane are its first process's. A lane naming one served again
 restarts all its processes.
 
+**What shell a service gets.** A service's `argv` is run through your
+login shell, not an interactive one: zsh reads `.zshenv`, `.zprofile`
+and `.zlogin` and not `.zshrc`; bash reads `/etc/profile` and the
+first of `.bash_profile`, `.bash_login` and `.profile`, and not
+`.bashrc` unless one of those sources it. A version manager set up
+only in `.zshrc` is therefore not there. The login shell must be
+POSIX-compatible for services; fish is not.
+
+A service with a `ready` probe that exits at once shows on the ticket
+as `the service exited`, which does not say why. Without a probe it
+counts as up as soon as its session runs, which can be before the
+login shell has reached the failing command. A single `serve` table
+then shows nothing, since it is not read again, and a process of a
+list reads `<name> exited`. (Either reads `the service exited` if its
+session is already gone at the first look.) So a served lane with no
+probe does not mean the service started.
+
+To check a tool, run
+`env -i HOME="$HOME" $SHELL -lc 'command -v <tool>'`. The empty
+environment keeps your terminal's `PATH` from answering for it (it
+also leaves out what the app adds to the runner's `PATH`).
+
+`setup`, command gates, command reviewers and `before` start no login
+shell, so none of them reads a profile file: each runs its `argv` with
+the runner's environment. A line in a profile file does not by itself
+reach them, and what they inherit
+depends on how the app and its tmux server were started, so do not
+rely on it. On macOS the service's login shell also reorders `PATH`,
+so a service and a gate can find different copies of one tool.
+
+To be independent of all this, set the tool up inside the command.
+For fnm installed with Homebrew:
+
+```text
+argv = ["bash", "-c", "eval \"$(fnm env --shell bash)\" && exec npm start"]
+```
+
+`fnm` itself must be reachable: if it is not, the `eval` still
+succeeds and the command after `&&` runs without it, so give its full
+path when it was installed elsewhere. `fnm env` gives the default
+Node version; a lane with `.node-version` needs `fnm use &&` before
+the command. `nvm` is a shell function, so it cannot be a word of
+`argv`; source it first:
+`. "$HOME/.nvm/nvm.sh" && exec npm start`. The same `bash -c` or
+`sh -c` shape works for `setup`, gates, command reviewers and
+`before`.
+
+Under `[policy] confine` those four are sandboxed (a service is not),
+and `fnm env` writes a link under `~/.local/state/fnm_multishells`.
+Unless the lane lists that folder, `fnm` prints `Can't create the
+symlink`, the command after `&&` still runs, and it gets whatever
+`node` the runner's `PATH` has, or none. Add it to the lane:
+`writable = ["~/.local/state/fnm_multishells"]`. The folder's parent,
+`~/.local/state`, must already exist; running `fnm env` once in a
+terminal creates both. If you set `XDG_RUNTIME_DIR` or
+`XDG_STATE_HOME`, fnm keeps the folder there instead.
+
 **Stopping a service** is immediate: Dispatch closes each process's
 pane, which hangs up the pane's process group. A plain background
 process ends with it. A process that ignores the hang-up, or leaves the
@@ -1332,10 +1389,18 @@ Two traps read as plain test failures:
   a lint passes from a global copy while a test runner fails with
   `command not found`. When a Python lane keeps its tools in a
   dependency group, both `setup` and the gate need that group
-  (`uv sync --all-groups`, `uv run --all-groups ...`).
-- A gate that exits 127 is that case, and the decision's text says so.
-  `rerun` and `check` cannot help. Fix the pipeline, then restart the
-  tickets taken under the broken one.
+  (`uv sync --all-groups`, `uv run --all-groups ...`). For a tool a
+  version manager provides, such as `npm`, see "What shell a service
+  gets" in step 6.
+- A gate that exits 127 ran something that looked a command up
+  (`sh -c`, `env`, a script) and did not find it, and the decision's
+  text says so. A missing first word of `argv` reads differently:
+  `the checks could not start`, or under `[policy] confine` exit 71
+  with `sandbox-exec: execvp() ... failed`. (Unconfined, a gate with
+  `env` sets is started by `switchboard-env`, so it exits 1 with
+  `switchboard-env: cannot run <program>`.) In each case `rerun` and
+  `check` cannot help. Fix the pipeline, then restart the tickets
+  taken under the broken one.
 
 ## 7. Pull requests
 

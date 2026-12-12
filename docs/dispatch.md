@@ -1899,7 +1899,9 @@ What this pipeline showed, and what it added to the vocabulary:
   you started by hand on the default port is simply not chosen; the
   service is a Switchboard service session made with `session.new`,
   launched through the login shell as `env <serve.env> <serve.argv>`
-  with `{port}` filled in, so `serve.env` must hold no secrets (the
+  with `{port}` filled in (that shell is a non-interactive login
+  shell, which reads no `.zshrc` or `.bashrc` of its own accord and
+  must be POSIX-compatible), so `serve.env` must hold no secrets (the
   argv is kept on the record and the pane's command line); and
   readiness is the `ready` probe answering on that URL within its
   limit. A `serve` list starts each process in its own session after
