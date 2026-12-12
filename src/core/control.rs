@@ -384,6 +384,10 @@ impl AppCore {
                 .map_or_else(Vec::new, |id| vec![made(K::Session, id.0)])
             }
             ControlAction::SendInput { id, text } => {
+                // Before the relay mark, so a refused send leaves none.
+                if self.refused_at_dialog(id) {
+                    return Vec::new();
+                }
                 self.mark_relayed(id);
                 self.session_action(AppAction::SendInput { id, text }, now, out);
                 Vec::new()
@@ -860,6 +864,9 @@ impl AppCore {
         }
         if self.at_trust_prompt(id) {
             return Err("at a prompt (trust)".to_owned());
+        }
+        if self.at_auto_mode_dialog(id) {
+            return Err(Self::dialog_reason());
         }
         let typing = self
             .typed

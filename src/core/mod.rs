@@ -6,6 +6,7 @@ pub mod changelog;
 mod control;
 mod controller;
 mod definitions;
+pub mod dialog;
 pub mod diff;
 pub mod dispatch;
 pub mod env;
@@ -37,6 +38,7 @@ pub use action::{
 };
 pub use control::{ControlAction, ControlOutcome, GrantTarget, aws_view};
 pub use controller::{MenuKind, RadialMenu, UiRequest};
+pub use dialog::{AUTO_MODE_DIALOG_TITLE, shows_auto_mode_dialog};
 pub use dispatch::{
     DISPATCH_POLL, DispatchState, RunnerStanding, SupervisorChip, SupervisorState, TicketListing,
     TicketOnly, TicketSort, WaitingAgent,

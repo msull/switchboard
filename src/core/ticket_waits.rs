@@ -559,6 +559,7 @@ impl AppCore {
         else {
             return;
         };
+        let key = item.key.clone();
         let Some(fired) = item
             .waits_on
             .as_mut()
@@ -569,6 +570,14 @@ impl AppCore {
         };
         fired.sent = Some(now);
         let text = fired.line.clone();
+        self.hold_in_hand(
+            id,
+            &text,
+            super::sessions::Unsent::TicketLine {
+                agent: agent.clone(),
+                key,
+            },
+        );
         self.answer_typed.push(id);
         out.push(Effect::SaveItems {
             agent,

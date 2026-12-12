@@ -2275,11 +2275,16 @@ impl AppCore {
             return;
         }
         let (_, held) = self.held_items.remove(at);
-        if held.is_plain() {
-            let text = held.words;
+        let plain = held.is_plain();
+        let text = if plain {
+            held.words.clone()
+        } else {
+            held.text()
+        };
+        self.hold_in_hand(id, &text, super::sessions::Unsent::Held(held));
+        if plain {
             self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
         } else {
-            let text = held.text();
             self.aim_at_pane(id, out, |host| Effect::SendTyped { host, text });
         }
         self.answer_typed.push(id);

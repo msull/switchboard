@@ -35,9 +35,9 @@ use crate::core::{
     Activity, AgentKind, AppAction, AppCore, Clock, Composer, ControlAction, ControlOutcome,
     DISPATCH_POLL, Effect, ProjectId, RECORD_TOKEN_ENV, RecordId, Resolved, ResumeHandle,
     SessionKind, SessionRecord, SetsResolved, SpaceId, View, WorkflowId, aws_view, file_refs,
-    resolve_sets, token_hash,
+    resolve_sets, shows_auto_mode_dialog, token_hash,
 };
-use crate::hostwork::{Capture, Done, HostWork, PaneWrite, Purpose, WriteKind};
+use crate::hostwork::{Capture, DIALOG_LINES, Done, HostWork, PaneWrite, Purpose, WriteKind};
 use crate::ports::agent::AgentLauncher;
 use crate::ports::artifacts::ArtifactFinder;
 use crate::ports::control::{OpLine, Operations};
@@ -1020,11 +1020,12 @@ impl SwitchboardApp {
     /// The writes into a pane go to the write lane in the order they ran;
     /// `drain_host_work` reports each one's outcome.
     fn run_pane_write(&mut self, effect: Effect) -> Option<AppAction> {
-        let write = match effect {
+        let mut write = match effect {
             Effect::SendInput { host, text } => PaneWrite {
                 what: format!("send input to {}", host.0),
                 host,
                 kind: WriteKind::Line(text),
+                guard: false,
             },
             Effect::SendMessage {
                 id,
@@ -1039,25 +1040,37 @@ impl SwitchboardApp {
                     what: format!("send a message to {}", host.0),
                     host,
                     kind: WriteKind::Message { id, text, from },
+                    guard: false,
                 }
             }
             Effect::SendAnswer { host, text } => PaneWrite {
                 what: format!("send an answer to {}", host.0),
                 host,
-                kind: WriteKind::Line(text),
+                kind: WriteKind::Answer(text),
+                guard: false,
             },
             Effect::SendTyped { host, text } => PaneWrite {
                 what: format!("send answers and a message to {}", host.0),
                 host,
                 kind: WriteKind::Typed(text),
+                guard: false,
             },
             Effect::SendKeys { host, bytes } => PaneWrite {
                 what: format!("send keys to {}", host.0),
                 host,
                 kind: WriteKind::Keys(bytes),
+                guard: false,
             },
             _ => unreachable!("not a pane write"),
         };
+        // Text into a Claude Code pane is read for the auto mode setup
+        // dialog first; keys (Interrupt, the trust answer, the embedded
+        // terminal) never are.
+        write.guard = !matches!(write.kind, WriteKind::Keys(_))
+            && self
+                .record_of_host(&write.host)
+                .and_then(|id| self.core.session(id))
+                .is_some_and(|s| s.kind == SessionKind::Agent(AgentKind::ClaudeCode));
         match self.host_work.write(write) {
             Ok(()) => None,
             // The lane is gone, so no `Done` will ever settle it.
@@ -1239,6 +1252,7 @@ impl SwitchboardApp {
                 }
             }
             Done::Wrote { write, result } => self.drain_wrote(write, result),
+            Done::Blocked { write } => self.drain_blocked(write),
             Done::ShutDown(result) => {
                 // A list asked for while the old server was going says
                 // nothing about the new one.
@@ -1264,6 +1278,33 @@ impl SwitchboardApp {
         }
     }
 
+    /// A guarded write found the dialog and typed nothing: an owner's
+    /// box keeps or gets back its text, and the core hears what was
+    /// refused.
+    fn drain_blocked(&mut self, write: PaneWrite) {
+        let (text, queued) = match write.kind {
+            WriteKind::Message { id, text, from } => {
+                self.settle_message(id, text.clone(), from, false);
+                (text, false)
+            }
+            WriteKind::Line(text) => (text, false),
+            WriteKind::Answer(text) | WriteKind::Typed(text) => (text, true),
+            WriteKind::Keys(_) => return,
+        };
+        if let Some(id) = self.record_of_host(&write.host) {
+            self.dispatch(AppAction::SendBlocked { id, text, queued });
+        }
+    }
+
+    /// The record whose pane is `host`.
+    fn record_of_host(&self, host: &HostId) -> Option<RecordId> {
+        self.core
+            .all_sessions_sorted()
+            .iter()
+            .map(|s| s.id)
+            .find(|id| id.host_name() == host.0)
+    }
+
     fn apply_capture(&mut self, capture: &Capture, text: String) {
         let id = capture.id;
         match capture.purpose {
@@ -1271,6 +1312,12 @@ impl SwitchboardApp {
                 let seen = text.contains(TRUST_PROMPT_MARK);
                 if seen != self.core.at_trust_prompt(id) {
                     self.dispatch(AppAction::PromptSeen { id, seen });
+                }
+            }
+            Purpose::Dialog => {
+                let seen = shows_auto_mode_dialog(&text);
+                if seen != self.core.at_auto_mode_dialog(id) {
+                    self.dispatch(AppAction::PaneDialogSeen { id, seen });
                 }
             }
             Purpose::Caption { snapshot } => {
@@ -1685,6 +1732,12 @@ impl SwitchboardApp {
         let mut batch = Vec::new();
         self.refresh_captions(&mut batch);
         self.check_trust_prompts(&mut batch);
+        batch.extend(self.core.dialog_watch().into_iter().map(|id| Capture {
+            id,
+            host: HostId(id.host_name()),
+            lines: Some(DIALOG_LINES),
+            purpose: Purpose::Dialog,
+        }));
         if !batch.is_empty() {
             self.host_work.capture(batch);
         }

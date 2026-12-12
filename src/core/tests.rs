@@ -2223,6 +2223,18 @@ fn new_shell_command_service_spawn_directly() {
     assert_eq!(core.workspace(pid).unwrap().sessions.len(), 3);
 }
 
+/// A pane's dialog mark belongs to its process: a new spawn drops it.
+#[test]
+fn a_new_spawn_drops_the_dialog_mark() {
+    let (mut core, pid, _) = with_records(&[], |_| None);
+    let (id, _) = new_session(&mut core, pid, agent(), Launch::Argv(vec![]));
+    core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(4));
+    core.dispatch(AppAction::PaneDialogSeen { id, seen: true }, Clock::at(5));
+    assert!(core.at_auto_mode_dialog(id));
+    launch_agent(&mut core, id, None);
+    assert!(!core.at_auto_mode_dialog(id));
+}
+
 #[test]
 fn launch_prepared_stores_resume_and_spawns_with_record_id() {
     let (mut core, pid, _) = with_records(&[], |_| None);
@@ -5849,6 +5861,66 @@ mod workflow {
         assert_eq!(run_of(&core).state, RunState::AwaitingFeedback);
         missing(&mut core, run, past_lost(200_000));
         assert!(failed_unprompted(&core, "plan.feedback-2.md"));
+    }
+
+    fn failed_at_dialog(core: &AppCore, file: &str) -> bool {
+        matches!(&run_of(core).state, RunState::Failed(why)
+            if why.contains(crate::core::AUTO_MODE_DIALOG_TITLE) && why.contains(file))
+    }
+
+    /// A round prompt refused at the dialog fails the run at once, by
+    /// name; Continue once the dialog is gone asks again.
+    #[test]
+    fn a_prompt_refused_at_the_dialog_fails_the_run_at_once() {
+        let (mut core, run, reviewer) = claude_round_two(true);
+        core.dispatch(
+            AppAction::SendBlocked {
+                id: reviewer,
+                text: "the round's prompt".into(),
+                queued: false,
+            },
+            Clock::at(1_000),
+        );
+        missing(&mut core, run, 2_000);
+        assert!(
+            failed_at_dialog(&core, "plan.feedback-2.md"),
+            "{:?}",
+            run_of(&core).state
+        );
+        core.dispatch(
+            AppAction::PaneDialogSeen {
+                id: reviewer,
+                seen: false,
+            },
+            Clock::at(3_000),
+        );
+        let effects = core.dispatch(AppAction::ContinueWorkflow(run), Clock::at(4_000));
+        assert_eq!(run_of(&core).state, RunState::AwaitingFeedback);
+        assert_eq!(sent(&effects).len(), 1, "asked again");
+    }
+
+    /// A dialog seen after a prompt that was taken does not fail the run:
+    /// the turn is under way. Without a mark the bound still applies.
+    #[test]
+    fn a_taken_prompt_is_not_failed_by_a_later_dialog() {
+        let (mut core, run, reviewer) = claude_round_two(true);
+        hook(&mut core, reviewer, EventKind::PromptSubmitted, 1_000);
+        core.edit_session(reviewer, &mut Out::default(), |s| {
+            s.activity = Activity::Idle;
+        });
+        core.dispatch(
+            AppAction::PaneDialogSeen {
+                id: reviewer,
+                seen: true,
+            },
+            Clock::at(5_000),
+        );
+        missing(&mut core, run, past_lost(502) + 60_000);
+        assert_eq!(run_of(&core).state, RunState::AwaitingFeedback);
+
+        let (mut core, run, _) = claude_round_two(true);
+        missing(&mut core, run, past_lost(502) - 1_000);
+        assert_eq!(run_of(&core).state, RunState::AwaitingFeedback, "no mark");
     }
 
     /// The run failed for a lost prompt with the reviewer's pane gone,
@@ -13820,6 +13892,125 @@ mod prompting {
             }
         }
     }
+
+    /// A pane marked at the auto mode setup dialog takes nothing from a
+    /// tool's send, the owner's device or a `session.prompt`; each is
+    /// refused naming the dialog, and no relay mark is left.
+    #[test]
+    fn a_pane_at_the_dialog_is_sent_nothing() {
+        let (mut core, id) = idle(agent());
+        core.dispatch(
+            AppAction::PaneDialogSeen { id, seen: true },
+            Clock::at(2_500),
+        );
+        assert!(core.at_auto_mode_dialog(id));
+        let title = crate::core::AUTO_MODE_DIALOG_TITLE;
+        for (op, action) in [
+            (
+                "s",
+                ControlAction::SendInput {
+                    id,
+                    text: "commit your work".into(),
+                },
+            ),
+            (
+                "o",
+                ControlAction::OwnerSend {
+                    id,
+                    text: "merge it".into(),
+                },
+            ),
+        ] {
+            let effects = core.dispatch(
+                AppAction::Control {
+                    op: op.into(),
+                    action,
+                },
+                Clock::at(3_000),
+            );
+            assert!(effects.is_empty(), "{op}: {effects:?}");
+            let error = core.take_control_outcome(op).unwrap().error.unwrap();
+            assert!(error.contains(title), "{op}: {error}");
+            assert!(!core.relayed.contains(&id), "{op}");
+        }
+        let (error, typed) = prompt(&mut core, id, 3_000);
+        assert!(error.unwrap().contains(title));
+        assert!(typed.is_empty());
+        assert!(!core.relayed.contains(&id));
+        assert!(core.typed.is_empty(), "no typing mark either");
+        // The owner's editor gets its text back; nothing is typed.
+        let effects = core.dispatch(
+            AppAction::SendMessage {
+                id,
+                text: "hello".into(),
+                from: Composer::Editor,
+            },
+            Clock::at(3_500),
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(core.take_primed(), vec![(id, "hello".to_owned())]);
+        // Once the dialog has gone, the send goes.
+        core.dispatch(
+            AppAction::PaneDialogSeen { id, seen: false },
+            Clock::at(4_000),
+        );
+        let (error, typed) = prompt(&mut core, id, 4_000);
+        assert_eq!(error, None);
+        assert_eq!(typed.len(), 1);
+    }
+
+    /// The mark says nothing of a pane that has ended: a send and a
+    /// prompt answer that it is not running.
+    #[test]
+    fn a_dead_pane_is_not_at_the_dialog() {
+        let (mut core, id) = idle(agent());
+        core.dispatch(
+            AppAction::PaneDialogSeen { id, seen: true },
+            Clock::at(2_500),
+        );
+        core.dispatch(AppAction::HostListed(Vec::new()), Clock::at(3_000));
+        assert!(!core.at_auto_mode_dialog(id));
+        assert_eq!(
+            core.ready_for_prompt(id, Clock::at(3_000).wall),
+            Err("not running".to_owned())
+        );
+        core.dispatch(
+            AppAction::SendInput {
+                id,
+                text: "hello".into(),
+            },
+            Clock::at(3_500),
+        );
+        let notice = core.notices().last().unwrap();
+        assert!(notice.text.contains("is not running"), "{}", notice.text);
+    }
+
+    /// A refused write drops the marks its typing set, so the pane is not
+    /// left reading as mid-prompt, and stamps the dialog mark.
+    #[test]
+    fn a_blocked_write_drops_the_typing_marks() {
+        let (mut core, id) = idle(agent());
+        let (error, typed) = prompt(&mut core, id, 3_000);
+        assert_eq!(error, None);
+        assert!(!core.typed.is_empty(), "the prompt marks the pane as typed");
+        core.dispatch(
+            AppAction::SendBlocked {
+                id,
+                text: typed[0].clone(),
+                queued: false,
+            },
+            Clock::at(3_100),
+        );
+        assert!(core.at_auto_mode_dialog(id));
+        assert!(!core.relayed.contains(&id));
+        assert!(core.typed.is_empty());
+        let notice = core.notices().last().unwrap();
+        assert!(
+            notice.is_error && notice.text.contains("nothing was typed"),
+            "{}",
+            notice.text
+        );
+    }
 }
 
 #[test]
@@ -17953,6 +18144,114 @@ mod items {
         assert!(typed(&listed).is_empty(), "{listed:?}");
     }
 
+    /// The owner's answer to an ask, typed at a host list, refused at the
+    /// dialog: back on the record, then typed once after the dialog goes.
+    #[test]
+    fn an_answer_refused_at_the_dialog_goes_once_it_is_gone() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        core.dispatch(AppAction::PaneDialogSeen { id, seen: true }, Clock::at(5));
+        let ask = Ask {
+            answer: Some("yes".into()),
+            kind: AskKind::Confirm,
+            ..Ask::note("go?", Clock::at(6).wall)
+        };
+        core.session_mut(id).unwrap().asking = Some(ask.clone());
+        let listed = |core: &mut AppCore, at| {
+            typed(&core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(at)))
+        };
+        assert!(listed(&mut core, 10_000).is_empty(), "waits while marked");
+        core.dispatch(
+            AppAction::PaneDialogSeen { id, seen: false },
+            Clock::at(11_000),
+        );
+        let first = listed(&mut core, 12_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(core.session(id).unwrap().asking, None);
+        // The write lane found the dialog after all.
+        let effects = core.dispatch(
+            AppAction::SendBlocked {
+                id,
+                text: first[0].clone(),
+                queued: true,
+            },
+            Clock::at(12_100),
+        );
+        assert!(saves(&effects) > 0, "the ask is saved back");
+        assert_eq!(core.session(id).unwrap().asking, Some(ask));
+        assert!(listed(&mut core, 13_000).is_empty(), "marked again");
+        core.dispatch(
+            AppAction::PaneDialogSeen { id, seen: false },
+            Clock::at(14_000),
+        );
+        assert_eq!(listed(&mut core, 15_000), first);
+        assert!(listed(&mut core, 16_000).is_empty(), "sent once");
+    }
+
+    /// A later write of a delivered answer's words, refused at the
+    /// dialog, is not that answer: the ask stays cleared.
+    #[test]
+    fn a_refused_write_does_not_bring_back_a_delivered_answer() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        core.session_mut(id).unwrap().asking = Some(Ask {
+            answer: Some("yes".into()),
+            kind: AskKind::Confirm,
+            ..Ask::note("go?", Clock::at(6).wall)
+        });
+        let delivered =
+            typed(&core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(10_000)));
+        assert_eq!(delivered.len(), 1);
+        core.dispatch(
+            AppAction::SendBlocked {
+                id,
+                text: delivered[0].clone(),
+                queued: false,
+            },
+            Clock::at(11_000),
+        );
+        assert_eq!(core.session(id).unwrap().asking, None);
+    }
+
+    /// Held item answers wait while the pane is marked; one refused at
+    /// the dialog goes back ahead of a newer send and both go together.
+    #[test]
+    fn held_items_refused_at_the_dialog_go_once_it_is_gone() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(&mut core, id, "b", question("Ship?"), 11);
+        core.dispatch(AppAction::PaneDialogSeen { id, seen: true }, Clock::at(15));
+        let effects = send(&mut core, &[("D1", "merge")], 20);
+        assert!(typed(&finish(&mut core, &effects, Ok(()))).is_empty());
+        assert!(core.item_board("ops", Clock::at(21).wall, UNIX_EPOCH).held);
+        core.dispatch(AppAction::PaneDialogSeen { id, seen: false }, Clock::at(30));
+        let listed = |core: &mut AppCore, at| {
+            typed(&core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(at)))
+        };
+        assert_eq!(listed(&mut core, 1_000), ["d1 merge"]);
+        core.dispatch(
+            AppAction::SendBlocked {
+                id,
+                text: "d1 merge".into(),
+                queued: true,
+            },
+            Clock::at(1_100),
+        );
+        assert!(
+            core.item_board("ops", Clock::at(1_200).wall, UNIX_EPOCH)
+                .held
+        );
+        let effects = send(&mut core, &[("D2", "wait")], 1_300);
+        assert!(typed(&finish(&mut core, &effects, Ok(()))).is_empty());
+        core.dispatch(
+            AppAction::PaneDialogSeen { id, seen: false },
+            Clock::at(2_000),
+        );
+        assert_eq!(listed(&mut core, 3_000), ["d1 merge, d2 wait"]);
+        assert!(listed(&mut core, 4_000).is_empty(), "sent once");
+    }
+
     #[test]
     fn an_answered_ask_goes_out_first_and_the_held_line_waits_for_the_next_stop() {
         let (mut core, id) = core_with(agent(), true);
@@ -20489,6 +20788,32 @@ mod items {
             injected(&mut core, id, 25_000);
             assert!(typed(&stop(&mut core, id, 30_000)).is_empty());
             assert!(typed(&listed(&mut core, id, 31_000)).is_empty());
+        }
+
+        /// A fired line refused at the dialog is marked unsent and saved,
+        /// waits while the pane is marked, and is typed once after.
+        #[test]
+        fn a_line_refused_at_the_dialog_is_typed_once_it_is_gone() {
+            let (mut core, id) = line_typed(None);
+            let want = line("D1", "ticket t1 asks decision d1 (approve-plan)");
+            let effects = core.dispatch(
+                AppAction::SendBlocked {
+                    id,
+                    text: want.clone(),
+                    queued: true,
+                },
+                Clock::at(10_500),
+            );
+            settle(&mut core, effects, 10_500);
+            assert!(wait_of(&core, "D1").fired.unwrap().sent.is_none());
+            assert!(typed(&listed(&mut core, id, 11_000)).is_empty(), "marked");
+            core.dispatch(
+                AppAction::PaneDialogSeen { id, seen: false },
+                Clock::at(12_000),
+            );
+            assert_eq!(typed(&listed(&mut core, id, 13_000)), [want]);
+            assert!(wait_of(&core, "D1").fired.unwrap().sent.is_some());
+            assert!(typed(&listed(&mut core, id, 14_000)).is_empty(), "once");
         }
 
         #[test]

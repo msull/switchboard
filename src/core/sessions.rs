@@ -3,8 +3,11 @@
 //! returns, so two clicks never make two processes for one record.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use crate::core::action::{AppCore, Clock, Effect, Flight, FlightKind, HOST_RESTARTING, Out, View};
+use crate::core::dialog::AUTO_MODE_DIALOG_TITLE;
+use crate::core::items::{HeldSend, ItemsThen};
 use crate::core::model::{
     Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, DispatchRole, Launch,
     ProjectId, RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
@@ -12,6 +15,19 @@ use crate::core::model::{
 use crate::core::reconcile::env_with_record_id;
 use crate::ports::agent::AgentLaunch;
 use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
+
+/// Where a queued delivery was taken from, to put it back if its write
+/// is refused at a dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Unsent {
+    /// The owner's answer to this ask.
+    Answer(Ask),
+    /// The owner's held item answers and messages.
+    Held(HeldSend),
+    /// A fired ticket wait's line, by the standing agent's items key and
+    /// the item's key.
+    TicketLine { agent: String, key: String },
+}
 
 impl AppCore {
     #[allow(clippy::too_many_arguments)]
@@ -443,11 +459,18 @@ impl AppCore {
     pub(super) fn between_turns(&self, id: RecordId) -> bool {
         self.host_restarting.is_none()
             && self.is_running(id)
-            && self.session(id).is_some_and(|s| match s.activity {
-                Activity::Idle => true,
-                Activity::Working => self.started.contains(&id),
-                _ => false,
-            })
+            && !self.at_auto_mode_dialog(id)
+            && self.session(id).is_some_and(|s| self.turn_is_over(s))
+    }
+
+    /// Whether what `session` last reported leaves it at its prompt: its
+    /// turn ended, or it started and no prompt has come since.
+    fn turn_is_over(&self, session: &SessionRecord) -> bool {
+        match session.activity {
+            Activity::Idle => true,
+            Activity::Working => self.started.contains(&session.id),
+            _ => false,
+        }
     }
 
     /// The owner answers the standing ask taken at `at`: sent into the
@@ -496,13 +519,17 @@ impl AppCore {
         if !self.between_turns(id) || self.answer_typed.contains(&id) {
             return false;
         }
-        let Some(text) = self
+        let Some((ask, text)) = self
             .session(id)
-            .and_then(|s| s.asking.as_ref())
-            .and_then(|a| Some(ask_answer_text(a, a.answer.as_deref()?)))
+            .and_then(|s| s.asking.clone())
+            .and_then(|a| {
+                let text = ask_answer_text(&a, a.answer.as_deref()?);
+                Some((a, text))
+            })
         else {
             return false;
         };
+        self.hold_in_hand(id, &text, Unsent::Answer(ask));
         // Clearing `discard` follows the rule in `send_to_pane`.
         self.edit_session(id, out, |s| {
             s.asking = None;
@@ -1016,6 +1043,9 @@ impl AppCore {
                 // Nor been sent anything for an ask it no longer has.
                 self.relayed.retain(|r| *r != id);
                 self.turns.retain(|(r, _)| *r != id);
+                // Nor shown a dialog yet.
+                self.dialogs.retain(|(r, _)| *r != id);
+                self.in_hand.retain(|(r, ..)| *r != id);
                 self.spawned_at.retain(|(r, _)| *r != id);
                 self.spawned_at.push((id, now.wall));
                 // Until the next host poll, treat the session as running so
@@ -1179,5 +1209,164 @@ fn valid_answer(kind: &AskKind, answer: &str) -> Option<String> {
             .any(|o| o == answer)
             .then(|| answer.to_owned()),
         AskKind::Text => super::control::ask_message(answer),
+    }
+}
+
+impl AppCore {
+    // --- Claude Code's auto mode setup dialog (#589)
+
+    /// The shell read the pane: set the mark when the dialog shows,
+    /// keeping its first stamp, and drop it when it has gone.
+    pub(super) fn pane_dialog_seen(&mut self, id: RecordId, seen: bool, now: Clock) {
+        let marked = self.dialog_seen_at(id).is_some();
+        if seen && !marked && self.session(id).is_some() {
+            self.dialogs.push((id, now.wall));
+        } else if !seen && marked {
+            self.dialogs.retain(|(r, _)| *r != id);
+        }
+    }
+
+    /// The running Claude Code panes worth reading for the dialog: those
+    /// a line could be typed into now (between turns, by the rule
+    /// without the mark), those a waiting run awaits, and those marked,
+    /// so the mark drops once the dialog is gone.
+    #[must_use]
+    pub fn dialog_watch(&self) -> Vec<RecordId> {
+        let awaited: Vec<RecordId> = self
+            .workflows()
+            .filter(|r| r.state.waiting())
+            .filter_map(super::model::WorkflowRun::awaiting)
+            .collect();
+        self.workspaces
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .filter(|s| s.kind == SessionKind::Agent(AgentKind::ClaudeCode))
+            .filter(|s| self.is_running(s.id))
+            .filter(|s| {
+                self.turn_is_over(s) || awaited.contains(&s.id) || self.at_auto_mode_dialog(s.id)
+            })
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// When the dialog was first seen in the pane, or a write last
+    /// refused for it.
+    pub(super) fn dialog_seen_at(&self, id: RecordId) -> Option<SystemTime> {
+        self.dialogs
+            .iter()
+            .find(|(r, _)| *r == id)
+            .map(|(_, at)| *at)
+    }
+
+    /// The reason a prompt is not typed while the dialog shows.
+    pub(super) fn dialog_reason() -> String {
+        format!("at Claude Code's \"{AUTO_MODE_DIALOG_TITLE}\" dialog")
+    }
+
+    /// Refuse a send into a pane at the dialog, with a notice saying
+    /// how to clear it. Whether it refused.
+    pub(super) fn refused_at_dialog(&mut self, id: RecordId) -> bool {
+        if !self.at_auto_mode_dialog(id) {
+            return false;
+        }
+        let name = self.session_name(id);
+        let reason = Self::dialog_reason();
+        self.error_about(
+            id,
+            format!("{name} is {reason}; cancel it in the pane (Esc), then send again"),
+        );
+        true
+    }
+
+    /// Note what a queued delivery typed, replacing the record's last:
+    /// `answer_typed` lets one through per turn, so one is enough.
+    pub(super) fn hold_in_hand(&mut self, id: RecordId, text: &str, unsent: Unsent) {
+        self.in_hand.retain(|(r, ..)| *r != id);
+        self.in_hand.push((id, text.to_owned(), unsent));
+    }
+
+    /// The write lane read the pane before typing `text` and found the
+    /// dialog, so nothing went in. The mark is stamped anew (a waiting
+    /// run's prompt was refused after it was asked), the marks that
+    /// stood for the typing are dropped, and a `queued` delivery is put
+    /// back to go once the dialog is gone. Any other write leaves
+    /// `in_hand` alone: a delivery that went through may have typed the
+    /// same text.
+    pub(super) fn send_blocked(
+        &mut self,
+        id: RecordId,
+        text: &str,
+        queued: bool,
+        now: Clock,
+        out: &mut Out,
+    ) {
+        if self.session(id).is_none() {
+            return;
+        }
+        self.dialogs.retain(|(r, _)| *r != id);
+        self.dialogs.push((id, now.wall));
+        self.typed.retain(|(r, ..)| *r != id);
+        self.relayed.retain(|r| *r != id);
+        self.answer_typed.retain(|r| *r != id);
+        self.ticket_lines.retain(|(r, _)| *r != id);
+        let unsent = self
+            .in_hand
+            .iter()
+            .position(|(r, t, _)| queued && *r == id && t == text)
+            .map(|at| self.in_hand.remove(at).2);
+        let put_back = unsent.is_some();
+        match unsent {
+            Some(Unsent::Answer(ask)) => self.edit_session(id, out, |s| {
+                if s.asking.as_ref().is_none_or(|a| a.at <= ask.at) {
+                    s.asking = Some(ask);
+                }
+            }),
+            Some(Unsent::Held(mut held)) => {
+                if let Some(at) = self.held_items.iter().position(|(h, _)| *h == id) {
+                    let (_, newer) = self.held_items.remove(at);
+                    held.join(newer);
+                }
+                self.held_items.push((id, held));
+            }
+            Some(Unsent::TicketLine { agent, key }) => self.ticket_line_unsent(agent, &key, out),
+            None => {}
+        }
+        let name = self.session_name(id);
+        let reason = Self::dialog_reason();
+        let then = if put_back {
+            "it goes once the dialog is gone"
+        } else {
+            "send again once it is gone"
+        };
+        self.error_about(
+            id,
+            format!(
+                "{name} is {reason}, so nothing was typed; cancel it in the pane (Esc); {then}"
+            ),
+        );
+    }
+
+    /// A fired ticket line was not typed after all: mark it unsent so
+    /// the host list types it again.
+    fn ticket_line_unsent(&mut self, agent: String, key: &str, out: &mut Out) {
+        let Some(mut store) = self.items.get(&agent).cloned() else {
+            return;
+        };
+        let Some(fired) = store
+            .items
+            .iter_mut()
+            .find(|i| i.key == key)
+            .and_then(|i| i.waits_on.as_mut())
+            .and_then(|w| w.ticket.as_mut())
+            .and_then(|t| t.fired.as_mut())
+        else {
+            return;
+        };
+        fired.sent = None;
+        out.push(Effect::SaveItems {
+            agent,
+            store,
+            then: ItemsThen::Nothing,
+        });
     }
 }

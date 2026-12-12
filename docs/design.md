@@ -4561,9 +4561,10 @@ session page.
 A Claude Code first-run dialog (auto mode's environment setup, at
 least) can take a review round's prompt: the reviewer sits idle with no
 turn, the round file never comes, no Stop fires, and the run waited
-forever. No launch flag that keeps the dialog out is confirmed (none
-was looked for beyond the obvious), so the fix is on the detection side
-(see Signals under Workflows). Each session keeps `last_prompt_at`, stamped by
+forever. That dialog is now turned off at launch and, should it show
+anyway, recognised before anything is typed (see "A dialog is not
+typed into"); this check stays for any other dialog that takes a
+prompt (see Signals under Workflows). Each session keeps `last_prompt_at`, stamped by
 `PromptSubmitted` only; a waiting run whose Claude Code
 agent has none after the ask fails after `LOST_PROMPT_AFTER`, which
 Dispatch reads as a failed review and offers to rerun. Continue
@@ -5386,11 +5387,11 @@ Known gaps in the receipts:
   launch or `/clear` followed by a relaunch before any prompt, still
   read busy until the next hook: "no turn is open" is not on the
   record.
-- A dialog is not detected before typing; a message it swallows stays
-  `typed` with its reason, and the dialog can still take the Enter.
-  The one known dialog can be turned off with
-  `"skillOverrides": {"auto-mode-setup": "off"}`, not yet tried through
-  `--settings`.
+- Only the auto mode setup dialog is recognised before typing (see "A
+  dialog is not typed into"); a message another dialog swallows stays
+  `typed` with its reason, and that dialog can still take the Enter.
+  A send refused by the write lane, after `session.send` has replied
+  `persisted`, is reported only by a notice.
 - Subscription deliveries are still counted delivered on `Ok`.
 - A message that lands mid-turn reads `delivered` and never
   `answered`: it opens no turn of its own.
@@ -7301,6 +7302,74 @@ Follow-ups for the owner:
   serves text, cut at 256 KiB, and images.
 - **Safari on the phone**: does the Tickets section read and switch
   correctly? A "no" is a follow-up fix.
+
+## A dialog is not typed into (2026-12-12)
+
+Claude Code can end a turn with an offer, "Teach auto mode about your
+environment?", a menu with `1. Yes` highlighted (#589). A line typed
+into it is lost, and its Enter accepts the offer and opens the setup
+screen of the same title, where on 2.1.296 another Enter means
+Continue. No hook fires for either screen. Two layers keep a typed line
+out of it.
+
+**Turned off at launch.** `claude-hooks.json` carries
+`"skillOverrides": {"auto-mode-setup": "off"}` beside the hooks, for
+every Claude Code session the app launches or resumes, the owner's own
+included. `spikes/20261212-2148-auto-mode-setup-off` showed on 2.1.346
+that the key is honoured from `--settings`: the session no longer
+offers `/auto-mode-setup` and still runs its hooks. The end-of-turn
+offer itself was not reproduced; the vendor documents one entry as
+covering both. Whether a pane already running picks up the changed
+file is not known, so only new launches and resumes are counted on;
+the README tells the owner how to turn it off for the account.
+
+**Read before typing.** `core::shows_auto_mode_dialog` recognises
+either screen in a pane's text: its footer ("esc to cancel") at the
+bottom or directly above a live input box, and one of the screens' own
+strings in the block that a column-0 rule opens above it. A quoted
+dialog is indented by Claude Code, so its rule never counts. Two
+readers use it:
+
+- *The caption poll* reads 30 lines of each running Claude Code pane
+  that is between turns by the rule without the mark, is awaited by a
+  waiting review run, or is already marked (`AppCore::dialog_watch`),
+  and dispatches `PaneDialogSeen` when the answer changes. The mark
+  (`dialogs`, transient, with when it was first seen) counts only while
+  the pane runs, and is dropped by a new spawn and by removing the
+  record.
+- *The write lane* reads the pane before any text write to a Claude
+  Code pane (`PaneWrite::guard`; raw keys never) and, on the dialog,
+  writes nothing and answers `Done::Blocked`. The app settles an
+  owner's box as failed and dispatches `SendBlocked`. A read that fails
+  writes as before. The check is best effort: the dialog can still
+  come between the read and the Enter, which is why the first layer
+  matters.
+
+While a pane is marked, `between_turns` is false, so a queued answer,
+held items and a ticket line wait; `ready_for_prompt`, `send_to_pane`
+and `session.send` refuse by name, before any relay or typing mark is
+set (a refusal reaches the caller as `failed`). `SendBlocked` stamps
+the mark anew, posts a notice and drops the typing marks. When the
+refused write was a queued delivery (`queued`), it also puts that
+delivery back (`in_hand`, one per record: an answer onto its ask, held
+items ahead of newer ones, a ticket line marked unsent), for the host
+list to send once the mark is gone. A
+waiting review run whose agent was marked after the ask, with no
+prompt taken since, fails at once naming the dialog; Continue re-sends
+as for any lost prompt. With no mark the bound stays
+`LOST_PROMPT_AFTER`, since how late `UserPromptSubmit` can be is not
+known.
+
+Nothing presses a key for the owner: Escape cancels the dialog, but
+whether it records a dismissal is not known and it is reported to
+discard queued input. Pane text is never saved, logged or put in a
+reason.
+
+Known gaps: another unprompted dialog (a survey, a rate-limit menu) is
+not recognised and is left to `LOST_PROMPT_AFTER`. The web page reuses
+a send's `op` while its text is unchanged, so resending after the
+dialog is cancelled replays the refusal until the text is edited or
+the page reloaded. A marked pane is not yet shown as waiting on you.
 
 ## Open questions
 

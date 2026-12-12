@@ -16,7 +16,7 @@ use switchboard::adapters::fakes::{
     self, FakeHost, FakeOpener, FakeOperations, FakeSecrets, MemoryStore,
 };
 use switchboard::app::Services;
-use switchboard::core::{AppAction, View};
+use switchboard::core::{AppAction, Composer, View};
 use switchboard::ports::control::OpLine;
 use switchboard::ports::host::{HostId, HostStatus, Liveness as HostLiveness};
 use switchboard::ports::store::Loaded;
@@ -895,6 +895,156 @@ fn a_pane_at_claudes_trust_question_waits_on_the_user_until_it_is_answered() {
     assert!(
         matches!(&waiting, Reply::Waiting { sessions } if sessions.is_empty()),
         "{waiting:?}"
+    );
+}
+
+/// Claude Code's auto mode setup dialog as a pane shows it.
+const DIALOG: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
+     Teach auto mode about your environment?\n\
+     Auto mode works better when it knows your environment.\n\
+     \u{276f} 1. Yes\n  2. Not now\n  3. Don't show again\n\
+     Enter to confirm \u{b7} Esc to cancel\n";
+
+/// A new project to put panes in.
+fn dialog_project(port: &mut Port) -> String {
+    let reply = call(
+        port,
+        Request::new("sp", Body::SpaceNew { name: "D".into() }),
+    );
+    let space = made_id(&reply, RecordKind::Space);
+    let reply = call(
+        port,
+        Request::new(
+            "pj",
+            Body::ProjectAdd {
+                space,
+                name: "#1".into(),
+                root: PathBuf::from("/tmp"),
+            },
+        ),
+    );
+    made_id(&reply, RecordKind::Project)
+}
+
+/// A new session of `kind` whose pane `host` lists as running: its wire
+/// id, its record and its pane.
+fn running_pane(
+    port: &mut Port,
+    host: &FakeHost,
+    project: &str,
+    op: &str,
+    kind: SessionKind,
+) -> (String, switchboard::core::RecordId, HostId) {
+    let mut body = session_new(project, None);
+    if let Body::SessionNew { session_kind, .. } = &mut body {
+        *session_kind = kind;
+    }
+    let reply = call(port, Request::new(op, body));
+    let session = made_id(&reply, RecordKind::Session);
+    let record = switchboard::core::RecordId(uuid::Uuid::parse_str(&session).unwrap());
+    let pane = HostId(record.host_name());
+    host.state().statuses.push(HostStatus {
+        id: pane.clone(),
+        liveness: HostLiveness::Running {
+            pid: 7,
+            command: "claude".into(),
+        },
+        cwd: None,
+        last_activity: None,
+        title: None,
+    });
+    (session, record, pane)
+}
+
+/// A Claude Code pane the poll found at the auto mode setup dialog is
+/// typed nothing: `session.send` answers `Failed` naming the dialog, and
+/// the pane gets neither the text nor an Enter.
+#[test]
+fn a_send_to_a_pane_at_the_auto_mode_dialog_fails() {
+    use switchboard::ports::events::{EventKind, SessionEvent};
+    let host = FakeHost::default();
+    let mut port = port_on(Loaded::default(), FakeOperations::default(), host.clone());
+    let project = dialog_project(&mut port);
+    let (session, record, pane) =
+        running_pane(&mut port, &host, &project, "se", SessionKind::Claude);
+    port.app.dispatch(AppAction::Events(vec![SessionEvent {
+        at: std::time::SystemTime::now(),
+        seq: 0,
+        record_id: Some(record),
+        provider_session_id: None,
+        cwd: None,
+        transcript_path: None,
+        kind: EventKind::Stopped {
+            last_message: None,
+            pending: None,
+        },
+        source: None,
+    }]));
+    host.state().snapshots.insert(pane, DIALOG.into());
+    port.app.poll_now();
+    assert!(port.app.core().at_auto_mode_dialog(record));
+    let sent = call(
+        &mut port,
+        Request::new(
+            "tx",
+            Body::SessionSend {
+                session,
+                text: "hello".into(),
+            },
+        ),
+    );
+    assert!(
+        matches!(&sent, Reply::Failed { reason } if reason.contains("Teach auto mode")),
+        "{sent:?}"
+    );
+    assert!(host.state().written.is_empty(), "nothing was typed");
+    assert!(host.state().keys.is_empty(), "no Enter either");
+}
+
+/// A dialog no poll has seen yet is found by the read in front of the
+/// write: the pane is typed nothing and is marked, and the editor gets
+/// its text back. Raw keys, and a pane that is not Claude Code, are
+/// written as ever.
+#[test]
+fn a_write_reads_the_pane_for_the_auto_mode_dialog_first() {
+    let host = FakeHost::default();
+    let mut port = port_on(Loaded::default(), FakeOperations::default(), host.clone());
+    let project = dialog_project(&mut port);
+    let (_, claude, claude_pane) =
+        running_pane(&mut port, &host, &project, "se", SessionKind::Claude);
+    let (_, shell, shell_pane) = running_pane(&mut port, &host, &project, "sh", SessionKind::Shell);
+    port.app.poll_now();
+    for pane in [&claude_pane, &shell_pane] {
+        host.state().snapshots.insert(pane.clone(), DIALOG.into());
+    }
+    assert!(!port.app.core().at_auto_mode_dialog(claude));
+
+    port.app.dispatch(AppAction::SendMessage {
+        id: claude,
+        text: "hello".into(),
+        from: Composer::Editor,
+    });
+    port.app.settle_host();
+    assert!(host.state().written.is_empty(), "nothing was typed");
+    assert!(host.state().keys.is_empty(), "no Enter either");
+    assert!(port.app.core().at_auto_mode_dialog(claude));
+    assert_eq!(
+        port.app.ui_state.primed.get(&claude).map(String::as_str),
+        Some("hello")
+    );
+
+    port.app.dispatch(AppAction::Interrupt(claude));
+    port.app.dispatch(AppAction::SendInput {
+        id: shell,
+        text: "ls".into(),
+    });
+    port.app.settle_host();
+    assert_eq!(host.state().written, [(shell_pane, "ls".to_owned())]);
+    assert!(
+        host.state()
+            .keys
+            .iter()
+            .any(|(pane, keys)| *pane == claude_pane && keys == b"\x1b")
     );
 }
 
