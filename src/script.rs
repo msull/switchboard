@@ -2,6 +2,10 @@
 //! after startup, so the real app can be put into a known state without
 //! clicking. The README's Dev aids section lists every line.
 //! Blank lines and `#` comments are ignored; unknown lines are logged.
+//! A name, path or value with spaces goes in double quotes: a word that
+//! starts with `"` runs to the next `"` followed by whitespace or the
+//! line's end. There is no escape, and any other `"` is an ordinary
+//! character. A line's free-text tail keeps its quotes (see `words`).
 
 use std::path::PathBuf;
 
@@ -18,11 +22,75 @@ pub fn run(app: &mut SwitchboardApp, text: &str) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let words: Vec<&str> = line.split_whitespace().collect();
+        let words = words(line);
         if let Err(e) = step(app, &words) {
-            log::warn!("script: {line}: {e}");
+            log::warn!("script: {}", report(&words, line, &e));
         }
     }
+}
+
+/// A line cut into words. A word that starts with `"` and has a `"`
+/// followed by whitespace or the line's end is one word, spaces kept;
+/// any other `"` is an ordinary character, and there is no escape.
+/// Quotes are taken off the words before the line's free-text tail
+/// (`tail_start`); the tail's words keep theirs, so `sh -c "sleep 1"`
+/// reaches the shell as written. Inside a quoted stretch of a tail, runs
+/// of spaces are kept rather than collapsed.
+fn words(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        let end = quoted_len(rest)
+            .unwrap_or_else(|| rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        out.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    let tail = out.first().map_or(0, |first| tail_start(first));
+    for word in out.iter_mut().take(tail) {
+        let w: &str = word;
+        if w.len() >= 2 && w.starts_with('"') && w.ends_with('"') {
+            *word = &w[1..w.len() - 1];
+        }
+    }
+    out
+}
+
+/// The length of the quoted word `s` starts with, quotes included: from
+/// its opening `"` to the first `"` followed by whitespace or the end.
+fn quoted_len(s: &str) -> Option<usize> {
+    let body = s.strip_prefix('"')?;
+    let mut from = 0;
+    while let Some(i) = body[from..].find('"') {
+        let close = from + i;
+        let after = &body[close + 1..];
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            return Some(close + 2);
+        }
+        from = close + 1;
+    }
+    None
+}
+
+/// The index of the first word of a line's free-text tail, which keeps
+/// its quotes; a line without a tail has every word unquoted.
+fn tail_start(first: &str) -> usize {
+    match first {
+        "review-object" => 1,
+        "send" | "review-file" | "show-message" | "item-open" | "item-message" => 2,
+        "new-service" | "item-other" | "item-detail" | "item-done" => 3,
+        _ => usize::MAX,
+    }
+}
+
+/// The warning for a line that failed. A `set-secret` line holds a
+/// secret, and its error may quote it, so neither is logged.
+fn report(words: &[&str], line: &str, err: &str) -> String {
+    if words.first() == Some(&"set-secret") {
+        return "set-secret failed (line not logged, it holds a secret): \
+                set-secret <project> <name> <value>"
+            .to_owned();
+    }
+    format!("{line}: {err}")
 }
 
 /// The first words of the lines `settings_step` takes.
@@ -109,6 +177,7 @@ const EXTRA_LINES: &[&str] = &[
     "open-terminal",
     "update-check",
     "lan-refused",
+    "dismiss-lan-notice",
     "prompt-box",
     "prompt-ai-row",
     "prompt-toast",
@@ -130,6 +199,8 @@ const EXTRA_LINES: &[&str] = &[
     "session-pane-document",
     "session-pane-edited",
     "activate-card",
+    "place-file-card",
+    "set-pane-widths",
 ];
 
 /// The lines `review_step` handles.
@@ -470,6 +541,11 @@ fn working_set(app: &SwitchboardApp, name: &str) -> Result<SetId, String> {
         .ok_or_else(|| format!("no working set {name}"))
 }
 
+/// The set named by the rest of a line, if any is.
+fn set_name(words: &[&str]) -> Option<String> {
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 fn add_to_set(
     app: &mut SwitchboardApp,
     name: Option<&str>,
@@ -513,18 +589,26 @@ fn turn_of(
     Ok((id, before, prompt))
 }
 
-/// A refused connect as `switchboard-mcp` would report it: whether
-/// `/usr/bin/nc` `reached` the target or `failed` too.
-fn lan_refused(app: &mut SwitchboardApp, target: &str, control: &str) -> Result<(), String> {
-    let control = match control {
-        "reached" => true,
-        "failed" => false,
-        _ => return Err("bad control: reached|failed".into()),
-    };
-    app.dispatch(AppAction::LanRefused {
-        target: target.to_owned(),
-        control,
-    });
+/// The local network lines. `lan-refused <target> reached|failed` is a
+/// refused connect as `switchboard-mcp` would report it: whether
+/// `/usr/bin/nc` reached the target or failed too. `dismiss-lan-notice`
+/// hides the notice's toast for this run; Settings keeps the finding.
+fn lan_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    match w {
+        ["lan-refused", target, control] => {
+            let control = match *control {
+                "reached" => true,
+                "failed" => false,
+                _ => return Err("bad control: reached|failed".into()),
+            };
+            app.dispatch(AppAction::LanRefused {
+                target: (*target).to_owned(),
+                control,
+            });
+        }
+        ["dismiss-lan-notice"] => app.dispatch(AppAction::DismissLanNotice),
+        _ => return Err("lan-refused <target> reached|failed | dismiss-lan-notice".into()),
+    }
     Ok(())
 }
 
@@ -538,6 +622,8 @@ const CARD_LINES: &[&str] = &[
     "session-pane-document",
     "session-pane-edited",
     "activate-card",
+    "place-file-card",
+    "set-pane-widths",
 ];
 
 /// The Prompt Box editor of the session called `name`, for the
@@ -561,7 +647,7 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
             app.dispatch(AppAction::SetOpenTerminalOnLaunch(*on == "on"));
         }
         ["update-check", on] => app.dispatch(AppAction::SetCheckForUpdates(*on == "on")),
-        ["lan-refused", target, control] => lan_refused(app, target, control)?,
+        ["lan-refused" | "dismiss-lan-notice", ..] => lan_step(app, w)?,
         ["prompt-box", on] => app.dispatch(AppAction::SetPromptBox(*on == "on")),
         ["prompt-ai-row", name, on] => prompt_of(app, name)?.show_ai_row = *on == "on",
         // The crate has no public toast setter, so the toast comes from
@@ -644,15 +730,16 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
             };
         }
         // Onto the named set, or the first one (made if none).
+        // A set's name may hold spaces, quoted or not: the rest of the line.
         ["add-to-working-set", n, set @ ..] => {
             let id = session(app, n)?;
-            add_to_set(app, set.first().copied(), PinTarget::Session(id))?;
+            add_to_set(app, set_name(set).as_deref(), PinTarget::Session(id))?;
         }
         ["add-file-to-working-set", p, rel, set @ ..] => {
             let (id, _) = project(app, p)?;
             add_to_set(
                 app,
-                set.first().copied(),
+                set_name(set).as_deref(),
                 PinTarget::File(id, PathBuf::from(rel)),
             )?;
         }
@@ -666,8 +753,9 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
 
 /// The carousel: a set's layout, the shown card, and a side pane of it
 /// opened with a document or the shown session's edited files. The
-/// carousel's pane lines work on the set on screen, else the first; the
-/// session lines on the named session's own view.
+/// carousel's pane lines work on the set on screen, else the first, except
+/// `set-pane-widths`, which takes a named set; the session lines work on
+/// the named session's own view.
 fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     let slot = |word: &str| match word {
         "left" => Ok(crate::core::PaneSlot::Left),
@@ -724,6 +812,26 @@ fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
                 content: Some(crate::core::PaneContent::Edited),
             });
         }
+        // The named set's pane widths, in thousandths of the view's width
+        // as stored; the core keeps them in range.
+        ["set-pane-widths", set, left, right] => {
+            let set = working_set(app, set)?;
+            let num = |v: &str| {
+                v.parse::<u32>()
+                    .map_err(|_| format!("set-pane-widths: {v}"))
+            };
+            let (left, right) = (num(left)?, num(right)?);
+            for (slot, permille) in [
+                (crate::core::PaneSlot::Left, left),
+                (crate::core::PaneSlot::Right, right),
+            ] {
+                app.dispatch(AppAction::SetCarouselBar {
+                    set,
+                    slot,
+                    permille,
+                });
+            }
+        }
         // The session named becomes the shown card of the set on screen.
         ["activate-card", name] => {
             let id = session(app, name)?;
@@ -770,8 +878,9 @@ fn pane_content(
     Ok(())
 }
 
-/// A card that is not a session's or a file's, onto the named set or
-/// the first: a standing agent's items, or the set's active document.
+/// Cards beyond a session's: a standing agent's items or the set's
+/// active document onto the named set or the first, and a file's card
+/// placed on a named set.
 fn card_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
         [
@@ -780,17 +889,75 @@ fn card_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
             | "carousel-pane-edited"
             | "session-pane-document"
             | "session-pane-edited"
-            | "activate-card",
+            | "activate-card"
+            | "set-pane-widths",
             ..,
         ] => carousel_step(app, w),
+        ["place-file-card", set, p, rel, rect @ ..] => place_file_card(app, set, p, rel, rect),
         ["add-items-to-working-set", agent, set @ ..] => {
             let name = crate::core::items::agent_key(agent);
-            add_to_set(app, set.first().copied(), PinTarget::StandingItems(name))
+            add_to_set(
+                app,
+                set_name(set).as_deref(),
+                PinTarget::StandingItems(name),
+            )
         }
         ["add-document-to-working-set", set @ ..] => {
-            add_to_set(app, set.first().copied(), PinTarget::ActiveDocument)
+            add_to_set(app, set_name(set).as_deref(), PinTarget::ActiveDocument)
         }
         _ => Err(format!("unknown line: {}", w.join(" "))),
+    }
+}
+
+/// `place-file-card <set> <project> <path> <left> <top> <width>
+/// <height>`: the file's card on the set, added if it is not there, at
+/// that rect in grid units. The core refuses a rect that overlaps
+/// another card, or any place on a rule set, without a word, so the set
+/// is read back to say so.
+fn place_file_card(
+    app: &mut SwitchboardApp,
+    set: &str,
+    p: &str,
+    rel: &str,
+    rect: &[&str],
+) -> Result<(), String> {
+    const USAGE: &str = "place-file-card <set> <project> <path> <left> <top> <width> <height>";
+    let set = working_set(app, set)?;
+    let (project, _) = project(app, p)?;
+    let num = |v: &str| {
+        v.parse::<u32>()
+            .map_err(|_| format!("place-file-card: {v}"))
+    };
+    let [left, top, width, height] = rect else {
+        return Err(USAGE.into());
+    };
+    let rect = crate::core::GridRect {
+        x: num(left)?,
+        y: num(top)?,
+        w: num(width)?,
+        h: num(height)?,
+    };
+    let target = PinTarget::File(project, PathBuf::from(rel));
+    // A no-op when the card is already there, so the line also moves it.
+    app.dispatch(AppAction::AddToWorkingSet {
+        set,
+        target: target.clone(),
+        columns: COLUMNS,
+    });
+    app.dispatch(AppAction::PlacePin {
+        set,
+        target: target.clone(),
+        rect,
+    });
+    let want = crate::core::grid::clamp(rect);
+    let placed = app
+        .core()
+        .working_set(set)
+        .is_some_and(|s| s.items.iter().any(|i| i.target == target && i.rect == want));
+    if placed {
+        Ok(())
+    } else {
+        Err(format!("{rel} could not be placed there"))
     }
 }
 
@@ -856,10 +1023,20 @@ fn item_draft(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
 fn item_open(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     use switchboard_control::{ItemCall, ItemOptionView};
     const USAGE: &str = "item-open <agent> <title> | <word>=<consequence> ...";
-    let line = w.join(" ");
+    // The agent is one word, quoted if it has spaces; the rest is the
+    // title and the options.
+    let [agent, rest @ ..] = w else {
+        return Err(USAGE.into());
+    };
+    if agent.contains('|') {
+        return Err(USAGE.into());
+    }
+    let line = rest.join(" ");
     let mut parts = line.split('|').map(str::trim);
-    let head = parts.next().unwrap_or("");
-    let (agent, title) = head.split_once(' ').ok_or(USAGE)?;
+    let title = parts.next().unwrap_or("");
+    if title.is_empty() {
+        return Err(USAGE.into());
+    }
     let options: Vec<ItemOptionView> = parts
         .map(|p| {
             let (word, consequence) = p.split_once('=').unwrap_or((p, ""));
@@ -1189,4 +1366,101 @@ fn settings_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
         _ => return Err(format!("unknown environment line: {}", w.join(" "))),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{report, tail_start, words};
+
+    #[test]
+    fn bare_words_split_on_whitespace() {
+        assert_eq!(words("new-shell  demo\tsh"), ["new-shell", "demo", "sh"]);
+    }
+
+    #[test]
+    fn a_quoted_name_is_one_word_without_its_quotes() {
+        assert_eq!(
+            words(r#"new-working-set "Seasonal prices""#),
+            ["new-working-set", "Seasonal prices"]
+        );
+        assert_eq!(
+            words(r#"place-card "a set" "my shell" 0 0 8 6"#),
+            ["place-card", "a set", "my shell", "0", "0", "8", "6"]
+        );
+        assert_eq!(
+            words(r#"set-env demo "NAME=a b""#),
+            ["set-env", "demo", "NAME=a b"]
+        );
+        assert_eq!(words(r#"working-set """#), ["working-set", ""]);
+    }
+
+    #[test]
+    fn other_quotes_are_ordinary_characters() {
+        assert_eq!(
+            words(r#"working-set "Seasonal prices"#),
+            ["working-set", "\"Seasonal", "prices"]
+        );
+        assert_eq!(words(r#"working-set ""#), ["working-set", "\""]);
+        assert_eq!(
+            words(r#"set-env demo a="b c""#),
+            ["set-env", "demo", "a=\"b", "c\""]
+        );
+        // A `"` not followed by whitespace does not close the word.
+        assert_eq!(words(r#"working-set "a"b c""#), ["working-set", "a\"b c"]);
+    }
+
+    #[test]
+    fn a_tail_keeps_its_quotes_and_its_spaces() {
+        assert_eq!(
+            words(r#"send "my s" say "a  b""#),
+            ["send", "my s", "say", "\"a  b\""]
+        );
+        assert_eq!(
+            words(r#"new-service p "web server" sh -c "sleep 1""#),
+            ["new-service", "p", "web server", "sh", "-c", "\"sleep 1\""]
+        );
+    }
+
+    #[test]
+    fn each_tail_starts_where_its_line_says() {
+        assert_eq!(words(r#"review-object "x""#), ["review-object", "\"x\""]);
+        for first in [
+            "send",
+            "review-file",
+            "show-message",
+            "item-open",
+            "item-message",
+        ] {
+            let line = format!(r#"{first} "a b" "c""#);
+            assert_eq!(words(&line), [first, "a b", "\"c\""], "{first}");
+        }
+        for first in ["new-service", "item-other", "item-detail", "item-done"] {
+            let line = format!(r#"{first} "a b" "c" "d""#);
+            assert_eq!(words(&line), [first, "a b", "c", "\"d\""], "{first}");
+        }
+        assert_eq!(tail_start("place-card"), usize::MAX);
+    }
+
+    #[test]
+    fn a_failed_set_secret_line_logs_no_part_of_its_value() {
+        for line in [
+            "set-secret demo TOKEN hunter2",
+            r#"set-secret demo TOKEN "hunter2 hunter2""#,
+            "set-secret demo TOKEN hunter2 extra",
+        ] {
+            let w = words(line);
+            let out = report(
+                &w,
+                line,
+                &format!("unknown environment line: {}", w.join(" ")),
+            );
+            assert!(!out.contains("hunter2"), "{out}");
+            assert!(out.contains("set-secret <project> <name> <value>"), "{out}");
+        }
+        let line = "working-set nothing";
+        assert_eq!(
+            report(&words(line), line, "no working set nothing"),
+            "working-set nothing: no working set nothing"
+        );
+    }
 }

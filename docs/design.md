@@ -6472,6 +6472,40 @@ Known gaps:
   with `TITLE_BAR`, so only a request over the display is off, by the
   difference.
 
+## Script lines quote names (2026-12-11)
+
+Names of projects, sessions and working sets may hold spaces, and a
+screenshot script has to reach them, so `SWITCHBOARD_SCRIPT` lines take
+double quotes.
+
+- **The rule.** A word that starts with `"` and has a `"` followed by
+  whitespace or the line's end is one word, spaces included, without
+  its quotes. Any other `"` is an ordinary character, so an unmatched
+  quote changes nothing. It is applied once, where every line is cut
+  into words, so it covers every name, path and value.
+- **Free-text tails keep their quotes.** `send`'s text, `new-service`'s
+  command, `review-object`, `review-file`, `show-message` and the
+  `item-*` texts reach their action as typed, so `sh -c "sleep 1"`
+  still reaches the shell with its quotes. A quoted stretch there keeps
+  its runs of spaces.
+- **A set's name at the end or middle.** The `add-*-to-working-set`
+  lines take it as the rest of the line, and `set-hours` as every word
+  before the hours, bare or quoted.
+- **New lines.** `place-file-card <set> <project> <path> <left> <top>
+  <width> <height>` adds a file's card if it is not there and places it,
+  failing when the rect is taken; `set-pane-widths <set> <left> <right>`
+  sets the set's carousel pane widths in thousandths, as stored;
+  `dismiss-lan-notice` hides the local network toast for the run and
+  leaves the finding in Settings.
+- **A failing `set-secret` line** is logged without the line or its
+  error, since both may hold the secret.
+
+Known gaps:
+
+- No escape: a name holding a `"` followed by a space cannot be quoted.
+- Names are not unique; a line resolves a duplicate to the first.
+- No line sets the session view's pane widths.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
