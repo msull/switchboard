@@ -14,8 +14,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::core::{Composer, RecordId};
+use crate::core::{Composer, RecordId, shows_auto_mode_dialog};
 use crate::ports::host::{HostId, HostStatus, ProcessHost};
+
+/// How many trailing lines a guarded write reads for a dialog first.
+pub const DIALOG_LINES: usize = 30;
 
 /// The longest `wait_done` waits for an answer. A lane's job takes
 /// milliseconds and a shutdown gives up on its server well inside this.
@@ -28,6 +31,8 @@ pub enum Purpose {
     Caption { snapshot: bool },
     /// Whether the pane sits at Claude's trust question.
     Trust,
+    /// Whether the pane shows Claude Code's auto mode setup dialog.
+    Dialog,
 }
 
 /// One pane to read.
@@ -48,6 +53,9 @@ pub struct Capture {
 pub enum WriteKind {
     /// Text then Enter.
     Line(String),
+    /// A queued delivery's line, then Enter: one refused at a dialog is
+    /// put back to go later.
+    Answer(String),
     /// Text then Enter from one of the owner's boxes, whose draft is
     /// settled by the outcome.
     Message {
@@ -71,6 +79,10 @@ pub struct PaneWrite {
     pub what: String,
     /// The bytes to send and how.
     pub kind: WriteKind,
+    /// Read the pane first and write nothing if it shows Claude Code's
+    /// auto mode setup dialog, whose Enter would accept it. Set for text
+    /// into a Claude Code pane, never for raw keys.
+    pub guard: bool,
 }
 
 /// A worker's answer to one job.
@@ -92,6 +104,8 @@ pub enum Done {
         write: PaneWrite,
         result: Result<(), String>,
     },
+    /// A guarded write found the dialog in the pane and wrote nothing.
+    Blocked { write: PaneWrite },
     /// The server was shut down (`ProcessHost::shut_down`), or not.
     ShutDown(Result<(), String>),
 }
@@ -241,7 +255,9 @@ impl HostWork {
         match done {
             Done::Listed { .. } => self.list_out = false,
             Done::Captured(_) => self.captures_out = false,
-            Done::Wrote { .. } => self.writes_out = self.writes_out.saturating_sub(1),
+            Done::Wrote { .. } | Done::Blocked { .. } => {
+                self.writes_out = self.writes_out.saturating_sub(1);
+            }
             Done::ShutDown(_) => self.shutdown_out = false,
         }
     }
@@ -305,8 +321,17 @@ fn read_lane(host: &dyn ProcessHost, jobs: &Receiver<ReadJob>, answers: &Answers
 
 fn write_lane(host: &dyn ProcessHost, jobs: &Receiver<PaneWrite>, answers: &Answers) {
     for write in jobs {
+        // Best effort: the dialog can still come between this read and
+        // the write. A read that fails writes as before.
+        if write.guard
+            && guarded(|| host.snapshot(&write.host, Some(DIALOG_LINES)))
+                .is_ok_and(|screen| shows_auto_mode_dialog(&screen))
+        {
+            answers.send(Done::Blocked { write });
+            continue;
+        }
         let result = guarded(|| match &write.kind {
-            WriteKind::Line(text) | WriteKind::Message { text, .. } => {
+            WriteKind::Line(text) | WriteKind::Answer(text) | WriteKind::Message { text, .. } => {
                 host.send_line(&write.host, text)
             }
             WriteKind::Typed(text) => host.send_typed(&write.host, text),
@@ -332,6 +357,7 @@ mod tests {
             host: HostId(pane.into()),
             what: format!("send to {pane}"),
             kind: WriteKind::Line(text.into()),
+            guard: false,
         }
     }
 
@@ -366,6 +392,7 @@ mod tests {
             host: HostId("a".into()),
             what: "keys".into(),
             kind: WriteKind::Keys(b"\x1b".to_vec()),
+            guard: false,
         })
         .unwrap();
         work.write(line("a", "two")).unwrap();
@@ -391,6 +418,7 @@ mod tests {
             host: HostId("a".into()),
             what: "typed".into(),
             kind: WriteKind::Typed("d1 other: x\nOwner message: y".into()),
+            guard: false,
         })
         .unwrap();
         all_done(&mut work);
@@ -551,5 +579,88 @@ mod tests {
             panic!("no list");
         };
         assert_eq!(server, None, "a failed query is no answer");
+    }
+
+    const DIALOG: &str = "────────────────────────────────\n Teach auto mode about your environment?\n Auto mode works better when it knows your environment.\n ❯ 1. Yes\n   2. Not now\n Enter to confirm · Esc to cancel\n";
+
+    fn guarded_line(pane: &str, text: &str) -> PaneWrite {
+        PaneWrite {
+            guard: true,
+            ..line(pane, text)
+        }
+    }
+
+    #[test]
+    fn a_guarded_write_into_the_dialog_writes_nothing() {
+        let fake = FakeHost::default();
+        fake.state()
+            .snapshots
+            .insert(HostId("a".into()), DIALOG.into());
+        let mut work = work(&fake);
+        work.write(guarded_line("a", "hello")).unwrap();
+        let Some(Done::Blocked { write }) = work.wait_done() else {
+            panic!("not blocked");
+        };
+        assert_eq!(write, guarded_line("a", "hello"));
+        assert!(work.wait_done().is_none(), "one answer");
+        let state = fake.state();
+        assert!(
+            state.written.is_empty() && state.keys.is_empty(),
+            "no text, no Enter"
+        );
+    }
+
+    #[test]
+    fn unguarded_writes_and_keys_go_into_the_dialog() {
+        let fake = FakeHost::default();
+        fake.state()
+            .snapshots
+            .insert(HostId("a".into()), DIALOG.into());
+        let mut work = work(&fake);
+        work.write(line("a", "plain")).unwrap();
+        work.write(PaneWrite {
+            host: HostId("a".into()),
+            what: "escape".into(),
+            kind: WriteKind::Keys(b"\x1b".to_vec()),
+            guard: false,
+        })
+        .unwrap();
+        let answers = all_done(&mut work);
+        assert!(
+            answers
+                .iter()
+                .all(|d| matches!(d, Done::Wrote { result: Ok(()), .. }))
+        );
+        assert_eq!(fake.state().written.len(), 1);
+    }
+
+    #[test]
+    fn a_guarded_write_to_a_clear_pane_or_one_that_cannot_be_read_goes_through() {
+        let fake = FakeHost::default();
+        fake.state()
+            .snapshots
+            .insert(HostId("a".into()), "❯ \n".into());
+        let mut work = work(&fake);
+        work.write(guarded_line("a", "clear")).unwrap();
+        assert!(matches!(
+            work.wait_done(),
+            Some(Done::Wrote { result: Ok(()), .. })
+        ));
+        fake.state()
+            .snapshots
+            .insert(HostId("a".into()), DIALOG.into());
+        fake.state().panic_snapshot = true;
+        work.write(guarded_line("a", "unread")).unwrap();
+        assert!(matches!(
+            work.wait_done(),
+            Some(Done::Wrote { result: Ok(()), .. })
+        ));
+        let written: Vec<String> = fake
+            .state()
+            .written
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert_eq!(written, ["clear", "unread"]);
     }
 }

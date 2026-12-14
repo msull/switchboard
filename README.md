@@ -610,7 +610,8 @@ dismissed from it, whether it shows only running sessions, and its
 card size instead of cards),
 the
 `tmux.conf`, `claude-hooks.json` (passed to Claude Code
-with `--settings`), `events.log` (the hook event log; a
+with `--settings`; besides the hooks it turns off the auto mode setup,
+see below), `events.log` (the hook event log; a
 `UserPromptSubmit` line carries `injected`, never the prompt; a `Stop`
 line carries `tasks` and `crons`, kinds and schedules only; a
 `SessionStart` line carries `source`, what began it),
@@ -648,6 +649,27 @@ editor saves on your click. Secret values live in the login Keychain,
 never in these files, under the accounts `global/<VAR>`,
 `project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
 `remote-key:<server id>` (the remote port's private key, as PEM).
+
+### Claude Code's auto mode setup offer
+
+Claude Code can end a turn with "Teach auto mode about your
+environment?", a menu with Yes highlighted. A line typed into it is
+lost and its Enter accepts the offer. `claude-hooks.json` carries
+`"skillOverrides": {"auto-mode-setup": "off"}`, which turns the offer
+and the `/auto-mode-setup` command off for every session the app
+launches or resumes from now on; a pane already running may not pick
+it up. For sessions started outside the app, or to be sure of running
+ones, add the same `skillOverrides` entry to the account's
+`~/.claude/settings.json` yourself, or pick "Don't show again" in the
+offer (which keeps the command). `"disableAutoMode": "disable"` there
+removes auto mode altogether. The app never writes that file. To run
+`/auto-mode-setup` on purpose, run it from a terminal.
+
+Should the dialog show anyway, the app reads a Claude Code pane before
+it types into it and types nothing, neither text nor Enter, while the
+dialog is there: a send is refused naming it, a queued answer, held
+items or a ticket line waits until it is gone, and a plan review round
+fails at once by name. Cancel it in the pane with Esc.
 
 ### The log file
 
@@ -695,6 +717,7 @@ src/core/
   controller.rs          the hand controller's meaning: the selected card per working set (on a carousel the shown card, saved on the set; steps along the strip), Z's radial menu, the session C holds open
   carousel.rs            the side panes of a working set's carousel and of a session view (`PaneHolder`): the panes' and card's widths (`widths`, `MIN_PANE`, `MIN_CARD`, `BAR`; the right pane folds first), the panes' actions for either holder (a session already drawn refused), the measured width per holder, next waiting card in strip order, a file link into a document or empty pane at its line (`pane_for_link`), the edited files' diffs held per session and path
   definitions.rs         .switchboard/project.json entries -> records; hash-keyed approval
+  dialog.rs              Claude Code's auto mode setup dialog in a pane's text (`shows_auto_mode_dialog`, `AUTO_MODE_DIALOG_TITLE`): its footer at the bottom or above a live input box, and one of its two screens' own strings in the block a column-0 rule opens
   env.rs                 environment resolution for a new session: global variables, opted-in .env files, the project's own; secrets by account name
   file_refs.rs           file paths in an agent's prose as links: finder, rewrite given which name a file, per-message cache; the files a conversation's tool calls wrote (`written_files`)
   events.rs              hook events -> record activity (matched by record id, ordered by time; a replaced conversation's late events ignored)
@@ -745,7 +768,7 @@ src/adapters/
   ghostty.rs             open, reveal, Ghostty window launch and raise
   fakes.rs               test doubles for every port, and `test_tmux_socket`
 src/app.rs               SwitchboardApp: owns core + adapters; runs effects; polls events and asks `hostwork` for host polls and pane writes, draining its answers each `logic` pass; answers control-port queries (`session.screen` with the project's secret values redacted); serves the remote port (the views on the frame, a screen through the content worker with the policy resolved on the frame, the watch set, the revision per content key, and the control scope's `send`, `resume`, `trust`, a command's `run` and a new project below the home directory through the control socket's `serve` so the op is the idempotency key; for a device the owner paired as an agent, the owner channel to a supervisor and its decisions, closes and parks stamped `mcp:<device>`; a project's brief and a ticket's report from Dispatch, masked; a browser's token as the cookie named for the server id, a cookie-only write or upgrade held to the page's `Origin`, `/pair` with `transport: "cookie"`, and `/me`)
-src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order), each one thread and a FIFO channel, and a server shutdown on a thread of its own; answers wait on a channel for `logic`
+src/hostwork.rs          the host work off the frame: a read lane (host lists, with the tmux server's pid while one is flagged as outliving its app, and pane captures) and a write lane (every pane write, in order; text into a Claude Code pane is preceded by a read, and nothing is written while it shows the auto mode setup dialog), each one thread and a FIFO channel, and a server shutdown on a thread of its own; answers wait on a channel for `logic`
 src/cadence.rs           when the frame loop ticks and polls: every call and once a second while visible, every 5 s while hidden, a hook wake reading the event log at once and listing the host at most once a second (pure, times injected)
 src/content.rs           the app's content caches and the port's content worker: parsed transcripts with the handle and file time each was read at (`ConversationCache`), read by the views through `DrawCtx`; `ContentWorker`, the one thread that reads content for a device (a pane's full window hashed as the source version; a Claude Code transcript parsed masked and kept on the worker by handle, file version and policy, served as a page of turns by number with the head of each tool call's text, as one turn whole, or as the last response, the three sharing one key; a run's log tail with the overlap that masks a value on the window's edge; a pinned file whole, cached by its version; a session's edited files with their counts against the checkout's base, made once per transcript version, and one file's diff, masked line by line; a ticket's text handed over as JSON, masked in every string before it is serialized under the union of its holders' policies, cached by its input and policy) and polls the watched keys every two seconds; the policy resolved on the worker from what the frame hands it (`PolicySpec`, `resolve_policy`), cached per spec; `redact`, the content keys, the policy with its fingerprint, the page, turn, tail and file caps, the versions and the watch set's bounds (128 keys, a minute idle); a path under another project's root placed there (`Roots::place`), and the search over every project's files (`files.find`), each root's listing kept half a minute
 src/screenshot.rs        the dev script's `screenshot <file>` line: waits for the main window to settle, asks egui for its own frame, writes it as a PNG through a temporary sibling, gives up after 10 s

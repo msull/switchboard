@@ -415,7 +415,11 @@ impl Drop for WakeSocket {
 
 /// The settings object Claude Code receives via `--settings`: the ten
 /// events from spike 03, each running `<hook_binary> <Event>` with a
-/// 5 s timeout and no matcher.
+/// 5 s timeout and no matcher, and the auto mode setup turned off. Its
+/// end-of-turn offer takes the next typed line, and that line's Enter
+/// accepts it (#589); the override removes the offer and the
+/// `/auto-mode-setup` command and leaves the hooks as they are
+/// (`spikes/20261212-2148-auto-mode-setup-off`).
 #[must_use]
 fn hook_settings_json(hook_binary: &Path) -> serde_json::Value {
     let binary = shell_quote(&hook_binary.to_string_lossy());
@@ -432,7 +436,10 @@ fn hook_settings_json(hook_binary: &Path) -> serde_json::Value {
             ((*event).to_string(), entry)
         })
         .collect();
-    serde_json::json!({ "hooks": hooks })
+    serde_json::json!({
+        "hooks": hooks,
+        "skillOverrides": { "auto-mode-setup": "off" },
+    })
 }
 
 /// Hooks run through `/bin/sh -c`, so a path with spaces (Application
@@ -841,6 +848,14 @@ mod tests {
             spaced["hooks"]["Stop"][0]["hooks"][0]["command"],
             "'/Users/x/Application Support/sb-hook' Stop"
         );
+    }
+
+    #[test]
+    fn settings_turn_off_the_auto_mode_setup_beside_the_hooks() {
+        let v = hook_settings_json(Path::new("/opt/sb/switchboard-hook"));
+        assert_eq!(v["skillOverrides"]["auto-mode-setup"], "off");
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 10);
+        assert_eq!(v.as_object().unwrap().len(), 2, "nothing else is set");
     }
 
     #[test]

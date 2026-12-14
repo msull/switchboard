@@ -733,6 +733,21 @@ pub enum AppAction {
         id: RecordId,
         seen: bool,
     },
+    /// The shell read a Claude Code pane for its auto mode setup dialog
+    /// (`core::shows_auto_mode_dialog`): `seen` says whether it shows.
+    PaneDialogSeen {
+        id: RecordId,
+        seen: bool,
+    },
+    /// A write of `text` into the record's pane was refused because the
+    /// pane showed the auto mode setup dialog when it was read just
+    /// before; nothing was typed. `queued` says the write was a queued
+    /// delivery (`Effect::SendAnswer` or `Effect::SendTyped`).
+    SendBlocked {
+        id: RecordId,
+        text: String,
+        queued: bool,
+    },
     /// Answer Claude's folder trust question in the pane with yes.
     TrustFolder(RecordId),
     /// A standing agent: an agent of `agent` kind whose identity is the
@@ -1685,6 +1700,15 @@ pub struct AppCore {
     /// prompt arrives alone. Cleared by the next event that moves the
     /// activity. Transient.
     pub(super) answer_typed: Vec<RecordId>,
+    /// Claude Code panes last read showing the auto mode setup dialog,
+    /// with when that was first seen or a write was last refused for
+    /// it. Nothing is typed into them. Transient: the next read of the
+    /// pane sets it again.
+    pub(super) dialogs: Vec<(RecordId, SystemTime)>,
+    /// The queued delivery last typed into each record, by its text:
+    /// what to put back if the write is refused at a dialog
+    /// (`send_blocked`). Transient.
+    pub(super) in_hand: Vec<(RecordId, String, super::sessions::Unsent)>,
     /// What is known about local network access under the tmux server.
     /// Transient: every start asks again.
     pub(super) lan: Option<super::lan::LanFinding>,
@@ -1809,6 +1833,10 @@ impl AppCore {
             }
             AppAction::DismissNotice => self.dismiss_notice(),
             AppAction::PromptSeen { id, seen } => self.prompt_seen(id, seen),
+            AppAction::PaneDialogSeen { id, seen } => self.pane_dialog_seen(id, seen, now),
+            AppAction::SendBlocked { id, text, queued } => {
+                self.send_blocked(id, &text, queued, now, &mut out);
+            }
             AppAction::TrustFolder(id) => self.trust_folder(id, &mut out),
             AppAction::NewStanding { .. }
             | AppAction::StandingPrepared { .. }
@@ -2023,7 +2051,9 @@ impl AppCore {
                 // The editor emptied itself when it queued the text, so a
                 // send that finds no pane hands the text back.
                 if from == Composer::Editor
-                    && (self.host_restarting() || self.running_host(id).is_none())
+                    && (self.host_restarting()
+                        || self.running_host(id).is_none()
+                        || self.at_auto_mode_dialog(id))
                 {
                     self.primed.push((id, text.clone()));
                 }
@@ -3117,6 +3147,8 @@ impl AppCore {
         self.relayed.retain(|r| !gone(*r));
         self.started.retain(|r| !gone(*r));
         self.answer_typed.retain(|r| !gone(*r));
+        self.dialogs.retain(|(r, _)| !gone(*r));
+        self.in_hand.retain(|(r, ..)| !gone(*r));
         self.spawned_at.retain(|(r, _)| !gone(*r));
         self.typed.retain(|(r, ..)| !gone(*r));
         self.ticket_lines.retain(|(r, _)| !gone(*r));
@@ -3223,6 +3255,8 @@ impl AppCore {
             .collect();
         self.view_stack
             .retain(|v| !matches!(v, View::Session(s) if *s == id));
+        self.dialogs.retain(|(r, _)| *r != id);
+        self.in_hand.retain(|(r, ..)| *r != id);
         self.info_in(project, format!("Removed {}", record.name), now);
         if let Some(n) = self.notices.last_mut() {
             n.expires_at = Some(now.mono + UNDO_WINDOW);
@@ -3756,6 +3790,14 @@ impl AppCore {
         self.prompted.contains(&id)
     }
 
+    /// Whether the running Claude Code pane was last read showing its
+    /// auto mode setup dialog, or a write into it was refused for one
+    /// since. A pane that has ended shows nothing, and is not read again.
+    #[must_use]
+    pub fn at_auto_mode_dialog(&self, id: RecordId) -> bool {
+        self.is_running(id) && self.dialog_seen_at(id).is_some()
+    }
+
     /// The question's menu starts on "No, exit"; one step down is
     /// "Yes, I trust this folder", and Enter confirms. Only while the
     /// pane was last seen showing the question, so the keys land on
@@ -3939,6 +3981,9 @@ impl AppCore {
     /// pane ends the chance to undo a discard; one that finds no pane
     /// does not.
     fn send_to_pane(&mut self, id: RecordId, out: &mut Out, effect: impl FnOnce(HostId) -> Effect) {
+        if self.refused_at_dialog(id) {
+            return;
+        }
         if !self.host_restarting()
             && self.host_status(id).is_some()
             && self.session(id).is_some_and(|s| s.discard.is_some())

@@ -541,6 +541,7 @@ impl AppCore {
         self.reconciled = true;
         self.host_listed(Vec::new(), now, out);
         self.prompted.clear();
+        self.dialogs.clear();
         let comes_back = at_click != RunnerAfterRestart::NotRunByApp
             && self
                 .runner()

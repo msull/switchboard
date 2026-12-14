@@ -755,6 +755,20 @@ impl AppCore {
         let (Some(agent), Some(asked)) = (run.awaiting(), asked_at(run)) else {
             return;
         };
+        if self.prompt_held_by_dialog(agent, asked) {
+            let name = self.session_name(agent);
+            let file = path.display().to_string();
+            let reason = Self::dialog_reason();
+            self.fail_workflow(
+                id,
+                &format!(
+                    "{name} is {reason} and started no turn on the round's prompt; the file {file} was not written. Cancel it in the pane (Esc), then Continue"
+                ),
+                now,
+                out,
+            );
+            return;
+        }
         let overdue = now
             .wall
             .duration_since(asked)
@@ -772,6 +786,22 @@ impl AppCore {
                 out,
             );
         }
+    }
+
+    /// The Claude Code `agent`'s pane was seen at the auto mode setup
+    /// dialog, or a write was refused for it, after it was asked, and no
+    /// prompt has begun a turn since the ask. The dialog takes the
+    /// prompt, so the run fails at once rather than after
+    /// [`LOST_PROMPT_AFTER`]; a prompt taken before the dialog came is
+    /// the turn's, and the file may still come.
+    fn prompt_held_by_dialog(&self, agent: RecordId, asked: SystemTime) -> bool {
+        let Some(session) = self.session(agent) else {
+            return false;
+        };
+        session.kind == SessionKind::Agent(AgentKind::ClaudeCode)
+            && self.is_running(agent)
+            && self.dialog_seen_at(agent).is_some_and(|at| at >= asked)
+            && session.last_prompt_at.is_none_or(|at| at <= asked)
     }
 
     /// What a lost prompt's failure says of the `agent`'s session: when
