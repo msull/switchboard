@@ -140,7 +140,7 @@ needs = ["my-dev"]
 # Dispatch deploys, once, after linking again so the target cannot be
 # whatever a previous checkout left; the deployed commit is recorded
 # on the attempt.
-gate = { kind = "command", in = "lane:backend", argv = ["sh", "-c", "uv run --frozen --all-groups inv link-env --env-name my-dev && { out=$(aws-vault exec -n orchard-dev -- uv run inv deploy -f 2>&1); rc=$?; printf '%s\n' \"$out\"; [ \"$rc\" -eq 0 ] || printf '%s' \"$out\" | grep -q 'No changes to deploy'; }"] }   # sam deploy exits 1 on an empty changeset; a stack already at this branch counts as deployed
+gate = { kind = "command", in = "lane:backend", argv = ["sh", "-c", "uv run --frozen --all-groups inv link-env --env-name my-dev && { out=$(aws-vault exec -n orchard-dev -- uv run inv deploy -f 2>&1); rc=$?; printf '%s\n' \"$out\"; [ \"$rc\" -eq 0 ] || { printf '%s' \"$out\" | grep -q 'No changes to deploy' && ! printf '%s' \"$out\" | grep -q 'Failed to create/update the stack'; }; }"] }   # sam deploy exits 1 on an empty changeset; a stack already at this branch counts as deployed, but not when the same output reports a failed stack update
 
 [[stages]]
 name = "try"
@@ -156,7 +156,7 @@ prompt = "my-dev is running backend commit {inputs.deploy.commit}: this ticket's
 [[stages]]
 name = "tried"
 needs = ["my-dev"]        # still held: what you are looking at must stay deployed
-gate = { kind = "human", decision = "tried", confirm = true }   # the tester's evidence and the deployed commit are shown; done releases the stack, rerun tests again on the same deploy
+gate = { kind = "human", decision = "tried", confirm = true }   # the tester's evidence and the deployed commit are shown; done releases the stack, rerun tests again on the same deploy. A note goes with rerun, never with done: no later stage would read it, which is the one warning `dispatch check` gives on this file
 
 [[stages]]
 name = "ready"

@@ -1,0 +1,1 @@
+Changed: The Orchard example pipelines open a pull request against `{base.branch}`, tell the supervisor to choose `--keep` or `--discard` on a restart to an earlier stage and not to merge a `--base` ticket unasked, and no longer count a deploy as done when "No changes to deploy" comes with a failed stack update.

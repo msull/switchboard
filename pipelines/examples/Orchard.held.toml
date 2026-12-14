@@ -115,7 +115,7 @@ name = "pr"
 operator = "implementer"
 context = "lane:backend"
 writes = ["notes"]
-prompt = "The branch {branch} was built and reviewed. Push it and open the pull request to the lane's integration branch; write its id to {notes}."
+prompt = "The branch {branch} was built and reviewed. Push it and open the pull request against {base.branch}; write its id to {notes}."
 gate = { kind = "command", in = "lane", argv = ["sh", "-c", "test -z \"$(git status --porcelain)\" && git fetch -q origin && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse \"origin/$DISPATCH_BRANCH\")\""] }
 
 [[stages]]
