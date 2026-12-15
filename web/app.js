@@ -9,7 +9,9 @@
 // It speaks the remote port's /api/v1 as a native client does, with
 // two differences: the token is a cookie this script never sees, and
 // changes arrive by polling, the events socket only hastening them.
-// Text from the host is set with textContent only, never as markup.
+// Text from the host is set with textContent only, never as markup;
+// an agent's answer is drawn as Markdown by this file's own reader,
+// which makes its elements one by one and never parses HTML.
 'use strict';
 
 // Every route the page calls, method and path. A host test reads this
@@ -525,6 +527,734 @@ function ticketsNotice(listing) {
   return any ? '' : 'No tickets.';
 }
 
+// --- an agent's answer as Markdown
+//
+// The page's own small Markdown reader. `parseMarkdown` returns plain
+// objects whose tags are this file's constants, never taken from the
+// text, and `renderAnswer` makes them with `createElement` and text
+// nodes only, so nothing from the host is ever read as markup. Every
+// pass is linear in the text: quotes and lists nest to `MD_DEPTH`
+// levels (each level reads its lines once), at most `MD_DEPTH` inline
+// frames are open at once, a code span's closer is looked up rather
+// than searched for, and a link's address is scanned over a bounded
+// stretch.
+
+const MD_DEPTH = 16;
+const MD_DEST_MAX = 2048;
+const MD_PARENS_MAX = 32;
+const MD_HEADINGS = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+// A left column takes no class: left is what a cell is anyway.
+const MD_ALIGN = { center: 'align-center', right: 'align-right' };
+/** Every element `renderAnswer` may make. */
+const MD_TAGS = new Set([
+  'p', ...MD_HEADINGS, 'pre', 'code', 'blockquote', 'ul', 'ol', 'li', 'hr',
+  'em', 'strong', 'a', 'div', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+]);
+const MD_ESCAPABLE = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+const MD_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const MD_ENTITY = /&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|(amp|lt|gt|quot|apos|nbsp));/y;
+// A masked secret, `<NAME>`, is taken whole, so its underscores are
+// never read as emphasis.
+const MD_NAME = /<[A-Za-z_][A-Za-z0-9_]*>/y;
+const MD_AUTOLINK = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]{0,2048})>/y;
+const MD_PUNCT = /[\p{P}\p{S}]/u;
+const MD_SPACE = /\s/u;
+
+/**
+ * An address that may become a link: only an absolute `http:` or
+ * `https:` URL, as the URL parser reads it (which strips the tabs and
+ * spaces that can disguise a `javascript:`), else null. One holding `<`
+ * is refused, so a masked secret in an address stays text.
+ */
+function safeHref(destination) {
+  if (typeof destination !== 'string' || destination.includes('<')) return null;
+  let url;
+  try {
+    url = new URL(destination);
+  } catch (_) {
+    return null;
+  }
+  return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+}
+
+function mdEntity(text, at) {
+  MD_ENTITY.lastIndex = at;
+  const m = MD_ENTITY.exec(text);
+  if (!m) return null;
+  let value;
+  if (m[3]) value = MD_ENTITIES[m[3]];
+  else {
+    const code = m[1] ? parseInt(m[1], 16) : parseInt(m[2], 10);
+    const bad = code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff);
+    value = bad ? '�' : String.fromCodePoint(code);
+  }
+  return { value, end: MD_ENTITY.lastIndex };
+}
+
+/** `text` with its backslash escapes and entities read, as a link's address is. */
+function mdUnescape(text) {
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === '\\' && i + 1 < text.length && MD_ESCAPABLE.includes(text[i + 1])) {
+      out += text.slice(from, i) + text[i + 1];
+      i += 1;
+      from = i + 1;
+    } else if (c === '&') {
+      const e = mdEntity(text, i);
+      if (e) {
+        out += text.slice(from, i) + e.value;
+        i = e.end - 1;
+        from = e.end;
+      }
+    }
+  }
+  return out + text.slice(from);
+}
+
+function mdSkipSpace(text, i, limit) {
+  let newline = false;
+  while (i < limit) {
+    const c = text[i];
+    if (c === ' ' || c === '\t') i += 1;
+    else if (c === '\n' && !newline) {
+      newline = true;
+      i += 1;
+    } else break;
+  }
+  return i;
+}
+
+/**
+ * The `(destination "title")` after a link's `]`, from `at` just past
+ * its `(`: the destination as read and the index past the `)`, or null.
+ * It looks no further than `MD_DEST_MAX` characters and through no more
+ * than `MD_PARENS_MAX` nested parentheses.
+ */
+function mdLinkTail(text, at) {
+  const limit = Math.min(text.length, at + MD_DEST_MAX);
+  let i = mdSkipSpace(text, at, limit);
+  let dest;
+  if (text[i] === '<') {
+    let j = i + 1;
+    while (j < limit && text[j] !== '>' && text[j] !== '\n' && text[j] !== '<') j += text[j] === '\\' ? 2 : 1;
+    if (j >= limit || text[j] !== '>') return null;
+    dest = text.slice(i + 1, j);
+    i = j + 1;
+  } else {
+    let j = i;
+    let depth = 0;
+    while (j < limit) {
+      const c = text[j];
+      if (c === '\\' && j + 1 < limit && MD_ESCAPABLE.includes(text[j + 1])) {
+        j += 2;
+        continue;
+      }
+      if (c <= ' ' || c === '\u007f') break;
+      if (c === '(') {
+        depth += 1;
+        if (depth > MD_PARENS_MAX) return null;
+      } else if (c === ')') {
+        if (depth === 0) break;
+        depth -= 1;
+      }
+      j += 1;
+    }
+    if (depth !== 0 || j >= limit) return null;
+    dest = text.slice(i, j);
+    i = j;
+  }
+  const afterDest = i;
+  i = mdSkipSpace(text, i, limit);
+  const quote = text[i];
+  if (i > afterDest && (quote === '"' || quote === "'" || quote === '(')) {
+    const close = quote === '(' ? ')' : quote;
+    let j = i + 1;
+    while (j < limit && text[j] !== close) j += text[j] === '\\' ? 2 : 1;
+    if (j >= limit) return null;
+    i = mdSkipSpace(text, j + 1, limit);
+  }
+  if (i >= limit || text[i] !== ')') return null;
+  return { dest: mdUnescape(dest), end: i + 1 };
+}
+
+/** Appends `node` to `kids`, joining it to a string before it. */
+function mdAdd(kids, node) {
+  if (typeof node === 'string') {
+    if (node === '') return;
+    const last = kids.length - 1;
+    if (last >= 0 && typeof kids[last] === 'string') {
+      kids[last] += node;
+      return;
+    }
+  }
+  kids.push(node);
+}
+
+/**
+ * One line's or paragraph's inline Markdown, in one pass: escapes,
+ * entities, code spans, emphasis, links and autolinks. Open emphasis
+ * and link frames sit on a stack of at most `MD_DEPTH`; one left open
+ * pours back into its parent as the text it was.
+ */
+function mdInline(text) {
+  const root = { kids: [] };
+  const stack = [];
+  const top = () => (stack.length ? stack[stack.length - 1] : root);
+  const add = (node) => mdAdd(top().kids, node);
+  // Links never nest: a `[` still open when one is made is text. An
+  // image shows its source whatever it holds, so its frame stays.
+  const addLink = (href, kids) => {
+    for (const f of stack) if (f.link && !f.image) f.dead = true;
+    add({ tag: 'a', href, kids });
+  };
+  const pour = () => {
+    const frame = stack.pop();
+    const into = top().kids;
+    mdAdd(into, frame.link ? frame.open : frame.ch.repeat(frame.len));
+    for (const kid of frame.kids) mdAdd(into, kid);
+  };
+
+  // Every backtick run, by length, so a code span's closer is found
+  // without scanning ahead again.
+  const runs = new Map();
+  const cursor = new Map();
+  for (let k = text.indexOf('`'); k >= 0; k = text.indexOf('`', k)) {
+    let e = k;
+    while (text[e] === '`') e += 1;
+    if (!runs.has(e - k)) runs.set(e - k, []);
+    runs.get(e - k).push(k);
+    k = e;
+  }
+  const closerOf = (len, after) => {
+    const list = runs.get(len);
+    if (!list) return -1;
+    let c = cursor.get(len) || 0;
+    while (c < list.length && list[c] < after) c += 1;
+    cursor.set(len, c);
+    return c < list.length ? list[c] : -1;
+  };
+  const isSpace = (c) => c === undefined || MD_SPACE.test(c);
+  const isPunct = (c) => c !== undefined && MD_PUNCT.test(c);
+
+  const n = text.length;
+  let plain = 0;
+  let i = 0;
+  while (i < n) {
+    const c = text[i];
+    if (c === '!' ? text[i + 1] !== '[' : !'\\`*_[]<&'.includes(c)) {
+      i += 1;
+      continue;
+    }
+    if (i > plain) add(text.slice(plain, i));
+    if (c === '\\') {
+      const next = text[i + 1];
+      if (next !== undefined && (MD_ESCAPABLE.includes(next) || next === '\n')) {
+        add(next);
+        i += 2;
+      } else {
+        add('\\');
+        i += 1;
+      }
+    } else if (c === '`') {
+      let e = i;
+      while (text[e] === '`') e += 1;
+      const len = e - i;
+      const close = closerOf(len, e);
+      if (close < 0) {
+        add(text.slice(i, e));
+        i = e;
+      } else {
+        let code = text.slice(e, close).replace(/\n/g, ' ');
+        if (code.length > 1 && code[0] === ' ' && code[code.length - 1] === ' ' && code.trim() !== '') {
+          code = code.slice(1, -1);
+        }
+        add({ tag: 'code', kids: [code] });
+        i = close + len;
+      }
+    } else if (c === '&') {
+      const e = mdEntity(text, i);
+      add(e ? e.value : '&');
+      i = e ? e.end : i + 1;
+    } else if (c === '<') {
+      MD_NAME.lastIndex = i;
+      const name = MD_NAME.exec(text);
+      MD_AUTOLINK.lastIndex = i;
+      const auto = name ? null : MD_AUTOLINK.exec(text);
+      if (name) {
+        add(name[0]);
+        i += name[0].length;
+      } else if (auto) {
+        const href = safeHref(auto[1]);
+        if (href) addLink(href, [auto[1]]);
+        else add(auto[0]);
+        i += auto[0].length;
+      } else {
+        add('<');
+        i += 1;
+      }
+    } else if (c === '*' || c === '_') {
+      let e = i;
+      while (text[e] === c) e += 1;
+      const len = e - i;
+      if (len > 3) {
+        add(text.slice(i, e));
+        i = e;
+      } else {
+        // CommonMark's flanking rules; `_` never opens or closes inside
+        // a word.
+        const prev = text[i - 1];
+        const next = text[e];
+        const left = !isSpace(next) && (!isPunct(next) || isSpace(prev) || isPunct(prev));
+        const right = !isSpace(prev) && (!isPunct(prev) || isSpace(next) || isPunct(next));
+        const canOpen = c === '*' ? left : left && (!right || isPunct(prev));
+        const canClose = c === '*' ? right : right && (!left || isPunct(next));
+        let rest = len;
+        while (canClose && rest > 0) {
+          let k = stack.length - 1;
+          while (k >= 0 && !stack[k].link && stack[k].ch !== c) k -= 1;
+          if (k < 0 || stack[k].link) break;
+          while (stack.length - 1 > k) pour();
+          const frame = stack[k];
+          const use = frame.len >= 2 && rest >= 2 ? 2 : 1;
+          const node = { tag: use === 2 ? 'strong' : 'em', kids: frame.kids };
+          frame.len -= use;
+          rest -= use;
+          if (frame.len === 0) {
+            stack.pop();
+            add(node);
+          } else {
+            frame.kids = [node];
+          }
+        }
+        if (rest > 0 && canOpen && stack.length < MD_DEPTH) stack.push({ ch: c, len: rest, kids: [] });
+        else add(c.repeat(rest));
+        i = e;
+      }
+    } else if (c === '[' || c === '!') {
+      const open = c === '!' ? '![' : '[';
+      if (stack.length < MD_DEPTH) stack.push({ link: true, image: c === '!', open, at: i, kids: [] });
+      else add(open);
+      i += open.length;
+    } else {
+      // `]`
+      let k = stack.length - 1;
+      while (k >= 0 && !stack[k].link) k -= 1;
+      const frame = k >= 0 ? stack[k] : null;
+      const tail = frame && !frame.dead && text[i + 1] === '(' ? mdLinkTail(text, i + 2) : null;
+      if (!tail) {
+        if (frame) while (stack.length > k) pour();
+        add(']');
+        i += 1;
+      } else {
+        while (stack.length - 1 > k) pour();
+        stack.pop();
+        const href = frame.image ? null : safeHref(tail.dest);
+        if (href) {
+          addLink(href, frame.kids);
+        } else {
+          // An image, or an address that may not be a link, shows its
+          // source.
+          add(text.slice(frame.at, tail.end));
+        }
+        i = tail.end;
+      }
+    }
+    plain = i;
+  }
+  if (n > plain) add(text.slice(plain));
+  while (stack.length) pour();
+  return root.kids;
+}
+
+const mdBlank = (line) => line.trim() === '';
+
+/**
+ * The column the leading spaces and tabs of `s` reach when `s` starts at
+ * column `col`, a tab reaching the next multiple of four.
+ */
+function mdIndent(s, col = 0) {
+  let end = col;
+  for (let i = 0; s[i] === ' ' || s[i] === '\t'; i += 1) end += s[i] === '\t' ? 4 - (end % 4) : 1;
+  return end;
+}
+
+/**
+ * The text after a container's marker, which starts at column `col`,
+ * with its leading tabs written as the spaces they span there.
+ */
+function mdUntab(s, col) {
+  return ' '.repeat(mdIndent(s, col) - col) + s.replace(/^[ \t]+/, '');
+}
+
+/**
+ * `line` less `cols` columns of its indent, a tab cut through leaving
+ * spaces. The tabs after those columns stay, so code keeps them.
+ */
+function mdStrip(line, cols) {
+  let i = 0;
+  let col = 0;
+  while (col < cols && (line[i] === ' ' || line[i] === '\t')) {
+    col += line[i] === '\t' ? 4 - (col % 4) : 1;
+    i += 1;
+  }
+  return ' '.repeat(Math.max(0, col - cols)) + line.slice(i);
+}
+
+function mdFence(s) {
+  const c = s[0];
+  if (c !== '`' && c !== '~') return null;
+  let k = 0;
+  while (s[k] === c) k += 1;
+  if (k < 3 || (c === '`' && s.indexOf('`', k) >= 0)) return null;
+  return { ch: c, len: k };
+}
+
+function mdFenceCloses(line, fence) {
+  const at = mdIndent(line);
+  if (at >= 4) return false;
+  let k = at;
+  while (line[k] === fence.ch) k += 1;
+  return k - at >= fence.len && line.slice(k).trim() === '';
+}
+
+/** The level of the ATX heading `s` opens, or 0 when it opens none. */
+function mdHeadingLevel(s) {
+  let level = 0;
+  while (s[level] === '#') level += 1;
+  if (level > 6 || (level < s.length && s[level] !== ' ' && s[level] !== '\t')) return 0;
+  return level;
+}
+
+function mdHeading(s) {
+  const level = mdHeadingLevel(s);
+  if (!level) return null;
+  let content = s.slice(level).trim();
+  let j = content.length;
+  while (j > 0 && content[j - 1] === '#') j -= 1;
+  if (j === 0) content = '';
+  else if (j < content.length && (content[j - 1] === ' ' || content[j - 1] === '\t')) content = content.slice(0, j).trimEnd();
+  return { tag: MD_HEADINGS[level - 1], kids: mdInline(content) };
+}
+
+function mdBreak(s) {
+  const c = s[0];
+  if (c !== '-' && c !== '*' && c !== '_') return false;
+  let count = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === c) count += 1;
+    else if (s[i] !== ' ' && s[i] !== '\t') return false;
+  }
+  return count >= 3;
+}
+
+/**
+ * A list item's marker at `indent`: whether ordered, its character or
+ * delimiter, its number, its first line's content, and the column that
+ * content starts at (W+N: marker width plus the columns of space after
+ * it, one when there are five or more, so the content is then indented
+ * code).
+ */
+function mdMarker(line, indent) {
+  let i = indent;
+  const c = line[i];
+  let ordered = false;
+  let start = null;
+  let ch = c;
+  if (c === '-' || c === '+' || c === '*') i += 1;
+  else {
+    let j = i;
+    while (j - i < 9 && line[j] >= '0' && line[j] <= '9') j += 1;
+    if (j === i || (line[j] !== '.' && line[j] !== ')')) return null;
+    ordered = true;
+    start = Number(line.slice(i, j));
+    ch = line[j];
+    i = j + 1;
+  }
+  const rest = mdUntab(line.slice(i), i);
+  if (rest && rest[0] !== ' ') return null;
+  let k = 0;
+  while (rest[k] === ' ') k += 1;
+  const empty = k >= rest.length;
+  const gap = empty || k > 4 ? 1 : k;
+  return { ordered, ch, start, text: rest.slice(gap), at: i + gap, empty };
+}
+
+/** A table's cells: `\|` is a pipe, an outer pipe is dropped, and cells past `max` are not read. */
+function mdCells(line, max = Infinity) {
+  let s = line.trim();
+  if (s[0] === '|') s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cell = '';
+  let from = 0;
+  for (let k = 0; k < s.length && cells.length < max; k += 1) {
+    if (s[k] === '\\' && s[k + 1] === '|') {
+      cell += `${s.slice(from, k)}|`;
+      k += 1;
+      from = k + 1;
+    } else if (s[k] === '|') {
+      cells.push((cell + s.slice(from, k)).trim());
+      cell = '';
+      from = k + 1;
+    }
+  }
+  if (cells.length < max) cells.push((cell + s.slice(from)).trim());
+  return cells;
+}
+
+/** The alignment of each column of a delimiter row, or null when `line` is not one. */
+function mdDelimiterRow(line) {
+  if (!line.includes('|') || !line.includes('-')) return null;
+  for (let k = 0; k < line.length; k += 1) {
+    if (!'|:- \t'.includes(line[k])) return null;
+  }
+  const aligns = [];
+  for (const cell of mdCells(line)) {
+    if (!/^:?-+:?$/.test(cell)) return null;
+    const l = cell[0] === ':';
+    const r = cell[cell.length - 1] === ':';
+    aligns.push(r ? (l ? 'center' : 'right') : null);
+  }
+  return aligns;
+}
+
+/**
+ * A GFM table from `lines[i]` (the header) on, or null. A short row is
+ * not padded: it gets only the cells it has, so every cell drawn is
+ * paid for by text.
+ */
+function mdTable(lines, i, depth) {
+  const head = lines[i];
+  if (!head.includes('|')) return null;
+  const aligns = mdDelimiterRow(lines[i + 1]);
+  if (!aligns) return null;
+  const titles = mdCells(head);
+  if (titles.length !== aligns.length) return null;
+  const row = (cells, tag) => {
+    const tr = { tag: 'tr', kids: [] };
+    cells.forEach((text, k) => {
+      tr.kids.push({ tag, cls: MD_ALIGN[aligns[k]], kids: mdInline(text) });
+    });
+    return tr;
+  };
+  const table = { tag: 'table', kids: [{ tag: 'thead', kids: [row(titles, 'th')] }] };
+  const body = { tag: 'tbody', kids: [] };
+  let j = i + 2;
+  while (j < lines.length && !mdBlank(lines[j]) && !mdStarts(lines[j], depth)) {
+    body.kids.push(row(mdCells(lines[j], aligns.length), 'td'));
+    j += 1;
+  }
+  if (body.kids.length) table.kids.push(body);
+  return { node: { tag: 'div', cls: 'table-scroll', kids: [table] }, next: j };
+}
+
+/** Whether `line` starts a block that ends a table. */
+function mdStarts(line, depth) {
+  const indent = mdIndent(line);
+  if (indent >= 4) return false;
+  const s = line.slice(indent);
+  if (mdFence(s) || mdHeadingLevel(s) || mdBreak(s)) return true;
+  if (depth >= MD_DEPTH) return false;
+  return s[0] === '>' || mdMarker(line, indent) !== null;
+}
+
+function mdCode(lines) {
+  return { tag: 'pre', kids: [{ tag: 'code', kids: [lines.join('\n')] }] };
+}
+
+/** A list from `lines[i]` on into `out`; the index after it. */
+function mdList(lines, i, depth, out) {
+  const first = mdMarker(lines[i], mdIndent(lines[i]));
+  const list = { tag: first.ordered ? 'ol' : 'ul', kids: [] };
+  if (first.ordered && first.start !== 1) list.start = first.start;
+  out.push(list);
+  let j = i;
+  for (;;) {
+    let b = j;
+    while (b < lines.length && mdBlank(lines[b])) b += 1;
+    if (b >= lines.length) return j;
+    const line = lines[b];
+    const indent = mdIndent(line);
+    if (indent >= 4 || mdBreak(line.slice(indent))) return j;
+    const m = mdMarker(line, indent);
+    if (!m || m.ordered !== first.ordered || m.ch !== first.ch) return j;
+    const item = [m.empty ? '' : m.text];
+    let k = b + 1;
+    while (k < lines.length) {
+      const l = lines[k];
+      if (mdBlank(l)) item.push('');
+      else if (mdIndent(l) >= m.at) item.push(mdStrip(l, m.at));
+      else break;
+      k += 1;
+    }
+    while (item.length > 1 && item[item.length - 1] === '') {
+      item.pop();
+      k -= 1;
+    }
+    list.kids.push({ tag: 'li', kids: mdBlocks(item, depth + 1) });
+    j = k;
+  }
+}
+
+/** The blocks of `lines`, a container `depth` levels down. */
+function mdBlocks(lines, depth) {
+  const out = [];
+  let para = null;
+  const flush = () => {
+    if (para) out.push({ tag: 'p', kids: mdInline(para.join('\n')) });
+    para = null;
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (mdBlank(line)) {
+      flush();
+      i += 1;
+      continue;
+    }
+    const indent = mdIndent(line);
+    if (indent >= 4) {
+      if (para) {
+        para.push(line.trim());
+        i += 1;
+        continue;
+      }
+      const code = [];
+      let j = i;
+      while (j < lines.length && (mdBlank(lines[j]) || mdIndent(lines[j]) >= 4)) {
+        code.push(mdStrip(lines[j], 4));
+        j += 1;
+      }
+      while (code.length && code[code.length - 1].trim() === '') {
+        code.pop();
+        j -= 1;
+      }
+      out.push(mdCode(code));
+      i = j;
+      continue;
+    }
+    const s = line.slice(indent);
+    const fence = mdFence(s);
+    if (fence) {
+      // Unclosed, it runs to the end of its container.
+      flush();
+      const code = [];
+      let j = i + 1;
+      while (j < lines.length && !mdFenceCloses(lines[j], fence)) {
+        code.push(mdStrip(lines[j], indent));
+        j += 1;
+      }
+      out.push(mdCode(code));
+      i = j + 1;
+      continue;
+    }
+    const heading = mdHeading(s);
+    if (heading) {
+      flush();
+      out.push(heading);
+      i += 1;
+      continue;
+    }
+    if (mdBreak(s)) {
+      flush();
+      out.push({ tag: 'hr', kids: [] });
+      i += 1;
+      continue;
+    }
+    if (depth < MD_DEPTH && s[0] === '>') {
+      flush();
+      const quoted = [];
+      let j = i;
+      while (j < lines.length) {
+        const l = lines[j];
+        const at = mdIndent(l);
+        if (at >= 4 || l[at] !== '>') break;
+        const rest = mdUntab(l.slice(at + 1), at + 1);
+        quoted.push(rest[0] === ' ' ? rest.slice(1) : rest);
+        j += 1;
+      }
+      out.push({ tag: 'blockquote', kids: mdBlocks(quoted, depth + 1) });
+      i = j;
+      continue;
+    }
+    // A paragraph is interrupted only by an item with content, an
+    // ordered one only when numbered 1.
+    const marker = depth < MD_DEPTH ? mdMarker(line, indent) : null;
+    if (marker && (!para || (!marker.empty && (!marker.ordered || marker.start === 1)))) {
+      flush();
+      i = mdList(lines, i, depth, out);
+      continue;
+    }
+    if (i + 1 < lines.length && s.includes('|')) {
+      const table = mdTable(lines, i, depth);
+      if (table) {
+        flush();
+        out.push(table.node);
+        i = table.next;
+        continue;
+      }
+    }
+    if (!para) para = [];
+    para.push(s.trimEnd());
+    i += 1;
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Markdown read into plain objects, `{ tag, kids, href, start, cls }`
+ * and strings, every tag one of `MD_TAGS`. What it reads: ATX headings,
+ * paragraphs, fenced and indented code, block quotes, bullet and
+ * ordered lists, thematic breaks, GFM tables, and inline escapes,
+ * entities, code spans, emphasis, links and `<http…>` autolinks. Raw
+ * HTML is text; an image shows its source. A single newline in a
+ * paragraph stays a line break.
+ */
+function parseMarkdown(text) {
+  const lines = String(text).split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  return mdBlocks(lines, 0);
+}
+
+function mdElement(doc, node) {
+  if (typeof node === 'string') return doc.createTextNode(node);
+  if (!MD_TAGS.has(node.tag)) throw new Error(`no element ${node.tag}`);
+  const el = doc.createElement(node.tag);
+  if (node.cls) el.className = node.cls;
+  if (node.tag === 'a') {
+    const href = safeHref(node.href);
+    if (!href) throw new Error('a link that may not be one');
+    el.href = href;
+    el.target = '_blank';
+    el.rel = 'noopener noreferrer';
+  }
+  if (node.tag === 'ol' && node.start != null) el.start = node.start;
+  for (const kid of node.kids || []) {
+    if (kid !== '') el.append(mdElement(doc, kid));
+  }
+  return el;
+}
+
+/**
+ * Draws `text` as Markdown in `holder` with `doc`'s elements and text
+ * nodes only. Anything that throws, in the reader or here, leaves the
+ * whole text in `holder` as plain text instead.
+ */
+function renderAnswer(doc, holder, text, parse = parseMarkdown) {
+  try {
+    const made = [];
+    for (const node of parse(text)) made.push(mdElement(doc, node));
+    holder.textContent = '';
+    for (const el of made) holder.append(el);
+    holder.className = 'answer';
+  } catch (_) {
+    holder.textContent = text;
+    holder.className = 'answer plain';
+  }
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     API,
@@ -561,6 +1291,9 @@ if (typeof module !== 'undefined' && module.exports) {
     pendingDecisions,
     decisionFiles,
     ticketsNotice,
+    parseMarkdown,
+    safeHref,
+    renderAnswer,
   };
 }
 
@@ -1169,10 +1902,19 @@ if (typeof document !== 'undefined') {
       state.held[key] = { epoch: reply.epoch, revision: reply.revision };
       // Another transcript (a new conversation under the same session)
       // shares no turn numbers with the one held.
-      if (reply.body.resume_id !== state.resumeId) state.turns = [];
+      if (reply.body.resume_id !== state.resumeId) {
+        state.turns = [];
+        $('turn-list').replaceChildren();
+      }
       state.resumeId = reply.body.resume_id;
       state.turns = mergeTurns(state.turns, reply.body);
+      // Older turns land above the reader. The browser's scroll anchoring
+      // may or may not hold their place, so move them by however far the
+      // first turn held has moved.
+      const held = before ? $('turn-list').firstElementChild : null;
+      const top = held && held.getBoundingClientRect().top;
       drawTurns();
+      if (held) window.scrollBy(0, held.getBoundingClientRect().top - top);
       return true;
     } catch (error) {
       // A failed request for older turns must not hide the turns held.
@@ -1197,10 +1939,7 @@ if (typeof document !== 'undefined') {
         if (state.open !== id) return null;
         const lowest = earlierBefore(state.turns);
         if (lowest == null) return null;
-        const keepPlace = document.documentElement.scrollHeight;
         await loadConversation(id, lowest);
-        // The older turns land above the reader's place; keep the place.
-        window.scrollBy(0, document.documentElement.scrollHeight - keepPlace);
         return null; // serial's callers all resolve to null
       });
     } finally {
@@ -1225,55 +1964,35 @@ if (typeof document !== 'undefined') {
     return failed(error);
   }
 
-  /** The held turns, oldest first; a turn's steps stay open across a redraw. */
+  // Each drawn turn's slots and the data each was last drawn from.
+  const turnViews = new WeakMap();
+
+  /**
+   * The held turns, oldest first. A turn already drawn is never moved or
+   * detached, and only its slots whose data changed are redrawn: a box
+   * put back into the page loses its sideways scroll in Chromium and
+   * WebKit (spikes/20261215-0002-scroll-redraw), and an open "N steps"
+   * stays open.
+   */
   function drawTurns() {
     const list = $('turn-list');
-    const open = new Set(Array.from(list.querySelectorAll('details[open]'), (d) => d.dataset.n));
     const now = Date.now();
-    list.replaceChildren();
+    const wanted = new Set(state.turns.map((t) => String(t.n)));
+    for (const article of Array.from(list.children)) {
+      if (!wanted.has(article.dataset.n)) article.remove();
+    }
+    // Both the held turns and the articles left are in turn order, so a
+    // turn not drawn yet goes before the first article past it.
+    let next = list.firstElementChild;
     for (const turn of state.turns) {
-      const article = document.createElement('article');
-      article.className = 'turn';
-      const meta = document.createElement('p');
-      meta.className = 'meta';
-      meta.textContent = [`Turn ${turn.n}`, sinceText(turn.at_ms, now)].filter(Boolean).join(' · ');
-      article.append(meta);
-      if (turn.user) {
-        const prompt = document.createElement('div');
-        prompt.className = 'prompt';
-        prompt.textContent = turn.user;
-        article.append(prompt);
+      let article = next;
+      if (article && article.dataset.n === String(turn.n)) {
+        next = article.nextElementSibling;
+      } else {
+        article = newTurn(turn.n);
+        list.insertBefore(article, next);
       }
-      const activity = turn.activity || [];
-      if (activity.length > 0) {
-        const details = document.createElement('details');
-        details.dataset.n = String(turn.n);
-        details.open = open.has(details.dataset.n);
-        const summary = document.createElement('summary');
-        summary.textContent = activity.length === 1 ? '1 step' : `${activity.length} steps`;
-        const steps = document.createElement('ol');
-        for (const a of activity) {
-          const step = document.createElement('li');
-          if (a.error) step.className = 'is-error';
-          step.textContent = a.line;
-          steps.append(step);
-        }
-        details.append(summary, steps);
-        article.append(details);
-      }
-      if (turn.final_text) {
-        const answer = document.createElement('div');
-        answer.className = 'answer';
-        answer.textContent = turn.final_text;
-        article.append(answer);
-      }
-      if (turn.silent) {
-        const silent = document.createElement('p');
-        silent.className = 'silent';
-        silent.textContent = silentLine(turn.silent);
-        article.append(silent);
-      }
-      list.append(article);
+      fillTurn(article, turn, now);
     }
     $('turns-empty').hidden = state.turns.length > 0;
     $('earlier').hidden = state.turns.length === 0 || state.turns[0].n <= 1;
@@ -1285,6 +2004,94 @@ if (typeof document !== 'undefined') {
       state.scrollToEnd = false;
       list.lastElementChild.scrollIntoView({ block: 'start' });
     }
+  }
+
+  /** A turn's article with its fixed slots, each hidden until it has something. */
+  function newTurn(n) {
+    const article = document.createElement('article');
+    article.className = 'turn';
+    article.dataset.n = String(n);
+    const slot = (tag, className) => {
+      const el = document.createElement(tag);
+      if (className) el.className = className;
+      el.hidden = true;
+      article.append(el);
+      return el;
+    };
+    const meta = slot('p', 'meta');
+    meta.hidden = false;
+    // Not `meta`: every `.turn > .meta` is a turn's `Turn N` line.
+    const cut = slot('p', 'cut');
+    cut.textContent = 'This turn was cut to fit.';
+    const prompt = slot('div', 'prompt');
+    const steps = slot('details');
+    const summary = document.createElement('summary');
+    const ol = document.createElement('ol');
+    steps.append(summary, ol);
+    const answer = slot('div', 'answer');
+    const silent = slot('p', 'silent');
+    turnViews.set(article, { meta, cut, prompt, steps, summary, ol, answer, silent, drawn: {} });
+    return article;
+  }
+
+  /** Redraws the slots of `article` whose data changed since it was last drawn. */
+  function fillTurn(article, turn, now) {
+    const view = turnViews.get(article);
+    const drawn = view.drawn;
+    const meta = [`Turn ${turn.n}`, sinceText(turn.at_ms, now)].filter(Boolean).join(' · ');
+    if (view.meta.textContent !== meta) view.meta.textContent = meta;
+    view.cut.hidden = !turn.truncated;
+    const user = turn.user || '';
+    if (drawn.user !== user) {
+      drawn.user = user;
+      view.prompt.textContent = user;
+      view.prompt.hidden = !user;
+    }
+    const activity = turn.activity || [];
+    const steps = activity.map((a) => `${a.error ? '!' : ' '}${a.line}`).join('\n');
+    if (drawn.steps !== steps) {
+      drawn.steps = steps;
+      view.summary.textContent = activity.length === 1 ? '1 step' : `${activity.length} steps`;
+      view.ol.replaceChildren();
+      for (const a of activity) {
+        const step = document.createElement('li');
+        if (a.error) step.className = 'is-error';
+        step.textContent = a.line;
+        view.ol.append(step);
+      }
+      view.steps.hidden = activity.length === 0;
+    }
+    const answer = turn.final_text || '';
+    if (drawn.answer !== answer) {
+      drawn.answer = answer;
+      drawAnswer(view.answer, answer);
+      view.answer.hidden = !answer;
+    }
+    const silent = turn.silent ? silentLine(turn.silent) : '';
+    if (drawn.silent !== silent) {
+      drawn.silent = silent;
+      view.silent.textContent = silent;
+      view.silent.hidden = !silent;
+    }
+  }
+
+  /**
+   * An answer redrawn because its text changed (the working turn's).
+   * Each code block or table that continues the one drawn before it in
+   * the same place gets that one's sideways scroll back.
+   */
+  function drawAnswer(holder, text) {
+    const boxes = () => Array.from(holder.querySelectorAll('pre, .table-scroll'));
+    const before = boxes().map((b) => ({ left: b.scrollLeft, text: b.textContent }));
+    if (!text) {
+      holder.textContent = '';
+      return;
+    }
+    renderAnswer(document, holder, text);
+    boxes().forEach((box, i) => {
+      const was = before[i];
+      if (was && was.left > 0 && box.textContent.startsWith(was.text)) box.scrollLeft = was.left;
+    });
   }
 
   function newOp() {

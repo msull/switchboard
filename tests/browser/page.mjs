@@ -258,6 +258,33 @@ try {
     await page.click('#back');
     await page.locator('#sessions .row', { hasText: 'investigator' }).click();
     await page.locator('#turn-list', { hasText: 'prompt 70' }).waitFor({ timeout: 15000 });
+
+    // A reader who scrolls on while the earlier turns load is moved
+    // once, whether they are among the turns or down at the reply box.
+    for (const where of ['turns', 'end']) {
+      const held = gate();
+      let asked;
+      const requested = new Promise((resolve) => { asked = resolve; });
+      await page.route(older, async (route) => {
+        asked();
+        await held.held;
+        await route.continue();
+      });
+      await page.click('#earlier');
+      await requested;
+      const [lowest] = await turnNumbers(page);
+      const top = () => page.evaluate((n) => document.querySelector(`#turn-list [data-n="${n}"]`).getBoundingClientRect().top, lowest);
+      await page.evaluate((to) => {
+        if (to === 'end') window.scrollTo(0, document.documentElement.scrollHeight);
+        else document.getElementById('turn-list').scrollIntoView();
+      }, where);
+      const before = await top();
+      held.release();
+      await until(async () => (await turnNumbers(page))[0] < lowest, 'the earlier turns drawn');
+      await page.waitForTimeout(200);
+      assert.ok(Math.abs((await top()) - before) < 2, `the reader at the ${where} stays put: ${before} then ${await top()}`);
+      await page.unroute(older);
+    }
   }
 
   // 4c. The open conversation is read again only when its own entry
@@ -565,6 +592,66 @@ try {
       assert.equal(r.method, 'GET', `${r.method} ${r.path}`);
       assert.ok(!r.path.includes('/files/'), `no file is read: ${r.path}`);
     }
+  }
+
+  // 6e. An agent's answers are drawn as Markdown: markup is text, no
+  //     link leaves http(s), and a cut turn says so. A refresh that
+  //     changes another part of a turn leaves its answer's element, and
+  //     its boxes' sideways scroll, alone; a code block that grew gets
+  //     its scroll back.
+  {
+    current = 'markdown';
+    await step('markdown');
+    await page.fill('#search', '');
+    await page.locator('#sessions .row', { hasText: 'investigator md' }).click();
+    await page.locator('#turn-list', { hasText: 'markdown prompt 3' }).waitFor({ timeout: 15000 });
+    const first = '#turn-list .turn:nth-child(1) .answer';
+    for (const selector of ['h2', 'ul ul', 'pre code', '.table-scroll table']) {
+      assert.equal(await page.locator(`${first} ${selector}`).count(), 1, `${selector} under the first answer`);
+    }
+    assert.equal(await page.locator('#turn-list script, #turn-list img').count(), 0, 'no script or image made');
+    const answers = await text(page, '#turn-list');
+    for (const s of ['<script>window.__pwned=1</script>', '<img src=x onerror="window.__pwned=1">', '[run me](javascript:window.__pwned=1)']) {
+      assert.ok(answers.includes(s), `${s} shown as text`);
+    }
+    const hrefs = await page.$$eval('#turn-list a', (links) => links.map((a) => a.getAttribute('href')));
+    assert.deepEqual(hrefs, ['https://example.invalid/page']);
+    assert.equal(await page.getAttribute('#turn-list a', 'rel'), 'noopener noreferrer');
+    assert.equal(await page.evaluate(() => window.__pwned), undefined);
+    const cut = '#turn-list .turn:nth-child(2)';
+    assert.ok(await page.isVisible(`${cut} .cut`), 'the cut turn says so');
+    assert.ok(await page.isHidden('#turn-list .turn:nth-child(1) .cut'), 'a whole turn says nothing');
+    assert.ok((await text(page, `${cut} .answer`)).includes('of the long block'), 'the cut answer is drawn');
+    assert.deepEqual(await turnNumbers(page), [1, 2, 3]);
+    await fitsWidth(page);
+
+    const offsets = () => page.evaluate(() => {
+      const turns = document.querySelectorAll('#turn-list .turn');
+      const answer = turns[0].querySelector('.answer');
+      return {
+        same: answer.__marked === true,
+        pre: answer.querySelector('pre').scrollLeft,
+        table: answer.querySelector('.table-scroll').scrollLeft,
+        grown: turns[2].querySelector('pre').scrollLeft,
+        grownText: turns[2].querySelector('pre').textContent,
+      };
+    });
+    await page.evaluate(() => {
+      const turns = document.querySelectorAll('#turn-list .turn');
+      const answer = turns[0].querySelector('.answer');
+      answer.__marked = true;
+      answer.querySelector('pre').scrollLeft = 120;
+      answer.querySelector('.table-scroll').scrollLeft = 120;
+      turns[2].querySelector('pre').scrollLeft = 120;
+    });
+    const before = await offsets();
+    assert.deepEqual([before.same, before.pre, before.table, before.grown], [true, 120, 120, 120], 'scrolled before');
+    await step('markdown-grow');
+    await page.locator('#turn-list .turn:nth-child(1) summary', { hasText: '2 steps' }).waitFor({ timeout: 15000 });
+    const after = await offsets();
+    assert.ok(after.grownText.includes('let grown = true;'), 'the third answer grew');
+    assert.deepEqual([after.same, after.pre, after.table, after.grown], [true, 120, 120, 120], 'scroll kept across the redraw');
+    await fitsWidth(page);
   }
 
   // 7. A 401 from a host under another identity says so; from the

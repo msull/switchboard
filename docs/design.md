@@ -7429,6 +7429,78 @@ row as a rounded card; that was read, not viewed on the headset.
 Whether the border is enough on a quick scroll is the owner's call; a
 fill or a wider gap is the follow-up if not.
 
+## Markdown answers on the web page (2026-12-14)
+
+Built (#617): the web page draws a turn's answer (`final_text`) as
+Markdown. The prompt, the step lines under "N steps", a session's screen
+and a run's output stay plain text. No host, route, record or wire
+change: the reader is `parseMarkdown`, `safeHref` and `renderAnswer` in
+`web/app.js` itself, a fourth page file being past the three
+connections an address may hold.
+
+- **What is read.** ATX headings, paragraphs, fenced code (backtick
+  and tilde; unclosed, it runs to the end of its container) and
+  indented code, block quotes, bullet and ordered lists nested by the
+  marker's width plus its spaces with an ordered list's start kept,
+  thematic breaks and GFM tables; inline, backslash escapes, six named
+  entities and numeric ones, code spans, `*` and `_` emphasis by
+  CommonMark's flanking rules, `[text](destination "title")` and
+  `<http…>`. A single newline in a paragraph stays a line break, as
+  before and as on the headset.
+- **Trust.** The reader's tags are its own constants; the renderer
+  makes each with `createElement` and its text with text nodes, and
+  makes no element outside its list. Raw HTML is text, and a masked
+  secret, `<NAME>`, is taken whole so its underscores are not
+  emphasis. A link's destination is read (escapes and entities) and
+  then parsed by `new URL` with no base: only `http:` and `https:`
+  become a link, opened with `target="_blank"` and
+  `rel="noopener noreferrer"`; anything else, or an address holding
+  `<`, shows its whole source as text, and so does an image. No `id`,
+  no `style` attribute (table alignment is a class), and the content
+  policy is unchanged. A throw anywhere leaves the answer as plain
+  text.
+- **Bounds.** Every pass is linear: quotes and lists nest to 16 levels
+  and read each level's lines once; at most 16 inline frames are open
+  at once; a code span's closer is looked up from the backtick runs
+  collected first; a destination is scanned over at most 2048
+  characters and 32 nested parentheses. A table's short row is not
+  padded (GFM pads it), so every cell drawn is paid for by text: 200
+  KB of pipe-less lines under a 1,000-column header make one cell a
+  line. `web/app.test.js` holds each hostile shape to 2 s, a bounded
+  depth and at most two nodes per character.
+- **Redraw.** `drawTurns` no longer replaces the list. Each article has
+  fixed slots (meta, the cut notice, prompt, steps, answer, silent
+  line), and a refresh updates, inserts or removes articles by turn
+  number without moving a kept one, redrawing only a slot whose data
+  changed. An unchanged answer is not parsed again, so its boxes keep
+  their sideways scroll (a box that is detached and put back loses it
+  in Chromium and WebKit, `spikes/20261215-0002-scroll-redraw/`); a
+  redrawn answer gives each code block or table its scroll back when
+  its new text continues the old. "N steps" stays open because its
+  element stays. A new `resume_id` clears the list. Kept turns give the
+  browser's scroll anchoring something to hold the reader by, so
+  "Earlier turns" moves the reader only by how far the first turn held
+  has moved, which is nothing where the browser already held it.
+- **A cut turn** says "This turn was cut to fit." under its header.
+  `truncated` does not say which part was cut, so the line does not say
+  it was the answer; a cut answer that starts inside a fence is drawn as
+  it parses.
+- **Cost** (`spikes/20261215-0022-markdown-render-cost/`, headless at
+  phone width, ms, today's `textContent` then Markdown, Chromium 159 /
+  WebKit 27.2): 20 turns 2.2 → 3.8 / 1 → 7; 100 turns 10.6 → 15.0 /
+  3 → 29; a 128 KiB answer 8.3 → 11.3 / 2 → 22; a 100 KB single line
+  5.6 → 18.3 / 1 → 24; 200 KB of pipe-less rows under a 64-column
+  header 19.3 → 98.8 / 7 → 174.
+
+Known gaps:
+
+- Not read, and so shown as written: setext headings, reference links,
+  footnotes, bare URLs, task boxes, strikethrough, lazy continuation
+  lines.
+- File paths stay text: the page has no file view.
+- Touch scrolling on a phone or tablet, and a redraw during a momentum
+  scroll, were not driven; the owner's check on a device is the test.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

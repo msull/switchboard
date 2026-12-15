@@ -399,3 +399,253 @@ test('the tickets notice says when no runner answers or there are none', () => {
   assert.strictEqual(page.ticketsNotice({ connected: true, tickets: [] }), 'No tickets.');
   assert.strictEqual(page.ticketsNotice({ connected: true, tickets: one }), '');
 });
+
+// --- Markdown answers
+
+/** A stand-in for `document` that records every node it makes. */
+function standIn() {
+  const made = [];
+  class El {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.className = '';
+    }
+
+    append(...kids) {
+      for (const kid of kids) this.children.push(kid);
+    }
+
+    set textContent(text) {
+      this.children = text === '' ? [] : [{ text: String(text) }];
+    }
+
+    get textContent() {
+      return this.children.map((c) => (c instanceof El ? c.textContent : c.text)).join('');
+    }
+  }
+  const doc = {
+    made,
+    createElement(tag) {
+      const el = new El(tag);
+      made.push(el);
+      return el;
+    },
+    createTextNode(text) {
+      const node = { text };
+      made.push(node);
+      return node;
+    },
+  };
+  return { doc, holder: new El('div'), El };
+}
+
+/** What `text` draws, as `[tag, {attrs}?, ...kids]` with text as strings. */
+function md(text) {
+  const { doc, holder } = standIn();
+  page.renderAnswer(doc, holder, text);
+  assert.strictEqual(holder.className, 'answer', `drawn as Markdown: ${text}`);
+  const shape = (n) => {
+    if (n.text !== undefined) return n.text;
+    const attrs = {};
+    for (const k of ['className', 'href', 'target', 'rel', 'start']) if (n[k]) attrs[k] = n[k];
+    const kids = n.children.map(shape);
+    return Object.keys(attrs).length ? [n.tag, attrs, ...kids] : [n.tag, ...kids];
+  };
+  return holder.children.map(shape);
+}
+
+function tags(text) {
+  const { doc, holder } = standIn();
+  page.renderAnswer(doc, holder, text);
+  return new Set(doc.made.filter((n) => n.tag).map((n) => n.tag));
+}
+
+test('paragraphs and headings', () => {
+  assert.deepStrictEqual(md('one\ntwo\n\nthree'), [['p', 'one\ntwo'], ['p', 'three']]);
+  assert.deepStrictEqual(md('# One\n## Two ##\n###### Six\n####### seven\n#tag'), [
+    ['h1', 'One'], ['h2', 'Two'], ['h6', 'Six'], ['p', '####### seven\n#tag'],
+  ]);
+});
+
+test('nested bullet and ordered lists keep an ordered start', () => {
+  assert.deepStrictEqual(md('- a\n  - b\n    - c\n- d'), [
+    ['ul',
+      ['li', ['p', 'a'], ['ul', ['li', ['p', 'b'], ['ul', ['li', ['p', 'c']]]]]],
+      ['li', ['p', 'd']]],
+  ]);
+  assert.deepStrictEqual(md('3. x\n4. y\n\n1) z'), [
+    ['ol', { start: 3 }, ['li', ['p', 'x']], ['li', ['p', 'y']]],
+    ['ol', ['li', ['p', 'z']]],
+  ]);
+  // Continuation by the marker's own width plus its spaces.
+  assert.deepStrictEqual(md('10.  ten\n     more'), [['ol', { start: 10 }, ['li', ['p', 'ten\nmore']]]]);
+  assert.deepStrictEqual(md('Steps:\n- one\n- two'), [['p', 'Steps:'], ['ul', ['li', ['p', 'one']], ['li', ['p', 'two']]]]);
+});
+
+test('emphasis, strong and both, by the flanking rules', () => {
+  assert.deepStrictEqual(md('*a* _b_ **c** __d__ ***e***'), [['p',
+    ['em', 'a'], ' ', ['em', 'b'], ' ', ['strong', 'c'], ' ', ['strong', 'd'], ' ', ['em', ['strong', 'e']]]]);
+  assert.deepStrictEqual(md('**bold *and em* too**'), [['p', ['strong', 'bold ', ['em', 'and em'], ' too']]]);
+  assert.deepStrictEqual(md('snake_case_name and 2 * 3 * 4'), [['p', 'snake_case_name and 2 * 3 * 4']]);
+  assert.deepStrictEqual(md('****four**** *open'), [['p', '****four**** *open']]);
+});
+
+test('inline code, fenced code, indented code and quotes', () => {
+  assert.deepStrictEqual(md('a `b *c*` d `` e`f `` g'), [['p', 'a ', ['code', 'b *c*'], ' d ', ['code', 'e`f'], ' g']]);
+  assert.deepStrictEqual(md('```rust\nfn main() {}\n  x\n```\nafter'), [['pre', ['code', 'fn main() {}\n  x']], ['p', 'after']]);
+  assert.deepStrictEqual(md('~~~\n```\n~~~'), [['pre', ['code', '```']]]);
+  assert.deepStrictEqual(md('    indented\n    code\n\npara'), [['pre', ['code', 'indented\ncode']], ['p', 'para']]);
+  assert.deepStrictEqual(md('> a\n> > b\n\nc'), [['blockquote', ['p', 'a'], ['blockquote', ['p', 'b']]], ['p', 'c']]);
+  assert.deepStrictEqual(md('---\n* * *'), [['hr'], ['hr']]);
+});
+
+test('tabs indent blocks, and code keeps its own', () => {
+  assert.deepStrictEqual(md('```make\nall:\n\tcc x.c\n```'), [['pre', ['code', 'all:\n\tcc x.c']]]);
+  assert.deepStrictEqual(md('\tif x {\n\t\ty()\n\t}'), [['pre', ['code', 'if x {\n\ty()\n}']]]);
+  assert.deepStrictEqual(md('- a\n\n  ```\n  \tb\n  ```'), [['ul', ['li', ['p', 'a'], ['pre', ['code', '\tb']]]]]);
+  // A tab cut through by a list item's indent leaves the columns past it.
+  assert.deepStrictEqual(md('- a\n\t- b'), [['ul', ['li', ['p', 'a'], ['ul', ['li', ['p', 'b']]]]]]);
+  // A tab after a marker spans only to the next stop from where it is.
+  for (const quote of ['>\tfoo', '> \tfoo']) {
+    assert.deepStrictEqual(md(quote), [['blockquote', ['p', 'foo']]], quote);
+  }
+  assert.deepStrictEqual(md('>\t- item'), [['blockquote', ['ul', ['li', ['p', 'item']]]]]);
+  assert.deepStrictEqual(md('>\t\tfoo'), [['blockquote', ['pre', ['code', '  foo']]]]);
+  for (const bullet of ['-\tfoo', '- \tfoo']) {
+    assert.deepStrictEqual(md(bullet), [['ul', ['li', ['p', 'foo']]]], bullet);
+  }
+  assert.deepStrictEqual(md('1. \tfoo'), [['ol', ['li', ['p', 'foo']]]]);
+});
+
+test('links: http and https only, opened apart from the page', () => {
+  const link = (href, text) => ['a', { href, target: '_blank', rel: 'noopener noreferrer' }, text];
+  assert.deepStrictEqual(md('[a](https://example.com/x) [b](http://h/p(1) "t") <https://example.com>'), [['p',
+    link('https://example.com/x', 'a'), ' ', link('http://h/p(1)', 'b'), ' ', link('https://example.com/', 'https://example.com')]]);
+  for (const bad of [
+    '[x](javascript:alert(1))',
+    '[x](JavaScript:alert(1))',
+    '[x]( \tjava\tscript:alert(1))',
+    '[x](data:text/html,hi)',
+    '[x](//host/path)',
+    '[x](src/app.rs:12)',
+    '[x](javascript&#58;alert(1))',
+    '[x](<javascript:alert(1)>)',
+    '<javascript:alert(1)>',
+  ]) {
+    assert.deepStrictEqual(md(bad), [['p', bad]], bad);
+    assert.ok(!tags(bad).has('a'), bad);
+  }
+  assert.strictEqual(page.safeHref('  JaVaScRiPt:alert(1)'), null);
+  assert.strictEqual(page.safeHref('https://h/<X>'), null);
+  assert.strictEqual(page.safeHref('http:foo'), 'http://foo/');
+  assert.deepStrictEqual(md('src/app.rs:12 and [a] b ]'), [['p', 'src/app.rs:12 and [a] b ]']]);
+  // Links never nest; the outer brackets stay text.
+  assert.deepStrictEqual(md('[a [b](https://x/) c](https://y/)'), [['p', '[a ', link('https://x/', 'b'), ' c](https://y/)']]);
+  assert.deepStrictEqual(md('[see <https://x/>](https://y/)'), [['p', '[see ', link('https://x/', 'https://x/'), '](https://y/)']]);
+  for (const image of ['![see <https://x/>](https://y/)', '![a [b](https://x/)](https://y/)']) {
+    assert.deepStrictEqual(md(image), [['p', image]], image);
+  }
+});
+
+test('an image shows its source', () => {
+  assert.deepStrictEqual(md('see ![a *b*](https://x/i.png) here'), [['p', 'see ![a *b*](https://x/i.png) here']]);
+  assert.ok(!tags('![a](https://x/i.png)').has('img'));
+});
+
+test('raw HTML is text, and only the allowed elements are made', () => {
+  const text = '<script>window.x=1</script>\n\n<img src=x onerror="window.x=1">\n\n<b>bold</b> <a href="javascript:1">a</a>';
+  assert.deepStrictEqual(md(text), [
+    ['p', '<script>window.x=1</script>'],
+    ['p', '<img src=x onerror="window.x=1">'],
+    ['p', '<b>bold</b> <a href="javascript:1">a</a>'],
+  ]);
+  const allowed = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'code', 'blockquote', 'ul', 'ol', 'li', 'hr',
+    'em', 'strong', 'a', 'div', 'table', 'thead', 'tbody', 'tr', 'th', 'td']);
+  const every = '# h\n> q\n- l\n1. o\n\n```\nc\n```\n\n| a |\n|---|\n| b |\n\n***\n*e* **s** `c` [l](https://x/)';
+  for (const tag of tags(every)) assert.ok(allowed.has(tag), tag);
+  assert.strictEqual(tags(every).size, 19);
+});
+
+test('a masked secret shows as written', () => {
+  assert.deepStrictEqual(md('<API_TOKEN> and <__X__> and <A_B> <C_D>'), [['p', '<API_TOKEN> and <__X__> and <A_B> <C_D>']]);
+  const inLink = '[x](https://h/?k=<SECRET_KEY>)';
+  assert.deepStrictEqual(md(inLink), [['p', inLink]]);
+  assert.deepStrictEqual(md('<https://h/?k=<SECRET_KEY>>'), [['p', '<https://h/?k=<SECRET_KEY>>']]);
+});
+
+test('tables: alignment, escaped pipes, short rows left short, extra cells dropped', () => {
+  assert.deepStrictEqual(md('| a | b | c |\n|:--|:-:|--:|\n| 1 | `x\\|y` | 3 | 4 |\n| only |\n\nafter'), [
+    ['div', { className: 'table-scroll' }, ['table',
+      ['thead', ['tr',
+        ['th', 'a'], ['th', { className: 'align-center' }, 'b'], ['th', { className: 'align-right' }, 'c']]],
+      ['tbody',
+        ['tr', ['td', '1'], ['td', { className: 'align-center' }, ['code', 'x|y']], ['td', { className: 'align-right' }, '3']],
+        ['tr', ['td', 'only']]]]],
+    ['p', 'after'],
+  ]);
+  // A header and delimiter of different widths are not a table.
+  assert.deepStrictEqual(md('| a | b |\n|---|'), [['p', '| a | b |\n|---|']]);
+});
+
+test('an unclosed fence runs to the end; a cut text may start inside one', () => {
+  assert.deepStrictEqual(md('text\n```\ncode\n\nmore'), [['p', 'text'], ['pre', ['code', 'code\n\nmore']]]);
+  assert.deepStrictEqual(md('- ```\n  in item\nout'), [['ul', ['li', ['pre', ['code', 'in item']]]], ['p', 'out']]);
+  // The host cut the front off a fenced block: its closer now opens one.
+  assert.deepStrictEqual(md('let x = 1;\n```\nafter'), [['p', 'let x = 1;'], ['pre', ['code', 'after']]]);
+  const long = 'x'.repeat(100000);
+  assert.deepStrictEqual(md(`\`\`\`\n${long}\n\`\`\``), [['pre', ['code', long]]]);
+});
+
+test('a reader that throws leaves the whole text as plain text', () => {
+  const { doc, holder } = standIn();
+  page.renderAnswer(doc, holder, '# not *drawn*', () => { throw new Error('boom'); });
+  assert.strictEqual(holder.textContent, '# not *drawn*');
+  assert.strictEqual(holder.className, 'answer plain');
+  // So does a tree with an element or a link the renderer does not make.
+  page.renderAnswer(doc, holder, 'a', () => [{ tag: 'script', kids: ['x'] }]);
+  assert.deepStrictEqual([holder.textContent, holder.className], ['a', 'answer plain']);
+  page.renderAnswer(doc, holder, 'b', () => [{ tag: 'a', href: 'javascript:x', kids: ['x'] }]);
+  assert.deepStrictEqual([holder.textContent, holder.className], ['b', 'answer plain']);
+});
+
+test('pathological text is read in bounded time, depth and size', () => {
+  const size = 200000;
+  const rep = (s) => s.repeat(Math.ceil(size / s.length)).slice(0, size);
+  const header = (cols) => `|${'h|'.repeat(cols)}\n|${'-|'.repeat(cols)}\n`;
+  const cases = {
+    stars: `a${rep('*a')}`,
+    underscores: `a ${rep('_a _')}`,
+    brackets: rep('['),
+    'link openers': rep(']('),
+    backticks: Array.from({ length: 40000 }, (_, i) => `${'`'.repeat(1 + (i % 7))}a`).join(''),
+    quotes: rep('>'),
+    'nested quotes': rep('> ') + 'a',
+    'nested lists': `${rep('- ')}a`,
+    'list items': rep('-\n'),
+    'nested emphasis': rep('*a **b _c ***d '),
+    'parentheses in links': rep('[](()'),
+    'long addresses': rep('[](a'),
+    names: rep('<a_b'),
+    entities: rep('&amp;&#x41;&#'),
+    'wide header, 65 columns': header(65) + rep('x\n'),
+    'wide header, 1000 columns': header(1000) + rep('x\n'),
+    'one long line': 'a'.repeat(size),
+  };
+  for (const [name, text] of Object.entries(cases)) {
+    const { doc, holder, El } = standIn();
+    const start = Date.now();
+    page.renderAnswer(doc, holder, text);
+    const ms = Date.now() - start;
+    assert.strictEqual(holder.className, 'answer', `${name} drew`);
+    assert.ok(ms < 2000, `${name}: ${ms} ms`);
+    let deepest = 0;
+    const walk = (n, d) => {
+      deepest = Math.max(deepest, d);
+      if (n instanceof El) for (const kid of n.children) walk(kid, d + 1);
+    };
+    walk(holder, 0);
+    assert.ok(deepest <= 100, `${name}: depth ${deepest}`);
+    assert.ok(doc.made.length <= 2 * text.length, `${name}: ${doc.made.length} nodes for ${text.length} characters`);
+  }
+});

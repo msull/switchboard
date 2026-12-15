@@ -224,6 +224,78 @@ fn conversation(n: usize) -> Conversation {
     c
 }
 
+/// The browser test's Markdown conversation: a first turn with a
+/// heading, a nested list, a fenced block with a long line, a wide
+/// table, markup and a `javascript:` link; a second over
+/// `TURN_BYTES_CAP` that opens a fence early, so the host keeps only
+/// its end, inside the fence; and a third with a long-lined code block.
+/// `grown` adds a step to the first turn and a line to the third's
+/// block, as a working session would.
+fn markdown_conversation(grown: bool) -> Conversation {
+    use std::fmt::Write as _;
+    let wide = "x".repeat(300);
+    let columns = (1..=8)
+        .map(|i| format!("column {i} heading"))
+        .collect::<Vec<_>>();
+    let first = format!(
+        "## A heading\n\nSome *emphasis*, **strong** and `code`.\n\n\
+         - outer item\n  - inner item\n- second item\n\n\
+         ```rust\nlet first = \"{wide}\";\n```\n\n\
+         | {} |\n|{}\n| {} |\n\n\
+         <script>window.__pwned=1</script>\n\n\
+         {MARKUP_IMG}\n\n\
+         [run me](javascript:window.__pwned=1) and [a page](https://example.invalid/page)",
+        columns.join(" | "),
+        "---|".repeat(columns.len()),
+        columns
+            .iter()
+            .map(|_| "a long table cell")
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    // Every line is over 20 bytes, so the answer alone passes the cap.
+    let mut block = String::new();
+    for i in 1..=switchboard::content::TURN_BYTES_CAP / 20 {
+        let _ = writeln!(block, "line {i} of the long block");
+    }
+    let cut = format!("Before the block.\n\n```text\n{block}```\nafter the block");
+    let mut block = format!("let third = \"{wide}\";\n");
+    if grown {
+        block.push_str("let grown = true;\n");
+    }
+    let third = format!("The last answer.\n\n```\n{block}```");
+    let step = |line: &str| switchboard::ports::transcript::Activity {
+        kind: switchboard::ports::transcript::ActivityKind::Tool,
+        line: line.into(),
+        at: None,
+        error: false,
+        detail: None,
+        text: None,
+    };
+    let mut c = Conversation {
+        title: Some("markdown".into()),
+        model: Some("claude-fable-5-1".into()),
+        branch: Some("main".into()),
+        ..Conversation::default()
+    };
+    for (n, final_text) in [first, cut, third].into_iter().enumerate() {
+        let mut activity = vec![step("Read README.md")];
+        if grown && n == 0 {
+            activity.push(step("Read web/app.js"));
+        }
+        c.turns.push(Turn {
+            n: n + 1,
+            user: format!("markdown prompt {}", n + 1),
+            final_text,
+            assistant_msgs: 1,
+            tools: activity.len(),
+            activity,
+            ..Turn::default()
+        });
+    }
+    c
+}
+
 /// Launch the session so the fake agent launcher binds a Claude Code
 /// handle to it (the transcript fake serves every handle).
 fn launched(port: &mut Port, session: &str) -> RecordId {
@@ -5170,9 +5242,12 @@ fn page_requests_have_their_own_rate_window() {
 /// runs beneath, the Tickets section (read only, its host text shown as
 /// text, a gate's decision with the files of the stage before, idle
 /// with nothing moving, a failed listing and a lost poll recovered, an
-/// answered decision and a runner gone), and the identity-changed and
-/// removed notices. `tests/browser/page.mjs` is the browser half; this
-/// side pumps the host and does each step's part when the script asks.
+/// answered decision and a runner gone), an agent's answers drawn as
+/// Markdown (markup as text, no script link, a cut turn said so) with a
+/// code block's and a table's sideways scroll kept while the session
+/// works, and the identity-changed and removed notices.
+/// `tests/browser/page.mjs` is the browser half; this side pumps the
+/// host and does each step's part when the script asks.
 /// Not run by `cargo test`: it needs node and a Chromium download.
 /// CI's `browser` job runs it on Linux with the same test command.
 ///
@@ -5374,12 +5449,28 @@ fn browser_step(
             port.app.dispatch(AppAction::DispatchStatus(None));
             "go".into()
         }
+        "markdown" | "markdown-grow" => markdown_step(port, step == "markdown-grow", record),
         "changed-and-removed" => {
             revoke_all(port);
             "go".into()
         }
         _ => "go".into(),
     }
+}
+
+/// The Markdown steps of `tests/browser/page.mjs`: the open session
+/// renamed so the page reads it again, with `markdown_conversation`.
+fn markdown_step(port: &mut Port, grown: bool, record: RecordId) -> String {
+    let name = if grown {
+        "investigator md 2"
+    } else {
+        "investigator md"
+    };
+    port.app
+        .dispatch(AppAction::RenameSession(record, name.into()));
+    port.transcripts.set(Some(markdown_conversation(grown)));
+    port.app.poll_now();
+    "go".into()
 }
 
 /// The pins steps of `tests/browser/page.mjs`: the first sets, a set
