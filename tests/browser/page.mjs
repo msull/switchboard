@@ -138,6 +138,46 @@ try {
   assert.ok((await text(page, '#turn-list')).includes('the token is tok-5e3cr3t'));
   await fitsWidth(page);
 
+  // 3a. A second Back at the end of the session: reached by Tab from
+  //     Send, it lands at the top of the list with the search and sort
+  //     kept, and drops the unsent reply as the top one does. The
+  //     viewport is shrunk so the list scrolls; at full height the
+  //     scroll check would pass without the reset.
+  {
+    current = 'bottom-back';
+    const backs = page.locator('#session').getByRole('button', { name: 'Back', exact: true });
+    assert.equal(await backs.count(), 2, 'a Back at the top and at the bottom');
+    await page.click('#back');
+    await page.fill('#search', 'e');
+    await row.click();
+    await page.locator('#turn-list', { hasText: 'prompt 3' }).waitFor({ timeout: 15000 });
+    await page.setViewportSize({ width: 390, height: 200 });
+    await page.fill('#reply-text', 'unsent');
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    assert.ok(await page.evaluate(() => window.scrollY) > 0, 'the session scrolled to its end');
+    await page.focus('#send');
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'back-bottom');
+    await page.keyboard.press('Enter');
+    await page.locator('#list').waitFor({ state: 'visible', timeout: 15000 });
+    const at = await page.evaluate(() => ({
+      tall: document.documentElement.scrollHeight > window.innerHeight,
+      y: window.scrollY,
+    }));
+    assert.ok(at.tall, 'the list is taller than the viewport');
+    assert.equal(at.y, 0, 'the list shows at its top');
+    assert.equal(await page.inputValue('#search'), 'e');
+    assert.equal(await page.inputValue('#f-sort'), 'name');
+    await row.click();
+    await page.locator('#turn-list', { hasText: 'prompt 3' }).waitFor({ timeout: 15000 });
+    assert.equal(await page.inputValue('#reply-text'), '', 'the unsent reply was dropped');
+    await page.click('#back');
+    await page.fill('#search', '');
+    await row.click();
+    await page.locator('#turn-list', { hasText: 'prompt 3' }).waitFor({ timeout: 15000 });
+    await page.setViewportSize({ width: 390, height: 844 });
+  }
+
   // 4. A poll that redraws the list and the open session leaves what
   //    the reader is typing alone.
   current = 'reply-box';
@@ -500,8 +540,19 @@ try {
     const gone = 'Dispatch is not running on the host. These are the tickets as last seen.';
     await step('tickets-no-runner');
     await page.locator('#ticket-notice', { hasText: gone }).waitFor({ timeout: 15000 });
-    await page.click('#ticket-back');
+    // The Back at the end of the ticket lands at the top of the index.
+    await page.setViewportSize({ width: 390, height: 200 });
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    assert.ok(await page.evaluate(() => window.scrollY) > 0, 'the ticket scrolled to its end');
+    await page.click('#ticket-back-bottom');
     await page.locator('#tickets-notice', { hasText: gone }).waitFor({ timeout: 15000 });
+    const indexAt = await page.evaluate(() => ({
+      tall: document.documentElement.scrollHeight > window.innerHeight,
+      y: window.scrollY,
+    }));
+    assert.ok(indexAt.tall, 'the index is taller than the viewport');
+    assert.equal(indexAt.y, 0, 'the index shows at its top');
+    await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await t1.isVisible(), 'the tickets are kept');
     await fitsWidth(page);
 

@@ -968,6 +968,12 @@ if (typeof document !== 'undefined') {
     serial(loadSession);
   }
 
+  /** A Back tapped at the end of a long view: what follows starts at its top. */
+  function backToTop(close) {
+    close();
+    window.scrollTo(0, 0);
+  }
+
   function closeSession() {
     state.open = null;
     $('runs').hidden = true;
@@ -1829,6 +1835,8 @@ if (typeof document !== 'undefined') {
     $('to-sessions').addEventListener('click', toSessions);
     $('to-tickets').addEventListener('click', toTickets);
     $('ticket-back').addEventListener('click', closeTicket);
+    $('back-bottom').addEventListener('click', () => backToTop(closeSession));
+    $('ticket-back-bottom').addEventListener('click', () => backToTop(closeTicket));
     $('send').addEventListener('click', send);
     $('earlier').addEventListener('click', loadEarlier);
     state.view = storedView();

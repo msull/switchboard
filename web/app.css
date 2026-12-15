@@ -96,6 +96,8 @@ button {
 
 #send { margin-top: 8px; }
 
+#back-bottom, #ticket-back-bottom { margin-top: 16px; }
+
 /* The list's controls. Fields are 16px: below that iOS Safari zooms
    the page on focus. Nothing is sticky, since WebKit leaves a sticky
    band under the on-screen keyboard. */
