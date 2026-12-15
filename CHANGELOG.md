@@ -10,6 +10,23 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-14
+
+### Added
+
+- The web page shows a standing agent's items in a folded section under the reply box, and a paired device with control can answer them there.
+- The web page has a Back at the bottom of an open session and of an open ticket, which lands at the top of the list.
+
+### Changed
+
+- Each open item on a standing agent's items card now has a border of its own, so where one item ends and the next starts shows on a quick scroll.
+- The web page draws an agent's answers as Markdown (headings, lists, code, quotes, links and tables), keeps a code block's sideways scroll while a session works, and says when a turn was cut.
+- The Orchard example pipelines open a pull request against `{base.branch}`, tell the supervisor to choose `--keep` or `--discard` on a restart to an earlier stage and not to merge a `--base` ticket unasked, and no longer count a deploy as done when "No changes to deploy" comes with a failed stack update.
+
+### Fixed
+
+- Claude Code's auto mode setup offer no longer swallows the next prompt: new sessions have it turned off, and Switchboard types nothing into a pane showing it and names the dialog instead.
+
 ## [0.27.0] - 2026-12-12
 
 ### Added
