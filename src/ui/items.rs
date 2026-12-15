@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use egui::{Button, RichText, Sense, Ui, vec2};
 
-use super::{DrawCtx, theme};
+use super::{DrawCtx, GAP, theme};
 use crate::core::items::{self, BoardItem, Item, ItemState, OWN_CHOICE};
 use crate::core::{AppAction, PaneHolder, PinTarget, SetId};
 
@@ -261,8 +261,17 @@ fn group(
     let p = theme::palette(ui);
     ui.add_space(8.0);
     theme::kicker(ui, &format!("{name} {}", rows.len()), p.n600);
-    for row in rows {
-        item_row(cx, ui, holder, agent, row);
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(GAP);
+        }
+        // Round the call, not inside `item_row`, which returns early for
+        // answered and fired rows. A `Frame` is only as wide as its
+        // content, so a short row's card is widened to the list.
+        theme::item_card(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            item_row(cx, ui, holder, agent, row);
+        });
     }
 }
 
@@ -414,16 +423,30 @@ fn title_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) -
             ui.label(&row.title);
             let fold = fold_button(cx, ui, agent, &row.key);
             if row.changed {
-                // Unwrapped, so the wrapped layout moves the mark whole
-                // to a line of its own when it does not fit beside the
-                // toggle, rather than breaking it mid-phrase.
-                ui.add(
-                    egui::Label::new(
-                        theme::meta_text(ui, "amended since you last opened it")
-                            .color(p.accent_text),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                // Unwrapped when it fits the row, so the wrapped layout
+                // moves the mark whole to a line of its own rather than
+                // breaking it mid-phrase. Wider than the row (a narrow
+                // card or pane), it wraps, or it would widen the item's
+                // card past the list.
+                let mark = egui::WidgetText::from(
+                    theme::meta_text(ui, "amended since you last opened it").color(p.accent_text),
                 );
+                let width = mark
+                    .clone()
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Body,
+                    )
+                    .size()
+                    .x;
+                let mode = if width > ui.max_rect().width() {
+                    egui::TextWrapMode::Wrap
+                } else {
+                    egui::TextWrapMode::Extend
+                };
+                ui.add(egui::Label::new(mark).wrap_mode(mode));
             }
             fold
         })
@@ -482,7 +505,6 @@ fn item_body(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str,
 
 fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, row: &BoardItem) {
     let p = theme::palette(ui);
-    ui.add_space(4.0);
     let open = title_line(cx, ui, agent, row);
     if !row.body.is_empty() {
         item_body(cx, ui, holder, agent, &row.body);
