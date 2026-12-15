@@ -18025,6 +18025,119 @@ mod items {
             .collect()
     }
 
+    /// `standing.answer` from a paired device, as the remote port sends it.
+    fn answer_items(
+        core: &mut AppCore,
+        op: &str,
+        agent: &str,
+        answers: &[(&str, &str)],
+        own: &[(&str, &str)],
+        at: u64,
+    ) -> Vec<Effect> {
+        let pairs = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(k, w)| ((*k).to_owned(), (*w).to_owned()))
+                .collect()
+        };
+        core.dispatch(
+            AppAction::Control {
+                op: op.into(),
+                action: ControlAction::AnswerItems {
+                    agent: agent.into(),
+                    answers: pairs(answers),
+                    own: pairs(own),
+                },
+            },
+            Clock::at(at),
+        )
+    }
+
+    #[test]
+    fn a_remote_answer_is_recorded_as_tapped_and_typed() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let effects = answer_items(&mut core, "r1", "ops", &[("D1", "merge")], &[], 20);
+        let sent = finish(&mut core, &effects, Ok(()));
+        assert_eq!(
+            sent,
+            vec![Effect::SendAnswer {
+                host: HostId(id.host_name()),
+                text: "d1 merge".into(),
+            }]
+        );
+        let outcome = core.take_control_outcome("r1").expect("outcome");
+        assert_eq!(outcome.error, None);
+        let item = store(&core);
+        let answer = item.item("D1").unwrap().answer.as_ref().unwrap();
+        assert_eq!(answer.by, AnsweredBy::Tapped);
+    }
+
+    #[test]
+    fn a_remote_answer_that_cannot_be_taken_is_refused_and_nothing_is_saved() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        call_ok(
+            &mut core,
+            id,
+            "b",
+            ItemCall::Answer {
+                key: "D1".into(),
+                words: "wait".into(),
+            },
+            11,
+        );
+        for (op, agent, answers, own, why) in [
+            (
+                "r1",
+                "ops",
+                &[("D1", "merge")][..],
+                &[][..],
+                "already answered",
+            ),
+            (
+                "r2",
+                "nobody",
+                &[("D1", "merge")][..],
+                &[][..],
+                "no such standing agent",
+            ),
+            ("r3", "ops", &[][..], &[("D1", "  ")][..], "nothing to send"),
+        ] {
+            let effects = answer_items(&mut core, op, agent, answers, own, 20);
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::SaveItems { .. } | Effect::SendAnswer { .. })),
+                "{op}: {effects:?}"
+            );
+            let error = core.take_control_outcome(op).unwrap().error.unwrap();
+            assert!(error.contains(why), "{op}: {error}");
+        }
+        assert!(
+            core.notices.iter().all(|n| !n.is_error),
+            "the window stays quiet"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_of_a_remote_answer_is_its_reply() {
+        let (mut core, id) = core_with(agent(), true);
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        call_ok(&mut core, id, "a", question("Merge?"), 10);
+        let effects = answer_items(&mut core, "r1", "ops", &[("D1", "merge")], &[], 20);
+        let after = finish(&mut core, &effects, Err("disk full".into()));
+        assert!(typed(&after).is_empty(), "{after:?}");
+        let error = core.take_control_outcome("r1").unwrap().error.unwrap();
+        assert!(error.contains("items not saved: disk full"), "{error}");
+        assert!(store(&core).item("D1").unwrap().answer.is_none());
+        assert!(
+            core.notices.iter().all(|n| !n.is_error),
+            "the window stays quiet"
+        );
+    }
+
     #[test]
     fn a_batch_is_saved_once_then_typed_as_one_line() {
         let (mut core, id) = core_with(agent(), true);

@@ -649,3 +649,130 @@ test('pathological text is read in bounded time, depth and size', () => {
     assert.ok(doc.made.length <= 2 * text.length, `${name}: ${doc.made.length} nodes for ${text.length} characters`);
   }
 });
+
+// --- a standing agent's items board
+
+const question = (key, extra = {}) => ({
+  key,
+  state: 'needs_answer',
+  title: `${key}?`,
+  options: [{ word: 'merge', consequence: 'it merges', recommended: true }, { word: 'wait' }],
+  ...extra,
+});
+
+test('a standing agent is told by where it runs', () => {
+  assert.strictEqual(page.standingName({ kind: 'claude', cwd: '/Users/x/data/standing/Ops' }), 'ops');
+  assert.strictEqual(page.standingName({ kind: 'codex', cwd: '/d/standing/ops/' }), 'ops');
+  assert.strictEqual(page.standingName({ kind: 'shell', cwd: '/d/standing/ops' }), null);
+  assert.strictEqual(page.standingName({ kind: 'claude', cwd: '/d/standing' }), null);
+  assert.strictEqual(page.standingName({ kind: 'claude', cwd: '/d/standings/ops' }), null);
+  assert.strictEqual(page.standingName(null), null);
+});
+
+test('the board groups open items as the Mac does and counts the closes of today', () => {
+  const fired = { ticket: { ticket: 't1', what: 'done', fired: 'ticket t1 is done' } };
+  const board = page.itemBoard([
+    question('D1'),
+    { key: 'D2', state: 'owner_todo', title: 'Rotate' },
+    question('D3', { answer: { words: 'merge', by: 'tapped', at_ms: 1 } }),
+    { key: 'D4', state: 'waiting', title: 'later', waits_on: { due_ms: 500, next: 'go' } },
+    { key: 'D5', state: 'waiting', title: 'no time', waits_on: { event: 'a deploy', next: 'go' } },
+    { key: 'D6', state: 'waiting', title: 'overdue', due: true, waits_on: { due_ms: 900, next: 'go' } },
+    { key: 'D7', state: 'waiting', title: 'fired', waits_on: { next: 'go', ...fired } },
+    { key: 'D8', state: 'waiting', title: 'sooner', waits_on: { due_ms: 100, next: 'go' } },
+    { key: 'D9', state: 'done', title: 'old', closed_ms: 10 },
+    { key: 'D10', state: 'dropped', title: 'today', closed_ms: 2000 },
+  ], 1000);
+  const keys = (rows) => rows.map((r) => r.key);
+  assert.deepStrictEqual(keys(board.needsYou), ['D1', 'D2']);
+  assert.deepStrictEqual(keys(board.answered), ['D3', 'D7']);
+  assert.deepStrictEqual(keys(board.waiting), ['D6', 'D5', 'D8', 'D4']);
+  assert.strictEqual(board.doneToday, 1);
+});
+
+test('a to-do answers done, and "other" is offered only where the Mac offers it', () => {
+  assert.deepStrictEqual(page.itemWords({ state: 'owner_todo', options: [] }).map((w) => w.word), ['done']);
+  assert.deepStrictEqual(page.itemWords(question('D1')).map((w) => w.word), ['merge', 'wait']);
+  assert.ok(page.offersOther(question('D1')));
+  assert.ok(!page.offersOther({ state: 'owner_todo', options: [] }));
+  assert.ok(!page.offersOther(question('D1', { options: [] })));
+  assert.ok(!page.offersOther(question('D1', { options: [{ word: 'other' }] })));
+  assert.ok(!page.offersOther(question('D1', { answer: { words: 'wait' } })));
+});
+
+test('Send carries the staged answers in row order and keeps what still stands', () => {
+  const board = page.itemBoard([question('D1'), question('D2'), { key: 'D3', state: 'owner_todo', title: 't' }, question('D4')], 0);
+  const staged = new Map([
+    ['D3', 'done'],
+    ['D2', page.OWN_CHOICE],
+    ['D1', 'merge'],
+    ['D4', page.OWN_CHOICE],
+    ['D9', 'merge'],
+  ]);
+  const own = new Map([['D2', '  not   yet\n please '], ['D4', '   ']]);
+  const { send, staged: kept, own: keptOwn } = page.stagedSend(board, staged, own);
+  assert.deepStrictEqual(send, {
+    answers: [{ key: 'D1', word: 'merge' }, { key: 'D3', word: 'done' }],
+    own: [{ key: 'D2', text: 'not yet please' }],
+  });
+  // A blank "other" stays chosen and is not counted; a row gone goes.
+  assert.deepStrictEqual(Array.from(kept.keys()).sort(), ['D1', 'D2', 'D3', 'D4']);
+  assert.deepStrictEqual(Array.from(keptOwn.keys()).sort(), ['D2', 'D4']);
+
+  // An answered row, and a word the item no longer offers, drop.
+  const later = page.itemBoard([
+    question('D1', { answer: { words: 'merge' } }),
+    question('D2'),
+    { key: 'D3', state: 'owner_todo', title: 't' },
+    question('D4', { options: [{ word: 'ship' }] }),
+  ], 0);
+  const after = page.stagedSend(later, new Map([['D1', 'merge'], ['D3', 'gone'], ['D2', 'wait'], ['D4', page.OWN_CHOICE]]), new Map());
+  assert.deepStrictEqual(send.answers.length + send.own.length, 3);
+  assert.deepStrictEqual(after.send.answers, [{ key: 'D2', word: 'wait' }]);
+  assert.deepStrictEqual(Array.from(after.staged.keys()).sort(), ['D2', 'D4']);
+});
+
+test('the fold line and Send say how many', () => {
+  const board = (n) => ({ needsYou: Array.from({ length: n }, (_, i) => question(`D${i}`)) });
+  assert.strictEqual(page.itemsHeader(board(0)), 'Items: nothing needs you');
+  assert.strictEqual(page.itemsHeader(board(1)), 'Items: 1 needs you');
+  assert.strictEqual(page.itemsHeader(board(3)), 'Items: 3 need you');
+  assert.strictEqual(page.sendLabel(0), 'Send 0 answers');
+  assert.strictEqual(page.sendLabel(1), 'Send 1 answer');
+  assert.strictEqual(page.sendLabel(2), 'Send 2 answers');
+});
+
+test("what the page can tell refuses an answer; the rest is the host's", () => {
+  const s = { kind: 'claude', liveness: 'running', trust_question: false };
+  assert.strictEqual(page.itemGate(s), null);
+  assert.strictEqual(page.itemGate({ ...s, kind: 'codex' }), 'Codex takes typed answers only');
+  assert.strictEqual(page.itemGate({ ...s, liveness: 'missing' }), 'not running');
+  assert.strictEqual(page.itemGate({ ...s, liveness: { exited: { code: 0 } } }), 'not running');
+  assert.strictEqual(page.itemGate({ ...s, trust_question: true }), 'at a prompt');
+  assert.strictEqual(page.itemGate(undefined), 'not running');
+});
+
+test('a waiting item and a fired wait are worded as on the Mac', () => {
+  const at = new Date(2026, 11, 4, 9, 5).getTime();
+  assert.strictEqual(page.itemTime(at), 'Dec 4 09:05');
+  assert.strictEqual(
+    page.waitLine({ waits_on: { due_ms: at, event: 'the deploy', ticket: { ticket: 't7', what: 'decision' }, next: 'x' } }),
+    'until Dec 4 09:05 or on ticket t7 (decision) or on the deploy (a note; does not fire)',
+  );
+  assert.strictEqual(page.waitLine({ waits_on: { ticket: { ticket: 't7', host: 'studio', what: 'done' }, next: 'x' } }), 'on ticket t7 on studio (done)');
+  const fired = { waits_on: { ticket: { ticket: 't7', fired: 'line', sent_ms: null } } };
+  assert.strictEqual(page.firedDelivery(fired, false), 'waits to be typed');
+  assert.strictEqual(page.firedDelivery({ waits_on: { ticket: { fired: 'line', sent_ms: 5 } } }, false), 'sent, not yet carried out');
+  assert.strictEqual(page.firedDelivery(fired, true), 'not delivered to Codex');
+});
+
+test('the boards kept open are read from what was stored', () => {
+  assert.deepStrictEqual(page.readItemsOpen(['ops', 3, null, 'b']), ['ops', 'b']);
+  assert.deepStrictEqual(page.readItemsOpen({ ops: true }), []);
+  assert.deepStrictEqual(page.readItemsOpen(null), []);
+});
+
+test('a route fills a standing agent name', () => {
+  assert.deepStrictEqual(page.route(page.API.items, 'ops'), { method: 'GET', path: '/api/v1/standing/ops/items' });
+  assert.deepStrictEqual(page.route(page.API.answer, 'a b'), { method: 'POST', path: '/api/v1/standing/a%20b/items/answer' });
+});

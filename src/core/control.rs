@@ -145,6 +145,15 @@ pub enum ControlAction {
     },
     /// A fresh session for a standing agent; refused for any other.
     RestartStanding(RecordId),
+    /// The owner's answers to the standing agent `agent`'s items, from a
+    /// paired device's board: `(key, word)` choices and `(key, text)`
+    /// answers in their own words, recorded and typed as the card's Send
+    /// does (`AppAction::ItemsSend` with no message).
+    AnswerItems {
+        agent: String,
+        answers: Vec<(String, String)>,
+        own: Vec<(String, String)>,
+    },
     /// Kill a standing agent and drop its record; refused for any other.
     RemoveStanding(RecordId),
     /// The project's directory moved.
@@ -493,6 +502,23 @@ impl AppCore {
             }
             ControlAction::RestartStanding(id) => {
                 self.restart_standing(id, now, out);
+                Vec::new()
+            }
+            ControlAction::AnswerItems {
+                agent,
+                answers,
+                own,
+            } => {
+                if self.standing_record_named(&agent).is_none() {
+                    self.error("no such standing agent");
+                } else if answers.is_empty() && own.iter().all(|(_, t)| t.trim().is_empty()) {
+                    // `item_send` returns silently here, which would
+                    // answer success for a send that typed nothing.
+                    self.error("nothing to send");
+                } else {
+                    let op = self.quiet_op.clone();
+                    self.item_send(&agent, &answers, &own, None, op, now, out);
+                }
                 Vec::new()
             }
             ControlAction::RemoveStanding(id) => {
@@ -1370,6 +1396,7 @@ fn control_kind(action: &ControlAction) -> String {
         ControlAction::ItemCall { .. } => "session.item",
         ControlAction::NewStanding { .. } => "standing.new",
         ControlAction::RestartStanding(_) => "standing.restart",
+        ControlAction::AnswerItems { .. } => "standing.answer",
         ControlAction::RemoveStanding(_) => "standing.remove",
         ControlAction::SetStandingRemoteControl { .. } => "standing.remote-control",
         ControlAction::MoveSession { .. } => "session.move",
@@ -1629,6 +1656,11 @@ impl TryFrom<wire::Body> for ControlAction {
                 }
             }
             wire::Body::StandingRestart { session: s } => Self::RestartStanding(session(&s)?),
+            wire::Body::StandingAnswer { name, answers, own } => Self::AnswerItems {
+                agent: name,
+                answers: answers.into_iter().map(|a| (a.key, a.word)).collect(),
+                own: own.into_iter().map(|o| (o.key, o.text)).collect(),
+            },
             wire::Body::StandingRemove { session: s } => Self::RemoveStanding(session(&s)?),
             wire::Body::SessionMove {
                 session: s,

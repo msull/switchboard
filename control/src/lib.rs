@@ -426,6 +426,21 @@ pub enum Body {
     /// paid turn, so it is never repeated by recovery.
     #[serde(rename = "standing.restart")]
     StandingRestart { session: String },
+    /// The owner's answers to a standing agent's items, chosen on a
+    /// paired device's board: each recorded as tapped in one save, then
+    /// typed into the agent's pane once it is between turns, as the
+    /// Mac card's Send does. One answer that cannot be taken refuses
+    /// them all. Taken only from the remote port as the owner; the
+    /// control socket refuses it, since an agent there could claim the
+    /// owner's tap. Never repeated by recovery, since it types.
+    #[serde(rename = "standing.answer")]
+    StandingAnswer {
+        name: String,
+        #[serde(default)]
+        answers: Vec<ItemPick>,
+        #[serde(default)]
+        own: Vec<ItemOwn>,
+    },
     /// Restart the app's tmux server: every session, shell, command and
     /// service it runs ends, approved autostart services start again,
     /// and no agent is resumed. Refused unless the owner has allowed it
@@ -589,6 +604,7 @@ impl Body {
             | Self::SessionPrompt { .. }
             | Self::SessionResume { .. }
             | Self::StandingRestart { .. }
+            | Self::StandingAnswer { .. }
             // A repeat would end every session again.
             | Self::HostRestart
             | Self::SessionRun { .. }
@@ -760,6 +776,21 @@ pub struct Pin {
 pub enum PinTarget {
     Session { session: String },
     File { project: String, path: PathBuf },
+}
+
+/// One option the owner chose for an item (`standing.answer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemPick {
+    pub key: String,
+    /// The option's word, as the item lists it.
+    pub word: String,
+}
+
+/// One answer in the owner's own words (`standing.answer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemOwn {
+    pub key: String,
+    pub text: String,
 }
 
 /// One call `switchboard-item` makes on its agent's items. Keys are
@@ -2304,5 +2335,19 @@ mod tests {
         };
         assert_eq!(remove.kind(), "standing.remove");
         assert_eq!(remove.class(), Class::Idempotent);
+        let answer = Body::StandingAnswer {
+            name: "ops".into(),
+            answers: vec![ItemPick {
+                key: "D1".into(),
+                word: "merge".into(),
+            }],
+            own: vec![ItemOwn {
+                key: "D2".into(),
+                text: "later".into(),
+            }],
+        };
+        assert_eq!(answer.kind(), "standing.answer");
+        assert_eq!(answer.class(), Class::NonReplayable);
+        round_trip_request(answer);
     }
 }
