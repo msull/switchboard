@@ -669,6 +669,123 @@ try {
   await page.reload();
   await noticeTitle(page, 'This device was removed on the host');
 
+  // 8. A standing agent's items board, in fresh contexts. Folded with
+  //    its count under the reply box; an "other" answer being typed
+  //    keeps its focus, caret and text, the choice and the reply box
+  //    keep theirs, across a redraw that amends and adds items; Send
+  //    records the answers, the cards move under Answered and the pane
+  //    gets one line; the fold survives a reload; a read device sees
+  //    the board with no controls.
+  {
+    current = 'items';
+    const itemsUrl = await invite('items');
+    const ictx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+    reportFailures(ictx);
+    const ipage = await ictx.newPage();
+    await ipage.goto(itemsUrl);
+    const openOps = async () => {
+      await ipage.locator('#sessions .row', { hasText: 'ops' }).click();
+      await ipage.locator('#items-title', { hasText: 'Items: ' }).waitFor({ timeout: 15000 });
+    };
+    await ipage.locator('#sessions .row', { hasText: 'ops' }).waitFor({ timeout: 15000 });
+    await openOps();
+    assert.equal(await text(ipage, '#items-title'), 'Items: 3 need you');
+    assert.equal(await ipage.evaluate(() => document.getElementById('items').open), false, 'folded until opened');
+    assert.ok(await ipage.isVisible('#reply'), 'the reply box is there too');
+    await ipage.click('#items-title');
+    await ipage.locator('#items-needs .item[data-key="D1"]').waitFor({ state: 'visible', timeout: 15000 });
+    assert.equal(await text(ipage, '#items-needs-title'), 'Needs you 3');
+    assert.equal(await text(ipage, '#items-waiting-title'), 'Waiting 1');
+    assert.ok((await text(ipage, '#items-waiting .item[data-key="D4"]')).includes('on the deploy finishing (a note; does not fire)'));
+    assert.ok((await text(ipage, '#items-waiting .item[data-key="D4"]')).includes('then: read its log'));
+    assert.ok((await text(ipage, '#items-needs .item[data-key="D2"]')).includes('for you to do'));
+    assert.ok((await text(ipage, '#items-needs .item[data-key="D1"]')).includes('merge (recommended)'));
+    assert.ok((await text(ipage, '#items-needs .item[data-key="D1"]')).includes('it lands on main'), 'the consequence is printed');
+    assert.equal(await ipage.locator('#items-needs .item[data-key="D1"] .item-detail h2').count(), 1, 'the detail is Markdown');
+    assert.equal(await text(ipage, '#items-send'), 'Send 0 answers');
+    assert.ok(await ipage.isDisabled('#items-send'));
+
+    // A tap chooses, a second takes it back, a third chooses again.
+    const merge = ipage.locator('#items-needs .item[data-key="D1"] .option', { hasText: 'merge' });
+    await merge.click();
+    assert.equal(await merge.getAttribute('aria-pressed'), 'true');
+    await merge.click();
+    assert.equal(await merge.getAttribute('aria-pressed'), 'false');
+    await merge.click();
+    assert.equal(await text(ipage, '#items-send'), 'Send 1 answer');
+
+    // "other" on D3, half typed, with the caret mid-word.
+    const other = ipage.locator('#items-needs .item[data-key="D3"] .option', { hasText: 'other' });
+    await other.click();
+    const own = ipage.locator('#item-own-D3');
+    await own.waitFor({ state: 'visible', timeout: 15000 });
+    await ipage.fill('#reply-text', 'a reply kept aside');
+    await own.click();
+    await ipage.keyboard.type('ship it friday');
+    await ipage.evaluate(() => document.getElementById('item-own-D3').setSelectionRange(5, 5));
+    assert.equal(await text(ipage, '#items-send'), 'Send 2 answers');
+    const ownElement = await own.elementHandle();
+
+    await step('items-change');
+    await ipage.locator('#items-title', { hasText: 'Items: 4 need you' }).waitFor({ timeout: 30000 });
+    await ipage.locator('#items-needs .item[data-key="D1"]', { hasText: 'Merge the branch now?' }).waitFor({ timeout: 15000 });
+    const kept = await ipage.evaluate((el) => ({
+      same: el.isConnected && document.getElementById('item-own-D3') === el,
+      focused: document.activeElement === el,
+      caret: [el.selectionStart, el.selectionEnd],
+      value: el.value,
+      reply: document.getElementById('reply-text').value,
+    }), ownElement);
+    assert.deepEqual(kept, { same: true, focused: true, caret: [5, 5], value: 'ship it friday', reply: 'a reply kept aside' });
+    assert.equal(await other.getAttribute('aria-pressed'), 'true');
+    assert.equal(await merge.getAttribute('aria-pressed'), 'true');
+    assert.equal(await text(ipage, '#items-send'), 'Send 2 answers');
+    await fitsWidth(ipage);
+    const shots = process.env.SWITCHBOARD_BROWSER_SHOTS;
+    // The board alone: the session above it is the shared fake
+    // conversation, whose long code block makes the page itself some
+    // 100,000 px tall.
+    if (shots) {
+      await ipage.locator('#items').screenshot({ path: `${shots}/items-board-390.png` });
+      await ipage.setViewportSize({ width: 1280, height: 900 });
+      await ipage.locator('#items').screenshot({ path: `${shots}/items-board-1280.png` });
+      await ipage.setViewportSize({ width: 390, height: 844 });
+    }
+
+    await ipage.click('#items-send');
+    await ipage.locator('#items-status', { hasText: 'Recorded.' }).waitFor({ timeout: 15000 });
+    await ipage.locator('#items-answered .item[data-key="D1"]').waitFor({ timeout: 15000 });
+    await ipage.locator('#items-answered .item[data-key="D3"]').waitFor({ timeout: 15000 });
+    assert.ok((await text(ipage, '#items-answered .item[data-key="D1"]')).includes('answered "merge", not yet carried out'));
+    assert.equal(await text(ipage, '#items-title'), 'Items: 2 need you');
+    assert.equal(await text(ipage, '#items-send'), 'Send 0 answers');
+    assert.equal(await own.count(), 0, 'sent words are not offered again');
+    assert.equal(await ipage.inputValue('#reply-text'), 'a reply kept aside', 'the reply box is not touched');
+    await step('items-sent');
+    await fitsWidth(ipage);
+
+    await ipage.reload();
+    await openOps();
+    assert.equal(await ipage.evaluate(() => document.getElementById('items').open), true, 'the fold survives a reload');
+    await ictx.close();
+
+    current = 'items-read';
+    const readUrl = await invite('items-read');
+    const rctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+    reportFailures(rctx);
+    const rpage = await rctx.newPage();
+    await rpage.goto(readUrl);
+    await rpage.locator('#sessions .row', { hasText: 'ops' }).click();
+    await rpage.locator('#items-title', { hasText: 'Items: 2 need you' }).waitFor({ timeout: 15000 });
+    await rpage.click('#items-title');
+    await rpage.locator('#items-needs .item[data-key="D2"]').waitFor({ state: 'visible', timeout: 15000 });
+    assert.equal(await rpage.locator('#items .option, #items input').count(), 0, 'no buttons or input');
+    assert.ok(await rpage.isHidden('#items-send'));
+    assert.ok((await text(rpage, '#items-needs .item[data-key="D5"]')).includes('renew (recommended)'), 'the options as text');
+    await fitsWidth(rpage);
+    await rctx.close();
+  }
+
   console.log('DONE');
 } catch (error) {
   await new Promise((resolve) => process.stderr.write(`FAIL ${current}: ${error.stack || error}\n`, resolve));

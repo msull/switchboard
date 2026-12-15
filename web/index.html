@@ -94,6 +94,26 @@
       <button id="send" type="button">Send</button>
       <p id="reply-status" class="meta" role="status"></p>
     </div>
+    <details id="items" hidden>
+      <summary id="items-title"></summary>
+      <p id="items-note" class="meta" hidden></p>
+      <section id="items-needs" class="item-group" hidden>
+        <h3 id="items-needs-title"></h3>
+        <div class="item-list"></div>
+      </section>
+      <section id="items-answered" class="item-group" hidden>
+        <h3 id="items-answered-title"></h3>
+        <div class="item-list"></div>
+      </section>
+      <section id="items-waiting" class="item-group" hidden>
+        <h3 id="items-waiting-title"></h3>
+        <div class="item-list"></div>
+      </section>
+      <p id="items-done" class="meta"></p>
+      <p id="items-blocked" class="meta" hidden></p>
+      <button id="items-send" type="button" hidden></button>
+      <p id="items-status" class="meta" role="status"></p>
+    </details>
     <button id="back-bottom" type="button">Back</button>
   </section>
 

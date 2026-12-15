@@ -1782,12 +1782,15 @@ pub enum ItemsThen {
     },
     /// Type the owner's tapped answers into the agent's pane once it is
     /// between turns: `text` the option words' line (may be empty), `own`
-    /// the own-words lines, then the owner's `message`.
+    /// the own-words lines, then the owner's `message`. `op` is the
+    /// control command that asked, whose outcome takes a failed save's
+    /// error; `None` from the app's own card.
     Send {
         id: RecordId,
         text: String,
         own: Vec<String>,
         message: Option<String>,
+        op: Option<String>,
     },
     /// Ticket waits of the agent `id` fired and are on disk: type the
     /// oldest owed line when the agent is between turns.
@@ -1945,7 +1948,7 @@ impl AppCore {
                 then,
             } => self.items_saved(&agent, store, result, then, now, out),
             AppAction::ItemAnswer { agent, key, word } => {
-                self.item_send(&agent, &[(key, word)], &[], None, now, out);
+                self.item_send(&agent, &[(key, word)], &[], None, None, now, out);
             }
             AppAction::ItemsSend {
                 agent,
@@ -1953,7 +1956,7 @@ impl AppCore {
                 own,
                 message,
             } => {
-                self.item_send(&agent, &answers, &own, message.as_deref(), now, out);
+                self.item_send(&agent, &answers, &own, message.as_deref(), None, now, out);
             }
             AppAction::ItemSeen { agent, key } => self.item_seen(&agent, &key, out),
             _ => unreachable!("not an items action"),
@@ -2016,6 +2019,7 @@ impl AppCore {
                         text,
                         own,
                         message,
+                        ..
                     } => {
                         let send = HeldSend {
                             words: text,
@@ -2046,8 +2050,16 @@ impl AppCore {
                         self.ticket_save_failed(agent, error);
                     }
                     ItemsThen::Nothing => self.error(error),
-                    ItemsThen::Send { message, .. } => {
-                        self.error(error);
+                    ItemsThen::Send { message, op, .. } => {
+                        // A remote send's reply already says done unless
+                        // its outcome takes the error; the window stays
+                        // quiet for it, as for `Reply`.
+                        match op
+                            .and_then(|op| self.control_outcomes.iter_mut().find(|o| o.op == op))
+                        {
+                            Some(outcome) => outcome.error = Some(error),
+                            None => self.error(error),
+                        }
                         if let Some(text) = message {
                             out.push(Effect::ReturnItemMessage {
                                 agent: agent_key(agent),
@@ -2073,13 +2085,16 @@ impl AppCore {
     /// and a message: every answer recorded in one save, then typed into
     /// the pane once the agent is between turns. One answer that cannot
     /// be taken refuses them all, and nothing is stored. A message alone
-    /// stores nothing and goes straight to the pane's held send.
-    fn item_send(
+    /// stores nothing and goes straight to the pane's held send. `op` is
+    /// the control command that asked, if any (`ItemsThen::Send`).
+    #[allow(clippy::too_many_arguments)] // `op` rides along to the save
+    pub(super) fn item_send(
         &mut self,
         agent: &str,
         answers: &[(String, String)],
         own: &[(String, String)],
         message: Option<&str>,
+        op: Option<String>,
         now: Clock,
         out: &mut Out,
     ) {
@@ -2156,6 +2171,7 @@ impl AppCore {
                 text: typed_batch(answers),
                 own: own_lines,
                 message,
+                op,
             },
         });
     }

@@ -5858,8 +5858,6 @@ Known gaps:
   session in auto mode, so the run does not separate the allow rule
   from auto mode; a pane in the default permission mode is not
   measured.
-- No headset window and no web page draw the items yet; the route and
-  the content key are there for them.
 - Codex shows its options only as text in its own reply.
 - A crash between a Send's save and the keys reaching the pane keeps the
   answers recorded but never typed; the agent sees them on its next
@@ -6338,9 +6336,8 @@ marks an open item the agent amended since the owner last opened it.
 
 Known gaps:
 
-- No headset window and no web page draws the card, its detail or its
-  history; the wire's pins leave the card out. The route and the content
-  key already serve both.
+- The web page draws no item's history and no closed list ("Items board
+  on the web page"); the wire's pins leave the card out.
 - An earlier detail's text is not kept, so an amend line says only that
   the detail was added, removed or changed and its old length.
 - A click on a link in a detail hands the link, `file://` included, to
@@ -7500,6 +7497,75 @@ Known gaps:
 - File paths stay text: the page has no file view.
 - Touch scrolling on a phone or tablet, and a redraw during a momentum
   scroll, were not driven; the owner's check on a device is the test.
+
+## Items board on the web page (2026-12-14)
+
+Built (#618): an open standing agent's session on the web page has its
+items board under the reply box, in a `<details>` folded until opened,
+its line `Items: N need you`. The fold is kept per agent in
+`localStorage`; staged choices and own-words text are page memory,
+dropped when another session is opened, as the reply box is. No record
+changes: items stay in `<data dir>/standing-items/<name>.json`.
+
+- **Which session.** The wire has no flag. As the headset reads it, a
+  `claude` or `codex` session whose `cwd`'s parent folder is `standing`
+  is a standing agent named by the last component, lower-cased; the
+  items route's `not_found` means no board.
+- **Freshness.** Items are not in `/waiting`'s fingerprint, so the page
+  reads `GET /standing/{name}/items` in `loadSession` before the
+  unchanged-conversation early return, and on each poll whose mark did
+  not move. That read is also what keeps the content key watched, so a
+  `changed` frame can follow a save.
+- **The board** mirrors `item_board`: Needs you in the host's order,
+  Answered (an answer, or a fired ticket wait), Waiting with the due ones
+  first, then by due time, then `Done today N`. A card has its key and
+  title, body, a folded Detail drawn by the page's Markdown reader with
+  the "characters cut" line, then by state: the options as buttons with
+  the consequence printed under each word (a phone has no hover),
+  `(recommended)` on the marked one, `done` on a to-do, and `other` with
+  a one-line input of at most 1000 characters; the recorded answer; a
+  fired ticket's line and its delivery; or a waiting item's due mark,
+  `until`/`on` line and `then:` line, worded as `src/ui/items.rs` words
+  them. No history, no closed list.
+- **Choosing and sending.** A tap chooses, a second tap takes it back,
+  another word replaces it. `Send N answers` counts as
+  `staged_answers` does. The page disables what it can tell from the
+  session (Codex, not running, the trust question) and says why; every
+  other gate is the host's, whose refusal is shown with the choices left
+  standing. A device answers only with `control` scope and when not
+  paired as an agent; any other sees the options as text.
+- **The route** is `POST /standing/{name}/items/answer`, the wire's
+  `standing.answer` (`NonReplayable`), run as `ControlAction::AnswerItems`
+  through `item_send`, so answers are recorded as tapped and move to
+  Answered at once. The control socket refuses the body before its op is
+  read or logged, so only a paired device records an owner's tap. A
+  failed save is written into the command's outcome
+  (`ItemsThen::Send::op`), and nothing to send and an unknown agent are
+  refused rather than answered as success. The page reuses an op only
+  for an identical send that got no answer; any HTTP reply drops it,
+  since a logged refusal would be replayed.
+- **Redraw keeps focus.** Cards are kept by key with fixed slots; the
+  unwanted are removed first and only those not in place inserted, so a
+  Needs you card is never moved (a move drops focus and `moveBefore` is
+  not in Safari). A slot is rewritten only when its data changed, and
+  the own-words input is never replaced nor its value set after it is
+  made. The browser test types into it while the host amends and adds
+  items, and checks focus, caret, text, the choice and the reply box.
+- **A refused read** (a reply over 1 MiB is `too_large`) is said in the
+  board's place, with any cards already drawn left under "not current",
+  and the reply box works.
+
+Known gaps:
+
+- Safari on a phone with the on-screen keyboard (the fold, the buttons,
+  the own-words input) is the owner's hand check; the test is headless
+  Chromium.
+- How large a real agent's items reply is was not measured: near 1 MiB
+  the board does not load, here or on the headset; shrinking the reply
+  is a host change.
+- No per-option reason, held send or runner state is on the wire, so
+  the page cannot disable an option for a prompt it cannot see or show
+  that a send is held.
 
 ## Open questions
 

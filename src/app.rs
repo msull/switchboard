@@ -3767,6 +3767,88 @@ impl SwitchboardApp {
         )
     }
 
+    /// The owner's answers to a standing agent's items under `control`
+    /// scope, through `standing.answer`: recorded as tapped and typed
+    /// into the pane when it is between turns, as the Mac card's Send
+    /// does. A device paired as an agent is refused, so an agent never
+    /// answers its own items as the owner. The send goes through
+    /// `serve_from` under the device's op, so it is logged before it
+    /// types and a repeat is answered from the log.
+    fn remote_item_answer(
+        &mut self,
+        request: &RemoteRequest,
+        device: &PairedDevice,
+        name: &str,
+    ) -> RemoteReply {
+        if let Some(refused) = self.control_only(request, device) {
+            return refused;
+        }
+        if device.agent {
+            return self.refuse(
+                request,
+                403,
+                "owner_only",
+                "a device paired as an agent does not answer items",
+                true,
+            );
+        }
+        if !crate::core::standing::valid_standing_name(name) {
+            return self.refuse(request, 404, "not_found", "no such standing agent", true);
+        }
+        let (body, op) = match self.body_op(request) {
+            Ok(parsed) => parsed,
+            Err(refused) => return refused,
+        };
+        let list = |field: &str, value_name: &str| -> Option<Vec<(String, String)>> {
+            let Some(value) = body.get(field) else {
+                return Some(Vec::new());
+            };
+            value
+                .as_array()?
+                .iter()
+                .map(|pair| {
+                    let text = |name: &str| pair.get(name)?.as_str().map(str::to_owned);
+                    let (key, value) = (text("key")?, text(value_name)?);
+                    (key.len() <= STRING_CAP && value.len() <= STRING_CAP).then_some((key, value))
+                })
+                .collect()
+        };
+        let (Some(answers), Some(own)) = (list("answers", "word"), list("own", "text")) else {
+            return self.refuse(
+                request,
+                400,
+                "bad_request",
+                "answers is a list of {key, word} and own a list of {key, text}",
+                true,
+            );
+        };
+        let answers = answers
+            .into_iter()
+            .map(|(key, word)| wire::ItemPick { key, word })
+            .collect();
+        let own = own
+            .into_iter()
+            .map(|(key, text)| wire::ItemOwn { key, text })
+            .collect();
+        let reply = self.serve_from(
+            &wire::Request::new(
+                &op,
+                wire::Body::StandingAnswer {
+                    name: name.to_owned(),
+                    answers,
+                    own,
+                },
+            ),
+            Origin::Owner,
+        );
+        if let wire::Reply::Failed { reason } = &reply
+            && reason.starts_with("interrupted")
+        {
+            return self.refuse(request, 409, "interrupted", reason, true);
+        }
+        self.remote_reply(request, &reply, STRING_CAP)
+    }
+
     /// A new project under `control` scope, through `project.add` with
     /// the device's op as the key. The root must be a directory strictly
     /// below a folder of the host user's home with no dot-component, so
@@ -4942,6 +5024,9 @@ impl SwitchboardApp {
                 return self.remote_ticket_file(request, ticket, key, reply);
             }
             ("GET", ["files", "find"]) => return self.remote_find(request, reply),
+            ("POST", ["standing", name, "items", "answer"]) => {
+                return Served::Now(self.remote_item_answer(request, &device, name));
+            }
             ("GET", ["standing", name, "items"]) => {
                 if !crate::core::standing::valid_standing_name(name) {
                     return Served::Now(self.refuse(
@@ -5514,7 +5599,7 @@ impl SwitchboardApp {
             "server_id": identity.server_id,
             "server_name": identity.server_name,
             "protocol": REMOTE_PROTOCOL,
-            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt", "standing_restart"],
+            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt", "standing_restart", "standing_answer"],
             "spki_sha256": identity.spki_sha256,
             "version": self.core.version(),
             "limits": {
@@ -5797,6 +5882,12 @@ impl SwitchboardApp {
     fn serve_from(&mut self, request: &wire::Request, origin: Origin) -> wire::Reply {
         if !request.body.is_command() {
             return self.answer(&request.body);
+        }
+        // An answer on the board is the owner's tap; a socket client
+        // could claim one, so it is refused before its op is looked up
+        // or logged.
+        if origin == Origin::Tool && matches!(request.body, wire::Body::StandingAnswer { .. }) {
+            return wire::Reply::failed("standing.answer is taken only from a paired device");
         }
         let op = &request.op;
         if op.trim().is_empty() {

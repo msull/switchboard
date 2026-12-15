@@ -33,6 +33,8 @@ const API = {
   sets: 'GET /api/v1/spaces/{id}/sets',
   tickets: 'GET /api/v1/dispatch/tickets',
   ticket: 'GET /api/v1/dispatch/tickets/{ticket}',
+  items: 'GET /api/v1/standing/{name}/items',
+  answer: 'POST /api/v1/standing/{name}/items/answer',
 };
 
 const STORE_KEY = 'switchboard-host';
@@ -247,8 +249,9 @@ function sinceText(ms, now) {
 
 /**
  * A route from the table with its `{id}` or `{ticket}` and its `{n}`
- * filled. A ticket's id has its own name so a reader of the table, the
- * host test among them, can tell it from a project's or session's.
+ * filled. A ticket's id and a standing agent's name have their own
+ * placeholders so a reader of the table, the host test among them, can
+ * tell them from a project's or session's.
  */
 function route(entry, id, n) {
   const [method, path] = entry.split(' ');
@@ -258,6 +261,7 @@ function route(entry, id, n) {
     path: path
       .replace('{id}', encoded)
       .replace('{ticket}', encoded)
+      .replace('{name}', encoded)
       .replace('{n}', encodeURIComponent(n == null ? '' : String(n))),
   };
 }
@@ -1255,6 +1259,166 @@ function renderAnswer(doc, holder, text, parse = parseMarkdown) {
   }
 }
 
+// --- a standing agent's items board, under the reply box
+
+// Which agents' boards this browser keeps unfolded.
+const ITEMS_OPEN_KEY = 'switchboard-items-open';
+// What an "other" chosen on a card is staged as; never an option word,
+// since it has a space.
+const OWN_CHOICE = 'own words';
+// The longest answer in the owner's own words the host keeps.
+const OWN_MAX = 1000;
+const OPEN_ITEM_STATES = ['needs_answer', 'owner_todo', 'waiting'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * The name a standing agent's items are kept under, or null for any
+ * other session. The wire carries no flag; as the headset reads it, a
+ * standing agent runs in `<data dir>/standing/<name>` and no other
+ * session does.
+ */
+function standingName(session) {
+  if (!session || (session.kind !== 'claude' && session.kind !== 'codex')) return null;
+  const parts = String(session.cwd || '').split('/').filter(Boolean);
+  if (parts.length < 2 || parts[parts.length - 2] !== 'standing') return null;
+  return parts[parts.length - 1].toLowerCase();
+}
+
+/** Whether an item waits on a Dispatch ticket whose wait fired. */
+function ticketFired(item) {
+  const ticket = item.waits_on && item.waits_on.ticket;
+  return item.state === 'waiting' && Boolean(ticket && ticket.fired);
+}
+
+/**
+ * The items as the Mac's board groups them: open items only; Answered
+ * holds an answered item and a fired ticket wait; Waiting the due ones
+ * first, then by due time with none first; Needs you the rest in the
+ * host's order. `doneToday` counts the closes since `dayStart`.
+ */
+function itemBoard(items, dayStart) {
+  const board = { needsYou: [], answered: [], waiting: [], doneToday: 0 };
+  for (const item of items || []) {
+    if (!OPEN_ITEM_STATES.includes(item.state)) {
+      if (item.closed_ms != null && item.closed_ms >= dayStart) board.doneToday += 1;
+    } else if (item.answer || ticketFired(item)) {
+      board.answered.push(item);
+    } else if (item.state === 'waiting') {
+      board.waiting.push(item);
+    } else {
+      board.needsYou.push(item);
+    }
+  }
+  const dueAt = (item) => (item.waits_on && item.waits_on.due_ms != null ? item.waits_on.due_ms : -1);
+  board.waiting.sort((a, b) => (Number(Boolean(b.due)) - Number(Boolean(a.due))) || (dueAt(a) - dueAt(b)));
+  return board;
+}
+
+/** The words an item is answered with: its options, and `done` for a to-do. */
+function itemWords(item) {
+  const words = (item.options || []).map((o) => ({ word: o.word, consequence: o.consequence || '', recommended: Boolean(o.recommended) }));
+  if (item.state === 'owner_todo') words.push({ word: 'done', consequence: 'tell the agent you did it', recommended: false });
+  return words;
+}
+
+/** Whether a card offers "other": an open question with options, none of them `other`. */
+function offersOther(item) {
+  const options = item.options || [];
+  return item.state === 'needs_answer' && !item.answer && options.length > 0
+    && !options.some((o) => o.word === 'other');
+}
+
+/** An own-words answer as the host keeps it: its runs of white space folded to one. */
+function ownText(text) {
+  return String(text || '').split(/\s+/).filter(Boolean).join(' ');
+}
+
+/**
+ * What Send carries, as the Mac's `staged_answers` reads its card: the
+ * staged answers in row order, `{key, word}`, and the own-words answers
+ * with text, `{key, text}`. `staged` maps a key to a word or
+ * `OWN_CHOICE`, `own` a key to its text. The maps returned keep every
+ * choice but those whose row left Needs you or whose word is gone; an
+ * "other" with no text yet stays chosen and is not counted.
+ */
+function stagedSend(board, staged, own) {
+  const send = { answers: [], own: [] };
+  const keptStaged = new Map();
+  const keptOwn = new Map();
+  for (const item of board.needsYou) {
+    const word = staged.get(item.key);
+    if (word == null) continue;
+    if (word === OWN_CHOICE) {
+      if (!offersOther(item)) continue;
+      keptStaged.set(item.key, word);
+      if (own.has(item.key)) keptOwn.set(item.key, own.get(item.key));
+      const text = ownText(own.get(item.key));
+      if (text) send.own.push({ key: item.key, text });
+    } else if (itemWords(item).some((w) => w.word === word)) {
+      keptStaged.set(item.key, word);
+      send.answers.push({ key: item.key, word });
+    }
+  }
+  return { send, staged: keptStaged, own: keptOwn };
+}
+
+/** The board's fold line: how many items need the owner. */
+function itemsHeader(board) {
+  const n = board.needsYou.length;
+  if (n === 0) return 'Items: nothing needs you';
+  return n === 1 ? 'Items: 1 needs you' : `Items: ${n} need you`;
+}
+
+/** Send's label for `n` answers. */
+function sendLabel(n) {
+  return n === 1 ? 'Send 1 answer' : `Send ${n} answers`;
+}
+
+/**
+ * Why nothing can be typed into the agent now, as far as the page can
+ * tell from its session, or null; the host checks the rest.
+ */
+function itemGate(session) {
+  if (!session) return 'not running';
+  if (session.kind === 'codex') return 'Codex takes typed answers only';
+  if (session.liveness !== 'running') return 'not running';
+  if (session.trust_question) return 'at a prompt';
+  return null;
+}
+
+/** A time as the Mac's board shows it, `Dec 14 09:05`, in local time. */
+function itemTime(ms) {
+  const d = new Date(ms);
+  const two = (n) => String(n).padStart(2, '0');
+  return `${MONTHS[d.getMonth()]} ${d.getDate()} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/**
+ * A waiting item's line, as the Mac's board words it: `until …`,
+ * `on ticket …` and `on <event> (a note; does not fire)`, joined by
+ * "or".
+ */
+function waitLine(item) {
+  const w = item.waits_on || {};
+  const on = [];
+  if (w.due_ms != null) on.push(`until ${itemTime(w.due_ms)}`);
+  const t = w.ticket;
+  if (t && !t.fired) on.push(t.host ? `on ticket ${t.ticket} on ${t.host} (${t.what})` : `on ticket ${t.ticket} (${t.what})`);
+  if (w.event) on.push(`on ${w.event} (a note; does not fire)`);
+  return on.join(' or ');
+}
+
+/** What became of a fired ticket wait's line. */
+function firedDelivery(item, codex) {
+  if (codex) return 'not delivered to Codex';
+  return item.waits_on.ticket.sent_ms == null ? 'waits to be typed' : 'sent, not yet carried out';
+}
+
+/** The agents whose boards are unfolded, from what was stored. */
+function readItemsOpen(raw) {
+  return Array.isArray(raw) ? raw.filter((n) => typeof n === 'string') : [];
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     API,
@@ -1294,6 +1458,21 @@ if (typeof module !== 'undefined' && module.exports) {
     parseMarkdown,
     safeHref,
     renderAnswer,
+    OWN_CHOICE,
+    OWN_MAX,
+    standingName,
+    itemBoard,
+    itemWords,
+    offersOther,
+    ownText,
+    stagedSend,
+    itemsHeader,
+    sendLabel,
+    itemGate,
+    itemTime,
+    waitLine,
+    firedDelivery,
+    readItemsOpen,
   };
 }
 
@@ -1695,6 +1874,7 @@ if (typeof document !== 'undefined') {
       $('runs-note').textContent = '';
       $('runs').hidden = true;
       clearConfirm();
+      resetItems();
     }
     state.open = id;
     show('session');
@@ -1737,6 +1917,10 @@ if (typeof document !== 'undefined') {
     $('reply').hidden = !canReply || s.prompt_refusal != null;
     $('session-refusal').hidden = !canReply || s.prompt_refusal == null;
     $('session-refusal').textContent = s.prompt_refusal ? `No reply from here: ${s.prompt_refusal}` : '';
+    // Before the conversation's early return: an answer recorded or a
+    // wait fired moves the items and not this entry.
+    await loadItems(id);
+    if (state.open !== id) return null;
     if (s.kind === 'claude') {
       // Another session's print moves the list but not this entry; the
       // conversation it was read against is still the one drawn.
@@ -2135,6 +2319,464 @@ if (typeof document !== 'undefined') {
     } finally {
       $('send').disabled = false;
     }
+    return null;
+  }
+
+  // --- a standing agent's items board, under the reply box
+
+  // The open session's board: the agent's name, the items last read,
+  // their board, why the last read was refused, the choices and
+  // own-words text not yet sent (page memory, dropped when another
+  // session is opened, as the reply box is), the send whose reply was
+  // lost, and each drawn card by key.
+  const items = {
+    name: null,
+    list: null,
+    board: null,
+    refused: null,
+    staged: new Map(),
+    own: new Map(),
+    pending: null,
+    sending: false,
+    cards: new Map(),
+  };
+
+  const ITEM_GROUPS = [
+    { id: 'items-needs', title: 'Needs you', rows: (b) => b.needsYou },
+    { id: 'items-answered', title: 'Answered', rows: (b) => b.answered },
+    { id: 'items-waiting', title: 'Waiting', rows: (b) => b.waiting },
+  ];
+
+  const itemList = (group) => $(group.id).querySelector('.item-list');
+
+  /** Whether this device may answer: control scope, and not paired as an agent. */
+  function canAnswer() {
+    return Boolean(state.me && state.me.scope === 'control' && !state.me.agent);
+  }
+
+  function dayStart() {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  function storedItemsOpen() {
+    try { return readItemsOpen(JSON.parse(localStorage.getItem(ITEMS_OPEN_KEY))); } catch (_) { return []; }
+  }
+
+  /** Keeps the fold of the board on screen: folded until opened, per agent. */
+  function saveItemsOpen() {
+    if (!items.name) return;
+    const open = new Set(storedItemsOpen());
+    if ($('items').open) open.add(items.name);
+    else open.delete(items.name);
+    try { localStorage.setItem(ITEMS_OPEN_KEY, JSON.stringify(Array.from(open))); } catch (_) { /* kept for this visit only */ }
+  }
+
+  /** No board: what was drawn and chosen goes. */
+  function resetItems() {
+    items.name = null;
+    items.list = null;
+    items.board = null;
+    items.refused = null;
+    items.staged = new Map();
+    items.own = new Map();
+    items.pending = null;
+    items.cards = new Map();
+    for (const group of ITEM_GROUPS) itemList(group).replaceChildren();
+    $('items').hidden = true;
+    $('items-status').textContent = '';
+  }
+
+  /**
+   * The open session's items, when it is a standing agent. A refusal
+   * other than `not_found` is said in the board's place, with any cards
+   * already drawn left under it; the reply box is not touched either way.
+   */
+  async function loadItems(id) {
+    const name = standingName(state.sessions[id]);
+    if (state.open !== id) return null;
+    if (!name) {
+      if (items.name) resetItems();
+      return null;
+    }
+    if (items.name !== name) {
+      resetItems();
+      items.name = name;
+      $('items').open = storedItemsOpen().includes(name);
+    }
+    const key = `${API.items} ${name}`;
+    try {
+      const reply = await call(API.items, name);
+      if (state.open !== id || items.name !== name || !isCurrent(state.held[key], reply)) return null;
+      state.held[key] = { epoch: reply.epoch, revision: reply.revision };
+      items.list = reply.body.items || [];
+      items.refused = null;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status === 401) return failed(error);
+      if (state.open !== id || items.name !== name) return null;
+      if (error.code === 'not_found') {
+        items.list = null;
+        items.board = null;
+        items.refused = null;
+      } else {
+        items.refused = error.message;
+      }
+    }
+    drawItems();
+    return null;
+  }
+
+  /** The board from what is held: groups, cards, the count, Send. */
+  function drawItems() {
+    if (!items.name || (!items.list && !items.refused)) {
+      $('items').hidden = true;
+      return;
+    }
+    const session = state.sessions[state.open];
+    if (items.list) items.board = itemBoard(items.list, dayStart());
+    const board = items.board || itemBoard([], 0);
+    // Choices whose row left Needs you, or whose word is gone, go.
+    const kept = stagedSend(board, items.staged, items.own);
+    items.staged = kept.staged;
+    items.own = kept.own;
+    $('items').hidden = false;
+    $('items-title').textContent = items.board ? itemsHeader(board) : 'Items';
+    $('items-note').hidden = !items.refused;
+    $('items-note').textContent = items.refused
+      ? `The items could not be read: ${items.refused}.${items.cards.size ? ' What is below is not current.' : ''}`
+      : '';
+    const ctx = {
+      control: canAnswer(),
+      gate: itemGate(session),
+      codex: Boolean(session && session.kind === 'codex'),
+    };
+    placeCards(board, ctx);
+    for (const group of ITEM_GROUPS) {
+      const rows = group.rows(board);
+      $(group.id).hidden = rows.length === 0;
+      const title = `${group.title} ${rows.length}`;
+      if ($(`${group.id}-title`).textContent !== title) $(`${group.id}-title`).textContent = title;
+    }
+    $('items-done').textContent = `Done today ${board.doneToday}`;
+    $('items-done').hidden = !items.board;
+    drawSend();
+  }
+
+  /**
+   * Each row's card in its group, in order. Cards are kept by key and
+   * the unwanted ones taken out first; a card already in place is never
+   * moved, since moving a node drops the focus inside it (an own-words
+   * answer being typed), and `moveBefore`, which keeps it, is not in
+   * Safari.
+   */
+  function placeCards(board, ctx) {
+    const where = new Map();
+    for (const group of ITEM_GROUPS) {
+      for (const item of group.rows(board)) where.set(item.key, group.id);
+    }
+    for (const group of ITEM_GROUPS) {
+      for (const card of Array.from(itemList(group).children)) {
+        if (where.get(card.dataset.key) !== group.id) card.remove();
+      }
+    }
+    for (const key of Array.from(items.cards.keys())) {
+      if (!where.has(key)) items.cards.delete(key);
+    }
+    for (const group of ITEM_GROUPS) {
+      const list = itemList(group);
+      let next = list.firstElementChild;
+      for (const item of group.rows(board)) {
+        let card = items.cards.get(item.key);
+        if (!card) {
+          card = newItemCard(item.key);
+          items.cards.set(item.key, card);
+        }
+        if (card.el === next) next = next.nextElementSibling;
+        else list.insertBefore(card.el, next);
+        fillItemCard(card, item, ctx);
+      }
+    }
+  }
+
+  /** An item's card with its fixed slots, each hidden until it has something. */
+  function newItemCard(key) {
+    const el = document.createElement('article');
+    el.className = 'item';
+    el.dataset.key = key;
+    const slot = (tag, className) => {
+      const made = document.createElement(tag);
+      if (className) made.className = className;
+      made.hidden = true;
+      el.append(made);
+      return made;
+    };
+    const head = slot('p', 'item-head');
+    head.hidden = false;
+    const keyName = document.createElement('strong');
+    keyName.textContent = key;
+    const title = document.createElement('span');
+    head.append(keyName, ' ', title);
+    const body = slot('p', 'item-body');
+    const detail = slot('details', 'item-detail');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Detail';
+    const detailText = document.createElement('div');
+    const leftOut = document.createElement('p');
+    leftOut.className = 'meta';
+    leftOut.hidden = true;
+    detail.append(summary, detailText, leftOut);
+    const status = slot('p', 'meta item-status');
+    const extra = slot('p', 'meta item-extra');
+    const options = slot('div', 'item-options');
+    const own = slot('div', 'item-own');
+    return { el, key, title, body, detail, detailText, leftOut, status, extra, options, own, input: null, buttons: new Map(), drawn: {} };
+  }
+
+  /**
+   * The card's own-words input, made the first time "other" is chosen.
+   * While its draft is live it is never replaced and its value never
+   * set, so what is typed in it survives every redraw; `dropOwnInput`
+   * takes it once the item is answered.
+   */
+  function ownInput(card) {
+    if (card.input) return card.input;
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.maxLength = OWN_MAX;
+    input.autocomplete = 'off';
+    input.placeholder = 'Your answer';
+    input.id = `item-own-${card.key}`;
+    label.htmlFor = input.id;
+    label.textContent = `${card.key} in your words`;
+    input.addEventListener('input', () => {
+      if (items.staged.get(card.key) === OWN_CHOICE) items.own.set(card.key, input.value);
+      drawSend();
+    });
+    card.own.append(label, input);
+    card.input = input;
+    return input;
+  }
+
+  /** A spent draft goes, so a question asked again starts empty. */
+  function dropOwnInput(card) {
+    card.own.replaceChildren();
+    card.input = null;
+  }
+
+  /** Redraws the slots of `card` whose data changed since it was last drawn. */
+  function fillItemCard(card, item, ctx) {
+    const drawn = card.drawn;
+    if (drawn.title !== item.title) {
+      drawn.title = item.title;
+      card.title.textContent = item.title;
+    }
+    const body = item.body || '';
+    if (drawn.body !== body) {
+      drawn.body = body;
+      card.body.textContent = body;
+      card.body.hidden = !body;
+    }
+    const detail = item.detail || '';
+    const left = item.detail_left_out || 0;
+    if (drawn.detail !== detail || drawn.left !== left) {
+      drawn.detail = detail;
+      drawn.left = left;
+      if (detail) renderAnswer(document, card.detailText, detail);
+      else card.detailText.textContent = '';
+      card.leftOut.textContent = left > 0 ? `${left} more characters were cut by the cap` : '';
+      card.leftOut.hidden = left === 0;
+      card.detail.hidden = !detail && left === 0;
+    }
+    let due = false;
+    let status = '';
+    let extra = '';
+    let open = false;
+    if (item.answer) {
+      dropOwnInput(card);
+      status = `answered "${item.answer.words}", not yet carried out`;
+    } else if (ticketFired(item)) {
+      status = item.waits_on.ticket.fired;
+      extra = firedDelivery(item, ctx.codex);
+    } else if (item.state === 'waiting') {
+      due = Boolean(item.due);
+      status = waitLine(item);
+      extra = item.waits_on && item.waits_on.next ? `then: ${item.waits_on.next}` : '';
+    } else {
+      open = true;
+      if (item.state === 'owner_todo') status = 'for you to do';
+    }
+    const line = JSON.stringify([due, status]);
+    if (drawn.status !== line) {
+      drawn.status = line;
+      card.status.replaceChildren();
+      if (due) {
+        const mark = document.createElement('strong');
+        mark.className = 'due';
+        mark.textContent = 'due';
+        card.status.append(mark, status ? ' ' : '');
+      }
+      card.status.append(status);
+      card.status.hidden = !due && !status;
+    }
+    if (drawn.extra !== extra) {
+      drawn.extra = extra;
+      card.extra.textContent = extra;
+      card.extra.hidden = !extra;
+    }
+    fillOptions(card, item, open, ctx);
+  }
+
+  /**
+   * A card's choices: buttons for a device that answers, a list for one
+   * that reads. Rebuilt only when the words change, so a tap's button
+   * keeps its focus; pressed and disabled are set in place.
+   */
+  function fillOptions(card, item, open, ctx) {
+    const words = open ? itemWords(item) : [];
+    const other = open && offersOther(item);
+    const shape = JSON.stringify([ctx.control, words, other]);
+    if (card.drawn.options !== shape) {
+      card.drawn.options = shape;
+      card.options.replaceChildren();
+      card.buttons = new Map();
+      if (ctx.control) {
+        for (const w of words) card.options.append(optionButton(card, item.key, w.word, w.recommended ? `${w.word} (recommended)` : w.word, w.consequence));
+        if (other) card.options.append(optionButton(card, item.key, OWN_CHOICE, 'other', 'answer in your own words'));
+      } else if (words.length) {
+        const list = document.createElement('ul');
+        for (const w of words) {
+          const li = document.createElement('li');
+          const label = w.recommended ? `${w.word} (recommended)` : w.word;
+          li.textContent = w.consequence ? `${label}: ${w.consequence}` : label;
+          list.append(li);
+        }
+        card.options.append(list);
+      }
+      card.options.hidden = !card.options.firstChild;
+    }
+    const chosen = items.staged.get(item.key);
+    for (const [word, button] of card.buttons) {
+      const pressed = String(chosen === word);
+      if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+      const disabled = Boolean(ctx.gate) || items.sending;
+      if (button.disabled !== disabled) button.disabled = disabled;
+    }
+    const writing = ctx.control && other && chosen === OWN_CHOICE;
+    if (writing) ownInput(card);
+    card.own.hidden = !writing;
+  }
+
+  /** One choice's button, its consequence printed under the word: a phone has no hover. */
+  function optionButton(card, key, word, label, consequence) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'option';
+    button.setAttribute('aria-pressed', 'false');
+    const name = document.createElement('span');
+    name.className = 'word';
+    name.textContent = label;
+    button.append(name);
+    if (consequence) {
+      const what = document.createElement('span');
+      what.className = 'consequence';
+      what.textContent = consequence;
+      button.append(what);
+    }
+    // A tap chooses; a tap on the chosen one takes it back; another
+    // word replaces it.
+    button.addEventListener('click', () => {
+      const chosen = items.staged.get(key) === word;
+      if (chosen) {
+        items.staged.delete(key);
+      } else {
+        items.staged.set(key, word);
+        if (word === OWN_CHOICE) items.own.set(key, card.input ? card.input.value : '');
+      }
+      drawItems();
+      if (!chosen && word === OWN_CHOICE && card.input) card.input.focus();
+    });
+    card.buttons.set(word, button);
+    return button;
+  }
+
+  /** Send's label and whether it can go, with the reason when it cannot. */
+  function drawSend() {
+    const control = canAnswer() && Boolean(items.board);
+    $('items-send').hidden = !control;
+    $('items-blocked').hidden = true;
+    if (!control) return;
+    const { send } = stagedSend(items.board, items.staged, items.own);
+    const n = send.answers.length + send.own.length;
+    const gate = itemGate(state.sessions[state.open]);
+    const label = sendLabel(n);
+    if ($('items-send').textContent !== label) $('items-send').textContent = label;
+    $('items-send').disabled = n === 0 || Boolean(gate) || items.sending;
+    if (gate && items.staged.size > 0) {
+      $('items-blocked').textContent = `Cannot be sent: ${gate}`;
+      $('items-blocked').hidden = false;
+    }
+  }
+
+  /**
+   * Sends the chosen answers. The op is kept only for the same send
+   * after one that got no answer, which the host answers from its log;
+   * any reply drops it, since a refusal is logged under it too.
+   */
+  async function sendItems() {
+    const id = state.open;
+    const name = items.name;
+    if (!id || !name || !items.board || items.sending) return null;
+    const { send } = stagedSend(items.board, items.staged, items.own);
+    if (send.answers.length + send.own.length === 0) return null;
+    const shape = JSON.stringify([name, send.answers, send.own]);
+    if (!items.pending || items.pending.shape !== shape) items.pending = { shape, op: newOp() };
+    items.sending = true;
+    drawItems();
+    $('items-status').textContent = 'Sending…';
+    let reread = false;
+    try {
+      await call(API.answer, name, { op: items.pending.op, answers: send.answers, own: send.own });
+      items.pending = null;
+      if (items.name === name) {
+        // Only what was sent and is still chosen the same way goes.
+        for (const a of send.answers) {
+          if (items.staged.get(a.key) === a.word) items.staged.delete(a.key);
+        }
+        for (const o of send.own) {
+          if (items.staged.get(o.key) === OWN_CHOICE && ownText(items.own.get(o.key)) === o.text) {
+            items.staged.delete(o.key);
+            items.own.delete(o.key);
+          }
+          // Not left to the reread: the question may be asked again before it.
+          const card = items.cards.get(o.key);
+          if (card && card.input && ownText(card.input.value) === o.text) dropOwnInput(card);
+        }
+        $('items-status').textContent = 'Recorded. Typed into the session when it is between turns.';
+      }
+      reread = true;
+    } catch (error) {
+      if (error instanceof HttpError) items.pending = null;
+      if (error instanceof HttpError && error.status === 403 && error.code === 'scope') {
+        $('items-status').textContent = 'This device reads only.';
+        try { state.me = (await call(API.me)).body; $('scope').textContent = state.me.scope; } catch (_) { /* the next poll says */ }
+        reread = true;
+      } else if (error instanceof HttpError && error.status === 401) {
+        items.sending = false;
+        return unauthorized();
+      } else if (error instanceof HttpError) {
+        if (items.name === name) $('items-status').textContent = error.message;
+        reread = true;
+      } else if (items.name === name) {
+        $('items-status').textContent = 'Not sure it went. Send again: an answer is never recorded twice.';
+      }
+    } finally {
+      items.sending = false;
+      // Whichever board is open now was drawn disabled.
+      drawItems();
+    }
+    if (reread) await serial(() => loadItems(id));
     return null;
   }
 
@@ -2549,6 +3191,9 @@ if (typeof document !== 'undefined') {
         // list, so an open command or service reads its runs again.
         const open = state.open && state.sessions[state.open];
         if (open && hasRuns(open)) await loadRuns(state.open, open, { tick: true });
+        // Items move without moving the list, and this read is what
+        // keeps the host watching them for a `changed` frame.
+        if (open && standingName(open)) await loadItems(state.open);
       }
       // After the list, which the pins are filtered by: a reload that
       // failed leaves them for the poll whose reload succeeds.
@@ -2645,6 +3290,8 @@ if (typeof document !== 'undefined') {
     $('back-bottom').addEventListener('click', () => backToTop(closeSession));
     $('ticket-back-bottom').addEventListener('click', () => backToTop(closeTicket));
     $('send').addEventListener('click', send);
+    $('items-send').addEventListener('click', sendItems);
+    $('items').addEventListener('toggle', saveItemsOpen);
     $('earlier').addEventListener('click', loadEarlier);
     state.view = storedView();
     syncControls();

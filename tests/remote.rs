@@ -592,10 +592,15 @@ fn add_session(port: &mut Port, project: &str, name: &str, kind: SessionKind) ->
 
 /// Open the pairing window with `code` and pair as `name`: the token.
 fn pair(port: &mut Port, code: &str, scope: Scope, name: &str) -> String {
+    pair_marked(port, code, scope, name, false)
+}
+
+/// `pair`, with the window's agent mark set to `agent`.
+fn pair_marked(port: &mut Port, code: &str, scope: Scope, name: &str, agent: bool) -> String {
     port.app.dispatch(AppAction::OpenPairing {
         code: code.into(),
         scope,
-        agent: false,
+        agent,
     });
     let spki = port
         .remote
@@ -1815,6 +1820,159 @@ fn a_control_device_restarts_a_stopped_standing_agent_and_nothing_else() {
     );
     assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
     assert_eq!(port.host.state().spawned.len(), spawned + 1);
+}
+
+/// A control device answers a standing agent's items: the answer is
+/// recorded as the owner's tap and typed into the pane once, a repeat
+/// of its op is answered from the log without typing, and a new op for
+/// the answered item is refused. A read device, a device paired as an
+/// agent, and `standing.answer` on the control socket are refused, and
+/// none of them records or types anything.
+#[test]
+#[allow(clippy::too_many_lines)] // one life, read through in order
+fn a_control_device_answers_a_standing_agents_items_and_nothing_else_does() {
+    use switchboard_control::{ItemCall, ItemOptionView, ItemPick};
+    let mut port = port();
+    let reply = control(
+        &mut port,
+        Request::new(
+            "sn",
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+                remote_control: false,
+            },
+        ),
+    );
+    let session = made_id(&reply, RecordKind::Session);
+    let id = RecordId(uuid::Uuid::parse_str(&session).unwrap());
+    let token = port
+        .host
+        .state()
+        .spawned
+        .last()
+        .and_then(|s| {
+            s.env
+                .iter()
+                .find(|(k, _)| k == "SWITCHBOARD_RECORD_TOKEN")
+                .map(|(_, v)| v.clone())
+        })
+        .expect("the pane's token");
+    running(&mut port, &session, "\u{276f} ");
+    hook(&mut port, id, stopped());
+    let reply = control(
+        &mut port,
+        Request::new(
+            "i1",
+            Body::SessionItem {
+                session: session.clone(),
+                token,
+                call: ItemCall::Open {
+                    parent: None,
+                    title: "Merge?".into(),
+                    body: String::new(),
+                    options: vec![ItemOptionView {
+                        word: "merge".into(),
+                        consequence: String::new(),
+                        recommended: true,
+                    }],
+                    todo: false,
+                    links: vec![],
+                    detail: String::new(),
+                },
+            },
+        ),
+    );
+    assert_eq!(reply, Reply::Text { text: "D1".into() });
+    let answer = "/api/v1/standing/ops/items/answer";
+    let body = |op: &str| {
+        serde_json::json!({ "op": op, "answers": [{ "key": "D1", "word": "merge" }] }).to_string()
+    };
+    let typed = |port: &mut Port| {
+        port.app.settle_host();
+        port.host.state().written.clone()
+    };
+
+    let read = pair(&mut port, "ABCD2345", Scope::Read, "Pad");
+    let (status, reply) = call(&mut port, "POST", answer, Some(&read), &body("a0"));
+    assert_eq!((status, code(&reply)), (403, "scope"), "{reply}");
+    let agent = pair_marked(&mut port, "ABCD2346", Scope::Control, "Desk agent", true);
+    let (status, reply) = call(&mut port, "POST", answer, Some(&agent), &body("a1"));
+    assert_eq!((status, code(&reply)), (403, "owner_only"), "{reply}");
+    let reply = control(
+        &mut port,
+        Request::new(
+            "a2",
+            Body::StandingAnswer {
+                name: "ops".into(),
+                answers: vec![ItemPick {
+                    key: "D1".into(),
+                    word: "merge".into(),
+                }],
+                own: Vec::new(),
+            },
+        ),
+    );
+    assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
+    assert!(typed(&mut port).is_empty());
+    let item = port.app.core().standing_items("ops").unwrap().item("D1");
+    assert!(item.unwrap().answer.is_none(), "nothing recorded");
+
+    let owner = pair(&mut port, "ABCD2347", Scope::Control, "Phone");
+    let t = Some(owner.as_str());
+    for bad in [
+        r#"{"op":"b1","answers":"D1 merge"}"#,
+        r#"{"op":"b2","answers":[{"key":"D1"}]}"#,
+        r#"{"answers":[]}"#,
+    ] {
+        let (status, reply) = call(&mut port, "POST", answer, t, bad);
+        assert_eq!(
+            (status, code(&reply)),
+            (400, "bad_request"),
+            "{bad}: {reply}"
+        );
+    }
+    let (status, reply) = call(
+        &mut port,
+        "POST",
+        "/api/v1/standing/nobody/items/answer",
+        t,
+        &body("n1"),
+    );
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+
+    let (status, reply) = call(&mut port, "POST", answer, t, &body("a3"));
+    assert_eq!(status, 200, "{reply}");
+    let lines = typed(&mut port);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].1, "d1 merge");
+    let (status, items) = get(&mut port, "/api/v1/standing/ops/items", t);
+    assert_eq!(status, 200, "{items}");
+    assert_eq!(
+        items["body"]["items"][0]["answer"]["by"], "tapped",
+        "{items}"
+    );
+
+    let (status, reply) = call(&mut port, "POST", answer, t, &body("a3"));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(typed(&mut port).len(), 1, "a repeat never types twice");
+    let (status, reply) = call(&mut port, "POST", answer, t, &body("a4"));
+    assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+    assert!(reply.to_string().contains("already answered"), "{reply}");
+    assert_eq!(typed(&mut port).len(), 1);
+
+    let (status, info) = get(&mut port, "/api/v1/info", None);
+    assert_eq!(status, 200);
+    assert!(
+        info["body"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "standing_answer"),
+        "{info}"
+    );
 }
 
 /// Puts a standing ask on `id` as `session.ask` would; the test holds
@@ -4968,6 +5126,20 @@ fn the_page_is_served_to_anyone_with_its_headers() {
 fn the_page_calls_only_routes_the_host_serves() {
     let mut port = port_dispatching(tickets_status());
     let (space, project, session) = seed(&mut port, "");
+    let reply = control(
+        &mut port,
+        Request::new(
+            "sn",
+            Body::StandingNew {
+                name: "ops".into(),
+                agent: None,
+                instructions: None,
+                launch_flags: Vec::new(),
+                remote_control: false,
+            },
+        ),
+    );
+    assert!(!matches!(reply, Reply::Failed { .. }), "{reply:?}");
     let token = pair(&mut port, "ABCD2345", Scope::Control, "Pad");
     let script = include_str!("../web/app.js");
     let mut routes = Vec::new();
@@ -4997,6 +5169,7 @@ fn the_page_calls_only_routes_the_host_serves() {
         let path = path
             .replace("{id}", id)
             .replace("{ticket}", "t1")
+            .replace("{name}", "ops")
             .replace("{n}", "1");
         assert!(
             !path.contains('{'),
@@ -5347,6 +5520,20 @@ impl Drop for Browser {
     }
 }
 
+/// A pairing window opened with `code` at `scope`: the step's answer,
+/// `invite <url>`.
+fn browser_invite(port: &mut Port, code: &str, scope: Scope) -> String {
+    port.app.dispatch(AppAction::OpenPairing {
+        code: code.into(),
+        scope,
+        agent: false,
+    });
+    let identity = port.remote.state().identity.clone().unwrap();
+    let window = port.app.core().pairing().unwrap().clone();
+    let url = switchboard::core::remote::invite_url(&identity, &window, None, port.addr.port());
+    format!("invite {url}")
+}
+
 /// The host's part of one step of `tests/browser/page.mjs`: its answer.
 fn browser_step(
     port: &mut Port,
@@ -5356,17 +5543,7 @@ fn browser_step(
     record: RecordId,
     helper: RecordId,
 ) -> String {
-    let invite = |port: &mut Port, code: &str| {
-        port.app.dispatch(AppAction::OpenPairing {
-            code: code.into(),
-            scope: Scope::Control,
-            agent: false,
-        });
-        let identity = port.remote.state().identity.clone().unwrap();
-        let window = port.app.core().pairing().unwrap().clone();
-        let url = switchboard::core::remote::invite_url(&identity, &window, None, port.addr.port());
-        format!("invite {url}")
-    };
+    let invite = |port: &mut Port, code: &str| browser_invite(port, code, Scope::Control);
     let revoke_all = |port: &mut Port| {
         let ids: Vec<_> = port.app.core().devices().iter().map(|d| d.id).collect();
         for id in ids {
@@ -5454,7 +5631,167 @@ fn browser_step(
             revoke_all(port);
             "go".into()
         }
+        "items" | "items-change" | "items-sent" | "items-read" => items_step(port, step, helper),
         _ => "go".into(),
+    }
+}
+
+/// The items steps of `tests/browser/page.mjs`: the standing agent
+/// `ops`, running and between turns, with two questions, a to-do and a
+/// waiting item; then the first question amended and a fifth item
+/// opened, with another session renamed so the page reads again; then
+/// the page's Send checked at the pane; then a read device's pairing.
+/// The step's answer: `invite <url>` for the first and the last.
+#[allow(clippy::too_many_lines)] // the agent's whole life, read in order
+fn items_step(port: &mut Port, step: &str, helper: RecordId) -> String {
+    use switchboard_control::{ItemCall, ItemOptionView};
+    if step == "items-read" {
+        return browser_invite(port, "READ2345", Scope::Read);
+    }
+    let session = |port: &Port| {
+        port.app
+            .core()
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.name == "ops")
+            .map(|s| s.id)
+    };
+    if step == "items" {
+        let reply = control(
+            port,
+            Request::new(
+                "items-ops",
+                Body::StandingNew {
+                    name: "ops".into(),
+                    agent: None,
+                    instructions: None,
+                    launch_flags: Vec::new(),
+                    remote_control: false,
+                },
+            ),
+        );
+        assert!(!matches!(reply, Reply::Failed { .. }), "{reply:?}");
+        let id = session(port).expect("ops");
+        running(port, &id.0.to_string(), "\u{276f} ");
+        hook(port, id, stopped());
+    }
+    let id = session(port).expect("ops");
+    if step == "items-sent" {
+        port.app.settle_host();
+        let typed = port.host.state().typed.clone();
+        let pane = HostId(id.host_name());
+        let sent: Vec<_> = typed.iter().filter(|(h, _)| *h == pane).collect();
+        assert_eq!(sent.len(), 1, "{typed:?}");
+        assert!(sent[0].1.contains("d1 merge"), "{sent:?}");
+        assert!(sent[0].1.contains("ship it friday"), "{sent:?}");
+        return "go".into();
+    }
+    let token = port
+        .host
+        .state()
+        .spawned
+        .iter()
+        .rev()
+        .find(|s| s.id == HostId(id.host_name()))
+        .and_then(|s| {
+            s.env
+                .iter()
+                .find(|(k, _)| k == "SWITCHBOARD_RECORD_TOKEN")
+                .map(|(_, v)| v.clone())
+        })
+        .expect("the pane's token");
+    let mut n = 0;
+    let mut call = |port: &mut Port, call: ItemCall| {
+        n += 1;
+        let reply = control(
+            port,
+            Request::new(
+                format!("{step}-{n}"),
+                Body::SessionItem {
+                    session: id.0.to_string(),
+                    token: token.clone(),
+                    call,
+                },
+            ),
+        );
+        assert!(!matches!(reply, Reply::Failed { .. }), "{reply:?}");
+    };
+    let open = |title: &str, options: &[(&str, &str, bool)], todo: bool| ItemCall::Open {
+        parent: None,
+        title: title.into(),
+        body: format!("{title}, the body"),
+        options: options
+            .iter()
+            .map(|(word, consequence, recommended)| ItemOptionView {
+                word: (*word).into(),
+                consequence: (*consequence).into(),
+                recommended: *recommended,
+            })
+            .collect(),
+        todo,
+        links: vec![],
+        detail: "## Why\n\n- one\n- two".into(),
+    };
+    if step == "items" {
+        call(
+            port,
+            open(
+                "Merge the branch?",
+                &[("merge", "it lands on main", true), ("wait", "", false)],
+                false,
+            ),
+        );
+        call(port, open("Rotate the deploy key", &[], true));
+        call(
+            port,
+            open(
+                "Ship on Friday?",
+                &[("ship", "it goes out Friday", false), ("hold", "", false)],
+                false,
+            ),
+        );
+        call(port, open("Check the deploy", &[], true));
+        call(
+            port,
+            ItemCall::Wait {
+                key: "D4".into(),
+                due: None,
+                event: Some("the deploy finishing".into()),
+                next: "read its log".into(),
+                authorized: false,
+                note: None,
+                ticket: None,
+                host: None,
+                what: None,
+            },
+        );
+    } else {
+        call(
+            port,
+            ItemCall::Amend {
+                key: "D1".into(),
+                title: Some("Merge the branch now?".into()),
+                body: None,
+                detail: None,
+                options: vec![],
+                recommend: None,
+            },
+        );
+        call(
+            port,
+            open("Renew the certificate?", &[("renew", "", true)], false),
+        );
+        // The list moves, so the page reads the open session again now
+        // rather than at its next slow poll.
+        port.app
+            .dispatch(AppAction::RenameSession(helper, "helper items".into()));
+        port.app.poll_now();
+    }
+    if step == "items" {
+        browser_invite(port, "ITEM2345", Scope::Control)
+    } else {
+        "go".into()
     }
 }
 
