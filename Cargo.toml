@@ -43,7 +43,7 @@ anyhow = "1"
 chrono = "0.4"
 directories = "6"
 dispatch-control = { path = "dispatch-control" }
-eframe = "0.37"
+eframe = "0.38"
 # `theme::fonts()` falls back on egui's emoji fonts for arrows, dots and
 # emoji; 0.37 bundles them only with this feature.
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
