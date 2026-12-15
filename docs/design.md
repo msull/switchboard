@@ -7371,6 +7371,26 @@ a send's `op` while its text is unchanged, so resending after the
 dialog is cancelled replays the refusal until the text is edited or
 the page reloaded. A marked pane is not yet shown as waiting on you.
 
+## A Back at the bottom of the web page (2026-12-14)
+
+An open session and an open ticket on the web page have a second
+`Back` as the last thing in the view (`#back-bottom` after the reply
+box, outside it so a read device or a refused prompt keeps it;
+`#ticket-back-bottom` after "Answer on the Mac or the headset."). It
+closes the view as the top one does and then scrolls the window to
+(0, 0) in the same click handler. The reset is needed: closing only
+toggles `hidden`, and from the end of a long conversation the old
+offset is clamped, so a list taller than the screen shows at its end
+(`spikes/20261215-0002-list-scroll/`, headless Chromium and Playwright
+WebKit). The top `Back` sets no scroll; it is tapped near the top of
+the page, where the list lands at its top anyway. The Pins view has
+no bottom control.
+
+Known gaps: Safari on a phone (the floating toolbar over the button,
+the scroll with the on-screen keyboard up) is a hand check, not a
+test. Neither control restores the place the list had before the
+view was opened; nothing saves it.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
