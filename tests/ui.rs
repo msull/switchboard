@@ -9702,8 +9702,8 @@ fn chosen_options_are_sent_together_in_card_order() {
             .is_disabled()
     );
     // The to-do first, the question second: the card's order wins.
-    click(&mut harness, "done");
-    click(&mut harness, "merge (recommended)");
+    click_in_list(&mut harness, "done");
+    click_in_list(&mut harness, "merge (recommended)");
     assert!(sent_items(&harness).is_empty(), "{:?}", actions(&harness));
     let chosen = harness.get_by_label("merge (recommended)");
     assert_eq!(
@@ -9820,7 +9820,7 @@ fn a_chosen_option_waits_out_a_stop_and_is_sent_when_the_agent_runs_again() {
 #[test]
 fn a_to_do_is_chosen_done_and_cannot_be_while_the_agent_is_not_running() {
     let (mut harness, _) = items_harness(true);
-    click(&mut harness, "done");
+    click_in_list(&mut harness, "done");
     click(&mut harness, "Send 1 answer");
     assert_eq!(
         sent_items(&harness),
@@ -9892,13 +9892,101 @@ fn other_opens_an_input_that_stays_chosen_while_empty_and_sends_its_text() {
 }
 
 #[test]
+fn an_own_words_field_keeps_focus_when_a_card_above_it_goes() {
+    let (mut harness, _) = items_harness(true);
+    install_items(
+        &mut harness,
+        vec![one_question("First?", ""), one_question("Second?", "")],
+    );
+    // The second card sits below the list's fold: scroll it in first.
+    harness
+        .query_all_by_label("other")
+        .nth(1)
+        .expect("the second item's other")
+        .scroll_to_me();
+    harness.run_steps(30);
+    harness
+        .query_all_by_label("other")
+        .nth(1)
+        .expect("the second item's other")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("D2 in your words").focus();
+    harness.run_steps(1);
+    harness
+        .get_by_label("D2 in your words")
+        .type_text("ship it");
+    harness.run_steps(2);
+    install_items(
+        &mut harness,
+        vec![
+            one_question("First?", ""),
+            one_question("Second?", ""),
+            switchboard_control::ItemCall::Drop {
+                key: "D1".into(),
+                note: None,
+            },
+        ],
+    );
+    assert!(harness.query_by_label("First?").is_none());
+    // No focus call here: the text lands only if the field kept it.
+    harness
+        .get_by_label("D2 in your words")
+        .type_text(", on Monday");
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .get_by_label("D2 in your words")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("ship it, on Monday")
+    );
+}
+
+#[test]
+fn the_amended_mark_stays_inside_a_narrow_items_card() {
+    let (mut harness, set) = items_harness(true);
+    harness.state_mut().dispatch(AppAction::PlacePin {
+        set,
+        target: PinTarget::StandingItems("ops".into()),
+        rect: switchboard::core::GridRect {
+            x: 0,
+            y: 0,
+            w: 6,
+            h: 22,
+        },
+    });
+    harness.run_steps(2);
+    let edge = message_fields(&harness)
+        .first()
+        .expect("the card's message field")
+        .right();
+    install_items(
+        &mut harness,
+        vec![
+            one_question("Merge it?", "why"),
+            amend_detail("D1", "why, again"),
+        ],
+    );
+    let mark = harness
+        .get_by_label("amended since you last opened it")
+        .rect();
+    assert!(
+        mark.right() <= edge + 0.5,
+        "the mark ends at {} past the card's field at {edge}",
+        mark.right()
+    );
+}
+
+#[test]
 fn a_message_alone_is_sent_and_empties_the_box() {
     let (mut harness, _) = items_harness(true);
     harness.get_by_label("Message").focus();
     harness.run_steps(1);
     harness.get_by_label("Message").type_text("out after three");
     harness.run_steps(3);
-    click(&mut harness, "done");
+    click_in_list(&mut harness, "done");
     click(&mut harness, "Send 1 answer + message");
     assert_eq!(
         sent_items(&harness),

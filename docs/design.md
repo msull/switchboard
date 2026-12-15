@@ -7391,6 +7391,44 @@ the scroll with the on-screen keyboard up) is a hand check, not a
 test. Neither control restores the place the list had before the
 view was opened; nothing saves it.
 
+## Items as cards (2026-12-14)
+
+Each open item on a standing agent's items card (Needs you, Answered,
+Waiting) is drawn inside a bordered card of its own (#616), so where
+one item ends and the next starts shows on a quick scroll. Drawing
+only: no record, action or effect changed, and the groups look alike.
+
+**The frame** is `theme::item_card`: a 1 px stroke with `GAP` padding
+and no fill. The stroke is the hairline in dark and light's opaque
+`edge`; a `surface` fill would not show on the dark card's own
+`surface`. Against the ground the card sits on that is a contrast of
+1.62 in dark, 1.81 on the light grid card and 2.01 in a light side
+pane. Text contrast is unchanged. The frame goes round `item_row`, not
+inside it, because that returns early for answered and fired rows, and
+sets its width to the list's: a `Frame` is only as wide as its content.
+No `push_id` is needed: `Frame::show` salts its child with a constant,
+so the own-words input keeps its id and its focus when a card above it
+goes (`spikes/20261214-2352-item-card-frame`, and a UI test).
+
+**The gap.** Between two cards it is `GAP` plus `item_spacing.y`, 12
+pt, against 4 pt between lines inside one; before this it was 8 pt
+between items, so nothing bounded one. The 4 pt the row added above
+its title is gone: the first card sits 4 pt under its group's kicker.
+
+**The amended mark** stays unwrapped when it fits the row, so it moves
+whole to a line of its own; wider than the row (a narrow card or a
+200 pt pane) it wraps, measured each frame, since unwrapped it widened
+the card past the list.
+
+Closed rows under Done today are left plain, as are the footer and the
+headset pane. A sub-item has no cue beyond its key (`D2.1`): no indent
+and no reorder.
+
+Known gaps: the headset pane (`ItemsPane.swift`) already fills each
+row as a rounded card; that was read, not viewed on the headset.
+Whether the border is enough on a quick scroll is the owner's call; a
+fill or a wider gap is the follow-up if not.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

@@ -1,0 +1,27 @@
+focus, swapped: id unchanged=true, still focused=true
+focus, row added above: id unchanged=true, still focused=true
+focus, row removed above: id unchanged=true, still focused=true
+focus, text typed after the moves landed in D2: "typed"
+window 320, set_min_width=false: list 304, card widths [304.0, 304.0], past the list by 0, gap between cards 8
+    'merge D1 (recommended)': width 185, height 26
+    'Show detail': width 93, height 26
+window 320, set_min_width=true: list 304, card widths [304.0, 304.0], past the list by 0, gap between cards 8
+    'merge D1 (recommended)': width 185, height 26
+    'Show detail': width 93, height 26
+window 188, set_min_width=false: list 172, card widths [172.0, 172.0], past the list by 0, gap between cards 8
+    'merge D1 (recommended)': width 120, height 42
+    'Show detail': width 93, height 26
+window 188, set_min_width=true: list 172, card widths [172.0, 172.0], past the list by 0, gap between cards 8
+    'merge D1 (recommended)': width 120, height 42
+    'Show detail': width 93, height 26
+window 172, set_min_width=false: list 156, card widths [156.0, 156.0], past the list by 0, gap between cards 8
+    'merge D1 (recommended)': width 120, height 42
+    'Show detail': width 93, height 26
+window 172, set_min_width=true: list 156, card widths [156.0, 156.0], past the list by 0, gap between cards 8
+    'merge D1 (recommended)': width 120, height 42
+    'Show detail': width 93, height 26
+amended mark, window 320: mark 193 wide, card 304 in a list of 304
+amended mark, window 188: mark 193 wide, card 211 in a list of 172
+amended mark, window 172: mark 193 wide, card 211 in a list of 156
+short row, set_min_width=false: card 48
+short row, set_min_width=true: card 288

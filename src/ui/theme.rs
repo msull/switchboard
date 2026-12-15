@@ -519,6 +519,17 @@ pub fn surface(ui: &Ui) -> egui::Frame {
     surface_frame(palette(ui), ui.visuals().faint_bg_color)
 }
 
+/// The border round one item on the items card. Stroke only: a `surface`
+/// fill on the dark card's `surface` would not show.
+pub fn item_card(ui: &Ui) -> egui::Frame {
+    let p = palette(ui);
+    let stroke = if p.dark { p.hairline() } else { block_edge(p) };
+    egui::Frame::new()
+        .stroke(stroke)
+        .corner_radius(2)
+        .inner_margin(super::GAP)
+}
+
 fn surface_frame(p: &Palette, fill: Color32) -> egui::Frame {
     let frame = egui::Frame::new().fill(fill).corner_radius(2);
     if p.dark {
