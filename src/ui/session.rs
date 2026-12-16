@@ -160,19 +160,24 @@ const STATE_FLOOR: f32 = 120.0;
 /// the ticket and standing chips) fits beside [`NAME_FLOOR`] of name
 /// ([`EDITOR_FLOOR`] while renaming) and [`STATE_FLOOR`] of state text,
 /// measured each frame by laying the same widgets out unseen. Otherwise
-/// the actions move to a wrapped row of their own, and in a compact
-/// column (under [`COMPACT_HEADER`]) into More: at most two rows.
+/// the actions move to a row of their own, and into More in a compact
+/// column (under [`COMPACT_HEADER`]) or when that row would wrap, as a
+/// standing agent's longer one does beside a pane: at most two rows.
 fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     let state = cx.core.card_state(record.id);
     let running = cx.core.is_running(record.id);
     questions(cx, ui, record);
-    if ui.available_width() < COMPACT_HEADER {
+    let one_row =
+        ui.available_width() >= COMPACT_HEADER && fits_one_row(cx, ui, record, &state, running);
+    if !one_row
+        && (ui.available_width() < COMPACT_HEADER || !actions_fit_a_row(cx, ui, record, running))
+    {
         first_row(cx, ui, record, &state);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             header_toggles(cx, ui, record, false);
             header_more(cx, ui, record, true);
         });
-    } else if !fits_one_row(cx, ui, record, &state, running) {
+    } else if !one_row {
         first_row(cx, ui, record, &state);
         ui.horizontal_wrapped(|ui| {
             header_actions(cx, ui, record, running, false);
@@ -217,6 +222,22 @@ fn fits_one_row(
         title_tail(cx, ui, record, state, Some(STATE_FLOOR));
     });
     probe + name_floor(cx, record.id) + 2.0 <= ui.available_width()
+}
+
+/// Whether the actions, toggles and More fit the header's second row
+/// without wrapping.
+fn actions_fit_a_row(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    record: &SessionRecord,
+    running: bool,
+) -> bool {
+    let probe = measured(ui, "actions-probe", |ui| {
+        header_actions(cx, ui, record, running, false);
+        header_toggles(cx, ui, record, false);
+        header_more(cx, ui, record, false);
+    });
+    probe <= ui.available_width()
 }
 
 /// The least width the title row keeps for `id`'s name or, while it is
@@ -322,6 +343,9 @@ fn header_toggles(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, rev
     ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
     let agent_view =
         matches!(record.kind, SessionKind::Agent(_)) && cx.state.in_pane != Some(record.id);
+    if agent_view && !reversed {
+        super::panes::items_button(cx, ui, record);
+    }
     let mut order = [Toggle::Side, Toggle::Terminal, Toggle::Activity];
     let shown = if agent_view { 3 } else { 1 };
     let order = &mut order[..shown];
@@ -352,6 +376,9 @@ fn header_toggles(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord, rev
                 }
             }
         }
+    }
+    if agent_view && reversed {
+        super::panes::items_button(cx, ui, record);
     }
 }
 
@@ -1316,16 +1343,9 @@ fn conversation_view(
 }
 
 fn meta_line(c: &Conversation) -> String {
-    let mut parts = vec![
-        format!(
-            "{} → {} ({})",
-            time_text(c.start),
-            time_text(c.end),
-            elapsed_text(c.start, c.end)
-        ),
-        format!("{} turns", c.turns.len()),
-    ];
+    let mut parts = vec![format!("{} turns", c.turns.len())];
     parts.extend(c.model.clone());
+    parts.extend(c.branch.clone());
     if let (Some(used), Some(model)) = (c.context_tokens(), c.model.as_deref()) {
         let window = context_window(model);
         parts.push(format!(
@@ -1336,7 +1356,14 @@ fn meta_line(c: &Conversation) -> String {
         ));
     }
     parts.extend(c.version.as_ref().map(|v| format!("v{v}")));
-    parts.extend(c.branch.clone());
+    if c.start.is_some() && c.end.is_some() {
+        parts.push(format!(
+            "{} → {} ({})",
+            time_text(c.start),
+            time_text(c.end),
+            elapsed_text(c.start, c.end)
+        ));
+    }
     let mut out = format!("out {:.1}k tok", f64_from(c.usage.output) / 1000.0);
     if c.models.len() > 1 {
         let split: Vec<String> = c
@@ -1385,25 +1412,13 @@ fn elapsed_text(a: Option<SystemTime>, b: Option<SystemTime>) -> String {
     }
 }
 
-/// One turn: the prompt, then the agent's messages in order, each with
-/// the folded tool activity that led to it, and the final answer.
-fn turn_block(
-    ui: &mut Ui,
-    turn: &Turn,
-    open: Option<bool>,
-    prose: &mut Prose<'_>,
-    width: f32,
-    mut menus: Menus<'_>,
-) {
+fn user_prompt(ui: &mut Ui, turn: &Turn) -> egui::Rect {
     let p = theme::palette(ui);
-    // Back to the reading width whatever the turns above did to it.
-    ui.set_max_width(width);
-    ui.spacing_mut().item_spacing.y = 10.0;
-    // The user's turn: cyan-tinted block, kicker "YOU · time".
-    let user_rect = Frame::new()
+    // The user's turn: teal-tinted block, kicker "YOU · time".
+    Frame::new()
         .fill(p.accent_fill)
         .stroke(theme::block_edge(p))
-        .corner_radius(CornerRadius::same(2))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1423,11 +1438,35 @@ fn turn_block(
                 });
             });
             scrolls_sideways(ui, ("user", turn.n), |ui| {
-                ui.add(egui::Label::new(RichText::new(&turn.user).color(p.accent_on_fill)).wrap());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&turn.user)
+                            .font(theme::reading())
+                            .color(p.accent_on_fill),
+                    )
+                    .wrap(),
+                );
             });
         })
         .response
-        .rect;
+        .rect
+}
+
+/// One turn: the prompt, then the agent's messages in order, each with
+/// the folded tool activity that led to it, and the final answer.
+fn turn_block(
+    ui: &mut Ui,
+    turn: &Turn,
+    open: Option<bool>,
+    prose: &mut Prose<'_>,
+    width: f32,
+    mut menus: Menus<'_>,
+) {
+    let p = theme::palette(ui);
+    // Back to the reading width whatever the turns above did to it.
+    ui.set_max_width(width);
+    ui.spacing_mut().item_spacing.y = 10.0;
+    let user_rect = user_prompt(ui, turn);
     message_menu(
         ui,
         user_rect,

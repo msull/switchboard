@@ -263,7 +263,7 @@ never run anything on its own.
   found. The port's key and tokens never reach a record or a log.
   The writes (`env.set.upsert`, `env.secret.store`, `env.grant`) are
   accepted only inside a five-minute setup window the owner opens from
-  the app's settings menu, so an agent cannot grant itself a set. What a
+  the app's Settings window, so an agent cannot grant itself a set. What a
   child prints reaches the agent's tool result and the provider's
   transcript: the owner accepts that by granting a set. Scrollback can
   contain secrets that a process printed; it is stored privately, capped,
@@ -766,6 +766,9 @@ Items are the ids in `docs/feedback-2026-09.md`.
 
 ## Restyle status (2026-09-11)
 
+The colours and the control font below were replaced on 2026-12-16: see
+"Desktop decisions and settings".
+
 The app draws with the "Broadsheet" system from the design hand-off
 (`App styling help.zip`, screens 1b, 1d, 1e, 1f, and 1a's file panel):
 one serif (Source Serif 4, embedded) at a real type scale, a paper
@@ -986,7 +989,7 @@ Starting or resuming an agent no longer opens its Ghostty window: the
 agent runs in its tmux pane and the conversation view follows the
 transcript, so the window is opened only by Open (a Return on a running
 session). `Settings.open_terminal_on_launch` (default off, set from the
-settings menu, `open-terminal on|off` in scripts) restores the old
+Settings window, `open-terminal on|off` in scripts) restores the old
 behaviour of attaching right after the spawn. Shells, commands, and
 services are unchanged: they are embedded and never opened a window.
 
@@ -1024,7 +1027,7 @@ history and drafts use Prompt Box's in-memory store and vanish on exit;
 tools have no folder. The one file in common is the whisper model, at
 Prompt Box's own path, downloaded once by either app.
 
-`Settings.prompt_box` (default on; the settings menu, `prompt-box on|off`
+`Settings.prompt_box` (default on; the Settings window, `prompt-box on|off`
 in scripts) falls back to the plain message box. Known gaps: no Dock
 badge while recording (Switchboard's badge is the waiting count); the
 level meter and status glyphs rely on the fallback fonts; the standalone
@@ -1613,7 +1616,7 @@ later bump does not repeat the loss.
 ## Side panel position (2026-09-22)
 
 The side panel (Files, Run, Notes) sits on the right of the page by
-default; the Settings menu's "Side panel on the left" puts it between
+default; the Settings window's "Side panel on the left" puts it between
 the project rail and the page instead, as `Settings.side_left`. Either
 way it is dragged to size at its edge facing the page, and the hairline
 marking it off is drawn on that edge.
@@ -4437,7 +4440,7 @@ offered; a bare binary or an unsigned bundle refuses to install.
 `Settings::check_for_updates` (on by default; a `settings.json` from
 before it reads as on, so it needs no schema step) gates only the
 scheduled check: off, the tick at launch and the daily one do nothing,
-while Check for updates in the Settings menu still looks and a release
+while Check for updates in the Settings window still looks and a release
 it finds is offered, downloaded and installed as before. The schedule
 counts from launch and from the last check of either kind, so turning
 the setting back on checks at once unless one was answered within the
@@ -4477,7 +4480,7 @@ An update does **not** keep local network access for certain for the
 sessions under the surviving tmux server: the server outlives the app,
 and the relaunched app is not the one that started it, so programs
 under it may be refused the local network until the server is
-restarted. While an update is ready and sessions run, the Settings menu
+restarted. While an update is ready and sessions run, the Settings window
 and both "Restart to update" hovers say so and how many sessions a
 restart would end (`AppCore::lan_update_warning`); the update is never
 blocked. After the relaunch the app flags the surviving server ("Local
@@ -5929,7 +5932,7 @@ reports what it can know:
 The finding (`core::lan::LanFinding`) is transient, never on a record:
 every start asks the host again, so a relaunch finds the state again,
 and a dismissal lasts one run. The main window shows it as a toast that
-does not expire, with "What to do…" and "Dismiss"; the Settings menu
+does not expire, with "What to do…" and "Dismiss"; the Settings window
 has "Local network…" while there is one. The dialog says why, what was
 reported, to check System Settings, Privacy & Security, Local Network,
 and, only for a server that outlived its app, that restarting it is the
@@ -5938,7 +5941,7 @@ kind in every space, counts only, with how many are mid-turn or
 waiting, from the same `AppCore::restart_cost` the restart's
 confirmation lists by name). It then offers "Restart tmux server…",
 which closes the dialog and opens the restart's own confirmation (next
-section): the same UI state the Settings menu's button sets, so the
+section): the same UI state the Settings window's button sets, so the
 restart is dispatched only from there. A restart from the app ends the
 finding, since the new server is this run's: the next host poll reads
 no server or a new pid (`HostServerChecked`). A refusal under this
@@ -7566,6 +7569,37 @@ Known gaps:
 - No per-option reason, held send or runner state is on the wire, so
   the page cannot disable an option for a prompt it cannot see or show
   that a send is held.
+
+## Desktop decisions and settings (2026-12-16)
+
+The look changed in both themes. Controls use egui's bundled sans, with
+Source Serif 4 kept for headings, reading and as the sans's fallback for
+marks it lacks. Teal is interaction and coral is *waiting on you*, where
+the first restyle had cyan and magenta. A count in coral on a lit control
+sits on `accent_fill`, which the theme test holds to a 4.5 contrast.
+
+A standing session's Items button uses the current session or carousel
+as the pane holder. It reopens the matching board, then prefers an empty
+right pane over an empty left one. A hidden pane still counts as occupied.
+If neither is free, the user chooses a side explicitly. Filtering a board
+changes the rows drawn and leaves staged answers and the message intact.
+The carousel scrolls the current card into view on a selection change so
+a manual scroll through other cards still works.
+
+On the Dispatch page the project applies to both tickets and questions.
+Text and state apply only to tickets, so an answer stays accessible even
+when its ticket is filtered out. Each project's slots, what holds new starts
+and its supervisor's controls come above the tickets, which can run to
+hundreds. At 850 points of available width the
+inbox gets its own column. In a smaller window it scrolls above the queue.
+Draft decision notes belong to a ticket and decision together, including
+when the same decision is opened on the ticket's plan tab.
+
+The main window's Settings dialog groups controls by task. Search matches
+all the words typed against section keywords. Dispatch opens the same
+dialog at its worktree editor. The detached Dispatch window uses the same
+editor locally. These are desktop view changes with no new stored settings,
+host calls or wire formats.
 
 ## Open questions
 

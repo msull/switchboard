@@ -71,6 +71,24 @@ processes are a cache of them.
   on GitHub Releases; a running app checks once a day, shows the notes
   under "What's new", and swaps itself in.
 
+## Desktop workflow
+
+- In a standing agent's session or carousel, click **Items** to open its
+  board beside the conversation. The count tells you how many items need
+  you. If both panes have content, choose which one to replace.
+- Select **Needs you** to work through the open questions. Pick an answer
+  to see its effect. You can change the filter and add a message before
+  clicking **Send**. In the carousel, **Next waiting** jumps to the next
+  card asking for attention.
+- **Dispatch** opens on **Tickets**. Pick a project to narrow both the
+  queue and its decisions. Filter the queue by words or state while
+  keeping the project's questions in view. **Runner & console** keeps
+  the same filters when you return.
+- Open **Settings** from the rail or press **Cmd+,** in the main window.
+  Search for a setting like “trigger word”, “worktrees” or “log” to
+  find its section. The Settings button on Dispatch goes straight to
+  the worktree location.
+
 ## A look around
 
 **A working set as a carousel.** One session at full size, with the diff of
@@ -273,8 +291,8 @@ parallax and circular mask) into the client's asset catalog.
 
 Releases are numbered by [semantic versioning](https://semver.org) and
 listed in `CHANGELOG.md`; the version in `Cargo.toml` is the one source,
-and it reaches the binary (`env!("CARGO_PKG_VERSION")`, shown at the
-bottom of the Settings menu), the bundle's `Info.plist` and the host's
+and it reaches the binary (`env!("CARGO_PKG_VERSION")`, shown in
+Settings → System & updates), the bundle's `Info.plist` and the host's
 `/info` reply (the headset shows it beside each host). A release is
 three steps, the last of which runs on GitHub:
 
@@ -305,7 +323,7 @@ the zip as a workflow artifact.
 
 A running Switchboard checks the repository's latest release
 (`core::updates`, the `adapters::updates::GitHubReleases` source over
-`ureq`) thirty seconds after launch and once a day, unless Settings' "Check
+`ureq`) thirty seconds after launch and once a day, unless Settings → System & updates → "Check
 for updates automatically" is off; then only "Check for updates" looks. A newer version
 is a notice and an "Update" item on the rail: the click downloads the
 zip to `$TMPDIR/switchboard-update`, checks it against the published
@@ -320,7 +338,7 @@ bare `cargo run` binary, an unsigned bundle or one outside a writable
 directory refuses to install and says so. A pre-release tag or one that
 does not parse is never offered.
 
-Settings' "What's new" opens the changelog the binary was built with
+Settings → System & updates → "What's new" opens the changelog the binary was built with
 (`core::changelog`), from the running version down. While a newer
 release is on offer, its notes come first, marked not installed, read
 from the release body with the install footer dropped; the sections
@@ -336,7 +354,7 @@ between the running version and that one appear after the update.
   `SWITCHBOARD_RECORD_ID`, and new at every spawn. `switchboard-env
   exec` sends it with `env.resolve`; the record keeps only its SHA-256.
   To try `switchboard-env` by hand, run it in a shell the app launched,
-  after `env-setup unlock` (or the settings menu's Unlock environment
+  after `env-setup unlock` (or Settings → Connections → Unlock environment
   setup) for the setup commands. `switchboard-ask` sends it too, with
   `session.ask`; `switchboard-ask "a question"` in a shell the app
   launched marks that shell's card as waiting on you, and
@@ -354,7 +372,7 @@ between the running version and that one appear after the update.
   of the port in `identity.json`, so two instances can run on one
   machine; `0` picks a free one. The port answers `/api/v1/info` to
   anyone and every other read to a paired device; pair one from the
-  settings menu's Remote devices dialog, and read with the token it
+  Settings → Connections → Remote devices dialog, and read with the token it
   was given (`curl --insecure` trusts any certificate; a real client
   pins the key hash the dialog shows):
   `curl -sk -H "Authorization: Bearer <token>" https://127.0.0.1:43187/api/v1/waiting`.
@@ -537,6 +555,7 @@ carousel:
 - Anywhere: Cmd+K the quick-switcher, Cmd+0 the switchboard, Cmd+1..9
   a project's board, Esc back (once nothing has focus; in a rename
   field Esc cancels the rename), Cmd+=, Cmd++ and Cmd+- zoom.
+- In the main window, Cmd+, opens Settings.
 - Board and session: Cmd+B Files, Cmd+R Run, Cmd+N Notes (session
   only).
 - Session: Cmd+Shift+P its own window, Cmd+. Escape to the agent,
@@ -679,7 +698,7 @@ fails at once by name. Cancel it in the pane with Esc.
 
 Every line the app logs to stderr (`RUST_LOG`, else `switchboard=info`)
 is also appended to a file, since an app started from Finder, the Dock
-or a login item has stderr on `/dev/null`. Settings → Reveal log shows
+or a login item has stderr on `/dev/null`. Settings → System & updates → Reveal log shows
 it in Finder. Where it goes, decided once at startup:
 
 | `SWITCHBOARD_DATA_DIR` | Binary | File |
@@ -783,9 +802,9 @@ src/ui/
   prompt_box.rs          the Prompt Box editor per agent session (the message panel, in the crate's compact layout, opening at the height for three lines of prompt), one voice runtime bound to one of them; the draft a device reads, its tools and its dictation
   theme.rs               the look: color tokens per theme, Source Serif 4, type scale, shared widgets (dot, kicker, buttons)
   rail.rs                left project rail (brand, All sessions, Dispatch with its pending decisions, projects with dots, Go to, Settings); a session's neighbours beside it; its list scrolls between a fixed head and Go to / Settings
-  switcher.rs            Settings menu and the toasts (notice, host error, the local network notice)
-  updates.rs             the version and the update's state in the Settings menu, its What's new button, and the rail's item while a release waits on a click
-  lan.rs                 the local network notice: a main-window toast that does not expire, "Local network…" in the Settings menu while there is a finding, and the dialog with the core's words and, for a server that outlived its app, a button that opens the restart confirmation
+  switcher.rs            searchable Settings window and the toasts (notice, host error, the local network notice)
+  updates.rs             the version and the update's state in Settings → System & updates, its What's new button, and the rail's item while a release waits on a click
+  lan.rs                 the local network notice: a main-window toast that does not expire, "Local network…" in Settings → Connections while there is a finding, and the dialog with the core's words and, for a server that outlived its app, a button that opens the restart confirmation
   whats_new.rs           the What's new dialog: a found release's notes marked not installed, then the built-in changelog from the running version down
   board.rs               one project's board: run bar, agent and shell cards, command and service rows, pinned documents, notes
   files.rs               Files tab of the side panel: lazy tree (from the project root or a directory chosen as its top), fuzzy finder, bottom preview pane, right-click hand-offs
@@ -803,15 +822,15 @@ src/ui/
   hosts.rs               Paired hosts dialog: each pairing with its state and Remove (asked once, it ends the waits), and the form to look a host up by address, compare its key, and pair with its code
   config.rs              project config editor: .switchboard/project.json as text, options listed, parse shown
   workflow.rs            plan review: the Review plan dialog, the run's page (rounds, plan with diff, feedback beside response, controls), the feedback block pinned under the header
-  dispatch.rs            the Dispatch page: tickets with what waits on you (filtered by project), each project's supervisor chip (Open, Resume, Trust, Fresh behind a confirmation), and the console; Pop out; an older-build label and Restart button on the runner row
+  dispatch.rs            the Dispatch page: a searchable queue and a decision inbox (filtered together by project), each project's supervisor chip (Open, Resume, Trust, Fresh behind a confirmation), and the Runner & console tab; Pop out; an older-build label and Restart button on the runner row
   diff.rs                a changed file's diff on the ticket page: highlighted hunks beside a line-number gutter, changed rows tinted, folds, a new-side number opens the file; the same hunks bare for a carousel's edited-files pane (`plain`)
   ticket.rs              one ticket's page: header, pending decisions pinned, tabs for timeline, issue, plan with its review rounds, notes, code review, branch changes read on a thread with a file's diff under its row, and usage (tokens by model, then each attempt's sessions with their time, read from the runner once per change of the ticket); the owner's feedback on a pending finalize pinned above the plan
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header (the pane toggles at the ends of its first row, title, actions with Stop agent, toggles, More with the directory, id and commands; one row when what it shows fits), embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
-  items.rs               a standing agent's items card on a working set: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires), each open item in them a bordered card of its own, then Done today in plain rows, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
+  items.rs               a standing agent's board in a card or side pane, filtered to Needs you or showing all items: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires), each open item in them a bordered card of its own, then Done today in plain rows, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
   working_set.rs         a working set: the user's grid of session, file and active document cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls, a card's action row wrapping on a narrow card; the Grid | Carousel switch
-  carousel.rs            a working set as a carousel: one top row (a toggle for each pane at its ends, name, Grid | Carousel, count, the strip of cards with the shown one lit and a waiting session or items card marked, the set's More), the shown card at full size (a session's page) between the shared panes
+  carousel.rs            a working set as a carousel: one top row (a toggle for each pane at its ends, name, Grid | Carousel, count, the strip of cards with the shown one lit and a waiting session or items card marked, Next waiting, the set's More), the shown card at full size (a session's page) between the shared panes
   panes.rs               the side panes either side of a card, shared by the carousel and the session view: the measured widths, a side pane each way in a region of its own (a document, marked and scrolled once to a link's line, another session without its raw pane, the shown agent's edited files with a diff, a standing agent's items, or the chooser), the pane toggles, the draggable bars, the folded-pane note
   card_links.rs          file path links on a working set's cards (a session's rendered answer, an items card's bodies and detail): the cards' own link cache by card and text, dotenv files never linked, a click sent as `OpenFileLink`
   dialogs.rs             add project / create session dialogs, the full-message and links-in-message dialogs, the tmux server restart confirmation

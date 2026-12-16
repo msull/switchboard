@@ -101,8 +101,16 @@ pub fn ticket(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: &str) {
     ask_for_reads(cx, &t);
     ticket_header(cx, ui, &t);
     confirm_close(cx, ui.ctx(), &t);
-    for d in t.decisions.iter().filter(|d| d.state == "pending") {
-        decision_card(cx, ui, d, Some(&t), false);
+    if t.decisions.iter().any(|d| d.state == "pending") {
+        egui::ScrollArea::vertical()
+            .id_salt(("pending", id))
+            .max_height((ui.available_height() * 0.42).max(90.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for d in t.decisions.iter().filter(|d| d.state == "pending") {
+                    decision_card(cx, ui, d, Some(&t), false);
+                }
+            });
     }
     let tab = tab_strip(cx, ui, &t.id);
     if tab == TicketTab::Plan
@@ -115,13 +123,9 @@ pub fn ticket(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: &str) {
         cx.state.focus_feedback = None;
     }
     let now = now_ms();
-    // The header stays put so the pending decisions and the tabs are
-    // always in view. Its meta row wraps by whole items, so the header
-    // alone stays short, and a long question folds past its first
-    // paragraph; only many pending decisions under it can still push
-    // the tabs down on a short window.
+    // Pending questions scroll separately so the tabs stay reachable.
     egui::ScrollArea::vertical()
-        .id_salt(("ticket-tab", tab))
+        .id_salt(("ticket-tab", id, tab))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -140,7 +144,7 @@ pub fn ticket(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: &str) {
 /// The id of the box that takes the owner's objection to a plan, so the
 /// card's "Revise…" can focus it.
 pub(super) fn finalize_note_id(d: &DecisionView) -> egui::Id {
-    egui::Id::unique(("finalize-note", &d.id))
+    egui::Id::unique(("finalize-note", &d.ticket, &d.id))
 }
 
 /// The owner's objection to the plan under review, pinned above the
@@ -174,7 +178,7 @@ fn plan_feedback(cx: &mut DrawCtx<'_>, ui: &mut Ui, d: &DecisionView) {
             let draft = cx
                 .state
                 .dispatch_note_drafts
-                .entry(d.id.clone())
+                .entry((d.ticket.clone(), d.id.clone()))
                 .or_default();
             let hint = "What the planner should change; Dispatch sends it as the next round";
             if super::workflow::feedback_block(ui, draft, field, hint, &meta, true) {
@@ -220,15 +224,10 @@ fn tab_strip(cx: &mut DrawCtx<'_>, ui: &mut Ui, id: &str) -> TicketTab {
         .copied()
         .unwrap_or_default();
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for tab in TicketTab::ALL {
-            let clicked = if tab == chosen {
-                theme::primary(ui, tab.label())
-            } else {
-                theme::secondary(ui, tab.label())
-            }
-            .clicked();
+            let clicked = theme::tab(ui, tab.label(), tab == chosen).clicked();
             if clicked {
                 cx.state.dispatch_ticket_tabs.insert(id.to_owned(), tab);
             }

@@ -61,6 +61,85 @@ fn content_action(
     }
 }
 
+/// Bring a standing agent's board alongside its session. Respect even
+/// closed panes' saved contents. If both are occupied, the user chooses
+/// which one to replace, just like Change in the pane header.
+pub(super) fn items_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
+    let Some(holder) = cx.state.pane_holder else {
+        return;
+    };
+    let Some(name) = cx.core.standing_agent_name(record.id) else {
+        return;
+    };
+    let card = PinTarget::Session(record.id);
+    let panes = cx.core.holder_panes(holder, &card);
+    let slots = [PaneSlot::Right, PaneSlot::Left];
+    let existing = slots
+        .into_iter()
+        .filter_map(|slot| {
+            let pane = panes?.slot(slot);
+            match &pane.content {
+                Some(PaneContent::Items(agent)) if agent.eq_ignore_ascii_case(&name) => {
+                    Some((slot, pane.open))
+                }
+                _ => None,
+            }
+        })
+        .max_by_key(|(_, open)| *open);
+    let free = slots
+        .into_iter()
+        .find(|&slot| panes.is_none_or(|p| p.slot(slot).content.is_none()));
+    let count = cx
+        .core
+        .standing_items(&name)
+        .map_or(0, |s| s.items.iter().filter(|i| i.needs_owner()).count());
+    let label = if count == 0 {
+        "Items".to_owned()
+    } else {
+        format!("Items · {count}")
+    };
+    let p = theme::palette(ui);
+    let open = existing.is_some_and(|(_, open)| open);
+    let ink = if count > 0 {
+        p.accent_2_text
+    } else {
+        p.accent_text
+    };
+    let mut button = egui::Button::selectable(open, egui::RichText::new(label).color(ink))
+        .stroke(egui::Stroke::new(1.0, ink.gamma_multiply(0.42)));
+    if open {
+        // The default selection fill is too close to the coral count.
+        button = button.fill(p.accent_fill);
+    }
+    let button = ui.add(button).on_hover_text(if open {
+        "Hide the items board"
+    } else {
+        "Show decisions and to-dos for this agent"
+    });
+    let show = |slot| content_action(holder, &card, slot, Some(PaneContent::Items(name.clone())));
+    if let Some((slot, _)) = existing {
+        if button.clicked() {
+            cx.dispatch(toggle_action(holder, slot));
+        }
+    } else if let Some(slot) = free {
+        if button.clicked() {
+            cx.dispatch(show(slot));
+        }
+    } else {
+        egui::Popup::menu(&button).show(|ui| {
+            for (slot, label) in [
+                (PaneSlot::Left, "Replace left pane"),
+                (PaneSlot::Right, "Replace right pane"),
+            ] {
+                if ui.button(label).clicked() {
+                    cx.dispatch(show(slot));
+                    ui.close();
+                }
+            }
+        });
+    }
+}
+
 /// The panes of one holder as measured this frame, before anything is
 /// drawn: what is shown between them, each pane, and the widths.
 pub(super) struct Measured {
@@ -416,6 +495,11 @@ fn bar(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, total: f32, bar: &
         rect.y_range(),
         egui::Stroke::new(1.0, color),
     );
+    ui.painter().rect_filled(
+        Rect::from_center_size(rect.center(), vec2(3.0, 34.0)),
+        2.0,
+        color,
+    );
     if response.drag_stopped() {
         let permille = carousel::permille_of(width, total);
         cx.dispatch(match holder {
@@ -459,7 +543,14 @@ fn pane(
     theme::on_pane(ui);
     let toggle = toggle_action(holder, slot);
     ui.horizontal(|ui| {
-        theme::kicker(ui, content_label(this.content.as_ref()), p.n600);
+        if let Some(PaneContent::Items(name)) = &this.content {
+            ui.scope(|ui| {
+                ui.set_max_width((ui.available_width() - 146.0).max(48.0));
+                ui.add(egui::Label::new(theme::strong_text(format!("Items · {name}"))).truncate());
+            });
+        } else {
+            theme::kicker(ui, content_label(this.content.as_ref()), p.n600);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if theme::ghost_muted(ui, "Close")

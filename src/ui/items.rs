@@ -80,24 +80,30 @@ pub(super) fn items_view(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-            theme::kicker(ui, "Items", p.n600);
-            let title = ui
-                .add(
-                    egui::Label::new(RichText::new(agent).text_style(theme::card_title()))
-                        .truncate()
-                        .sense(Sense::click()),
-                )
-                .on_hover_text("Right-click for the working sets");
-            if matches!(holder, PaneHolder::Set(_)) {
+            if take_off {
+                theme::kicker(ui, "Items", p.n600);
+                let title = ui.add(egui::Label::new(RichText::new(agent).text_style(theme::card_title()))
+                    .truncate().sense(Sense::click())).on_hover_text("Right-click for the working sets");
                 title.context_menu(|ui| {
-                    if super::working_set::set_menu(cx, ui, &target) {
-                        ui.close();
+                    if super::working_set::set_menu(cx, ui, &target) { ui.close(); }
+                });
+            }
+            let filter = ui.make_persistent_id(("items-focus", agent));
+            let mut focus = ui.data(|data| data.get_temp::<bool>(filter).unwrap_or_default());
+            if present {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().button_padding.x = 7.0;
+                    for (label, on) in [("All items", false), ("Needs you", true)] {
+                        if theme::tab(ui, label, focus == on).clicked() {
+                            focus = on;
+                            ui.data_mut(|data| data.insert_temp(filter, on));
+                        }
                     }
                 });
             }
             let body_height = (ui.available_height() - FOOTER_HEIGHT).max(MIN_BODY_HEIGHT);
             egui::ScrollArea::vertical()
-                .id_salt(("items-card", agent))
+                .id_salt(("items-card", agent, focus))
                 .max_height(body_height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -109,8 +115,13 @@ pub(super) fn items_view(
                         return;
                     }
                     group(cx, ui, holder, agent, "Needs you", &board.needs_you);
-                    group(cx, ui, holder, agent, "Answered", &board.answered);
-                    group(cx, ui, holder, agent, "Waiting", &board.waiting);
+                    if board.needs_you.is_empty() {
+                        ui.label(theme::meta_text(ui, "No decisions or to-dos need you."));
+                    }
+                    if !focus {
+                        group(cx, ui, holder, agent, "Answered", &board.answered);
+                        group(cx, ui, holder, agent, "Waiting", &board.waiting);
+                    }
                     if board.held {
                         ui.add_space(4.0);
                         ui.label(
@@ -123,13 +134,13 @@ pub(super) fn items_view(
                     }
                     ui.add_space(8.0);
                     theme::kicker(ui, &format!("Done today {}", board.done_today), p.n600);
-                    if board.closed > 0 {
+                    if !focus && board.closed > 0 {
                         closed_list(cx, ui, holder, agent, board.closed);
                     }
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
-                    super::action_spacing(ui);
+                    ui.spacing_mut().button_padding = vec2(8.0, 4.0);
                     send_button(cx, ui, agent, staged, &message_key);
                     if let PaneHolder::Set(set) = holder
                         && take_off
@@ -215,6 +226,8 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&s
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
     #[allow(clippy::cast_precision_loss)]
     let max_height = row_height * MESSAGE_ROWS as f32 + 8.0;
+    let p = theme::palette(ui);
+    ui.visuals_mut().text_edit_bg_color = Some(p.bg);
     let draft = cx.state.item_messages.entry(key.to_owned()).or_default();
     let mut field = None;
     egui::ScrollArea::vertical()
@@ -226,7 +239,7 @@ fn message_box(cx: &mut DrawCtx<'_>, ui: &mut Ui, key: &str, disabled: Option<&s
                     disabled.is_none(),
                     egui::TextEdit::multiline(draft)
                         .id(ui.scope_id().with(("items-message", key)))
-                        .hint_text("Message to the agent, sent with the answers")
+                        .hint_text("Add a message…")
                         .desired_rows(MESSAGE_ROWS)
                         .desired_width(f32::INFINITY),
                 ),
@@ -260,7 +273,12 @@ fn group(
     }
     let p = theme::palette(ui);
     ui.add_space(8.0);
-    theme::kicker(ui, &format!("{name} {}", rows.len()), p.n600);
+    let color = match name {
+        "Needs you" => p.accent_2_text,
+        "Answered" => p.accent_text,
+        _ => p.n600,
+    };
+    theme::kicker(ui, &format!("{name} {}", rows.len()), color);
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
             ui.add_space(GAP);
@@ -268,10 +286,29 @@ fn group(
         // Round the call, not inside `item_row`, which returns early for
         // answered and fired rows. A `Frame` is only as wide as its
         // content, so a short row's card is widened to the list.
-        theme::item_card(ui).show(ui, |ui| {
+        let chosen = cx
+            .state
+            .item_staged
+            .contains_key(&(agent.to_owned(), row.key.clone()));
+        let mut card = theme::item_card(ui).fill(p.surface);
+        if chosen {
+            card = card.stroke(egui::Stroke::new(1.0, p.accent));
+        }
+        card.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             item_row(cx, ui, holder, agent, row);
         });
+    }
+}
+
+fn choice_button(p: &theme::Palette, chosen: bool, label: &str) -> Button<'static> {
+    let button = Button::selectable(chosen, label.to_owned()).corner_radius(5);
+    if chosen {
+        button
+            .fill(p.accent_fill)
+            .stroke(egui::Stroke::new(1.0, p.accent))
+    } else {
+        button.stroke(p.hairline())
     }
 }
 
@@ -285,12 +322,7 @@ fn other_button(
 ) {
     let p = theme::palette(ui);
     let chosen = cx.state.item_staged.get(staged_key).map(String::as_str) == Some(OWN_CHOICE);
-    let button = ui.add_enabled(
-        disabled.is_none(),
-        Button::selectable(chosen, "other")
-            .stroke(p.hairline())
-            .corner_radius(2),
-    );
+    let button = ui.add_enabled(disabled.is_none(), choice_button(p, chosen, "other"));
     let button = match disabled {
         Some(why) => button.on_disabled_hover_text(format!(
             "{why}; type \"{}\" in its pane instead",
@@ -419,8 +451,8 @@ fn title_line(cx: &mut DrawCtx<'_>, ui: &mut Ui, agent: &str, row: &BoardItem) -
     let p = theme::palette(ui);
     let (open, opened) = ui
         .horizontal_wrapped(|ui| {
-            ui.label(theme::strong_text(&row.key));
-            ui.label(&row.title);
+            ui.label(theme::mono_text(ui, &row.key).color(p.accent_text));
+            ui.label(theme::strong_text(&row.title));
             let fold = fold_button(cx, ui, agent, &row.key);
             if row.changed {
                 // Unwrapped when it fits the row, so the wrapped layout
@@ -540,12 +572,8 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, 
                         option.word.clone()
                     };
                     let chosen = cx.state.item_staged.get(&staged_key) == Some(&option.word);
-                    let button = ui.add_enabled(
-                        option.disabled.is_none(),
-                        Button::selectable(chosen, label)
-                            .stroke(p.hairline())
-                            .corner_radius(2),
-                    );
+                    let button =
+                        ui.add_enabled(option.disabled.is_none(), choice_button(p, chosen, &label));
                     let button = match option.disabled {
                         Some(why) => button.on_disabled_hover_text(format!(
                             "{why}; type \"{}\" in its pane instead",
@@ -565,6 +593,12 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, 
                     other_button(cx, ui, &staged_key, other.disabled);
                 }
             });
+            if let Some(option) = row.options.iter().find(|option| {
+                cx.state.item_staged.get(&staged_key) == Some(&option.word)
+                    && !option.consequence.is_empty()
+            }) {
+                ui.label(theme::meta_text(ui, &option.consequence).color(p.accent_text));
+            }
             if row.other.is_some()
                 && cx.state.item_staged.get(&staged_key).map(String::as_str) == Some(OWN_CHOICE)
             {

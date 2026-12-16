@@ -6,7 +6,6 @@
 use std::path::PathBuf;
 
 use egui::{RichText, Ui};
-use egui_extras::{Column, TableBuilder};
 
 use super::ticket::{TicketTab, finalize_note_id};
 use super::{DrawCtx, GAP, theme};
@@ -24,137 +23,206 @@ const RUNNER_HEIGHT: f32 = 220.0;
 pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     let p = theme::palette(ui);
     ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-    let state = cx.core.dispatch_state();
-    let seen = state.seen;
-    let tickets = state.status.tickets.clone();
-    let projects = state.status.projects.clone();
+    let core = cx.core;
+    let status = &core.dispatch_state().status;
     ui.horizontal(|ui| {
+        ui.label(RichText::new("Dispatch").text_style(theme::h1()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             pop_out_button(cx, ui);
-            let open = cx.state.dispatch_settings.is_some();
-            if theme::ghost(ui, if open { "Hide settings" } else { "Settings…" })
-                .on_hover_text("Where tickets' trees are cut")
+            if theme::ghost_muted(ui, "Settings…")
+                .on_hover_text("Ticket worktrees")
                 .clicked()
             {
-                cx.state.dispatch_settings = (!open).then(String::new);
+                if cx.state.surface == super::Surface::Main {
+                    cx.state.preferences = Some(super::switcher::Preferences::dispatch());
+                } else {
+                    cx.state.dispatch_settings = !cx.state.dispatch_settings;
+                }
             }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                theme::kicker(ui, "Dispatch", p.n600);
-            });
         });
     });
-    ui.horizontal(|ui| {
-        ui.add(egui::Label::new(RichText::new("Tickets").text_style(theme::h1())).truncate());
-        ui.label(theme::meta_text(ui, "·"));
-        runner_row(cx, ui, tickets.len());
+    if cx.state.surface == super::Surface::DispatchWindow && cx.state.dispatch_settings {
+        let modal = egui::Modal::new(egui::Id::unique("worktrees")).show(ui.ctx(), |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 64.0).clamp(240.0, 460.0));
+            worktrees(cx, ui);
+            if theme::secondary(ui, "Done").clicked() {
+                ui.close();
+            }
+        });
+        if modal.should_close() {
+            cx.state.dispatch_settings = false;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (title, console) in [("Tickets", false), ("Runner & console", true)] {
+            if theme::tab(ui, title, cx.state.dispatch_tools == console).clicked() {
+                cx.state.dispatch_tools = console;
+            }
+        }
+        ui.separator();
+        runner_row(cx, ui, status.tickets.len());
     });
-    project_chips(cx, ui, &projects);
+    ui.separator();
+    if cx.state.dispatch_tools {
+        egui::ScrollArea::vertical()
+            .id_salt("dispatch-tools")
+            .show(ui, |ui| {
+                theme::kicker(ui, "Console", p.n600);
+                console(cx, ui);
+                if let Some(record) = core.runner().and_then(|id| core.session(id)) {
+                    theme::section(ui, "Runner");
+                    runner(cx, ui, record);
+                }
+            });
+        return;
+    }
+    project_chips(cx, ui, &status.projects);
     let chosen = cx.state.dispatch_project.clone();
-    let shown = |name: &str| chosen.as_deref().is_none_or(|c| c == name);
+    let pending = core.pending_decisions_in(chosen.as_deref());
+    let agents = core.waiting_agents_in(chosen.as_deref());
+    let waiting = pending.len() + agents.len();
+    let wide = ui.available_width() >= 850.0 && waiting > 0;
+    let inbox = |cx: &mut DrawCtx<'_>, ui: &mut Ui| {
+        waiting_section(cx, ui, wide, &pending, &agents, &status.tickets);
+    };
+    if wide {
+        // Independent scroll positions keep decisions reachable while
+        // browsing a long queue and vice versa.
+        let width = ui.available_width();
+        let right = (width * 0.42).min(560.0);
+        let height = ui.available_height();
+        ui.horizontal_top(|ui| {
+            let left = width - right - 2.0 * GAP;
+            ui.allocate_ui(egui::vec2(left, height), |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left);
+                    queue(cx, ui, &status.projects);
+                });
+            });
+            ui.vertical(|ui| {
+                ui.set_width(right);
+                egui::ScrollArea::vertical()
+                    .id_salt("inbox")
+                    .auto_shrink(false)
+                    .show(ui, |ui| inbox(cx, ui));
+            });
+        });
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("inbox")
+            .max_height((ui.available_height() * 0.45).max(72.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| inbox(cx, ui));
+        queue(cx, ui, &status.projects);
+    }
+}
 
+fn queue(cx: &mut DrawCtx<'_>, ui: &mut Ui, projects: &[ProjectView]) {
+    let chosen = cx.state.dispatch_project.clone();
+    listing_controls(cx, ui);
     egui::ScrollArea::vertical()
-        .id_salt("dispatch-page")
+        .id_salt(("queue", &chosen, cx.state.dispatch_listing.only.label()))
+        .auto_shrink(false)
         .show(ui, |ui| {
-            // Rarely touched, so behind the header's button rather than
-            // beside the console's command line, which it looked like.
-            if cx.state.dispatch_settings.is_some() {
-                theme::section(ui, "Settings");
-                worktrees(cx, ui, &state.status.worktrees);
+            let visible = projects
+                .iter()
+                .filter(|p| chosen.as_ref().is_none_or(|c| c == &p.name));
+            // Above the tickets, which can run to hundreds: the
+            // supervisor's controls and why nothing new starts must not
+            // be at the end of that list.
+            for project in visible.clone() {
+                supervisor_ask(cx, ui, project);
             }
-            let pending: Vec<DecisionView> = cx
-                .core
-                .pending_decisions_in(chosen.as_deref())
-                .into_iter()
-                .cloned()
-                .collect();
-            let agents = cx.core.waiting_agents_in(chosen.as_deref());
-            waiting_section(cx, ui, seen, &pending, &agents, &tickets);
-
-            theme::section(ui, "Tickets");
-            project_limits(cx, ui, projects.iter().filter(|p| shown(&p.name)));
-            listing_controls(cx, ui);
+            if !projects.is_empty() {
+                theme::kicker(ui, "Project capacity", theme::palette(ui).n600);
+                project_limits(cx, ui, visible);
+            }
             ticket_table(cx, ui);
-
-            if let Some(record) = cx.core.runner().and_then(|id| cx.core.session(id).cloned()) {
-                theme::section(ui, "Runner");
-                runner(cx, ui, &record);
-            }
-
-            theme::section(ui, "Console");
-            console(cx, ui);
         });
 }
 
-/// Where tickets' trees go, and a field to move them: set for new
-/// tickets, or set and migrate every idle ticket's tree there.
-fn worktrees(cx: &mut DrawCtx<'_>, ui: &mut Ui, root: &std::path::Path) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(theme::meta_text(ui, "Tickets' trees are cut under"));
+/// Both the main preferences and the detached window edit the same
+/// draft. Moving existing worktrees always takes a separate action.
+pub(super) fn worktrees(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
+    let root = &cx.core.dispatch_state().status.worktrees;
+    ui.label(theme::strong_text("Ticket worktrees"));
+    if root.as_os_str().is_empty() {
+        ui.label(theme::meta_text(
+            ui,
+            "Start the runner in Dispatch to read the current directory.",
+        ));
+    } else {
         ui.label(theme::mono_text(ui, root.display().to_string()));
-    });
-    ui.horizontal(|ui| {
-        ui.label("Move to");
-        let width = (ui.available_width() - 220.0).max(120.0);
-        let draft = cx.state.dispatch_settings.get_or_insert_default();
-        ui.add_sized(
-            [width, 24.0],
-            egui::TextEdit::singleline(draft)
-                .hint_text("a directory, for example ~/.dispatch/worktrees"),
-        );
-        let path = draft.trim().to_owned();
-        let typed = !path.is_empty();
-        ui.add_enabled_ui(typed, |ui| {
-            if theme::secondary(ui, "Set")
-                .on_hover_text("New tickets go here; existing trees stay where they are")
-                .clicked()
-            {
-                cx.dispatch(AppAction::DispatchWorktrees {
-                    path: Some(PathBuf::from(&path)),
-                    migrate: false,
-                });
-            }
-            if theme::secondary(ui, "Set and migrate")
-                .on_hover_text("Also move every ticket's tree that nothing is running in")
-                .clicked()
-            {
-                cx.dispatch(AppAction::DispatchWorktrees {
-                    path: Some(PathBuf::from(&path)),
-                    migrate: true,
-                });
-            }
-        });
-    });
+    }
+    let label = ui.label("Move to");
+    let draft = &mut cx.state.worktree_draft;
+    ui.add(
+        egui::TextEdit::singleline(draft)
+            .hint_text("~/.dispatch/worktrees")
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.id);
+    let path = draft.trim().to_owned();
+    ui.label(theme::meta_text(ui, "Set changes the location for new tickets. Set and migrate also moves existing idle worktrees."));
+    ui.add_enabled_ui(
+        !path.is_empty() && cx.core.dispatch_state().connected,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, migrate) in [("Set", false), ("Set and migrate", true)] {
+                    if theme::secondary(ui, label).clicked() {
+                        cx.dispatch(AppAction::DispatchWorktrees {
+                            path: Some(PathBuf::from(&path)),
+                            migrate,
+                        });
+                    }
+                }
+            });
+        },
+    );
 }
 
 /// One chip per project, and All; the chosen one filled.
 fn project_chips(cx: &mut DrawCtx<'_>, ui: &mut Ui, projects: &[ProjectView]) {
+    if cx
+        .state
+        .dispatch_project
+        .as_ref()
+        .is_some_and(|name| !projects.iter().any(|p| &p.name == name))
+    {
+        cx.state.dispatch_project = None;
+    }
     if projects.len() < 2 {
         cx.state.dispatch_project = None;
+        return;
+    }
+    // Keep the ticket controls in reach even with dozens of projects.
+    if projects.len() > 6 {
+        let choice = &mut cx.state.dispatch_project;
+        egui::ComboBox::from_id_salt("dispatch-project")
+            .selected_text(choice.as_deref().unwrap_or("All projects"))
+            .width(ui.available_width().min(300.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(choice, None, "All projects");
+                for project in projects {
+                    ui.selectable_value(choice, Some(project.name.clone()), &project.name);
+                }
+            });
         return;
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let mut choice = cx.state.dispatch_project.clone();
         let all = choice.is_none();
-        if (if all {
-            theme::primary(ui, "All")
-        } else {
-            theme::secondary(ui, "All")
-        })
-        .clicked()
-        {
+        if theme::tab(ui, "All", all).clicked() {
             choice = None;
         }
         for project in projects {
             let on = choice.as_deref() == Some(project.name.as_str());
-            if (if on {
-                theme::primary(ui, &project.name)
-            } else {
-                theme::secondary(ui, &project.name)
-            })
-            .on_hover_text(format!("Only {}'s tickets and decisions", project.name))
-            .clicked()
+            if theme::tab(ui, &project.name, on)
+                .on_hover_text(format!("Only {}'s tickets and decisions", project.name))
+                .clicked()
             {
                 choice = Some(project.name.clone());
             }
@@ -192,7 +260,6 @@ fn project_limits<'a>(
             }
             supervisor_chip(cx, ui, project);
         });
-        supervisor_ask(cx, ui, project);
     }
     confirm_supervisor_fresh(cx, ui.ctx());
 }
@@ -207,6 +274,7 @@ fn supervisor_ask(cx: &mut DrawCtx<'_>, ui: &mut Ui, project: &ProjectView) {
         return;
     };
     let p = theme::palette(ui);
+    ui.label(theme::strong_text(format!("{} · Supervisor", project.name)));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add(
@@ -323,8 +391,8 @@ fn confirm_supervisor_fresh(cx: &mut DrawCtx<'_>, ctx: &egui::Context) {
 fn waiting_section(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
-    seen: bool,
-    pending: &[DecisionView],
+    wide: bool,
+    pending: &[&DecisionView],
     agents: &[WaitingAgent],
     tickets: &[TicketView],
 ) {
@@ -337,8 +405,8 @@ fn waiting_section(
     let fold = ui.make_persistent_id("dispatch-waiting");
     let mut st =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), fold, true);
-    if seen && !cx.state.dispatch_waiting_fold_set {
-        st.set_open(waiting <= 3);
+    if cx.core.dispatch_state().seen && !cx.state.dispatch_waiting_fold_set {
+        st.set_open(wide || waiting <= 3);
         cx.state.dispatch_waiting_fold_set = true;
     }
     // The heading toggles the fold too, not only the small arrow.
@@ -346,8 +414,16 @@ fn waiting_section(
     let mut header = st.show_header(ui, |ui| {
         clicked = ui
             .add(
-                egui::Label::new(RichText::new(heading).text_style(theme::kicker_style()))
-                    .sense(egui::Sense::click()),
+                egui::Label::new(
+                    RichText::new(heading)
+                        .text_style(theme::card_title())
+                        .color(if waiting > 0 {
+                            theme::palette(ui).accent_2_text
+                        } else {
+                            theme::palette(ui).n600
+                        }),
+                )
+                .sense(egui::Sense::click()),
             )
             .clicked();
     });
@@ -359,12 +435,14 @@ fn waiting_section(
             ui.label(theme::meta_text(ui, "Nothing waits on you."));
         }
         for d in pending {
-            let ticket = tickets.iter().find(|t| t.id == d.ticket).cloned();
-            decision_card(cx, ui, d, ticket.as_ref(), true);
+            let ticket = tickets.iter().find(|t| t.id == d.ticket);
+            ui.push_id((&d.ticket, &d.id), |ui| {
+                decision_card(cx, ui, d, ticket, true);
+            });
         }
         for a in agents {
-            let ticket = tickets.iter().find(|t| t.id == a.ticket).cloned();
-            agent_card(cx, ui, a, ticket.as_ref());
+            let ticket = tickets.iter().find(|t| t.id == a.ticket);
+            agent_card(cx, ui, a, ticket);
         }
     });
 }
@@ -372,28 +450,24 @@ fn waiting_section(
 /// The filter row: words every row must contain somewhere, and which
 /// states are listed. The project chips above narrow it too.
 fn listing_controls(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.horizontal(|ui| {
         let label = ui.label(theme::meta_text(ui, "Filter")).id;
         ui.add(
             egui::TextEdit::singleline(&mut cx.state.dispatch_listing.text)
-                .hint_text("words from the number, title, stage or standing")
-                .desired_width(260.0),
+                .hint_text("Number, title, stage or status")
+                .desired_width((ui.available_width() - 64.0).max(90.0)),
         )
         .labelled_by(label);
         if !cx.state.dispatch_listing.text.is_empty() && theme::ghost_muted(ui, "Clear").clicked() {
             cx.state.dispatch_listing.text.clear();
         }
-        ui.add_space(GAP);
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().button_padding.x = 7.0;
         for only in TicketOnly::ALL {
             let on = cx.state.dispatch_listing.only == only;
-            if (if on {
-                theme::primary(ui, only.label())
-            } else {
-                theme::secondary(ui, only.label())
-            })
-            .clicked()
-            {
+            if theme::tab(ui, only.label(), on).clicked() {
                 cx.state.dispatch_listing.only = only;
             }
         }
@@ -409,8 +483,8 @@ const COLUMNS: [TicketSort; 5] = [
     TicketSort::Updated,
 ];
 
-/// Every ticket the listing allows, one row each: the title is the
-/// link, a header click sorts, and the last column acts.
+/// A queue row has room for a real title even in a half-width window.
+/// Keep its action at the trailing edge and allow the status to wrap.
 fn ticket_table(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     let core = cx.core;
     let p = theme::palette(ui);
@@ -418,68 +492,85 @@ fn ticket_table(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     listing.project.clone_from(&cx.state.dispatch_project);
     let rows = core.tickets_listed(&listing);
     let now = super::cards::now_ms();
-    if rows.is_empty() {
-        ui.label(theme::meta_text(ui, "No tickets match."));
-        return;
-    }
-    // Rows hold buttons; a cell clips to the row, and a click outside
-    // the clipped part of a button is no click.
-    let height = ui.spacing().interact_size.y + 2.0 * ui.spacing().button_padding.y + 8.0;
-    TableBuilder::new(ui)
-        .id_salt("dispatch-tickets")
-        .striped(true)
-        .vscroll(false)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::remainder().at_least(200.0).clip(true))
-        .column(Column::auto())
-        .column(Column::auto())
-        .column(Column::initial(240.0).at_least(80.0).clip(true))
-        .column(Column::auto())
-        .column(Column::auto())
-        .header(height, |mut header| {
-            for sort in COLUMNS {
-                header.col(|ui| {
-                    let arrow = if listing.sort == sort {
-                        if listing.ascending { " ▲" } else { " ▼" }
-                    } else {
-                        ""
-                    };
-                    if theme::ghost_muted(ui, &format!("{}{arrow}", sort.label()))
-                        .on_hover_text("Sort by this column; again to flip")
-                        .clicked()
-                    {
-                        cx.state.dispatch_listing.sort_by(sort);
-                    }
-                });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().button_padding = egui::vec2(5.0, 3.0);
+        theme::kicker(ui, &format!("{} shown", rows.len()), p.n600);
+        for sort in COLUMNS {
+            let arrow = if listing.sort == sort {
+                if listing.ascending { " ▲" } else { " ▼" }
+            } else {
+                ""
+            };
+            if theme::ghost_muted(ui, &format!("{}{arrow}", sort.label()))
+                .on_hover_text("Sort by this field, click again to reverse")
+                .clicked()
+            {
+                cx.state.dispatch_listing.sort_by(sort);
             }
-            header.col(|_| {});
-        })
-        .body(|mut body| {
-            for t in rows {
-                body.row(height, |mut row| {
-                    row.col(|ui| {
-                        if theme::ghost(ui, &title_of(t)).clicked() {
-                            open_ticket(cx, &t.id);
-                        }
+        }
+    });
+    if rows.is_empty() {
+        if core.dispatch_state().status.tickets.is_empty() {
+            ui.label(if core.dispatch_state().connected {
+                "No tickets yet."
+            } else {
+                "No ticket data. Start the runner to load the queue."
+            });
+        } else {
+            ui.label(theme::meta_text(ui, "No tickets match."));
+            if theme::ghost(ui, "Reset filters").clicked() {
+                cx.state.dispatch_listing.text.clear();
+                cx.state.dispatch_listing.only = TicketOnly::All;
+                cx.state.dispatch_project = None;
+            }
+        }
+    }
+    for t in rows {
+        let urgent = core.ticket_urgent(t);
+        let color = if urgent { p.accent_2_text } else { p.n700 };
+        ui.push_id(&t.id, |ui| {
+            theme::surface(ui)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if parked(t)
+                                && theme::secondary(ui, "Resume")
+                                    .on_hover_text(RESUME_HINT)
+                                    .clicked()
+                            {
+                                cx.dispatch(AppAction::DispatchResume(t.id.clone()));
+                            }
+                            if core.ticket_waits(t) && theme::ghost(ui, "Answer").clicked() {
+                                open_ticket(cx, &t.id);
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let title = title_of(t);
+                                    ui.spacing_mut().button_padding.x = 0.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(theme::strong_text(&title))
+                                                .frame_when_inactive(false)
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(&title)
+                                        .clicked()
+                                    {
+                                        open_ticket(cx, &t.id);
+                                    }
+                                },
+                            );
+                        });
                     });
-                    row.col(|ui| {
-                        ui.label(theme::meta_text(ui, &t.project));
-                    });
-                    row.col(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::meta_text(ui, &t.project).color(p.accent_text));
+                        stage_meter(ui, t);
                         ui.label(theme::meta_text(ui, ticket_stage(t)));
-                    });
-                    row.col(|ui| {
-                        let standing = core.ticket_standing(t);
-                        ui.label(RichText::new(&standing).text_style(theme::meta()).color(
-                            if core.ticket_urgent(t) {
-                                p.accent_2_text
-                            } else {
-                                p.n700
-                            },
-                        ))
-                        .on_hover_text(standing);
-                    });
-                    row.col(|ui| {
                         let label = ui.label(theme::meta_text(
                             ui,
                             super::cards::ago_ms(t.updated_ms, now),
@@ -488,25 +579,37 @@ fn ticket_table(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
                             label.on_hover_text(super::cards::at_local(t.updated_ms));
                         }
                     });
-                    row.col(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if core.ticket_waits(t) && theme::ghost(ui, "Answer").clicked() {
-                            open_ticket(cx, &t.id);
-                        }
-                        if parked(t)
-                            && theme::secondary(ui, "Resume")
-                                .on_hover_text(RESUME_HINT)
-                                .clicked()
-                        {
-                            cx.dispatch(AppAction::DispatchResume(t.id.clone()));
-                        }
-                        if theme::ghost_muted(ui, "Open").clicked() {
-                            open_ticket(cx, &t.id);
-                        }
-                    });
+                    ui.label(theme::meta_text(ui, core.ticket_standing(t)).color(color));
                 });
-            }
         });
+    }
+}
+
+/// Stage position, not an estimate of elapsed work. The text beside it
+/// names the stage even if the pipeline is too long to draw segment by segment.
+fn stage_meter(ui: &mut Ui, t: &TicketView) {
+    if t.stages.is_empty() || t.stages.len() > 16 {
+        return;
+    }
+    let p = theme::palette(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(58.0, 12.0), egui::Sense::hover());
+    #[allow(clippy::cast_precision_loss)]
+    let step = 60.0 / t.stages.len() as f32;
+    let mut x = rect.left();
+    for i in 0..t.stages.len() {
+        let color = match i.cmp(&t.stage) {
+            std::cmp::Ordering::Less => p.accent.gamma_multiply(0.55),
+            std::cmp::Ordering::Equal => p.accent,
+            std::cmp::Ordering::Greater => p.n300,
+        };
+        let mark = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - 2.0),
+            egui::vec2(step - 2.0, 4.0),
+        );
+        ui.painter().rect_filled(mark, 2.0, color);
+        x += step;
+    }
+    response.on_hover_text(t.stages.join(" › "));
 }
 
 /// Pop out, or raise the window the page already has.
@@ -564,7 +667,7 @@ fn question(cx: &mut DrawCtx<'_>, ui: &mut Ui, d: &DecisionView) {
         .question
         .split_once("\n\n")
         .unwrap_or((d.question.as_str(), ""));
-    ui.add(egui::Label::new(head).wrap());
+    ui.add(egui::Label::new(RichText::new(head).font(theme::reading())).wrap());
     if rest.trim().is_empty() {
         return;
     }
@@ -596,7 +699,9 @@ fn question(cx: &mut DrawCtx<'_>, ui: &mut Ui, d: &DecisionView) {
 /// Drops what the page kept for a decision once it is answered from a
 /// card: its note draft and its question's fold.
 pub(super) fn forget_decision(cx: &mut DrawCtx<'_>, d: &DecisionView) {
-    cx.state.dispatch_note_drafts.remove(&d.id);
+    cx.state
+        .dispatch_note_drafts
+        .remove(&(d.ticket.clone(), d.id.clone()));
     cx.state
         .dispatch_question_folds
         .remove(&format!("{}/{}", d.ticket, d.id));
@@ -616,13 +721,18 @@ pub(super) fn decision_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if with_ticket && let Some(t) = ticket {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(theme::strong_text(&t.project));
                     ui.label(theme::meta_text(ui, "·"));
                     if theme::ghost(ui, &title_of(t)).clicked() {
                         open_ticket(cx, &t.id);
                     }
-                    ui.label(theme::meta_text(ui, format!("· {} · {}", d.stage, d.name)));
+                    let stage = if d.stage == d.name {
+                        d.stage.clone()
+                    } else {
+                        format!("{} · {}", d.stage, d.name)
+                    };
+                    ui.label(theme::meta_text(ui, stage));
                 });
             } else {
                 ui.label(theme::meta_text(ui, format!("{} · {}", d.stage, d.name)));
@@ -759,7 +869,7 @@ fn card_note(cx: &mut DrawCtx<'_>, ui: &mut Ui, d: &DecisionView) -> Option<Stri
     let draft = cx
         .state
         .dispatch_note_drafts
-        .entry(d.id.clone())
+        .entry((d.ticket.clone(), d.id.clone()))
         .or_default();
     // An objection can run to paragraphs: two rows to start.
     let hint = if d.needs_note.is_empty() {
@@ -767,8 +877,10 @@ fn card_note(cx: &mut DrawCtx<'_>, ui: &mut Ui, d: &DecisionView) -> Option<Stri
     } else {
         format!("Note (needed for {})", d.needs_note.join(", "))
     };
+    ui.visuals_mut().text_edit_bg_color = Some(theme::palette(ui).bg);
     ui.add(
         egui::TextEdit::multiline(draft)
+            .id_salt(("decision-note", &d.ticket, &d.id))
             .hint_text(hint)
             .desired_rows(2)
             .desired_width(f32::INFINITY),
@@ -944,15 +1056,16 @@ fn console(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
 fn runner_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, tickets: usize) {
     let p = theme::palette(ui);
     let standing = cx.core.runner_standing();
+    let noun = if tickets == 1 { "ticket" } else { "tickets" };
     let text = match standing {
         RunnerStanding::Up { pid } => {
             let pid = pid.map(|pid| format!(" · pid {pid}")).unwrap_or_default();
-            format!("runner up{pid} · {tickets} ticket(s)")
+            format!("runner up{pid} · {tickets} {noun}")
         }
         RunnerStanding::Starting => "runner starting…".to_owned(),
         RunnerStanding::StartQueued => "starting after the old runner stops…".to_owned(),
         RunnerStanding::Stopping => "runner stopping…".to_owned(),
-        RunnerStanding::Outside => format!("runner up outside the app · {tickets} ticket(s)"),
+        RunnerStanding::Outside => format!("runner up outside the app · {tickets} {noun}"),
         RunnerStanding::Gone => "runner gone; showing its last status".to_owned(),
         RunnerStanding::Stopped => "runner stopped".to_owned(),
     };

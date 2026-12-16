@@ -455,7 +455,7 @@ pub fn ensure_editor<'a>(
 /// editor shows three lines of prompt above its row of controls with
 /// the speech-model row a fresh install shows (measured in
 /// `tests/ui.rs`); the user drags it afterwards.
-pub(super) const DEFAULT_HEIGHT: f32 = 156.0;
+pub(super) const DEFAULT_HEIGHT: f32 = 141.0;
 
 /// The message panel of an agent session: the Prompt Box editor alone,
 /// the prompt over its one compact row, so the conversation keeps the

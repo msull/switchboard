@@ -112,7 +112,24 @@ fn dispatch_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: bool) {
 
 /// The fixed head: the space menu, All sessions and Dispatch.
 fn head(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: bool) {
-    space_menu(cx, ui, compact);
+    ui.horizontal(|ui| {
+        if !compact {
+            // Two patch leads echo the application icon.
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+            let p = theme::palette(ui);
+            let painter = ui.painter();
+            for (start, end, color) in [(6.0, 17.0, p.accent), (18.0, 7.0, p.accent_2)] {
+                let a = rect.min + egui::vec2(4.0, start);
+                let b = rect.min + egui::vec2(20.0, end);
+                painter.line_segment([a, b], egui::Stroke::new(2.2, color));
+                for point in [a, b] {
+                    painter.circle_filled(point, 3.5, color);
+                    painter.circle_filled(point, 1.5, p.surface);
+                }
+            }
+        }
+        space_menu(cx, ui, compact);
+    });
     ui.add_space(14.0);
 
     let waiting = cx.core.waiting_count_in(cx.core.active_space());
@@ -379,7 +396,10 @@ fn working_set_rows(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: boo
         .map(|s| (s.id, s.name.clone(), cx.core.set_card_count(s), s.rule))
         .collect();
     for (id, name, count, rule) in &sets {
-        let response = row(
+        let tag = rule.map(|rule| match rule {
+            SetRule::Recent { .. } => "recent",
+        });
+        let response = row_with_tag(
             ui,
             &RowSpec {
                 text: name,
@@ -390,24 +410,10 @@ fn working_set_rows(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: boo
                 compact,
                 initial: &initial(name),
             },
+            tag,
         );
         if follow && *view == View::WorkingSet(*id) {
             response.scroll_to_me(None);
-        }
-        // A rule set is marked so it is not taken for one arranged by hand.
-        if let Some(rule) = rule
-            && !compact
-        {
-            let tag = match rule {
-                SetRule::Recent { .. } => "recent",
-            };
-            ui.painter().text(
-                response.rect.right_center() - egui::vec2(8.0, 0.0),
-                Align2::RIGHT_CENTER,
-                tag,
-                FontId::new(11.0, egui::FontFamily::Proportional),
-                p.n600,
-            );
         }
         if response.on_hover_text(name).clicked() {
             cx.dispatch(AppAction::ShowWorkingSet(*id));
@@ -568,7 +574,7 @@ fn bottom(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: bool) {
         )
         .on_hover_text("Another Switchboard holds the store lock; changes are not saved");
     }
-    super::switcher::settings_menu(cx, ui, &settings, compact);
+    super::switcher::settings_button(cx, ui, compact);
     if let Some((label, hover, action)) = super::updates::rail_item(cx.core)
         && bottom_item(ui, label, "↑", compact)
             .on_hover_text(hover)
@@ -647,7 +653,7 @@ struct RowSpec<'a> {
     selected: bool,
     /// Nothing runs here: the name in neutral-700.
     muted: bool,
-    /// Sessions waiting on you: a magenta count at the right.
+    /// Sessions waiting on you: a coral count at the right.
     count: usize,
     compact: bool,
     /// What stands for the text when compact.
@@ -659,6 +665,10 @@ struct RowSpec<'a> {
 /// and semibold the design asks for. It reports itself as a button so
 /// tests and screen readers find it by its text.
 fn row(ui: &mut Ui, spec: &RowSpec<'_>) -> Response {
+    row_with_tag(ui, spec, None)
+}
+
+fn row_with_tag(ui: &mut Ui, spec: &RowSpec<'_>, tag: Option<&str>) -> Response {
     let p = theme::palette(ui);
     let width = ui.available_width();
     let height = if spec.compact { 44.0 } else { 28.0 };
@@ -674,9 +684,17 @@ fn row(ui: &mut Ui, spec: &RowSpec<'_>) -> Response {
     });
     let painter = ui.painter();
     if spec.selected {
-        painter.rect_filled(rect, 2.0, p.bg);
+        painter.rect_filled(rect, 6.0, p.accent_fill);
+        painter.rect_filled(
+            egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(1.0, 0.0),
+                egui::vec2(2.0, 15.0),
+            ),
+            1.0,
+            p.accent,
+        );
     } else if response.hovered() {
-        painter.rect_filled(rect, 2.0, p.text_alpha(0.07));
+        painter.rect_filled(rect, 6.0, p.text_alpha(0.07));
     }
     let color = if spec.selected {
         p.accent_text
@@ -723,23 +741,50 @@ fn row(ui: &mut Ui, spec: &RowSpec<'_>) -> Response {
         dot(painter, egui::pos2(x + 3.5, rect.center().y), 7.0, state, p);
         x += 16.0;
     }
-    painter.text(
-        egui::pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        spec.text,
-        font,
+    let right = row_badges(painter, rect, tag, spec.count, p);
+    let mut job = egui::text::LayoutJob::simple_singleline(spec.text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(1.0));
+    let name = painter.layout_job(job);
+    painter.galley(
+        egui::pos2(x, rect.center().y - name.size().y / 2.0),
+        name,
         color,
     );
-    if spec.count > 0 {
-        painter.text(
-            egui::pos2(rect.right() - 8.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            spec.count.to_string(),
-            FontId::new(12.0, egui::FontFamily::Proportional),
-            p.accent_2_text,
-        );
-    }
     response
+}
+
+/// Paint the suffixes and return the space left for the row label.
+fn row_badges(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tag: Option<&str>,
+    count: usize,
+    p: &theme::Palette,
+) -> f32 {
+    let mut right = rect.right() - 8.0;
+    if let Some(tag) = tag {
+        let bounds = painter.text(
+            rect.right_center() - egui::vec2(8.0, 0.0),
+            Align2::RIGHT_CENTER,
+            tag,
+            FontId::proportional(11.0),
+            p.n600,
+        );
+        right = bounds.left() - 6.0;
+    }
+    if count > 0 {
+        let count =
+            painter.layout_no_wrap(count.to_string(), FontId::monospace(12.0), p.accent_2_text);
+        let width = count.size().x + 12.0;
+        let badge = egui::Rect::from_center_size(
+            egui::pos2(right - width / 2.0, rect.center().y),
+            egui::vec2(width, 18.0),
+        );
+        painter.rect_filled(badge, 9.0, p.accent_2.gamma_multiply(0.14));
+        painter.galley(badge.center() - count.size() * 0.5, count, p.accent_2_text);
+        right = badge.left() - 4.0;
+    }
+    right
 }
 
 fn dot(

@@ -232,12 +232,15 @@ pub(super) fn draw_text(
 /// Prose stops here, however wide the window.
 pub(super) const MAX_READING_WIDTH: f32 = 860.0;
 
-/// Give Markdown the design's colors: cyan links, a dark code block on
+/// Give Markdown the design's colors: teal links, a dark code block on
 /// both themes, inline code on a neutral tint. The viewer reads these
 /// from the egui style, and the change is scoped to `ui` (a style set
 /// on a `Ui` lives only as long as that `Ui`), so nothing else on
 /// screen shifts.
 pub fn markdown_style(ui: &mut Ui) {
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Body, theme::reading());
     let p = theme::palette(ui);
     let visuals = &mut ui.style_mut().visuals;
     visuals.hyperlink_color = p.accent_text;

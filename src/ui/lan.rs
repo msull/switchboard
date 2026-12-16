@@ -1,5 +1,5 @@
 //! The local network notice: a toast in the main window, a button in
-//! the Settings menu while there is a finding, and the dialog both
+//! the Settings window while there is a finding, and the dialog both
 //! open. The words are the core's (`AppCore::lan_lines`); this only
 //! draws them. For a server that outlived its app the dialog opens the
 //! restart confirmation, which alone dispatches the restart.
@@ -36,7 +36,7 @@ pub fn toast(cx: &mut DrawCtx<'_>, ui: &mut Ui, text: &str) {
         });
 }
 
-/// "Local network…" in the Settings menu, while there is a finding,
+/// "Local network…" in the Settings window, while there is a finding,
 /// dismissed or not.
 pub fn settings_button(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     if cx.core.lan_finding().is_none() {
