@@ -3484,6 +3484,10 @@ fn open_at_end(harness: &mut Harness<'static, SwitchboardApp>, id: RecordId, las
     assert!(!answer_in_view(harness, 1), "not at the start");
 }
 
+/// Steps after which a read held since before the first says "Updating…":
+/// a step is 0.25 s of input time and the word waits for one second.
+const READ_LONG: usize = 6;
+
 #[test]
 fn returning_to_a_session_whose_transcript_changed_while_away_shows_the_new_end() {
     let transcripts = FakeTranscripts::with(long_conversation(30));
@@ -3495,7 +3499,7 @@ fn returning_to_a_session_whose_transcript_changed_while_away_shows_the_new_end(
     transcripts.set(Some(long_conversation(31)));
     // Only a return, no poll: coming back is what starts the read.
     harness.state_mut().dispatch(AppAction::ShowSession(id));
-    harness.run_steps(2);
+    harness.run_steps(READ_LONG);
     harness.get_by_label("Updating…");
     assert!(answer_in_view(&harness, 30), "the old copy stays up");
     assert!(harness.query_by_label("answer 31").is_none());
@@ -3597,7 +3601,7 @@ fn scrolling_during_a_load_is_kept() {
     transcripts.hold();
     transcripts.set(Some(long_conversation(32)));
     harness.state_mut().dispatch(AppAction::ShowSession(id));
-    harness.run_steps(2);
+    harness.run_steps(READ_LONG);
     harness.get_by_label("Updating…");
     assert!(answer_in_view(&harness, 30));
     scroll_up(&mut harness);
@@ -3607,6 +3611,329 @@ fn scrolling_during_a_load_is_kept() {
     harness.run_steps(2);
     assert!(harness.query_by_label("Updating…").is_none(), "landed");
     assert!(!answer_in_view(&harness, 32), "not pulled back to the end");
+}
+
+// --- the conversation's meta row
+
+/// Turns that wrap, under counts long enough to truncate in a window 1100
+/// wide, with Claude's own `title`.
+fn wrapping_conversation(title: Option<&str>) -> Conversation {
+    let long = "a sentence long enough to wrap in any column of the view, said again. ";
+    let mut c = long_conversation(6);
+    for turn in &mut c.turns {
+        turn.user = format!("prompt {}: {}", turn.n, long.repeat(3));
+        turn.final_text = format!("answer {}: {}", turn.n, long.repeat(4));
+    }
+    let usage = Usage {
+        input: 81_000,
+        output: 123_456,
+        cache_read: 45_600_000,
+        ..Usage::default()
+    };
+    Conversation {
+        title: title.map(str::to_owned),
+        model: Some("claude-fable-5-1".into()),
+        version: Some("2.1.263".into()),
+        branch: Some("a-feature-branch-with-a-rather-long-name".into()),
+        start: Some(at(0)),
+        end: Some(at(7000)),
+        usage,
+        models: BTreeMap::from([
+            ("claude-fable-5-1".to_owned(), usage),
+            ("claude-haiku-5-5".to_owned(), usage),
+        ]),
+        last_usage: Some(Usage {
+            input: 81_000,
+            ..Usage::default()
+        }),
+        ..c
+    }
+}
+
+const CLAUDES_TITLE: &str =
+    "a title of Claude's own that runs on for far longer than the column beside the counts";
+
+/// The titles the meta row is checked with: none, a short one, a long one.
+const TITLES: [Option<&str>; 3] = [None, Some("tidy-up"), Some(CLAUDES_TITLE)];
+
+/// Where the turns and the meta row's standing parts are, each with the
+/// text it was found by.
+fn conversation_rects(
+    harness: &Harness<'static, SwitchboardApp>,
+) -> Vec<(&'static str, egui::Rect)> {
+    let rects: Vec<_> = ["prompt ", "answer ", " turns", "Claude: "]
+        .into_iter()
+        .flat_map(|part| {
+            harness
+                .query_all_by_label_contains(part)
+                .map(move |n| (part, n.rect()))
+        })
+        .collect();
+    let count = |part: &str| rects.iter().filter(|(p, _)| *p == part).count();
+    assert_eq!((count("prompt "), count("answer ")), (6, 6), "{rects:?}");
+    rects
+}
+
+/// The right edge of the conversation's column: the bar of the pane
+/// beside it, or the window's edge less the page's margin, which is the
+/// one between the rail's handle and the page on its left.
+fn column_right(harness: &Harness<'static, SwitchboardApp>) -> f32 {
+    let left = harness.get_by_label_contains(" turns").rect().left();
+    let bars: Vec<egui::Rect> = harness
+        .query_all_by_role(Role::Splitter)
+        .map(|n| n.rect())
+        .filter(|r| r.height() > r.width())
+        .collect();
+    let beside = bars.iter().map(egui::Rect::left).filter(|x| *x > left);
+    let rail = bars
+        .iter()
+        .map(|r| r.center().x)
+        .reduce(f32::min)
+        .expect("the rail's handle");
+    beside
+        .reduce(f32::min)
+        .unwrap_or(harness.ctx.content_rect().right() - (left - rail))
+}
+
+/// Every part of the meta row that is drawn ends inside the column.
+fn assert_meta_inside(harness: &Harness<'static, SwitchboardApp>, at: &str) {
+    let edge = column_right(harness);
+    for part in [" turns", "Claude: ", "Updating…"] {
+        for node in harness.query_all_by_label_contains(part) {
+            let rect = node.rect();
+            assert!(
+                rect.right() <= edge + 0.5,
+                "{at}: {part:?} at {rect:?} passes {edge}"
+            );
+        }
+    }
+}
+
+/// Hold a read of the session on screen, let it run past the delay and
+/// land: nothing moves on the way. Whether "Updating…" showed.
+fn hold_a_read(harness: &mut Harness<'static, SwitchboardApp>, id: RecordId, at: &str) -> bool {
+    let rest = conversation_rects(harness);
+    assert_meta_inside(harness, at);
+    assert!(harness.state_mut().conversations.begin_read(id));
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Updating…").is_none(), "{at}");
+    assert_eq!(conversation_rects(harness), rest, "{at}: held");
+    harness.run_steps(READ_LONG);
+    let shown = harness.query_by_label("Updating…").is_some();
+    assert_eq!(conversation_rects(harness), rest, "{at}: held long");
+    assert_meta_inside(harness, at);
+    harness.state_mut().conversations.finish_read(id);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Updating…").is_none(), "{at}");
+    assert_eq!(conversation_rects(harness), rest, "{at}: landed");
+    shown
+}
+
+/// Show `title`'s conversation: the new version is read, and settles.
+fn load_titled(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    transcripts: &FakeTranscripts,
+    title: Option<&str>,
+) {
+    // Any read of the version before is out of the way first.
+    harness.state_mut().poll_now();
+    transcripts.set(Some(wrapping_conversation(title)));
+    harness.state_mut().poll_now();
+    harness.run_steps(4);
+}
+
+/// The first prompt's left edge and width, which the column decides.
+fn prompt_span(harness: &Harness<'static, SwitchboardApp>) -> (f32, f32) {
+    let rect = harness.get_by_label_contains("prompt 1:").rect();
+    (rect.left(), rect.width())
+}
+
+#[test]
+fn a_held_read_moves_nothing_and_its_word_stays_in_the_column() {
+    let transcripts = FakeTranscripts::default();
+    let (mut harness, _, id) = long_session(&transcripts);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    for width in [760.0, 900.0, 1000.0, 1100.0] {
+        harness.set_size(egui::vec2(width, 900.0));
+        let mut untitled = None;
+        for title in TITLES {
+            load_titled(&mut harness, &transcripts, title);
+            let at = format!("{width} wide, title {title:?}");
+            assert!(hold_a_read(&mut harness, id, &at), "{at}: no word");
+            // Nor does a title change the column.
+            let span = prompt_span(&harness);
+            assert_eq!(*untitled.get_or_insert(span), span, "{at}");
+            assert_eq!(
+                harness.query_by_label_contains("Claude: ").is_some(),
+                title.is_some(),
+                "{at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_held_read_moves_nothing_beside_a_side_pane() {
+    let transcripts = FakeTranscripts::default();
+    let (mut harness, _, id) = long_session(&transcripts);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    session_pane_with(
+        &mut harness,
+        id,
+        switchboard::core::PaneSlot::Right,
+        switchboard::core::PaneContent::Edited,
+    );
+    for width in [1000.0, 1100.0] {
+        harness.set_size(egui::vec2(width, 900.0));
+        let mut untitled = None;
+        for title in TITLES {
+            load_titled(&mut harness, &transcripts, title);
+            let at = format!("{width} wide, title {title:?}");
+            let bar = harness.get_by_label("Resize right pane").rect();
+            assert!(column_right(&harness) <= bar.right(), "{at}");
+            assert!(hold_a_read(&mut harness, id, &at), "{at}: no word");
+            let span = prompt_span(&harness);
+            assert_eq!(*untitled.get_or_insert(span), span, "{at}");
+        }
+    }
+}
+
+#[test]
+fn a_held_read_moves_nothing_in_the_narrowest_carousel_card() {
+    use switchboard::core::PaneSlot;
+    let transcripts = FakeTranscripts::default();
+    let (mut harness, ids, _) = long_session(&transcripts);
+    let (set, id, _) = carousel_of_two(&mut harness, &ids);
+    for slot in [PaneSlot::Left, PaneSlot::Right] {
+        harness
+            .state_mut()
+            .dispatch(AppAction::TogglePane { set, slot });
+        harness.state_mut().dispatch(AppAction::SetCarouselBar {
+            set,
+            slot,
+            permille: 500,
+        });
+    }
+    harness.run_steps(2);
+    let mut untitled = None;
+    for title in TITLES {
+        load_titled(&mut harness, &transcripts, title);
+        let left = harness.get_by_label("Resize left pane").rect();
+        let right = harness.get_by_label("Resize right pane").rect();
+        let card = right.center().x - left.center().x - switchboard::core::carousel::BAR;
+        assert!(
+            (card - switchboard::core::carousel::MIN_CARD).abs() < 1.0,
+            "{card}"
+        );
+        let at = format!("a card of {card}, title {title:?}");
+        assert!(hold_a_read(&mut harness, id, &at), "{at}: no word");
+        let span = prompt_span(&harness);
+        assert_eq!(*untitled.get_or_insert(span), span, "{at}");
+    }
+}
+
+#[test]
+fn a_held_read_moves_nothing_in_the_narrowest_pane() {
+    let transcripts = FakeTranscripts::default();
+    let (mut harness, ids, id) = long_session(&transcripts);
+    let slot = switchboard::core::PaneSlot::Left;
+    harness
+        .state_mut()
+        .dispatch(AppAction::ShowSession(ids.agent));
+    session_pane_with(
+        &mut harness,
+        ids.agent,
+        slot,
+        switchboard::core::PaneContent::Session(id),
+    );
+    harness
+        .state_mut()
+        .dispatch(AppAction::SetSessionBar { slot, permille: 0 });
+    let mut untitled = None;
+    for title in TITLES {
+        load_titled(&mut harness, &transcripts, title);
+        let at = format!("the narrowest pane, title {title:?}");
+        assert!(!hold_a_read(&mut harness, id, &at), "{at}: no room");
+        assert!(
+            harness.query_by_label_contains("Claude: ").is_none(),
+            "{at}"
+        );
+        let span = prompt_span(&harness);
+        assert!(
+            span.1 <= switchboard::core::carousel::MIN_PANE,
+            "{at}: {span:?}"
+        );
+        assert_eq!(*untitled.get_or_insert(span), span, "{at}");
+    }
+}
+
+#[test]
+fn updating_shows_only_for_a_read_that_lasts() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    let shown =
+        |harness: &Harness<'static, SwitchboardApp>| harness.query_by_label("Updating…").is_some();
+    harness.state_mut().conversations.begin_read(id);
+    harness.run_steps(2);
+    assert!(!shown(&harness), "half a second");
+    harness.run_steps(READ_LONG - 2);
+    assert!(shown(&harness), "past a second");
+    // A read that lands and starts again between two frames is one spell.
+    harness.state_mut().conversations.finish_read(id);
+    harness.state_mut().conversations.begin_read(id);
+    harness.run_steps(1);
+    assert!(shown(&harness), "the same spell");
+    harness.state_mut().conversations.finish_read(id);
+    harness.run_steps(1);
+    assert!(!shown(&harness));
+    harness.state_mut().conversations.begin_read(id);
+    harness.run_steps(2);
+    assert!(!shown(&harness), "a spell of its own");
+    harness.state_mut().conversations.finish_read(id);
+    // Timed from the read's start, not from when its session was shown.
+    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+    harness.run_steps(2);
+    harness.state_mut().conversations.begin_read(id);
+    harness.run_steps(READ_LONG);
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    harness.run_steps(2);
+    assert!(shown(&harness), "held while the board was up");
+    harness.state_mut().conversations.finish_read(id);
+}
+
+/// The area's offset moves to a new end only after the frame that drew
+/// it, so that frame has to ask for the next.
+#[test]
+fn a_landing_asks_for_the_frame_that_scrolls_to_the_new_end() {
+    let transcripts = FakeTranscripts::with(long_conversation(30));
+    let (mut harness, ids, id) = long_session(&transcripts);
+    open_at_end(&mut harness, id, 30);
+    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+    harness.run_steps(2);
+    transcripts.hold();
+    transcripts.set(Some(long_conversation(32)));
+    harness.state_mut().dispatch(AppAction::ShowSession(id));
+    // Long enough for what coming back animates to end, which asks for
+    // frames of its own.
+    harness.run_steps(READ_LONG);
+    assert!(harness.state().conversations.is_reading(id));
+    let delay = |harness: &Harness<'static, SwitchboardApp>| {
+        harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    assert!(delay(&harness) > Duration::ZERO, "settled");
+    transcripts.release();
+    // The frames take the answer, as in the app: `poll_now` would also
+    // queue host work, whose reply asks for a frame of its own.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while harness.state().conversations.is_reading(id) {
+        assert!(Instant::now() < deadline, "the read never answered");
+        std::thread::yield_now();
+        harness.run_steps(1);
+    }
+    assert_eq!(delay(&harness), Duration::ZERO);
+    harness.run_steps(1);
+    assert!(answer_in_view(&harness, 32), "at the new end");
 }
 
 #[test]

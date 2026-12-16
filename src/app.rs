@@ -418,12 +418,22 @@ struct ConversationDone {
 struct ConversationReads {
     tx: std::sync::mpsc::Sender<ConversationDone>,
     rx: std::sync::mpsc::Receiver<ConversationDone>,
+    /// A read answered since the last `logic`, which asks for one more
+    /// frame: egui moves a stuck-to-end scroll offset only after the
+    /// content is drawn and requests no repaint for it, so the new end
+    /// would otherwise wait for the next poll. A flag, because
+    /// `await_conversations` lands reads with no `Context` at hand.
+    landed: bool,
 }
 
 impl Default for ConversationReads {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            landed: false,
+        }
     }
 }
 
@@ -1482,6 +1492,26 @@ impl SwitchboardApp {
         }
     }
 
+    /// Time each session's spell of reading, for the "Updating…" of its
+    /// conversation. Runs at the end of `logic`, so a read that lands and
+    /// is started again by the same pass is one spell and keeps its start.
+    ///
+    /// A hidden window runs `logic` without an egui pass, and the input
+    /// time is then still that of the last pass: a spell stamped with it
+    /// would look old the moment the window came back. Such a read is
+    /// stamped on the first visible pass instead.
+    fn time_reads(&mut self, ctx: &egui::Context, visible: bool) {
+        let conversations = &self.conversations;
+        let since = &mut self.ui_state.reading_since;
+        since.retain(|id, _| conversations.is_reading(*id));
+        if visible {
+            let now = ctx.input(|i| i.time);
+            for id in conversations.reading() {
+                since.entry(id).or_insert(now);
+            }
+        }
+    }
+
     /// One read's answer. The record's handle may have moved during the
     /// read (a `/clear`, a discard), and then the answer is of a file the
     /// session has left: it is dropped and the current one read.
@@ -1498,6 +1528,7 @@ impl SwitchboardApp {
             self.refresh_conversation(id);
             return;
         }
+        self.conversation_reads.landed = true;
         match result {
             Ok(conversation) => {
                 file_refs::keep_only(&mut self.ui_state.file_links, id, Some(&conversation));
@@ -2123,7 +2154,11 @@ impl eframe::App for SwitchboardApp {
                 self.badge = Some(waiting);
             }
         }
+        if std::mem::take(&mut self.conversation_reads.landed) {
+            ctx.request_repaint();
+        }
         // After the pump, whose tick can start a read.
+        self.time_reads(ctx, visible);
         if self.conversations.any_reading() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

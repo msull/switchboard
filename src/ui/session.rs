@@ -896,6 +896,12 @@ fn terminal_panel(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
         });
 }
 
+/// How long, in seconds, a session's transcript is read before its
+/// conversation says "Updating…": an agent at work changes the file at
+/// every tool call, and a word that came and went with each read would
+/// only blink.
+const UPDATING_AFTER: f64 = 1.0;
+
 /// The conversation when the transcript is readable, otherwise the
 /// pointer to the terminal and the pane snapshot. Fills what is left.
 fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
@@ -921,6 +927,7 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
         markdown,
         file_links,
         snapshots,
+        reading_since,
         raw_message,
         message_links,
         in_popout,
@@ -940,6 +947,9 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
         no_conversation(ui, record, conversations.error(record.id), snapshot);
         return;
     };
+    let updating = reading_since
+        .get(&record.id)
+        .is_some_and(|since| ui.input(|i| i.time) - since >= UPDATING_AFTER);
     // Just opened in this window, or a message just sent (which forgets
     // the session was drawn): the end is what the user came for.
     let opened = conversation_was.get(&window) != Some(&record.id);
@@ -952,7 +962,7 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
             expand: expand_activity,
             expand_applied,
             opened,
-            updating: conversations.is_reading(record.id),
+            updating,
             nudge,
             jump,
         },
@@ -1255,8 +1265,8 @@ struct Toggles<'a> {
     /// The first frame of this conversation in its window: scroll to
     /// the end, whatever the scroll of the one shown before.
     opened: bool,
-    /// A read of this transcript is running, so the copy shown may be
-    /// behind the file.
+    /// A read of this transcript has run for [`UPDATING_AFTER`], so the
+    /// copy shown may be behind the file.
     updating: bool,
     /// How far the controller's stick scrolls the conversation this
     /// frame, in the main window only: the controller has no window.
@@ -1274,7 +1284,8 @@ struct Toggles<'a> {
 /// snapshot folded away at the end. Claude Code's own name for the
 /// conversation (`/rename`) is shown only when it differs from the
 /// record's name, marked as Claude's, so a rename in Switchboard does
-/// not leave the old name sitting under the new one.
+/// not leave the old name sitting under the new one; in a narrow column
+/// it gives way to the rest of the line.
 fn conversation_view(
     ui: &mut Ui,
     name: &str,
@@ -1291,28 +1302,7 @@ fn conversation_view(
         nudge,
         jump,
     } = toggles;
-    let p = theme::palette(ui);
-    // Both labels truncate: a row that cannot shrink would widen the
-    // conversation under the side panel.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add(
-            egui::Label::new(theme::meta_text(ui, meta_line(conversation)).color(p.n700))
-                .truncate(),
-        );
-        if let Some(title) = conversation.title.as_deref().filter(|t| *t != name) {
-            ui.label(theme::meta_text(ui, "·"));
-            ui.add(egui::Label::new(theme::meta_text(ui, format!("Claude: {title}"))).truncate())
-                .on_hover_text(
-                    "The conversation's name inside Claude Code (/rename); Rename above \
-                 changes only Switchboard's name for the session",
-                );
-        }
-        if updating {
-            ui.label(theme::meta_text(ui, "·"));
-            ui.label(theme::meta_text(ui, "Updating…"));
-        }
-    });
+    meta_row(ui, name, conversation, updating);
     ui.add_space(2.0);
     // Push the toggle into every section only on the frame it changes,
     // so single sections can still be opened and closed by hand.
@@ -1338,6 +1328,86 @@ fn conversation_view(
             if jump == Some(i) {
                 ui.scroll_to_rect(block.response.rect, Some(egui::Align::Min));
             }
+        }
+    });
+}
+
+/// The width the counts keep while Claude's title truncates beside them.
+const COUNTS_FLOOR: f32 = 135.0;
+/// The least of a truncated title worth drawing.
+const TITLE_FLOOR: f32 = 80.0;
+/// The space between two parts of the header line.
+const META_GAP: f32 = 6.0;
+
+/// The header line over the turns: the counts, Claude's own title when it
+/// differs from `name`, and "Updating…" at the end. The parts are measured
+/// and the column's width shared out among them, because anything past the
+/// edge widens the whole conversation under it. A truncating label still
+/// takes the width of its ellipsis when it has no room, so what does not
+/// fit is left out: the title first, then "Updating…". Room for
+/// "Updating…" is kept whether or not it shows, so its coming and going
+/// changes no other part.
+fn meta_row(ui: &mut Ui, name: &str, conversation: &Conversation, updating: bool) {
+    let p = theme::palette(ui);
+    let counts = meta_line(conversation);
+    let title = conversation
+        .title
+        .as_deref()
+        .filter(|t| *t != name)
+        .map(|t| format!("Claude: {t}"));
+    let font = theme::meta().resolve(ui.style());
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), p.text)
+            .size()
+            .x
+            .ceil()
+    };
+    let counts_w = width(&counts);
+    let title_w = title.as_deref().map(width);
+    let dot_w = width("·");
+    let word_w = width("Updating…");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = META_GAP;
+        // A part after the counts costs its dot and the gaps around it.
+        let dot = dot_w + 2.0 * META_GAP;
+        let word = dot + word_w;
+        let available = ui.available_width();
+        let counts_min = counts_w.min(COUNTS_FLOOR);
+        let word_fits = available - word >= counts_min;
+        let rest = if word_fits {
+            available - word
+        } else {
+            available
+        };
+        // The counts' width beside the title, when the title is drawn.
+        let beside = title_w.filter(|_| word_fits).and_then(|title_w| {
+            let counts_room = (rest - dot - title_w).max(counts_min).min(counts_w);
+            let title_room = rest - dot - counts_room;
+            (title_room >= TITLE_FLOOR.min(title_w)).then_some(counts_room)
+        });
+        let before = ui.cursor().left();
+        ui.scope(|ui| {
+            ui.set_max_width(beside.unwrap_or(rest));
+            ui.add(egui::Label::new(theme::meta_text(ui, counts).color(p.n700)).truncate());
+        });
+        if let (Some(title), Some(_)) = (title, beside) {
+            // A truncated line ends at a whole letter, so the counts can
+            // leave a little more than was planned.
+            let used = ui.cursor().left() - META_GAP - before;
+            ui.label(theme::meta_text(ui, "·"));
+            ui.scope(|ui| {
+                ui.set_max_width(rest - dot - used);
+                ui.add(egui::Label::new(theme::meta_text(ui, title)).truncate())
+                    .on_hover_text(
+                        "The conversation's name inside Claude Code (/rename); Rename above \
+                         changes only Switchboard's name for the session",
+                    );
+            });
+        }
+        if updating && word_fits {
+            ui.label(theme::meta_text(ui, "·"));
+            ui.label(theme::meta_text(ui, "Updating…"));
         }
     });
 }

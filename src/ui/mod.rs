@@ -95,6 +95,10 @@ pub struct UiState {
     /// Screen snapshots per session, filled by the app; shown read-only
     /// for agent sessions and for sessions that are not running.
     pub snapshots: HashMap<RecordId, String>,
+    /// The egui input time, in seconds, at which each session's unbroken
+    /// spell of transcript reading began. Kept by the app's `logic`; the
+    /// conversation's "Updating…" waits on it.
+    pub reading_since: HashMap<RecordId, f64>,
     /// Agent messages with the file paths they name made links, by
     /// record and message text; pruned when the conversation is re-read.
     pub file_links: crate::core::file_refs::Cache,
@@ -405,6 +409,7 @@ impl Default for UiState {
             log_file: None,
             captions: HashMap::new(),
             snapshots: HashMap::new(),
+            reading_since: HashMap::new(),
             expand_activity: false,
             expand_applied: None,
             terminal_open: false,
