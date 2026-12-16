@@ -29,6 +29,7 @@ use crate::adapters::files::{self, FileError};
 use crate::adapters::remote::RemoteReply;
 use crate::adapters::scrollback;
 use crate::core::file_refs;
+use crate::core::items::{ITEMS_BODY_BUDGET, fit_items_reply};
 use crate::core::model::{EnvSet, EnvVar, ProjectEnv};
 use crate::core::{ProjectId, RecordId, ResumeHandle, resolve_sets};
 use crate::ports::changes::{BaseKind, DiffBody, FileDiff, FileStatus, LineKind, WorkingChanges};
@@ -902,6 +903,18 @@ impl Cache {
         }
         let mut body = value.clone();
         mask_json(&mut body, policy);
+        // After masking, which can lengthen text and must see each value
+        // whole. The entry below holds an unfitted body too, so it is
+        // logged once and not at every read.
+        if let ContentKey::StandingItems(_) = key
+            && !fit_items_reply(&mut body, ITEMS_BODY_BUDGET)
+        {
+            log::warn!(
+                "{} {}: the items are over the budget and do not read back, so they are not fitted",
+                key.kind(),
+                key.log_id()
+            );
+        }
         self.tickets.insert(
             key.clone(),
             TextEntry {
@@ -2019,6 +2032,46 @@ mod tests {
         assert_eq!(percent_decoded("cut%2"), None);
         assert_eq!(percent_decoded("%zz"), None);
         assert_eq!(percent_decoded("%ff"), None);
+    }
+
+    /// Items over the budget that do not read back are passed on masked
+    /// and whole, for the cap check to refuse, never as a shorter list.
+    #[test]
+    fn standing_items_that_do_not_read_back_are_passed_on_whole() {
+        let policy = Policy::new(vec![("TOKEN".into(), "s3cr3t".into())]);
+        let mut cache = Cache::new(
+            Arc::new(crate::adapters::fakes::FakeSecrets::default()),
+            Arc::new(crate::adapters::fakes::FakeWorking::at(
+                std::path::Path::new("/"),
+                "abc",
+            )),
+        );
+        let key = ContentKey::StandingItems("ops".into());
+        let long = "x".repeat(ITEMS_BODY_BUDGET);
+        let value = |title: serde_json::Value| {
+            serde_json::json!({"agent": "ops", "items": [
+                {"key": "D1", "state": "done", "title": "t", "opened_ms": 1, "closed_ms": 2,
+                 "detail": long},
+                {"key": "D2", "state": "waiting", "title": title, "opened_ms": 1,
+                 "body": "s3cr3t"},
+            ]})
+        };
+        let bad = value(serde_json::json!(7));
+        let mut masked = bad.clone();
+        masked["items"][1]["body"] = serde_json::json!("<TOKEN>");
+        // The second read is the cached one.
+        for _ in 0..2 {
+            let (_, body) = cache.ticket_text(&key, &bad, &policy).unwrap();
+            assert!(body == masked, "the body moved");
+        }
+        // The same items readable are fitted; under another key they are not.
+        let good = value(serde_json::json!("t"));
+        let (_, body) = cache.ticket_text(&key, &good, &policy).unwrap();
+        assert_eq!(body["closed_left_out"], 1);
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
+        let other = ContentKey::TicketText(None, TicketPart::List);
+        let (_, body) = cache.ticket_text(&other, &good, &policy).unwrap();
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]

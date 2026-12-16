@@ -17800,6 +17800,232 @@ mod items {
         assert!(core.closed_items("nobody", 2).is_empty());
     }
 
+    mod reply_fit {
+        use crate::core::items::{ITEMS_BODY_BUDGET, fit_items_reply};
+        use serde_json::{Value, json};
+        use switchboard_control::{ItemHistoryView, ItemOptionView, ItemView};
+
+        /// An item closed at `closed_ms`, or open, with two history lines.
+        fn item(key: &str, closed_ms: Option<u64>, body: &str, detail: &str) -> ItemView {
+            let line = |at_ms: u64, text: &str| ItemHistoryView {
+                at_ms,
+                kind: "note".into(),
+                text: text.into(),
+            };
+            ItemView {
+                key: key.into(),
+                parent: None,
+                state: if closed_ms.is_some() {
+                    "done"
+                } else {
+                    "needs_answer"
+                }
+                .into(),
+                title: format!("{key} \"title\""),
+                body: body.into(),
+                options: vec![ItemOptionView {
+                    word: "go".into(),
+                    consequence: "it goes".into(),
+                    recommended: true,
+                }],
+                waits_on: None,
+                due: false,
+                answer: None,
+                history: vec![line(1, &"h".repeat(300)), line(9, &"i".repeat(300))],
+                links: vec![],
+                opened_ms: 1,
+                closed_ms,
+                detail: detail.into(),
+                detail_left_out: 0,
+                history_left_out: 0,
+                detail_shortened: 0,
+                body_shortened: 0,
+            }
+        }
+
+        fn reply(items: &[ItemView]) -> Value {
+            json!({"agent": "ops", "version": 3, "items": items})
+        }
+
+        fn size(value: &Value) -> usize {
+            value.to_string().len()
+        }
+
+        fn items(body: &Value) -> Vec<ItemView> {
+            serde_json::from_value(body["items"].clone()).unwrap()
+        }
+
+        /// The fit of `of` at `budget`, checked to be within it.
+        fn fitted(of: &[ItemView], budget: usize) -> (Value, Vec<ItemView>) {
+            let mut body = reply(of);
+            assert!(fit_items_reply(&mut body, budget));
+            assert!(size(&body) <= budget, "{} over {budget}", size(&body));
+            let items = items(&body);
+            (body, items)
+        }
+
+        /// Multi-byte, quoted and control characters, which serialize
+        /// longer than they read.
+        fn awkward(n: usize) -> String {
+            "é\"漢\\\n\u{1}\u{7f}🦀\t".repeat(n)
+        }
+
+        #[test]
+        fn a_reply_within_the_budget_is_not_touched() {
+            let before = reply(&[
+                item("D1", Some(5), "b", "d"),
+                item("D2", None, "b", &awkward(50)),
+            ]);
+            let mut body = before.clone();
+            assert!(fit_items_reply(&mut body, size(&before)));
+            assert_eq!(body.to_string(), before.to_string());
+            assert!(fit_items_reply(&mut body, ITEMS_BODY_BUDGET));
+            assert_eq!(body.to_string(), before.to_string());
+        }
+
+        #[test]
+        fn over_it_the_oldest_closed_go_first_and_are_counted() {
+            let long = awkward(50);
+            let mut all = vec![
+                item("D1", Some(30), "b", &long),
+                item("D2", None, "b", &long),
+                item("D3", Some(10), "b", &long),
+                item("D4", Some(20), "b", &long),
+                item("D5", None, "b", &long),
+            ];
+            // Masking can rewrite a state, which must not move an item
+            // between open and closed.
+            all[1].state = "<A>".into();
+            all[2].state = "needs_answer".into();
+            let whole = size(&reply(&all));
+            let (body, kept) = fitted(&all, whole - 1);
+            assert_eq!(body["closed_left_out"], 1);
+            assert_eq!(
+                kept,
+                [
+                    all[0].clone(),
+                    all[1].clone(),
+                    all[3].clone(),
+                    all[4].clone()
+                ]
+            );
+            // One more item's worth over, the next oldest goes too.
+            let one = serde_json::to_vec(&all[2]).unwrap().len();
+            let (body, kept) = fitted(&all, whole - one - 1);
+            assert_eq!(body["closed_left_out"], 2);
+            assert_eq!(kept, [all[0].clone(), all[1].clone(), all[4].clone()]);
+            assert_eq!(body["agent"], "ops");
+            assert_eq!(body["version"], 3);
+        }
+
+        #[test]
+        fn open_items_alone_over_it_lose_history_then_detail_then_body() {
+            let (short, long) = (awkward(3), awkward(400));
+            let all = [
+                item("D1", None, &awkward(100), &long),
+                item("D2", Some(7), "gone", &long),
+                item("D3", None, "b", &short),
+                item("D4", None, &awkward(60), &awkward(300)),
+            ];
+            let open = [&all[0], &all[2], &all[3]];
+            let whole = size(&reply(&open.map(Clone::clone)));
+            let same_but_for_cuts = |kept: &[ItemView]| {
+                assert_eq!(kept.len(), open.len());
+                for (k, o) in kept.iter().zip(open) {
+                    assert_eq!((&k.key, &k.title, &k.state), (&o.key, &o.title, &o.state));
+                    assert_eq!(k.options, o.options);
+                    assert!(o.detail.starts_with(&k.detail), "{}", k.key);
+                    assert!(o.body.starts_with(&k.body), "{}", k.key);
+                    let cut = |a: &str, b: &str| (a.chars().count() - b.chars().count()) as u64;
+                    assert_eq!(k.detail_shortened, cut(&o.detail, &k.detail));
+                    assert_eq!(k.body_shortened, cut(&o.body, &k.body));
+                    assert_eq!(
+                        k.history_left_out,
+                        (o.history.len() - k.history.len()) as u64
+                    );
+                }
+            };
+
+            // A little over: every closed item and the oldest line of
+            // some items, with each text whole.
+            let (body, kept) = fitted(&all, whole - 1);
+            assert_eq!(body["closed_left_out"], 1);
+            same_but_for_cuts(&kept);
+            let left: Vec<u64> = kept.iter().map(|i| i.history_left_out).collect();
+            assert_eq!(left, [1, 0, 0], "the oldest line of all first");
+            assert_eq!(kept[0].history[0].at_ms, 9);
+            assert!(kept.iter().all(|i| i.detail_shortened == 0));
+
+            // Further: no history, the long details cut alike, the short
+            // one whole, the bodies whole.
+            let (_, kept) = fitted(&all, whole - 5_000);
+            same_but_for_cuts(&kept);
+            assert!(kept.iter().all(|i| i.history.is_empty()));
+            assert_eq!(kept[1].detail, short);
+            assert!(kept[0].detail_shortened > 0 && kept[2].detail_shortened > 0);
+            assert_eq!(kept[0].detail, kept[2].detail, "one size for both");
+            assert!(kept.iter().all(|i| i.body_shortened == 0));
+
+            // Further still: no detail, and the long bodies cut.
+            let bare: Vec<ItemView> = open
+                .iter()
+                .map(|o| ItemView {
+                    history: vec![],
+                    detail: String::new(),
+                    ..(*o).clone()
+                })
+                .collect();
+            let (_, kept) = fitted(&all, size(&reply(&bare)) - 200);
+            same_but_for_cuts(&kept);
+            assert!(kept.iter().all(|i| i.detail.is_empty()));
+            assert!(kept[0].body_shortened > 0);
+            assert_eq!(kept[1].body, "b");
+        }
+
+        /// The cut is the largest that fits, whatever the budget: no
+        /// result is over it, and little room is left unused.
+        #[test]
+        fn every_budget_is_kept_to_and_used() {
+            let all: Vec<ItemView> = (0..4_usize)
+                .map(|n| item(&format!("D{n}"), None, &awkward(30), &awkward(40 * n)))
+                .collect();
+            let whole = size(&reply(&all));
+            let bare = 4 * 400;
+            for budget in (bare..whole).step_by(97) {
+                let (body, _) = fitted(&all, budget);
+                // A line of history, or the marks' room and part of a
+                // character an item.
+                assert!(size(&body) + 800 > budget, "{} of {budget}", size(&body));
+            }
+        }
+
+        #[test]
+        fn what_no_cut_can_fit_keeps_every_open_item() {
+            let all = [item("D1", None, "b", "d"), item("D2", None, "b", "d")];
+            let mut body = reply(&all);
+            assert!(fit_items_reply(&mut body, 100));
+            assert!(size(&body) > 100);
+            let kept = items(&body);
+            assert_eq!(kept.len(), 2);
+            assert_eq!(kept[0].title, all[0].title);
+            assert_eq!(kept[0].options, all[0].options);
+        }
+
+        #[test]
+        fn items_that_do_not_read_back_leave_the_body_as_it_was() {
+            let mut bad = reply(&[
+                item("D1", Some(5), "b", &awkward(50)),
+                item("D2", None, "b", "d"),
+            ]);
+            bad["items"][1]["title"] = json!(7);
+            for before in [bad, json!({"agent": "ops"}), json!({"items": "x"})] {
+                let mut body = before.clone();
+                assert!(!fit_items_reply(&mut body, 4));
+                assert_eq!(body, before);
+            }
+        }
+    }
+
     #[test]
     fn the_card_history_names_every_line() {
         use crate::core::items::card_history;

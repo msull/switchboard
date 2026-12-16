@@ -513,7 +513,7 @@ impl TicketListing {
 }
 
 /// The size a value serializes to, which is what a reply's cap counts.
-fn bytes<T: Serialize>(value: &T) -> usize {
+pub(super) fn bytes<T: Serialize>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(0, |v| v.len())
 }
 

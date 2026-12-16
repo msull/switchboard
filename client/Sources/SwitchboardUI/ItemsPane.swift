@@ -28,7 +28,7 @@ struct ItemsPane: View {
     @State private var busy = false
     @State private var note: String?
 
-    private var board: ItemBoard { ItemBoard(read?.items ?? []) }
+    private var board: ItemBoard { ItemBoard(read?.items ?? [], closedLeftOut: read?.closedLeftOut ?? 0) }
 
     var body: some View {
         let board = board
@@ -129,6 +129,7 @@ struct ItemsPane: View {
                     .lineLimit(isOpen ? nil : 4)
                     .textSelection(.enabled)
             }
+            if item.bodyShortened > 0 { shortened }
             if let answer = item.answer {
                 Label("Answered: \(answer.words)", systemImage: "checkmark.circle")
                     .font(.callout).foregroundStyle(.green)
@@ -195,11 +196,17 @@ struct ItemsPane: View {
             .foregroundStyle(item.due ? Color.orange : Color.secondary)
     }
 
+    /// Said under a text, or above a history, the host cut to fit.
+    private var shortened: some View {
+        Text("Shortened for this reply; the Mac has it all.").font(.caption2).foregroundStyle(.secondary)
+    }
+
     @ViewBuilder
     private func detail(_ item: ItemView) -> some View {
         if !item.detail.isEmpty {
             Text(AgentText.inline(item.detail)).font(.caption).textSelection(.enabled)
         }
+        if item.detailShortened > 0 { shortened }
         ForEach(item.links, id: \.self) { link in
             if let url = URL(string: link), url.scheme != nil {
                 Link(link, destination: url).font(.caption).lineLimit(1).truncationMode(.middle)
@@ -207,6 +214,7 @@ struct ItemsPane: View {
                 Text(link).font(.caption.monospaced())
             }
         }
+        if item.historyLeftOut > 0 { shortened }
         ForEach(Array(item.history.enumerated()), id: \.offset) { _, line in
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(clock(line.atMs) ?? "").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)

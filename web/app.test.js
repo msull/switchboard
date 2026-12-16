@@ -688,6 +688,20 @@ test('the board groups open items as the Mac does and counts the closes of today
   assert.deepStrictEqual(keys(board.answered), ['D3', 'D7']);
   assert.deepStrictEqual(keys(board.waiting), ['D6', 'D5', 'D8', 'D4']);
   assert.strictEqual(board.doneToday, 1);
+  assert.strictEqual(board.closedEarlier, true);
+});
+
+test('closed items left out of the reply are counted beside the closes of today', () => {
+  const today = { key: 'D2', state: 'done', title: 'today', closed_ms: 2000 };
+  const earlier = { key: 'D1', state: 'done', title: 'old', closed_ms: 10 };
+  const all = page.itemBoard([earlier, today], 1000);
+  assert.strictEqual(page.doneLine(all, 0), 'Done today 1');
+  assert.strictEqual(page.doneLine(all, 40), 'Done today 1 · 40 closed left out');
+  // With no earlier close sent, one left out may be today's.
+  const some = page.itemBoard([today, question('D3')], 1000);
+  assert.strictEqual(some.closedEarlier, false);
+  assert.strictEqual(page.doneLine(some, 0), 'Done today 1');
+  assert.strictEqual(page.doneLine(some, 40), 'Done today 1+ · 40 closed left out');
 });
 
 test('a to-do answers done, and "other" is offered only where the Mac offers it', () => {

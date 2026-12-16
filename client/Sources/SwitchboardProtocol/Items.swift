@@ -5,10 +5,18 @@ import Foundation
 public struct StandingItemsBody: Decodable, Sendable, Equatable {
     public let agent: String
     public let items: [ItemView]
+    /// Closed items the host left out to fit the reply, the oldest first.
+    public let closedLeftOut: Int?
 
-    public init(agent: String, items: [ItemView]) {
+    public init(agent: String, items: [ItemView], closedLeftOut: Int? = nil) {
         self.agent = agent
         self.items = items
+        self.closedLeftOut = closedLeftOut
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case agent, items
+        case closedLeftOut = "closed_left_out"
     }
 }
 
@@ -115,6 +123,11 @@ public struct ItemView: Decodable, Sendable, Equatable, Identifiable {
     public let openedMs: UInt64
     public let closedMs: UInt64?
     public let detail: String
+    /// What this reply left out of an open item to fit, which the Mac
+    /// still has: history lines, and characters of the detail and body.
+    public let historyLeftOut: Int
+    public let detailShortened: Int
+    public let bodyShortened: Int
 
     public var id: String { key }
 
@@ -122,7 +135,7 @@ public struct ItemView: Decodable, Sendable, Equatable, Identifiable {
         key: String, state: String, title: String, body: String = "", options: [ItemOptionView] = [],
         waitsOn: ItemWaitView? = nil, due: Bool = false, answer: ItemAnswerView? = nil,
         history: [ItemHistoryView] = [], links: [String] = [], openedMs: UInt64 = 0, closedMs: UInt64? = nil,
-        detail: String = ""
+        detail: String = "", historyLeftOut: Int = 0, detailShortened: Int = 0, bodyShortened: Int = 0
     ) {
         self.key = key
         self.state = state
@@ -137,6 +150,9 @@ public struct ItemView: Decodable, Sendable, Equatable, Identifiable {
         self.openedMs = openedMs
         self.closedMs = closedMs
         self.detail = detail
+        self.historyLeftOut = historyLeftOut
+        self.detailShortened = detailShortened
+        self.bodyShortened = bodyShortened
     }
 
     enum CodingKeys: String, CodingKey {
@@ -146,6 +162,9 @@ public struct ItemView: Decodable, Sendable, Equatable, Identifiable {
         case openedMs = "opened_ms"
         case closedMs = "closed_ms"
         case detail
+        case historyLeftOut = "history_left_out"
+        case detailShortened = "detail_shortened"
+        case bodyShortened = "body_shortened"
     }
 
     public init(from decoder: Decoder) throws {
@@ -163,6 +182,9 @@ public struct ItemView: Decodable, Sendable, Equatable, Identifiable {
         openedMs = try c.decodeIfPresent(UInt64.self, forKey: .openedMs) ?? 0
         closedMs = try c.decodeIfPresent(UInt64.self, forKey: .closedMs)
         detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        historyLeftOut = try c.decodeIfPresent(Int.self, forKey: .historyLeftOut) ?? 0
+        detailShortened = try c.decodeIfPresent(Int.self, forKey: .detailShortened) ?? 0
+        bodyShortened = try c.decodeIfPresent(Int.self, forKey: .bodyShortened) ?? 0
     }
 }
 
@@ -175,13 +197,14 @@ public struct ItemBoard: Equatable, Sendable {
     public var answered: [ItemView] = []
     /// Waiting on a time, an event or a ticket, the due ones first.
     public var waiting: [ItemView] = []
-    /// Done or dropped.
+    /// Done or dropped, those the host left out of the reply included.
     public var closed = 0
 
     /// The word a to-do is answered with: the owner did it.
     public static let doneWord = "done"
 
-    public init(_ items: [ItemView]) {
+    public init(_ items: [ItemView], closedLeftOut: Int = 0) {
+        closed = closedLeftOut
         for item in items {
             switch item.state {
             case "needs_answer", "owner_todo":

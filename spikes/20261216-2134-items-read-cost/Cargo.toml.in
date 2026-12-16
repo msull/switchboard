@@ -1,0 +1,15 @@
+[package]
+name = "items-read-cost"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+switchboard = { path = "@REPO@" }
+switchboard-control = { path = "@REPO@/control" }
+serde_json = "1"
+
+[profile.release]
+debug = false
+
+[workspace]

@@ -7384,6 +7384,241 @@ fn a_standing_agents_items_are_read_masked_and_versioned() {
     assert_eq!((status, code(&reply)), (503, "policy"), "{reply}");
 }
 
+/// A standing agent `ops` on a port of its own, and what calls in its
+/// session's name need.
+struct Ops {
+    port: Port,
+    session: String,
+    token: String,
+    /// A read device's token.
+    bearer: String,
+    calls: usize,
+}
+
+impl Ops {
+    fn new() -> Self {
+        let mut port = port();
+        let reply = control(
+            &mut port,
+            Request::new(
+                "sn",
+                Body::StandingNew {
+                    name: "ops".into(),
+                    agent: None,
+                    instructions: None,
+                    launch_flags: Vec::new(),
+                    remote_control: false,
+                },
+            ),
+        );
+        let session = made_id(&reply, RecordKind::Session);
+        let token = port
+            .host
+            .state()
+            .spawned
+            .last()
+            .and_then(|s| {
+                s.env
+                    .iter()
+                    .find(|(k, _)| k == "SWITCHBOARD_RECORD_TOKEN")
+                    .map(|(_, v)| v.clone())
+            })
+            .expect("the pane's token");
+        let bearer = pair(&mut port, "ABCD2345", Scope::Read, "Pad");
+        Self {
+            port,
+            session,
+            token,
+            bearer,
+            calls: 0,
+        }
+    }
+
+    /// One `session.item` call; the first line of its reply.
+    fn item(&mut self, call: switchboard_control::ItemCall) -> String {
+        self.calls += 1;
+        let request = Request::new(
+            format!("i{}", self.calls),
+            Body::SessionItem {
+                session: self.session.clone(),
+                token: self.token.clone(),
+                call,
+            },
+        );
+        match control(&mut self.port, request) {
+            Reply::Text { text } => text.lines().next().unwrap_or_default().to_owned(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An open to-do with `detail`; its key.
+    fn open(&mut self, title: &str, body: &str, detail: &str) -> String {
+        self.item(switchboard_control::ItemCall::Open {
+            parent: None,
+            title: title.into(),
+            body: body.into(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+            detail: detail.into(),
+        })
+    }
+
+    fn done(&mut self, key: &str) {
+        self.item(switchboard_control::ItemCall::Done {
+            key: key.into(),
+            note: None,
+        });
+    }
+
+    /// The items as the Mac holds them, in full.
+    fn whole(&self) -> Vec<switchboard_control::ItemView> {
+        self.port
+            .app
+            .core()
+            .item_views("ops", std::time::SystemTime::now())
+            .unwrap()
+    }
+
+    fn read(&mut self) -> (u16, serde_json::Value) {
+        let bearer = self.bearer.clone();
+        get(
+            &mut self.port,
+            "/api/v1/standing/ops/items",
+            Some(bearer.as_str()),
+        )
+    }
+
+    /// The read, checked to be answered within the cap; the body and its
+    /// items.
+    fn read_fitted(&mut self) -> (serde_json::Value, Vec<switchboard_control::ItemView>) {
+        let (status, reply) = self.read();
+        assert_eq!(status, 200, "{}", reply["error"]);
+        assert!(reply.to_string().len() <= 1 << 20);
+        let items = serde_json::from_value(reply["body"]["items"].clone()).unwrap();
+        (reply["body"].clone(), items)
+    }
+}
+
+/// A store within the budget reads whole, with nothing added.
+#[test]
+fn a_small_items_store_reads_as_it_is() {
+    let mut ops = Ops::new();
+    let key = ops.open("Old", "b", "d");
+    ops.done(&key);
+    ops.open("New", "b", "d");
+    let (body, _) = ops.read_fitted();
+    assert_eq!(body["items"], serde_json::to_value(ops.whole()).unwrap());
+    let mut fields: Vec<&String> = body.as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(fields, ["agent", "items", "version"]);
+}
+
+/// A store past the reply cap still reads: closed items are left out and
+/// counted, every open one is whole, and the control socket gives all.
+#[test]
+fn an_items_store_past_the_cap_reads_with_closed_items_left_out() {
+    let mut ops = Ops::new();
+    let detail = "d".repeat(16_000);
+    for n in 0..70 {
+        let key = ops.open(&format!("item {n}"), "b", &detail);
+        if n % 10 != 0 {
+            ops.done(&key);
+        }
+    }
+    let whole = ops.whole();
+    assert!(serde_json::to_vec(&whole).unwrap().len() > 1 << 20);
+    let (body, items) = ops.read_fitted();
+    let open = |of: &[switchboard_control::ItemView]| -> Vec<_> {
+        of.iter()
+            .filter(|i| i.closed_ms.is_none())
+            .cloned()
+            .collect()
+    };
+    assert_eq!(open(&items).len(), 7);
+    assert_eq!(open(&items), open(&whole));
+    let left_out = body["closed_left_out"].as_u64().unwrap();
+    assert!(left_out > 0);
+    assert_eq!(items.len() as u64 + left_out, whole.len() as u64);
+
+    let reply = control(
+        &mut ops.port,
+        Request::new("all", Body::StandingItems { name: "ops".into() }),
+    );
+    let Reply::StandingItems { items } = reply else {
+        panic!("not the items");
+    };
+    assert_eq!(items, whole);
+}
+
+/// Open items past the cap on their own are all sent, shortened and
+/// marked.
+#[test]
+fn open_items_past_the_cap_are_shortened_and_all_sent() {
+    let mut ops = Ops::new();
+    let detail = "é\"".repeat(8_000);
+    for n in 0..50 {
+        ops.open(&format!("item {n}"), "b", &detail);
+    }
+    let whole = ops.whole();
+    assert!(serde_json::to_vec(&whole).unwrap().len() > 1 << 20);
+    let (body, items) = ops.read_fitted();
+    assert!(body.get("closed_left_out").is_none());
+    assert_eq!(items.len(), whole.len());
+    for (sent, held) in items.iter().zip(&whole) {
+        assert_eq!((&sent.key, &sent.title), (&held.key, &held.title));
+        assert_eq!(sent.body, held.body);
+        assert!(held.detail.starts_with(&sent.detail));
+        assert!(!sent.detail.is_empty() && sent.detail_shortened > 0);
+        assert!(sent.history_left_out > 0);
+    }
+}
+
+/// Masking a short value under a long name can take a body within the
+/// cap past it: the fit is of what is sent, and no part of the value is.
+#[test]
+fn items_that_masking_lengthens_past_the_cap_still_read() {
+    const SECRET: &str = "zq9";
+    const NAME: &str = "A_RATHER_LONG_NAME_FOR_A_SHORT_SECRET";
+    let mut ops = Ops::new();
+    let pid = ops
+        .port
+        .app
+        .core()
+        .workspaces()
+        .iter()
+        .find(|w| w.project.name == "Standing agents")
+        .map(|w| w.project.id)
+        .expect("the standing project");
+    ops.port.app.dispatch(AppAction::SetProjectEnv(
+        pid,
+        switchboard::core::ProjectEnv {
+            vars: vec![switchboard::core::EnvVar {
+                name: NAME.into(),
+                value: String::new(),
+                secret: true,
+            }],
+            ..Default::default()
+        },
+    ));
+    ops.port.secrets.state().insert(
+        switchboard::core::SecretScope::Project(pid).account(NAME),
+        SECRET.into(),
+    );
+    let detail = format!("{SECRET} ").repeat(4_000);
+    for n in 0..10 {
+        ops.open(&format!("item {n}"), "b", &detail);
+    }
+    let plain = serde_json::to_vec(&ops.whole()).unwrap().len();
+    assert!(plain < 1 << 18, "{plain}");
+    let (_, items) = ops.read_fitted();
+    assert_eq!(items.len(), 10);
+    assert!(items.iter().all(|i| i.detail_shortened > 0));
+    let text = serde_json::to_string(&items).unwrap();
+    assert!(text.contains(&format!("<{NAME}>")));
+    assert!(!text.contains(SECRET));
+}
+
 // --- every file an owner is asked about, through the port
 
 /// A ticket with a file of each gate under `dir`: the Dispatch fake
