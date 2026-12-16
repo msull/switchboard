@@ -203,9 +203,9 @@ pub fn italic() -> FontFamily {
     FontFamily::Name(SERIF_ITALIC.into())
 }
 
-/// Source Serif 4 in front of egui's own fonts, which stay as fallbacks
-/// for the glyphs the serif lacks (dots, arrows, emoji), with a system
-/// symbol font after them.
+/// egui's sans for controls, with Source Serif 4 behind it, and the
+/// serif families with egui's own fonts behind them for the glyphs the
+/// serif lacks (dots, arrows, emoji). A system symbol font goes last.
 #[must_use]
 pub fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
@@ -241,6 +241,13 @@ pub fn fonts() -> FontDefinitions {
         faces.extend(fallback.iter().cloned());
         fonts.families.insert(family, faces);
     }
+    // The sans lacks a few marks the labels use (the ✓ of a chosen
+    // workspace); the serif behind it has them.
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push(SERIF.to_owned());
     // egui's own fonts still lack the geometric symbols the embedded
     // Prompt Box draws (its status dot, level-meter bars, ⇧ and ⌫); a
     // system font that has them goes last in every family. Without one
@@ -714,6 +721,7 @@ mod tests {
         }
         for p in [DARK, LIGHT] {
             at_least("primary button", ratio(p.on_accent, p.accent), 4.5);
+            at_least("waiting, lit", ratio(p.accent_2_text, p.accent_fill), 4.5);
             for ground in [p.bg, p.pane, p.surface, p.raised] {
                 for ink in [p.text, p.n600, p.accent_text, p.accent_2_text] {
                     at_least("interface text", ratio(ink, ground), 4.5);

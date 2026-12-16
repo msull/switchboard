@@ -408,7 +408,7 @@ struct Side<'a> {
     to_message: &'a mut Vec<PathBuf>,
 }
 
-/// Row colors for git status: cyan for new, magenta for conflicts,
+/// Row colors for git status: teal for new, coral for conflicts,
 /// neutral for the everyday edit.
 #[must_use]
 fn change_color(ui: &Ui, change: Change) -> Color32 {

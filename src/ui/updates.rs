@@ -1,4 +1,4 @@
-//! The app's version and its update, in the Settings menu and as one
+//! The app's version and its update, in the Settings window and as one
 //! item on the rail while there is something to click.
 
 use egui::{RichText, Ui};

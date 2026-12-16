@@ -1351,7 +1351,7 @@ const NOTICE_TTL: Duration = Duration::from_secs(4);
 /// held here, untouched on disk, until the window closes.
 pub(crate) const UNDO_WINDOW: Duration = Duration::from_secs(10);
 /// How long environment setup stays unlocked once the owner opens it.
-/// `ENV_SETUP_LOCKED` and the settings menu's Unlock label both say this
+/// `ENV_SETUP_LOCKED` and the Unlock label in Settings both say this
 /// length in words; change them with it.
 pub const ENV_SETUP_WINDOW: Duration = Duration::from_mins(5);
 /// How long a key typed into a session's embedded terminal holds off
@@ -1369,13 +1369,13 @@ pub(crate) fn within_typed_hold(now: SystemTime, at: SystemTime) -> bool {
 /// owner opens it. `HOST_RESTART_LOCKED` says this length in words.
 pub const HOST_RESTART_WINDOW: Duration = Duration::from_mins(5);
 /// Why `host.restart` is refused outside the window.
-pub const HOST_RESTART_LOCKED: &str = "restarting the tmux server is locked: choose Restart tmux server in Switchboard's settings menu and Allow from the control port, then send this again within five minutes";
+pub const HOST_RESTART_LOCKED: &str = "restarting the tmux server is locked: choose Restart tmux server in Switchboard's Settings, under System & updates, and Allow from the control port, then send this again within five minutes";
 /// Why a launch or a pane write is refused while the server restarts.
 pub const HOST_RESTARTING: &str = "the tmux server is restarting";
 /// Why a review that waited on an agent is paused by a restart.
 pub const HOST_RESTART_PAUSE: &str = "the tmux server was restarted";
 /// Why `switchboard-env`'s setup commands are refused outside the window.
-pub const ENV_SETUP_LOCKED: &str = "environment setup is locked: choose Unlock environment setup in Switchboard's settings menu, then run this again within five minutes";
+pub const ENV_SETUP_LOCKED: &str = "environment setup is locked: choose Unlock environment setup in Switchboard's Settings, under Connections, then run this again within five minutes";
 
 /// How long the pairing window stays open.
 pub const PAIRING_WINDOW: Duration = Duration::from_mins(5);

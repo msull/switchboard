@@ -105,16 +105,17 @@ pub(super) fn items_button(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRe
     } else {
         p.accent_text
     };
-    let button = ui
-        .add(
-            egui::Button::selectable(open, egui::RichText::new(label).color(ink))
-                .stroke(egui::Stroke::new(1.0, ink.gamma_multiply(0.42))),
-        )
-        .on_hover_text(if open {
-            "Hide the items board"
-        } else {
-            "Show decisions and to-dos for this agent"
-        });
+    let mut button = egui::Button::selectable(open, egui::RichText::new(label).color(ink))
+        .stroke(egui::Stroke::new(1.0, ink.gamma_multiply(0.42)));
+    if open {
+        // The default selection fill is too close to the coral count.
+        button = button.fill(p.accent_fill);
+    }
+    let button = ui.add(button).on_hover_text(if open {
+        "Hide the items board"
+    } else {
+        "Show decisions and to-dos for this agent"
+    });
     let show = |slot| content_action(holder, &card, slot, Some(PaneContent::Items(name.clone())));
     if let Some((slot, _)) = existing {
         if button.clicked() {

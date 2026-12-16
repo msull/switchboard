@@ -264,7 +264,7 @@ fn grid_dots(ui: &Ui, rect: egui::Rect, width_units: u32, height_units: u32, cel
 
 /// The move and resize senses over one card while arranging: the whole
 /// cell moves it, the bottom-right corner resizes it. The outline shows
-/// the drop: cyan where it fits, magenta where it would land on
+/// the drop: teal where it fits, coral where it would land on
 /// another card and be refused.
 fn arrange_handles(
     cx: &mut DrawCtx<'_>,

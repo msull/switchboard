@@ -6270,6 +6270,35 @@ fn dispatch_status() -> switchboard::ports::dispatch::Status {
     }
 }
 
+/// The supervisor's controls stay above a long queue.
+#[test]
+fn dispatch_page_keeps_the_supervisor_above_a_long_queue() {
+    let (mut harness, id) = supervised_page(|_| {});
+    let mut status = dispatch_status();
+    status.projects[0].supervisor = Some(switchboard::ports::dispatch::SupervisorView {
+        session: Some(id.0.to_string()),
+        created_ms: 1,
+        ..Default::default()
+    });
+    let one = status.tickets[1].clone();
+    status.tickets.extend((0..40).map(|n| {
+        let mut t = one.clone();
+        t.id = format!("many{n}");
+        t
+    }));
+    harness
+        .state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(status)));
+    harness.run_steps(2);
+    let controls = harness.get_by_label("Open supervisor").rect();
+    let first = harness
+        .query_all_by_label("#9 Roster import")
+        .map(|n| n.rect().top())
+        .fold(f32::INFINITY, f32::min);
+    assert!(first.is_finite(), "the queue is drawn");
+    assert!(controls.bottom() <= first, "{controls:?} is above {first}");
+}
+
 /// The ticket table: one row per ticket with the title as its link,
 /// state chips and a word filter that narrow it, a header that sorts,
 /// and a parked row's Resume that is one action.
@@ -12639,6 +12668,26 @@ fn standing_board_reuses_its_pane_and_keeps_the_staged_answer_while_filtering() 
     click(&mut h, "Items · 2");
     h.get_by_label("Send 1 answer");
     assert!(sent_items(&h).is_empty());
+}
+
+/// Beside its Items pane a standing agent's header stays at two rows:
+/// when the actions do not fit the second one they go into More.
+#[test]
+fn a_standing_header_keeps_to_two_rows_beside_its_items() {
+    let (mut h, _) = items_harness(true);
+    let ops = h.state().core().standing_record_named("ops").unwrap();
+    showing(&mut h, View::Session(ops));
+    click(&mut h, "Items · 2");
+    for width in [1280.0, 1400.0, 1512.0, 1600.0, 1728.0, 2200.0] {
+        h.set_size(egui::vec2(width, 944.0));
+        h.run_steps(4);
+        let row = h.get_by_label("Expand activity").rect().center().y;
+        assert!(
+            h.query_all_by_label("More")
+                .any(|n| (n.rect().center().y - row).abs() < 4.0),
+            "More wrapped below the toggles at {width}"
+        );
+    }
 }
 
 #[test]

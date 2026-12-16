@@ -179,7 +179,7 @@ pub struct UiState {
     pub files: HashMap<ProjectId, files::FilesState>,
     /// The document on screen, loaded once per path and file time.
     pub preview: Option<document::Preview>,
-    /// The editor command being edited in the settings menu.
+    /// The editor command being edited in the Settings window.
     pub editor_draft: Option<String>,
     /// The quick-switcher, while open.
     pub palette: Option<palette::PaletteDraft>,
@@ -776,7 +776,7 @@ pub(super) fn page_margin(view: &View) -> egui::Margin {
 }
 
 /// The side panel's tab row: Files, Run, and beside a session Notes,
-/// the current one in cyan, with Refresh at the right of the Files tab.
+/// the current one in teal, with Refresh at the right of the Files tab.
 /// Beside a session a click on the tab already showing closes the side,
 /// as its shortcut does. Returns the tab to draw: Notes stays chosen
 /// while a board is on screen but the board's side shows Files.

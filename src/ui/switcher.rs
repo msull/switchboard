@@ -461,7 +461,7 @@ fn prompt_box_settings(cx: &mut DrawCtx<'_>, ui: &mut Ui, settings: &crate::core
 }
 
 /// Notices and the host error as toasts at the top centre: surface
-/// fill, a shadow, errors led by a magenta dot. The main window also
+/// fill, a shadow, errors led by a coral dot. The main window also
 /// shows the local network notice, which does not expire.
 pub fn toasts(cx: &mut DrawCtx<'_>, ctx: &Context, window: Option<RecordId>) {
     let notice = cx.core.notice_shown();

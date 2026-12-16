@@ -128,16 +128,17 @@ fn queue(cx: &mut DrawCtx<'_>, ui: &mut Ui, projects: &[ProjectView]) {
             let visible = projects
                 .iter()
                 .filter(|p| chosen.as_ref().is_none_or(|c| c == &p.name));
-            // Keep the supervisor's questions accessible even when the
-            // queue is filtered, without pushing every project above it.
+            // Above the tickets, which can run to hundreds: the
+            // supervisor's controls and why nothing new starts must not
+            // be at the end of that list.
             for project in visible.clone() {
                 supervisor_ask(cx, ui, project);
             }
-            ticket_table(cx, ui);
             if !projects.is_empty() {
                 theme::kicker(ui, "Project capacity", theme::palette(ui).n600);
                 project_limits(cx, ui, visible);
             }
+            ticket_table(cx, ui);
         });
 }
 

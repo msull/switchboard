@@ -160,21 +160,24 @@ const STATE_FLOOR: f32 = 120.0;
 /// the ticket and standing chips) fits beside [`NAME_FLOOR`] of name
 /// ([`EDITOR_FLOOR`] while renaming) and [`STATE_FLOOR`] of state text,
 /// measured each frame by laying the same widgets out unseen. Otherwise
-/// the actions move to a wrapped row of their own, and in a compact
-/// column (under [`COMPACT_HEADER`]) into More: at most two rows.
+/// the actions move to a row of their own, and into More in a compact
+/// column (under [`COMPACT_HEADER`]) or when that row would wrap, as a
+/// standing agent's longer one does beside a pane: at most two rows.
 fn header(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
     let state = cx.core.card_state(record.id);
     let running = cx.core.is_running(record.id);
     questions(cx, ui, record);
-    if ui.available_width() < COMPACT_HEADER
-        || (record.standing.is_some() && running && ui.available_width() < 930.0)
+    let one_row =
+        ui.available_width() >= COMPACT_HEADER && fits_one_row(cx, ui, record, &state, running);
+    if !one_row
+        && (ui.available_width() < COMPACT_HEADER || !actions_fit_a_row(cx, ui, record, running))
     {
         first_row(cx, ui, record, &state);
         ui.horizontal_wrapped(|ui| {
             header_toggles(cx, ui, record, false);
             header_more(cx, ui, record, true);
         });
-    } else if !fits_one_row(cx, ui, record, &state, running) {
+    } else if !one_row {
         first_row(cx, ui, record, &state);
         ui.horizontal_wrapped(|ui| {
             header_actions(cx, ui, record, running, false);
@@ -219,6 +222,22 @@ fn fits_one_row(
         title_tail(cx, ui, record, state, Some(STATE_FLOOR));
     });
     probe + name_floor(cx, record.id) + 2.0 <= ui.available_width()
+}
+
+/// Whether the actions, toggles and More fit the header's second row
+/// without wrapping.
+fn actions_fit_a_row(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    record: &SessionRecord,
+    running: bool,
+) -> bool {
+    let probe = measured(ui, "actions-probe", |ui| {
+        header_actions(cx, ui, record, running, false);
+        header_toggles(cx, ui, record, false);
+        header_more(cx, ui, record, false);
+    });
+    probe <= ui.available_width()
 }
 
 /// The least width the title row keeps for `id`'s name or, while it is

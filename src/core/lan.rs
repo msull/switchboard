@@ -36,7 +36,7 @@ pub struct LanFinding {
     pub outlived: Option<u32>,
     /// The strongest refusal a session reported.
     pub refused: Option<LanRefusal>,
-    /// The toast was dismissed; the Settings menu still offers it.
+    /// The toast was dismissed; the Settings window still offers it.
     pub dismissed: bool,
 }
 
