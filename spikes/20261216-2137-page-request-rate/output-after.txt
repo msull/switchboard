@@ -1,0 +1,26 @@
+9 projects, socket list | working=0 shell-printing=0 typing=0 | socket=true | requests/min=3 | frames/min=0 | 429=0 | {"waiting":3}
+9 projects, socket list | working=1 shell-printing=0 typing=0 | socket=true | requests/min=203 | frames/min=60 | 429=0 | {"projects":20,"projects/*/sessions":180,"waiting":3}
+9 projects, socket list | working=3 shell-printing=0 typing=0 | socket=true | requests/min=203 | frames/min=180 | 429=0 | {"projects":20,"projects/*/sessions":180,"waiting":3}
+9 projects, socket conversation | working=1 shell-printing=0 typing=0 | socket=true | requests/min=321 | frames/min=65 | 429=0 | {"projects":20,"projects/*/sessions":180,"sessions/*":59,"sessions/*/conversation":59,"waiting":3}
+9 projects, socket conversation | working=3 shell-printing=0 typing=0 | socket=true | requests/min=323 | frames/min=186 | 429=0 | {"sessions/*":60,"sessions/*/conversation":60,"projects":20,"projects/*/sessions":180,"waiting":3}
+9 projects, socket shell idle | working=0 shell-printing=0 typing=0 | socket=true | requests/min=3 | frames/min=0 | 429=0 | {"waiting":3}
+9 projects, socket shell printing | working=0 shell-printing=1 typing=0 | socket=true | requests/min=341 | frames/min=117 | 429=0 | {"sessions/*":59,"sessions/*/screen":79,"projects":20,"projects/*/sessions":180,"waiting":3}
+9 projects, socket tickets | working=0 shell-printing=0 typing=0 | socket=true | requests/min=3 | frames/min=0 | 429=0 | {"waiting":3}
+9 projects, socket tickets | working=3 shell-printing=0 typing=0 | socket=true | requests/min=6 | frames/min=180 | 429=0 | {"waiting":3,"dispatch/tickets":3}
+9 projects, no-socket list | working=0 shell-printing=0 typing=0 | socket=false | requests/min=20 | frames/min=0 | 429=0 | {"waiting":20}
+9 projects, no-socket list | working=1 shell-printing=0 typing=0 | socket=false | requests/min=220 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180}
+9 projects, no-socket list | working=3 shell-printing=0 typing=0 | socket=false | requests/min=220 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180}
+9 projects, no-socket conversation | working=1 shell-printing=0 typing=0 | socket=false | requests/min=280 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180,"sessions/*/conversation":40,"sessions/*":20}
+9 projects, no-socket conversation | working=3 shell-printing=0 typing=0 | socket=false | requests/min=260 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180,"sessions/*/conversation":20,"sessions/*":20}
+9 projects, no-socket shell idle | working=0 shell-printing=0 typing=0 | socket=false | requests/min=20 | frames/min=0 | 429=0 | {"waiting":20}
+9 projects, no-socket shell printing | working=0 shell-printing=1 typing=0 | socket=false | requests/min=280 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180,"sessions/*/screen":40,"sessions/*":20}
+9 projects, no-socket tickets | working=0 shell-printing=0 typing=0 | socket=false | requests/min=20 | frames/min=0 | 429=0 | {"waiting":20}
+9 projects, no-socket tickets | working=3 shell-printing=0 typing=0 | socket=false | requests/min=40 | frames/min=0 | 429=0 | {"waiting":20,"dispatch/tickets":20}
+9 projects, socket list | working=1 shell-printing=0 typing=0 | socket=true | requests/min=203 | frames/min=60 | 429=0 | {"projects":20,"projects/*/sessions":180,"waiting":3}
+9 projects, socket conversation | working=1 shell-printing=0 typing=0 | socket=true | requests/min=321 | frames/min=66 | 429=0 | {"sessions/*":59,"sessions/*/conversation":59,"projects":20,"projects/*/sessions":180,"waiting":3}
+9 projects, socket conversation | working=0 shell-printing=0 typing=1 | socket=true | requests/min=36 | frames/min=298 | 429=0 | {"waiting":3,"projects":3,"projects/*/sessions":27,"sessions/*":3}
+9 projects, socket conversation | working=1 shell-printing=0 typing=1 | socket=true | requests/min=322 | frames/min=363 | 429=0 | {"sessions/*":60,"sessions/*/conversation":59,"projects":20,"projects/*/sessions":180,"waiting":3}
+60 projects, socket list | working=1 shell-printing=0 typing=0 | socket=true | requests/min=308 | frames/min=60 | 429=0 | {"projects":5,"projects/*/sessions":300,"waiting":3}
+60 projects, socket conversation | working=1 shell-printing=0 typing=0 | socket=true | requests/min=426 | frames/min=65 | 429=0 | {"sessions/*":59,"sessions/*/conversation":59,"projects":5,"projects/*/sessions":300,"waiting":3}
+60 projects, socket conversation | working=0 shell-printing=0 typing=1 | socket=true | requests/min=189 | frames/min=298 | 429=0 | {"waiting":3,"sessions/*":3,"projects":3,"projects/*/sessions":180}
+60 projects, socket conversation | working=1 shell-printing=0 typing=1 | socket=true | requests/min=427 | frames/min=362 | 429=0 | {"sessions/*":60,"sessions/*/conversation":59,"projects":5,"projects/*/sessions":300,"waiting":3}

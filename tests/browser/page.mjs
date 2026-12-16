@@ -49,6 +49,13 @@ function gate() {
   return { held, release };
 }
 
+/** What the port answers a request over its window, as it words it. */
+const tooMany = (seconds) => ({
+  status: 429,
+  headers: { 'Retry-After': String(seconds) },
+  json: { error: { code: 'rate_limited', message: 'too many requests; wait a minute' } },
+});
+
 /** No horizontal scroll: what a phone shows is the page's width. */
 async function fitsWidth(page) {
   const [scroll, inner] = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
@@ -186,7 +193,8 @@ try {
   await step('poll-keeps-reply');
   await page.locator('#turn-list', { hasText: 'prompt 4' }).waitFor({ timeout: 15000 });
   await page.locator('#session-name', { hasText: 'investigator 2' }).waitFor({ timeout: 15000 });
-  assert.ok((await text(page, '#sessions')).includes('investigator 2'), 'the list was redrawn');
+  // The list may lag the open session by the gap between its reloads.
+  await until(async () => (await text(page, '#sessions')).includes('investigator 2'), 'the list was redrawn');
   assert.equal(await page.inputValue('#reply-text'), 'draft');
   const sockets = await page.evaluate(() => window.__sockets);
   console.log(`socket: ${sockets.includes('open') ? 'opened' : 'refused'}`);
@@ -203,7 +211,9 @@ try {
     const list = gate();
     let reached;
     const seen = new Promise((resolve) => { reached = resolve; });
-    await page.route('**/api/v1/projects', async (route) => {
+    // The list's reload or the open session's own read, whichever is first.
+    const refresh = (u) => u.pathname === '/api/v1/projects' || /^\/api\/v1\/sessions\/[^/]+$/.test(u.pathname);
+    await page.route(refresh, async (route) => {
       reached();
       await list.held;
       await route.continue();
@@ -213,7 +223,7 @@ try {
     await page.click('#earlier');
     list.release();
     await until(async () => (await turnNumbers(page)).length > 20, 'the earlier page merged');
-    await page.unroute('**/api/v1/projects');
+    await page.unroute(refresh);
     const ns = await turnNumbers(page);
     assert.equal(ns[ns.length - 1], 70);
     ns.forEach((n, i) => assert.equal(n, ns[0] + i, `turns ${ns.join(',')} are consecutive`));
@@ -329,6 +339,55 @@ try {
     await until(async () => (await turnNumbers(page)).length === 6, 'the reopened session drew 6 turns', 6000);
   }
 
+  // 4f. Told to slow down, the page stops asking, says so on one line
+  //     and keeps what is drawn; a send is refused in words with its
+  //     text kept. Once the host answers again it catches up without a
+  //     reload, and the line goes.
+  {
+    current = 'slow-down';
+    await page.evaluate(() => { window.__marker = true; });
+    const turnsBefore = await turnNumbers(page);
+    const rowsBefore = await page.locator('#sessions .row').count();
+    let reached = 0;
+    const everything = '**/api/v1/**';
+    await page.route(everything, (route) => {
+      reached += 1;
+      return route.fulfill(tooMany(2));
+    });
+    await step('slow-move');
+    await page.locator('#slow').waitFor({ state: 'visible', timeout: 15000 });
+    await page.fill('#reply-text', 'kept text');
+    await page.click('#send');
+    await page.locator('#reply-status', { hasText: 'Not sent' }).waitFor({ timeout: 5000 });
+    assert.equal(await page.inputValue('#reply-text'), 'kept text');
+    for (let i = 0; i < 6; i += 1) {
+      await step('slow-move');
+      await page.waitForTimeout(1000);
+    }
+    assert.ok(reached >= 2 && reached <= 5, `${reached} requests in about 7 s of refusals`);
+    assert.ok(await page.isVisible('#slow') && await page.isVisible('#session'), 'the line shows over the session');
+    assert.deepEqual(await turnNumbers(page), turnsBefore, 'the turns stay');
+    assert.ok(await page.isVisible('#turns') && await page.isHidden('#session-text'), 'no message in their place');
+    assert.equal(await page.locator('#sessions .row').count(), rowsBefore, 'the rows stay');
+    await page.unroute(everything);
+    await step('slow-over');
+    await page.locator('#slow').waitFor({ state: 'hidden', timeout: 30000 });
+    await page.locator('#session-name', { hasText: 'investigator 6' }).waitFor({ timeout: 15000 });
+    await until(async () => (await turnNumbers(page)).length === 7, 'the turns that came meanwhile');
+    assert.equal(await page.evaluate(() => window.__marker), true, 'without a reload');
+    await page.fill('#reply-text', '');
+
+    // A first load refused before it knows its device starts by itself.
+    const late = await ctx.newPage();
+    await late.route('**/api/v1/me', (route) => route.fulfill(tooMany(1)), { times: 1 });
+    await late.goto(new URL('/', url).href);
+    await noticeTitle(late, 'Waiting for the host');
+    assert.ok(!(await text(late, '#notice-text')).includes('Reload'));
+    await late.locator('#sessions .row').first().waitFor({ timeout: 15000 });
+    await late.locator('#slow').waitFor({ state: 'hidden', timeout: 5000 });
+    await late.close();
+  }
+
   // 5. Tab switches never start a second polling chain. Without a
   //    socket the page polls every 3 s.
   {
@@ -432,16 +491,15 @@ try {
     let refused = 0;
     const refuse = (route) => {
       refused += 1;
-      return route.fulfill({ status: 429, json: { error: { code: 'rate_limited', message: 'slow down' } } });
+      return route.fulfill(tooMany(1));
     };
     const projectsRoute = '**/api/v1/projects';
     await page.route(projectsRoute, refuse);
     await step('rename-project');
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await until(async () => refused > 0, 'the list reload is refused');
-    await page.waitForTimeout(500);
+    assert.ok((await text(page, '#pin-groups')).includes('later.md'), 'the pins stay');
     await page.unroute(projectsRoute, refuse);
-    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await until(async () => (await text(page, '#pin-groups')).includes('renamed project'), 'the pins follow the list once it loads');
     await page.click('#pins-back');
     await page.locator('#list').waitFor({ state: 'visible', timeout: 15000 });
@@ -550,6 +608,17 @@ try {
     await page.locator('#tickets-status', { hasText: 'the host is busy <b>now</b>' }).waitFor({ timeout: 15000 });
     await page.unroute('**/api/v1/dispatch/tickets');
     await until(async () => (await text(page, '#tickets-status')) === '', 'the next poll read the tickets');
+
+    // One told to slow down says it on the line and nowhere else; the
+    // line goes once this section's own reads succeed, with no list read.
+    const lists = requestsTo('/api/v1/projects');
+    await page.route('**/api/v1/dispatch/tickets', (route) => route.fulfill(tooMany(1)), { times: 1 });
+    await step('tickets-move-again');
+    await page.locator('#slow').waitFor({ state: 'visible', timeout: 30000 });
+    assert.equal(await text(page, '#tickets-status'), '');
+    assert.ok(await page.isVisible('#decisions'), 'the ticket stays');
+    await page.locator('#slow').waitFor({ state: 'hidden', timeout: 15000 });
+    assert.equal(requestsTo('/api/v1/projects'), lists, 'no list read');
 
     // A poll that gets no answer says so; the next answer takes it down.
     await page.route('**/api/v1/waiting', (route) => route.abort(), { times: 1 });
@@ -784,6 +853,40 @@ try {
     assert.ok((await text(rpage, '#items-needs .item[data-key="D5"]')).includes('renew (recommended)'), 'the options as text');
     await fitsWidth(rpage);
     await rctx.close();
+  }
+
+  // 9. A host with sixty projects, whose list takes 61 requests, refuses
+  //    the first load partway twice: it finishes by itself, and the line
+  //    stays until a whole reload is through.
+  {
+    current = 'many-projects';
+    const manyUrl = await invite('many-projects');
+    const mctx = await browser.newContext({ ignoreHTTPSErrors: true });
+    reportFailures(mctx);
+    const mpage = await mctx.newPage();
+    const reloads = [];
+    let refusals = 0;
+    const isList = (u) => u.pathname === '/api/v1/projects' || /^\/api\/v1\/projects\/[^/]+\/sessions$/.test(u.pathname);
+    await mpage.route(isList, (route) => {
+      if (new URL(route.request().url()).pathname === '/api/v1/projects') reloads.push(0);
+      reloads[reloads.length - 1] += 1;
+      if ((reloads.length === 1 && reloads[0] === 31) || (reloads.length === 2 && reloads[1] === 46)) {
+        refusals += 1;
+        return route.fulfill(tooMany(1));
+      }
+      return route.continue();
+    });
+    await mpage.goto(manyUrl);
+    await noticeTitle(mpage, 'Waiting for the host');
+    await until(() => refusals === 2, 'the second refusal', 30000);
+    await mpage.waitForTimeout(200);
+    assert.ok(await mpage.isVisible('#slow'), 'the line stays between refusals');
+    await mpage.locator('#sessions .row').first().waitFor({ timeout: 30000 });
+    assert.ok(await mpage.isHidden('#slow'), 'the line goes with the whole reload');
+    assert.equal(reloads.length, 3);
+    assert.deepEqual(reloads.slice(0, 2), [31, 46], 'nothing is asked after a refusal');
+    assert.ok(reloads[2] >= 61, `${reloads[2]} requests`);
+    await mctx.close();
   }
 
   console.log('DONE');

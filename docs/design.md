@@ -7185,8 +7185,8 @@ the global view among them. Nothing on the host changed.
   section is open. A list reload that failed leaves the walk to the
   poll whose reload succeeds. A socket frame adds no request for the
   pins.
-  A walk that got no answer is repeated at the next answered poll; a
-  refusal is not retried until something moves.
+  A walk that got no answer, or a 429, is repeated at the next answered
+  poll; any other refusal is not retried until something moves.
 - **Errors.** A space whose `sets` is refused (`too_large` past 1 MiB,
   or a space removed mid-walk) adds a line naming the space and the
   message, and the other spaces still draw; a refused `spaces` says its
@@ -7271,7 +7271,7 @@ poll's own scheduling honours, so frames never queue polls. The socket
 stays a hint: the section works by polling alone (whether Safari counts
 a `wss:` socket against its per-host connections is unknown).
 
-Cost, against the host's 600 requests a minute per address:
+Cost, against the host's 600 requests a minute per paired device:
 
 | State of the Tickets section | Requests |
 |---|---|
@@ -7650,6 +7650,82 @@ Known gaps:
   only shows the word.
 - A landing that shortens the conversation (a discard, a `/clear`), and one
   beside a side pane in a real window, were not exercised.
+
+## Web page request rate (2026-12-16)
+
+The page reloaded its whole list, 1 + P requests for P projects, for every
+events frame not about tickets, and a working session sends a frame a
+second. One tab could pass the host's 600 requests a minute, and a
+refusal replaced the open conversation with the host's message.
+
+**What a frame asks for** (`frameWants`):
+
+| Frame | List | Open session |
+|---|---|---|
+| `draft`, `tickets` | no | no |
+| `screen`, `conversation`, `run_output` of the open session; `standing_items` when it is a standing agent | no | yes |
+| any other content | no | no |
+| `session`, `runs` of the open session; `resync_required` | yes | yes |
+| any other kind | yes | no |
+
+Each side runs through one `spaced`: one run at a time, starts a gap
+apart, and an ask during a run gives one after it. The open session's
+entry is read alone (`GET sessions/{id}`), then what it shows, at most
+once a second. The list's gap (`listGap`) is the larger of 3 s and 0.2 s
+for each request the reload makes, so that reloads stay near 300 requests
+a minute: about 6 s with 30 projects and 12 s with 60. **The list may
+therefore lag by that much, longer on a host with many projects**; the
+open session does not. A reader's own action loads at once. A hidden tab
+reads nothing on a frame; the poll that shows it catches up.
+
+**A 429.** `call` then sends nothing until the hold is over (`backOff`):
+the host's `Retry-After`, or 15 s without one, twice the last hold on each
+further refusal, 60 s at most. What is drawn stays, a send says it was not
+sent and keeps its text, and one line says the host asked the page to slow
+down. The line and the doubling end only when a whole list reload has
+succeeded; in the Tickets section, which reads no list, when that
+section's own reads all have. A first load, or the sign-in after pairing,
+refused this way is tried again by itself.
+
+**The host** counts a request by the paired device whose live token it
+carries, else by address, and its API `Retry-After` waits until a tenth of
+the window is free: a wait for one slot would have a reload refused again
+at its second request (`docs/remote-client.md`, §4.6).
+
+Measured with `spikes/20261216-2137-page-request-rate`: headless Chromium,
+one tab, the app with fakes, the limit lifted so that demand is counted.
+These are not a recording of a real day. Requests a minute with the socket
+open:
+
+| View | Before, 9 projects | After, 9 projects | After, 60 projects |
+|---|---|---|---|
+| List, one session working | 603 | 203 | 308 |
+| Conversation open, one working | 723 | 321 | 426 |
+| Conversation open, typing in its prompt box | 2975 | 36 | 189 |
+| Shell printing once a second | 1334 | 341 | not measured |
+| Tickets, three working | 6 | 6 | not measured |
+
+Frames reaching the page: about one a second for each working session and
+five a second while a prompt box is dictated into at five revisions a
+second.
+
+No record, schema or `src/ports/` change. The windows, the published devices and
+the page's hold are memory.
+
+Known gaps:
+
+- `switchboard-mcp` finds a session by a short id with one request per
+  project (#640), which spends its device's window.
+- `switchboard-mcp`, a paired Switchboard and the headset ignore
+  `Retry-After`.
+- Two tabs of one browser share one device's window, and neither knows
+  what the other spends.
+- The Pins walk is not spaced apart from the poll that makes it, and a
+  list reload that succeeds ends a hold though the walk after it may be
+  refused and start another.
+- Whether Safari opens the socket to a host whose certificate was accepted
+  by hand is not settled. Without it the page polls every 3 s under the
+  same gap and hold.
 
 ## Open questions
 

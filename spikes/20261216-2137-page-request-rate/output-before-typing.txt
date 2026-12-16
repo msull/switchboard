@@ -1,0 +1,2 @@
+9 projects, socket conversation | working=0 shell-printing=0 typing=1 | socket=true | requests/min=2975 | frames/min=298 | 429=0 | {"projects":298,"projects/*/sessions":2674,"waiting":3}
+9 projects, socket conversation | working=1 shell-printing=0 typing=1 | socket=true | requests/min=3700 | frames/min=364 | 429=0 | {"projects/*/sessions":3273,"projects":364,"sessions/*/conversation":60,"waiting":3}

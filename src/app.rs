@@ -4818,10 +4818,14 @@ impl SwitchboardApp {
                 }
                 failed(saved, || "save the host identity")
             }
-            Effect::SaveDevices(devices) => failed(
-                self.services.remote.save_devices(&devices),
-                || "save the paired devices",
-            ),
+            Effect::SaveDevices(devices) => {
+                // Saved or not, the core holds these from here on.
+                self.publish_devices();
+                failed(
+                    self.services.remote.save_devices(&devices),
+                    || "save the paired devices",
+                )
+            }
             _ => None,
         }
     }
@@ -4898,9 +4902,30 @@ impl SwitchboardApp {
         }
         let addr = bound.addr();
         self.remote = Some(bound);
+        self.publish_devices();
         self.remote_bound = Some(identity.listen);
         self.advertise_remote();
         Ok(addr)
+    }
+
+    /// Tell the port's connection threads which tokens are live, so each
+    /// paired device's requests count in a window of its own.
+    fn publish_devices(&self) {
+        let Some(port) = &self.remote else {
+            return;
+        };
+        let devices = self.core.devices().iter();
+        port.set_devices(
+            self.remote_cookie(),
+            devices.map(|d| (d.token_sha256.clone(), d.id)),
+        );
+    }
+
+    /// The name of this host's cookie, once it has an identity.
+    fn remote_cookie(&self) -> Option<String> {
+        self.core
+            .identity()
+            .map(|i| remote_cookie_name(i.server_id))
     }
 
     /// Advertise the port over Bonjour while it is bound to the local
@@ -5114,23 +5139,15 @@ impl SwitchboardApp {
     /// from the page this port served: its `Origin` names the `Host` it
     /// was sent to. A native client sends a bearer and no `Origin`.
     fn authenticate(&mut self, request: &RemoteRequest) -> Result<PairedDevice, RemoteReply> {
-        let cookie_name = self
-            .core
-            .identity()
-            .map(|i| remote_cookie_name(i.server_id));
-        let cookie = cookie_name.as_deref().and_then(|name| request.cookie(name));
-        let (token, by_cookie) = match (&request.bearer, cookie) {
-            (Some(bearer), _) => (bearer.as_str(), false),
-            (None, Some(cookie)) => (cookie, true),
-            (None, None) => {
-                return Err(self.refuse(
-                    request,
-                    401,
-                    "unauthorized",
-                    "pair this device first",
-                    false,
-                ));
-            }
+        let cookie_name = self.remote_cookie();
+        let Some(token) = request.token(cookie_name.as_deref()) else {
+            return Err(self.refuse(
+                request,
+                401,
+                "unauthorized",
+                "pair this device first",
+                false,
+            ));
         };
         let Some(device) = self
             .core
@@ -5145,10 +5162,7 @@ impl SwitchboardApp {
                 false,
             ));
         };
-        if by_cookie
-            && (request.method != "GET" || request.upgrade.is_some())
-            && !same_origin(request)
-        {
+        if request.needs_origin() && !request.same_origin() {
             return Err(self.refuse(
                 request,
                 403,
@@ -6624,16 +6638,6 @@ const COOKIE_MAX_AGE_SECS: u64 = 400 * 24 * 60 * 60;
 /// unless it is `Secure`, `Path=/` and bound to this host alone.
 fn remote_cookie_name(server_id: uuid::Uuid) -> String {
     format!("__Host-sb-{server_id}")
-}
-
-/// Whether a browser's `Origin` is the page this port served: `https`
-/// and the `Host` the request was sent to. Without either header it is
-/// not.
-fn same_origin(request: &RemoteRequest) -> bool {
-    match (&request.origin, &request.host) {
-        (Some(origin), Some(host)) => origin.strip_prefix("https://") == Some(host.as_str()),
-        _ => false,
-    }
 }
 
 /// Whether a device's call `a` is answered by Dispatch's reply to
