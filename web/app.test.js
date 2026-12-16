@@ -211,6 +211,9 @@ test('an entry is marked by everything but its quiet seconds', () => {
   const entry = { id: 'a', name: 'one', card: 'working', last_stop_at_ms: 5, last_seen_ms: 10, quiet_secs: 1 };
   assert.strictEqual(page.entryMark(entry).key, page.entryMark({ ...entry, quiet_secs: 99 }).key);
   assert.notStrictEqual(page.entryMark(entry).key, page.entryMark({ ...entry, last_seen_ms: 11 }).key);
+  // The list cuts long notes and says so; the session read alone does not.
+  const cut = { ...entry, notes: 'a lon', truncated: ['notes'] };
+  assert.strictEqual(page.entryMark(cut).key, page.entryMark({ ...entry, notes: 'a long note' }).key);
   assert.strictEqual(page.entryMark(entry).card, 'working');
   assert.strictEqual(page.entryMark(entry).stop, 5);
 });
@@ -789,4 +792,211 @@ test('the boards kept open are read from what was stored', () => {
 test('a route fills a standing agent name', () => {
   assert.deepStrictEqual(page.route(page.API.items, 'ops'), { method: 'GET', path: '/api/v1/standing/ops/items' });
   assert.deepStrictEqual(page.route(page.API.answer, 'a b'), { method: 'POST', path: '/api/v1/standing/a%20b/items/answer' });
+});
+
+// --- how often the page asks
+
+/** Timers that fire as `pass` moves the clock, with every promise settled between. */
+function fakeClock() {
+  let at = 0;
+  let timers = [];
+  const settle = async () => { for (let i = 0; i < 20; i += 1) await null; };
+  return {
+    now: () => at,
+    later: (work, ms) => { timers.push({ at: at + ms, work }); },
+    async pass(ms) {
+      const end = at + ms;
+      await settle();
+      for (;;) {
+        const next = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (!next) break;
+        timers = timers.filter((t) => t !== next);
+        at = Math.max(at, next.at);
+        next.work();
+        await settle();
+      }
+      at = end;
+    },
+  };
+}
+
+test('the gap between list reloads grows with what one costs', () => {
+  assert.strictEqual(page.listGap(0), 3000, 'before the first');
+  assert.strictEqual(page.listGap(10), 3000, 'nine projects');
+  assert.strictEqual(page.listGap(15), 3000);
+  assert.strictEqual(page.listGap(31), 6200, 'thirty projects');
+  assert.strictEqual(page.listGap(61), 12200, 'sixty projects');
+  for (const requests of [1, 10, 31, 61, 400]) {
+    assert.ok((60000 / page.listGap(requests)) * requests <= 300, `${requests} requests a reload`);
+  }
+});
+
+test('asks share one run at a time, spaced, with the last change never missed', async () => {
+  const clock = fakeClock();
+  const starts = [];
+  let takes = 0;
+  let gap = 3000;
+  const reads = page.spaced(() => gap, () => {
+    starts.push(clock.now());
+    return new Promise((done) => { clock.later(done, takes); });
+  }, clock.now, clock.later);
+  for (let i = 0; i < 5; i += 1) reads.ask();
+  await clock.pass(100);
+  assert.deepStrictEqual(starts, [0], 'the first goes at once, and once');
+  for (let i = 0; i < 5; i += 1) reads.ask();
+  await clock.pass(2800);
+  assert.deepStrictEqual(starts, [0]);
+  await clock.pass(10000);
+  assert.deepStrictEqual(starts, [0, 3000], 'the rest share one');
+
+  // At 12.9 s: a slow run, asked again during it, is followed by one more.
+  takes = 5000;
+  reads.ask();
+  await clock.pass(1000);
+  reads.ask();
+  reads.ask();
+  await clock.pass(3900);
+  assert.deepStrictEqual(starts.slice(2), [12900], 'never two at once');
+  await clock.pass(20000);
+  assert.deepStrictEqual(starts.slice(2), [12900, 17900]);
+
+  // The reader's own action does not wait, and the gap starts there.
+  takes = 0;
+  gap = 12000;
+  reads.atOnce();
+  await clock.pass(1000);
+  reads.ask();
+  reads.atOnce();
+  await clock.pass(30000);
+  assert.deepStrictEqual(starts.slice(4), [37800, 38800], 'an action takes the waiting ask with it');
+});
+
+test('a run that fails does not stop the next', async () => {
+  const clock = fakeClock();
+  let runs = 0;
+  const reads = page.spaced(() => 1000, () => { runs += 1; throw new Error('no'); }, clock.now, clock.later);
+  await reads.atOnce();
+  reads.ask();
+  await clock.pass(1000);
+  assert.strictEqual(runs, 2);
+});
+
+test('a frame asks for the list, the open session, both or neither', () => {
+  const wants = (kind, id, open = 's1', standing = false) => {
+    const { list, session } = page.frameWants({ type: 'changed', resource: { kind, id } }, open, standing);
+    return [list, session];
+  };
+  assert.deepStrictEqual(wants('draft', 's1'), [false, false]);
+  assert.deepStrictEqual(wants('tickets', ''), [false, false]);
+  for (const kind of ['screen', 'conversation']) {
+    assert.deepStrictEqual(wants(kind, 's1'), [false, true], kind);
+    assert.deepStrictEqual(wants(kind, 's2'), [false, false], kind);
+    assert.deepStrictEqual(wants(kind, 's1', null), [false, false], kind);
+  }
+  assert.deepStrictEqual(wants('run_output', 's1/3'), [false, true]);
+  assert.deepStrictEqual(wants('run_output', 's10/3'), [false, false]);
+  assert.deepStrictEqual(wants('standing_items', 'ops', 's1', true), [false, true]);
+  assert.deepStrictEqual(wants('standing_items', 'ops'), [false, false]);
+  for (const kind of ['file', 'ticket', 'diff', 'find']) assert.deepStrictEqual(wants(kind, 's1'), [false, false], kind);
+  for (const kind of ['session', 'runs']) {
+    assert.deepStrictEqual(wants(kind, 's1'), [true, true], kind);
+    assert.deepStrictEqual(wants(kind, 's2'), [true, false], kind);
+    assert.deepStrictEqual(wants(kind, 's1', null), [true, false], kind);
+  }
+  for (const kind of ['project', 'space', 'set', 'projects', 'spaces', 'sets', 'sessions', 'waiting']) {
+    assert.deepStrictEqual(wants(kind, 'p1'), [true, false], kind);
+  }
+  assert.deepStrictEqual(page.frameWants({ type: 'resync_required' }, 's1', false), { list: true, session: true });
+  assert.deepStrictEqual(page.frameWants({ type: 'resync_required' }, null, false), { list: true, session: false });
+});
+
+test('a hold is what the host says, within bounds, and doubles on each refusal', () => {
+  assert.strictEqual(page.holdMs('7'), 7000);
+  assert.strictEqual(page.holdMs(' 7 '), 7000);
+  assert.strictEqual(page.holdMs('0'), 1000, 'never none at all');
+  assert.strictEqual(page.holdMs('3600'), 60000);
+  for (const junk of [null, undefined, '', '-5', '1.5', 'soon', 'Wed, 16 Dec 2026 21:37:00 GMT']) {
+    assert.strictEqual(page.holdMs(junk), 15000, String(junk));
+  }
+  assert.strictEqual(page.nextHold(0, '2'), 2000);
+  assert.strictEqual(page.nextHold(2000, '2'), 4000);
+  assert.strictEqual(page.nextHold(4000, '20'), 20000, 'the host may ask for more');
+  assert.strictEqual(page.nextHold(40000, '2'), 60000);
+  assert.strictEqual(page.nextHold(60000, null), 60000);
+});
+
+test('the back-off ends on a success asked after the last refusal, and not before', async () => {
+  const clock = fakeClock();
+  const said = [];
+  const resumed = [];
+  const hold = page.backOff(clock.now, clock.later, { resume: () => resumed.push(clock.now()), changed: (on) => said.push(on) });
+  assert.deepStrictEqual([hold.closed(), hold.slowed()], [false, false]);
+  hold.ended(hold.turn());
+  assert.deepStrictEqual(said, [], 'nothing to end');
+
+  const first = hold.turn();
+  hold.refused(first, '2');
+  hold.refused(first, '2');
+  hold.ended(first);
+  assert.deepStrictEqual([hold.closed(), hold.slowed()], [true, true], 'two asked together are one refusal, and an old success ends nothing');
+  await clock.pass(1999);
+  assert.deepStrictEqual([hold.closed(), resumed], [true, []]);
+  await clock.pass(1);
+  assert.deepStrictEqual([hold.closed(), hold.slowed(), resumed], [false, true, [2000]], 'asking again, still slow');
+  hold.refused(hold.turn(), '2');
+  await clock.pass(4000);
+  assert.deepStrictEqual(resumed, [2000, 6000], 'twice as long');
+  hold.ended(hold.turn());
+  assert.deepStrictEqual([hold.slowed(), said.at(-1)], [false, false]);
+  hold.refused(hold.turn(), '2');
+  await clock.pass(2000);
+  assert.deepStrictEqual(resumed, [2000, 6000, 8000], 'from the start again');
+});
+
+test('a reload of 61 requests refused partway finishes by itself', async () => {
+  // The host's window: 600 a minute, its wait until 60 are free again.
+  // Something else of the same device keeps spending it.
+  const run = async (spread, others) => {
+    const clock = fakeClock();
+    const stamps = [];
+    const admit = () => {
+      while (stamps.length && clock.now() - stamps[0] >= 60000) stamps.shift();
+      if (stamps.length >= 600) return Math.max(1, Math.ceil((stamps[59] + 60000 - clock.now()) / 1000));
+      stamps.push(clock.now());
+      return 0;
+    };
+    for (let i = 0; i < 580; i += 1) stamps.push((i - 580) * spread);
+    if (others) {
+      const spend = () => { admit(); clock.later(spend, others); };
+      spend();
+    }
+    const refusedAt = [];
+    let done = null;
+    const hold = page.backOff(clock.now, clock.later, { resume: () => reads.ask(), changed: () => {} });
+    const reads = page.spaced(() => page.listGap(61), () => {
+      const turn = hold.turn();
+      for (let i = 0; i < 61; i += 1) {
+        const wait = admit();
+        if (wait) {
+          refusedAt.push(i);
+          hold.refused(turn, String(wait));
+          return;
+        }
+      }
+      hold.ended(turn);
+      done = clock.now();
+    }, clock.now, clock.later);
+    reads.ask();
+    await clock.pass(10 * 60000);
+    return { refusedAt, done, slowed: hold.slowed() };
+  };
+  const alone = await run(0, 0);
+  assert.deepStrictEqual(alone.refusedAt, [20], 'refused partway once');
+  assert.ok(alone.done !== null && alone.done <= 61000, `done at ${alone.done}`);
+  assert.strictEqual(alone.slowed, false);
+  // 500 a minute from elsewhere: what is free when the host's wait ends
+  // is spent again before the reload is through, until the wait doubles.
+  const shared = await run(100, 120);
+  assert.ok(shared.refusedAt.length >= 2 && shared.done !== null, JSON.stringify(shared));
+  assert.strictEqual(shared.slowed, false);
 });

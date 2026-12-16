@@ -2217,14 +2217,53 @@ fn a_wrong_pin_fails_at_the_handshake_before_any_request() {
 #[test]
 fn pair_is_rate_limited_per_source() {
     let mut port = port();
-    let mut statuses = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..6 {
         let (status, _) = call(&mut port, "POST", "/api/v1/pair", None, "{}");
-        statuses.push(status);
+        assert_eq!(status, 403);
     }
-    assert_eq!(statuses, vec![403, 403, 403, 403, 403, 403, 429]);
+    let (status, head, _) = call_head(&mut port, "POST", "/api/v1/pair", &[], "{}");
+    assert_eq!(status, 429);
+    let wait: u64 = header(&head, "retry-after").unwrap().parse().unwrap();
+    assert!((1..=60).contains(&wait), "{wait}");
     let (status, reply) = get(&mut port, "/api/v1/info", None);
     assert_eq!(status, 200, "info has its own limit: {reply}");
+}
+
+/// A paired device's requests count in a window of its own: with its
+/// address's spent by tokens the host does not know, it is still
+/// answered, by bearer and by a page's cookie, until it is revoked.
+#[test]
+fn a_paired_device_is_answered_while_its_address_is_over_the_limit() {
+    let mut port = port();
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Pad");
+    let (set_cookie, _) = pair_cookie(&mut port, "WXYZ6789", Scope::Read);
+    let cookie = cookie_pair(&set_cookie);
+    let path = "/api/v1/waiting";
+    // Refused as unknown by the frame, until the address is over.
+    let mut spent = 0;
+    loop {
+        let wrong = [("Authorization", "Bearer wrong")];
+        let (status, head, _) = call_head(&mut port, "GET", path, &wrong, "");
+        if status == 429 {
+            assert!(header(&head, "retry-after").is_some());
+            break;
+        }
+        assert_eq!(status, 401);
+        spent += 1;
+        assert!(spent <= remote::API_PER_MINUTE, "never over the limit");
+    }
+    assert_eq!(get(&mut port, path, Some(&token)).0, 200);
+    // As the page sends a read: the cookie, and no `Origin`.
+    let by_cookie = [("Cookie", cookie.as_str())];
+    let (status, _, text) = call_head(&mut port, "GET", path, &by_cookie, "");
+    assert_eq!(status, 200, "{text}");
+
+    let ids: Vec<_> = port.app.core().devices().iter().map(|d| d.id).collect();
+    for id in ids {
+        port.app.dispatch(AppAction::RevokeDevice(id));
+    }
+    assert_eq!(get(&mut port, path, Some(&token)).0, 429);
+    assert_eq!(call_head(&mut port, "GET", path, &by_cookie, "").0, 429);
 }
 
 /// A certificate whose key is gone is remade over a new key under the
@@ -5409,7 +5448,10 @@ fn page_requests_have_their_own_rate_window() {
 /// at phone width, a reply kept across a poll, "Earlier turns" without a
 /// gap after a refresh queued ahead of it, a session switch clearing the
 /// conversation's chrome, the open conversation read only when its own
-/// entry moved and once more after a turn's boundary, one polling chain
+/// entry moved and once more after a turn's boundary, a host that says
+/// to slow down (the page stops, says so, keeps what is drawn and
+/// catches up by itself, a first load of sixty projects refused partway
+/// included), one polling chain
 /// across tab switches, a send typed once, a finished command's runs
 /// and the chosen run's output, a running command's screen with its
 /// runs beneath, the Tickets section (read only, its host text shown as
@@ -5481,7 +5523,7 @@ fn the_page_works_in_a_real_browser() {
         text
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(150);
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
     let mut done = false;
     loop {
         assert!(
@@ -5579,6 +5621,7 @@ fn browser_step(
             port.app.poll_now();
             "go".into()
         }
+        "slow-move" | "slow-over" | "many-projects" => slow_step(port, step, space, record, helper),
         "rename-other" => {
             port.app
                 .dispatch(AppAction::RenameSession(helper, "helper 2".into()));
@@ -5616,8 +5659,12 @@ fn browser_step(
             pins_step(port, step, space, project, record, helper);
             "go".into()
         }
-        "tickets-move" | "tickets-answer" => {
-            let moves = if step == "tickets-move" { 1 } else { 2 };
+        "tickets-move" | "tickets-move-again" | "tickets-answer" => {
+            let moves = match step {
+                "tickets-move" => 1,
+                "tickets-move-again" => 0,
+                _ => 2,
+            };
             port.app
                 .dispatch(AppAction::DispatchStatus(Some(browser_tickets(moves))));
             "go".into()
@@ -5634,6 +5681,46 @@ fn browser_step(
         "items" | "items-change" | "items-sent" | "items-read" => items_step(port, step, helper),
         _ => "go".into(),
     }
+}
+
+/// The steps of `tests/browser/page.mjs` about a host that says to slow
+/// down: another session moving, as a working pane does each second; the
+/// open one renamed with seven turns; and sixty more projects, with a
+/// pairing to list them.
+fn slow_step(
+    port: &mut Port,
+    step: &str,
+    space: &str,
+    record: RecordId,
+    helper: RecordId,
+) -> String {
+    match step {
+        "slow-move" => {
+            let names = ["helper 2", "helper 3"];
+            let next = usize::from(port.app.core().session(helper).unwrap().name == names[0]);
+            port.app
+                .dispatch(AppAction::RenameSession(helper, names[next].into()));
+        }
+        "slow-over" => {
+            port.app
+                .dispatch(AppAction::RenameSession(record, "investigator 6".into()));
+            port.transcripts.set(Some(conversation(7)));
+        }
+        _ => {
+            for i in 0..60 {
+                let add = Body::ProjectAdd {
+                    space: space.into(),
+                    name: format!("many {i}"),
+                    root: PathBuf::from("/tmp"),
+                };
+                let reply = control(port, Request::new(format!("many-{i}"), add));
+                assert!(!matches!(reply, Reply::Failed { .. }), "{reply:?}");
+            }
+            return browser_invite(port, "MANY2345", Scope::Control);
+        }
+    }
+    port.app.poll_now();
+    "go".into()
 }
 
 /// The items steps of `tests/browser/page.mjs`: the standing agent

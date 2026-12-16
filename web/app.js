@@ -25,6 +25,7 @@ const API = {
   waiting: 'GET /api/v1/waiting',
   conversation: 'GET /api/v1/sessions/{id}/conversation',
   screen: 'GET /api/v1/sessions/{id}/screen',
+  session: 'GET /api/v1/sessions/{id}',
   runs: 'GET /api/v1/sessions/{id}/runs',
   runOutput: 'GET /api/v1/sessions/{id}/runs/{n}/output',
   send: 'POST /api/v1/sessions/{id}/send',
@@ -42,6 +43,18 @@ const POLL_FAST_MS = 3000;
 const POLL_SLOW_MS = 20000;
 const SOCKET_RETRY_MS = 5000;
 const SOCKET_RETRY_MAX_MS = 60000;
+// The open session is read again at most this often while it moves.
+const SESSION_GAP_MS = 1000;
+// What each request of a list reload adds to the gap before the next
+// one, which holds the reloads to 300 requests a minute, half of what
+// the host allows a device.
+const LIST_REQUEST_MS = 200;
+// How long the page asks for nothing after a 429: what the host says,
+// else the default, held between the two bounds so that a
+// `Retry-After: 0` is still a wait and a long one does not strand it.
+const HOLD_DEFAULT_MS = 15000;
+const HOLD_MAX_MS = 60000;
+const HOLD_MIN_MS = 1000;
 // Turns per conversation page: the host's default, small enough for a
 // phone, where a page at the host's cap could be 640 KiB.
 const TURNS_PER_PAGE = 20;
@@ -360,14 +373,16 @@ function mergeTurns(held, page) {
 }
 
 /**
- * What a session's list entry is compared by, to tell whether the open
+ * What a session's entry is compared by, to tell whether the open
  * conversation needs reading again: `key` is the whole entry but
  * `quiet_secs`, which ages with the clock (the host's revision leaves it
- * out too); `card` and `stop` mark a turn's boundary.
+ * out too), and `notes` with `truncated`, since the list cuts long notes
+ * shorter than the session read alone does and says so; `card` and
+ * `stop` mark a turn's boundary.
  */
 function entryMark(s) {
   return {
-    key: JSON.stringify({ ...s, quiet_secs: undefined }),
+    key: JSON.stringify({ ...s, quiet_secs: undefined, notes: undefined, truncated: undefined }),
     card: s.card,
     stop: s.last_stop_at_ms,
   };
@@ -445,9 +460,141 @@ function ticketsOnly(frame) {
  * never bring polls closer than that; never below 0.
  */
 function nextDelay(now, polledAt, hinted, pollMs) {
-  if (!hinted) return pollMs;
-  if (polledAt == null) return 0;
-  return Math.max(0, polledAt + POLL_FAST_MS - now);
+  return hinted ? waitLeft(now, polledAt, POLL_FAST_MS) : pollMs;
+}
+
+// --- how often the page asks
+
+/** What is left of `gapMs` since `startedAt` (null: never); never below 0. */
+function waitLeft(now, startedAt, gapMs) {
+  return startedAt == null ? 0 : Math.max(0, startedAt + gapMs - now);
+}
+
+/**
+ * The least time between two list reloads' starts, when a reload makes
+ * `requests` requests: one for the projects and one for each of them.
+ */
+function listGap(requests) {
+  return Math.max(POLL_FAST_MS, requests * LIST_REQUEST_MS);
+}
+
+/**
+ * Runs `run` for many asks: one at a time, starts at least `gapMs()`
+ * apart, and an ask during a run gives one more after it, so the last
+ * change is never missed. `atOnce` does not wait for the gap, though
+ * the next start is measured from it; during a run it is that run. Its
+ * promise resolves when the run ends, failed or not.
+ */
+function spaced(gapMs, run, now, later) {
+  let startedAt = null;
+  let running = null;
+  let wanted = false;
+  // The wait that may start a run; null when none may.
+  let waiting = null;
+  const start = () => {
+    waiting = null;
+    wanted = false;
+    startedAt = now();
+    running = Promise.resolve().then(run).catch(() => null).then(() => {
+      running = null;
+      if (wanted) wait();
+    });
+    return running;
+  };
+  const wait = () => {
+    if (waiting) return;
+    const mine = {};
+    waiting = mine;
+    later(() => { if (waiting === mine) start(); }, waitLeft(now(), startedAt, gapMs()));
+  };
+  return {
+    ask() {
+      if (running) wanted = true;
+      else wait();
+    },
+    atOnce: () => running || start(),
+  };
+}
+
+// What a device reads by itself rather than in the list: a frame about
+// one says nothing the list shows.
+const CONTENT_KINDS = new Set(['screen', 'conversation', 'run_output', 'standing_items', 'file', 'ticket', 'diff', 'find']);
+
+/**
+ * What an events frame asks this page to read again: the list, and the
+ * session `open` (null when none is; `openStanding` when it is a
+ * standing agent, whose items have frames of their own). The tickets
+ * are the poll's, and the page draws no draft.
+ */
+function frameWants(frame, open, openStanding) {
+  if (!frame.resource) return { list: true, session: Boolean(open) };
+  const { kind, id } = frame.resource;
+  const about = (kinds) => Boolean(open) && kinds.includes(kind) && id === open;
+  if (kind === 'draft' || kind === 'tickets') return { list: false, session: false };
+  if (CONTENT_KINDS.has(kind)) {
+    const session = about(['screen', 'conversation'])
+      || (kind === 'run_output' && Boolean(open) && String(id).startsWith(`${open}/`))
+      || (kind === 'standing_items' && Boolean(open) && Boolean(openStanding));
+    return { list: false, session };
+  }
+  return { list: true, session: about(['session', 'runs']) };
+}
+
+/** How long a 429 asks to wait, from its `Retry-After` in seconds. */
+function holdMs(header) {
+  const text = String(header == null ? '' : header).trim();
+  if (!/^\d+$/.test(text)) return HOLD_DEFAULT_MS;
+  return Math.min(HOLD_MAX_MS, Math.max(HOLD_MIN_MS, Number(text) * 1000));
+}
+
+/**
+ * The hold after a refusal: what the host says, and after an earlier
+ * hold of `heldMs` (0: none) at least twice that. A reload that needs
+ * more requests than the host had free again would otherwise be refused
+ * partway every time.
+ */
+function nextHold(heldMs, header) {
+  return Math.min(HOLD_MAX_MS, Math.max(holdMs(header), heldMs * 2));
+}
+
+/**
+ * The page's back-off after a 429. While `closed` nothing is to be
+ * asked; `resume` runs when that has passed. `slowed` outlasts it, with
+ * `changed(true)` said, until `ended`: a whole reload went through.
+ * Both a refusal and a success name the `turn` they were asked in, so
+ * one asked before the last refusal neither lengthens the hold nor ends
+ * it.
+ */
+function backOff(now, later, { resume, changed }) {
+  let turn = 0;
+  let heldMs = 0;
+  let until = null;
+  const open = (mine) => {
+    if (turn !== mine || heldMs === 0) return;
+    const left = until - now();
+    // A timer may come a little early.
+    if (left > 0) later(() => open(mine), Math.ceil(left));
+    else resume();
+  };
+  return {
+    turn: () => turn,
+    closed: () => heldMs > 0 && now() < until,
+    slowed: () => heldMs > 0,
+    refused(asked, header) {
+      if (asked !== turn) return;
+      turn += 1;
+      heldMs = nextHold(heldMs, header);
+      until = now() + heldMs;
+      const mine = turn;
+      later(() => open(mine), heldMs);
+      changed(true);
+    },
+    ended(asked) {
+      if (asked !== turn || heldMs === 0) return;
+      heldMs = 0;
+      changed(false);
+    },
+  };
 }
 
 /**
@@ -1463,6 +1610,12 @@ if (typeof module !== 'undefined' && module.exports) {
     pinGroups,
     ticketsOnly,
     nextDelay,
+    listGap,
+    spaced,
+    frameWants,
+    holdMs,
+    nextHold,
+    backOff,
     ticketsStale,
     ticketGroups,
     pendingDecisions,
@@ -1521,6 +1674,10 @@ if (typeof document !== 'undefined') {
     runRead: null,
     pending: null,
     chain: Promise.resolve(),
+    // What a whole list reload takes, by the last listing of projects.
+    listRequests: 0,
+    // What to run again once a hold is over while no device is known.
+    retry: null,
     socket: null,
     socketRetry: SOCKET_RETRY_MS,
     pollMs: POLL_FAST_MS,
@@ -1530,6 +1687,8 @@ if (typeof document !== 'undefined') {
     // answer.
     pinsDrawn: false,
     pinsMark: null,
+    // A poll asked for a list reload, which the pins are walked after.
+    pinsDue: false,
     // When the last poll began, whether one is in flight, and whether a
     // frame asked for the next one sooner (`nextDelay`).
     polledAt: null,
@@ -1556,7 +1715,46 @@ if (typeof document !== 'undefined') {
     }
   }
 
+  const clock = () => performance.now();
+  const later = (work, ms) => setTimeout(work, ms);
+
+  const SLOW_TEXT = 'The host asked this page to slow down.';
+
+  const hold = backOff(clock, later, {
+    resume: () => resume(),
+    changed: (slowed) => { $('slow').hidden = !slowed; },
+  });
+
+  const listReads = spaced(() => listGap(state.listRequests), () => serial(readList), clock, later);
+  const sessionReads = spaced(() => SESSION_GAP_MS, () => serial(readSession), clock, later);
+
+  const hidden = () => document.visibilityState !== 'visible';
+
+  /**
+   * Whether what moves now is read later: by the poll that shows a
+   * hidden tab, or by `resume` when a hold is over. A run refused here
+   * would only put off the one that can go through.
+   */
+  const readsLater = () => hidden() || hold.closed();
+
+  function askList() {
+    if (!readsLater()) listReads.ask();
+  }
+
+  /** Whether a request was refused, or not sent, because the host said to slow down. */
+  function toldToWait(error) {
+    return error instanceof HttpError && error.status === 429;
+  }
+
+  /**
+   * One request. After a 429 none is sent until the hold is over: each
+   * is refused here as the host would. `/info` and `/pair` are apart, as
+   * their limits are on the host.
+   */
   async function call(entry, id, body, query, n) {
+    const held = entry !== API.info && entry !== API.pair;
+    if (held && hold.closed()) throw new HttpError(429, 'rate_limited', SLOW_TEXT);
+    const turn = hold.turn();
     const { method, path } = route(entry, id, n);
     const init = { method, credentials: 'same-origin', cache: 'no-store', headers: {} };
     if (body !== undefined) {
@@ -1564,6 +1762,10 @@ if (typeof document !== 'undefined') {
       init.body = JSON.stringify(body);
     }
     const response = await fetch(path + (query || ''), init);
+    if (held && response.status === 429) {
+      hold.refused(turn, response.headers.get('Retry-After'));
+      throw new HttpError(429, 'rate_limited', SLOW_TEXT);
+    }
     let json = null;
     try { json = await response.json(); } catch (_) { json = null; }
     if (!response.ok) {
@@ -1624,17 +1826,21 @@ if (typeof document !== 'undefined') {
     }
     const [title, text] = NOTICES[inferUnauthorized(saved, info)];
     state.me = null;
+    state.retry = null;
+    hold.ended(hold.turn());
     notice(title, text);
   }
 
   /**
    * A failed request: a 401 says why; no answer says so until a later
    * poll succeeds; any other error says so only before the list was
-   * ever drawn, since otherwise the page would be left blank.
+   * ever drawn, since otherwise the page would be left blank. One to
+   * slow down is tried again without the reader.
    */
   async function failed(error) {
     if (error instanceof HttpError && error.status === 401) return unauthorized();
     if (!(error instanceof HttpError)) return notice(...NOTICES.unreachable);
+    if (toldToWait(error)) return state.listMark ? null : notice('Waiting for the host', `${SLOW_TEXT} The sessions show here as soon as it answers.`);
     if (!state.listMark) return notice('The host answered with an error', `${error.message}. Reload to try again.`);
     return null;
   }
@@ -1682,9 +1888,17 @@ if (typeof document !== 'undefined') {
       if (error instanceof HttpError) return notice('Pairing failed', PAIR_ERRORS[error.code] || error.message);
       return notice(...NOTICES.unreachable);
     }
-    // The host is remembered only once the cookie is shown to work: a
-    // browser that refused it would otherwise read its next 401 as this
-    // device removed on the host.
+    return confirmPairing(invite, info);
+  }
+
+  /**
+   * The host is remembered only once the cookie is shown to work: a
+   * browser that refused it would otherwise read its next 401 as this
+   * device removed on the host. The code is spent by now, so after a
+   * hold it is this that runs again and not `pair`.
+   */
+  async function confirmPairing(invite, info) {
+    state.retry = () => confirmPairing(invite, info);
     try {
       state.me = (await call(API.me)).body;
     } catch (error) {
@@ -1700,6 +1914,7 @@ if (typeof document !== 'undefined') {
   }
 
   async function start() {
+    state.retry = start;
     try {
       state.me = (await call(API.me)).body;
     } catch (error) {
@@ -1712,16 +1927,43 @@ if (typeof document !== 'undefined') {
   async function enter() {
     $('host-name').textContent = state.me.server_name || 'Switchboard';
     $('scope').textContent = state.me.scope;
-    await refreshList();
+    await listReads.atOnce();
     startUpdates();
     return null;
   }
 
-  function refreshList() {
-    return serial(loadList);
+  /**
+   * The hold is over: what it kept from being read is asked for, or the
+   * sign-in it stopped is tried again. A hidden tab leaves it to the
+   * poll that shows it.
+   */
+  function resume() {
+    if (!state.me) return state.retry && state.retry();
+    if (hidden()) return null;
+    if (state.section === 'tickets') return poll();
+    state.pinsMark = null;
+    state.pinsDue = true;
+    listReads.ask();
+    if (state.open) sessionReads.ask();
+    return null;
   }
 
+  /**
+   * One list reload, in the queue, then the pins when a poll asked. The
+   * Tickets section reads no list; its poll sees what moved meanwhile
+   * once the reader is back.
+   */
+  async function readList() {
+    if (state.section === 'tickets') return null;
+    if (!(await loadList()) || !state.pinsDue) return null;
+    state.pinsDue = false;
+    if (state.me && !sameMark(state.pinsMark, state.listMark)) await loadPins();
+    return null;
+  }
+
+  /** Reads and draws the list, then the open session; true when the whole of it was read. */
   async function loadList() {
+    const turn = hold.turn();
     let projects;
     const sessionsByProject = {};
     let mark;
@@ -1729,14 +1971,17 @@ if (typeof document !== 'undefined') {
       const reply = await call(API.projects);
       mark = { epoch: reply.epoch, revision: reply.revision };
       projects = reply.body.projects || [];
+      state.listRequests = 1 + projects.length;
       for (const p of projects) {
         const r = await call(API.sessions, p.id);
         sessionsByProject[p.id] = r.body.sessions || [];
       }
     } catch (error) {
-      return failed(error);
+      await failed(error);
+      return false;
     }
-    if (!isCurrent(state.listMark, mark)) return null;
+    hold.ended(turn);
+    if (!isCurrent(state.listMark, mark)) return true;
     state.listMark = mark;
     state.sessions = {};
     for (const list of Object.values(sessionsByProject)) {
@@ -1749,7 +1994,26 @@ if (typeof document !== 'undefined') {
       if (state.sessions[state.open]) await loadSession();
       else closeSession();
     }
-    return null;
+    return true;
+  }
+
+  /**
+   * The open session's entry read alone, then what it shows: what a
+   * frame about it asks for, so it stays current between list reloads.
+   * One the host no longer has is left to the list, which closes it.
+   */
+  async function readSession() {
+    const id = state.open;
+    if (!id) return null;
+    try {
+      const reply = await call(API.session, id);
+      if (state.open !== id) return null;
+      state.sessions[id] = reply.body.session;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return askList();
+      return failed(error);
+    }
+    return loadSession();
   }
 
   /** The list arranged under the current choices, drawn. */
@@ -1973,7 +2237,7 @@ if (typeof document !== 'undefined') {
     try {
       runs = (await call(API.runs, id)).body.runs || [];
     } catch (error) {
-      forgetRunRead(id);
+      if (!toldToWait(error)) forgetRunRead(id);
       return blockFailed(id, error);
     }
     if (state.open !== id) return null;
@@ -1994,6 +2258,7 @@ if (typeof document !== 'undefined') {
       $('runs-note').textContent = reply.body.truncated ? `Showing the last lines of run ${run.n}.` : '';
       showText(reply.body.text || '');
     } catch (error) {
+      if (toldToWait(error)) return null;
       forgetRunRead(id);
       if (!retried && error instanceof HttpError && error.code === 'no_run') {
         state.run = null;
@@ -2153,8 +2418,12 @@ if (typeof document !== 'undefined') {
     $('session-text').textContent = text;
   }
 
-  /** A read for the open session failed: a 401 says why, anything else in the block. */
+  /**
+   * A read for the open session failed: a 401 says why, anything else in
+   * the block, but one to slow down leaves what is drawn.
+   */
   async function blockFailed(id, error) {
+    if (toldToWait(error)) return null;
     if (error instanceof HttpError && error.status !== 401) {
       if (state.open === id) showText(error.message);
       return null;
@@ -2298,6 +2567,8 @@ if (typeof document !== 'undefined') {
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   }
 
+  const NOT_SENT = 'Not sent: the host asked this page to slow down. The box still holds it; send it again in a moment.';
+
   async function send() {
     const id = state.open;
     const text = $('reply-text').value.trim();
@@ -2325,6 +2596,8 @@ if (typeof document !== 'undefined') {
         await serial(loadSession);
       } else if (error instanceof HttpError && error.status === 401) {
         await unauthorized();
+      } else if (toldToWait(error)) {
+        $('reply-status').textContent = NOT_SENT;
       } else if (error instanceof HttpError) {
         $('reply-status').textContent = error.message;
       } else {
@@ -2407,7 +2680,8 @@ if (typeof document !== 'undefined') {
   /**
    * The open session's items, when it is a standing agent. A refusal
    * other than `not_found` is said in the board's place, with any cards
-   * already drawn left under it; the reply box is not touched either way.
+   * already drawn left under it, and one to slow down changes nothing;
+   * the reply box is not touched either way.
    */
   async function loadItems(id) {
     const name = standingName(state.sessions[id]);
@@ -2431,7 +2705,7 @@ if (typeof document !== 'undefined') {
       items.refused = null;
     } catch (error) {
       if (!(error instanceof HttpError) || error.status === 401) return failed(error);
-      if (state.open !== id || items.name !== name) return null;
+      if (toldToWait(error) || state.open !== id || items.name !== name) return null;
       if (error.code === 'not_found') {
         items.list = null;
         items.board = null;
@@ -2744,10 +3018,13 @@ if (typeof document !== 'undefined') {
     }
   }
 
+  const ITEMS_NOT_SENT = 'Not sent: the host asked this page to slow down. Your choices are kept; send them again in a moment.';
+
   /**
    * Sends the chosen answers. The op is kept only for the same send
    * after one that got no answer, which the host answers from its log;
-   * any reply drops it, since a refusal is logged under it too.
+   * any reply but a 429 drops it, since a refusal is logged under it
+   * too; a 429 never reached that log, and an earlier try may have.
    */
   async function sendItems() {
     const id = state.open;
@@ -2782,7 +3059,7 @@ if (typeof document !== 'undefined') {
       }
       reread = true;
     } catch (error) {
-      if (error instanceof HttpError) items.pending = null;
+      if (error instanceof HttpError && !toldToWait(error)) items.pending = null;
       if (error instanceof HttpError && error.status === 403 && error.code === 'scope') {
         $('items-status').textContent = 'This device reads only.';
         try { state.me = (await call(API.me)).body; $('scope').textContent = state.me.scope; } catch (_) { /* the next poll says */ }
@@ -2790,6 +3067,8 @@ if (typeof document !== 'undefined') {
       } else if (error instanceof HttpError && error.status === 401) {
         items.sending = false;
         return unauthorized();
+      } else if (toldToWait(error)) {
+        if (items.name === name) $('items-status').textContent = ITEMS_NOT_SENT;
       } else if (error instanceof HttpError) {
         if (items.name === name) $('items-status').textContent = error.message;
         reread = true;
@@ -2832,8 +3111,9 @@ if (typeof document !== 'undefined') {
   /**
    * Walks every space's sets and draws their file pins, while the
    * section is open. A space whose sets are refused gets a line and the
-   * others still draw; a request that got no answer leaves the walk to
-   * the next answered poll. Nothing is cached between walks.
+   * others still draw; a request that got no answer, or one to slow
+   * down, leaves what is drawn and the walk to the next answered poll.
+   * Nothing is cached between walks.
    */
   async function loadPins() {
     if (state.section !== 'pins') return null;
@@ -2842,6 +3122,7 @@ if (typeof document !== 'undefined') {
     try {
       spaces = (await call(API.spaces)).body.spaces || [];
     } catch (error) {
+      if (toldToWait(error)) return pinsLater();
       if (error instanceof HttpError && error.status !== 401) {
         $('pins-status').textContent = error.message;
         return null;
@@ -2855,6 +3136,7 @@ if (typeof document !== 'undefined') {
       try {
         setsBySpace[space.id] = (await call(API.sets, space.id)).body.sets || [];
       } catch (error) {
+        if (toldToWait(error)) return pinsLater();
         if (error instanceof HttpError && error.status !== 401) {
           errors.push(`${space.name}: ${error.message}`);
           continue;
@@ -2865,6 +3147,12 @@ if (typeof document !== 'undefined') {
     }
     if (state.section !== 'pins') return null;
     drawPins(pinGroups(spaces, setsBySpace, state.loaded.projects), errors);
+    return null;
+  }
+
+  /** The walk was cut short: the next answered poll makes it again. */
+  function pinsLater() {
+    state.pinsMark = null;
     return null;
   }
 
@@ -2928,13 +3216,13 @@ if (typeof document !== 'undefined') {
     serial(() => loadTickets(null));
   }
 
-  /** Back to the session list, read at once. */
+  /** Back to the session list, read at once if it moved. */
   function toSessions() {
     state.section = 'sessions';
     state.ticket = null;
     markSection();
     showCurrent();
-    poll();
+    poll({ atOnce: true });
   }
 
   function openTicket(id) {
@@ -2972,10 +3260,13 @@ if (typeof document !== 'undefined') {
   /**
    * The listing, then the open ticket, read at `mark`, the `/waiting`
    * mark read before them; with none (a click), `/waiting` is read
-   * here. A reply for a ticket the reader has left is dropped.
+   * here. A reply for a ticket the reader has left is dropped. No list
+   * is read in this section, so it is these reads, all of them made,
+   * that end a hold.
    */
   async function loadTickets(mark) {
     if (state.section !== 'tickets') return null;
+    const turn = hold.turn();
     const open = state.ticket;
     let listing;
     let detail = null;
@@ -2996,6 +3287,7 @@ if (typeof document !== 'undefined') {
     else if (open) return null;
     state.ticketsHeld = { epoch: mark.epoch, revision: mark.revision, ticket: open };
     $('tickets-status').textContent = '';
+    hold.ended(turn);
     return null;
   }
 
@@ -3011,16 +3303,16 @@ if (typeof document !== 'undefined') {
 
   /**
    * A failed ticket read: a 401 or no answer as any request's; anything
-   * else said above the tickets. The held mark is dropped, so the next
-   * poll reads again though the host has not moved, and it comes as a
-   * frame's hint would bring it, since no frame says the host is free
-   * again. A reply over the cap (`too_large`) would be refused again,
-   * so its mark is held until the host moves.
+   * else, but one to slow down, said above the tickets. The held mark
+   * is dropped, so the next poll reads again though the host has not
+   * moved, and it comes as a frame's hint would bring it, since no frame
+   * says the host is free again. A reply over the cap (`too_large`)
+   * would be refused again, so its mark is held until the host moves.
    */
   async function ticketsFailed(error, mark, open) {
     state.ticketsHeld = null;
     if (!(error instanceof HttpError) || error.status === 401) return failed(error);
-    $('tickets-status').textContent = error.message;
+    if (!toldToWait(error)) $('tickets-status').textContent = error.message;
     if (error.code === 'too_large') state.ticketsHeld = { ...mark, ticket: open, overCap: true };
     else hint();
     return null;
@@ -3170,7 +3462,8 @@ if (typeof document !== 'undefined') {
 
   // --- updates: a poll, hastened by the events socket when it connects
 
-  async function poll() {
+  /** `atOnce` for the reader's own action: the list does not wait for its gap. */
+  async function poll({ atOnce = false } = {}) {
     // A visibility change calls this while a timer is still pending;
     // clearing it here keeps to one polling chain.
     if (state.timer) clearTimeout(state.timer);
@@ -3180,7 +3473,7 @@ if (typeof document !== 'undefined') {
       state.polling = true;
       state.hinted = false;
       try {
-        await serial(pollOnce);
+        await serial(() => pollOnce(atOnce));
       } finally {
         state.polling = false;
       }
@@ -3191,37 +3484,45 @@ if (typeof document !== 'undefined') {
   /**
    * One poll's reads, in the queue. In the Tickets section the list is
    * not read: `/waiting` alone, then the tickets when its mark moved.
-   * Elsewhere the list is read when the mark moved, and in the Pins
-   * section the pins after it.
+   * Elsewhere the list is asked for when the mark moved or a hold has
+   * yet to end, and in the Pins section the pins are read after it.
    * The mark is taken from `/waiting`, read before the tickets, since a
    * ticket reply's own revision can be newer than what it carries.
    */
-  async function pollOnce() {
+  async function pollOnce(atOnce) {
     try {
+      const turn = hold.turn();
       const reply = await call(API.waiting);
       if (state.section === 'tickets') {
         // An answer takes down "Can't reach the host", moved or not.
         showCurrent();
         const mark = { epoch: reply.epoch, revision: reply.revision };
         if (ticketsStale(state.ticketsHeld, mark, state.ticket)) await loadTickets(mark);
+        else hold.ended(turn);
         return null;
       }
-      if (!sameMark(state.listMark, reply)) {
-        await loadList();
-      } else {
-        // Nothing changed, but an earlier failed poll may have put up
-        // "Can't reach the host"; the answer just now takes it down.
-        showCurrent();
-        // A run's log grows and its end lands without moving the
-        // list, so an open command or service reads its runs again.
-        const open = state.open && state.sessions[state.open];
-        if (open && hasRuns(open)) await loadRuns(state.open, open, { tick: true });
-        // Items move without moving the list, and this read is what
-        // keeps the host watching them for a `changed` frame.
-        if (open && standingName(open)) await loadItems(state.open);
+      // An earlier failed poll may have put up "Can't reach the host";
+      // the answer just now takes it down.
+      if (state.listMark) showCurrent();
+      if (!sameMark(state.listMark, reply) || hold.slowed()) {
+        // Not awaited: the reload takes its own turn in this queue. The
+        // pins, which are filtered by the list, are read after it. The
+        // open session is asked for apart, since with no socket only
+        // this poll does, and the list may be a while.
+        state.pinsDue = true;
+        if (atOnce) listReads.atOnce();
+        else askList();
+        if (state.open) sessionReads.ask();
+        return null;
       }
-      // After the list, which the pins are filtered by: a reload that
-      // failed leaves them for the poll whose reload succeeds.
+      // A run's log grows and its end lands without moving the
+      // list, so an open command or service reads its runs again.
+      const open = state.open && state.sessions[state.open];
+      if (open && hasRuns(open)) await loadRuns(state.open, open, { tick: true });
+      // Items move without moving the list, and this read is what
+      // keeps the host watching them for a `changed` frame.
+      if (open && standingName(open)) await loadItems(state.open);
+      // A walk that was cut short.
       if (!sameMark(state.pinsMark, state.listMark) && state.me) await loadPins();
     } catch (error) {
       await failed(error);
@@ -3279,12 +3580,16 @@ if (typeof document !== 'undefined') {
       let frame;
       try { frame = JSON.parse(event.data); } catch (_) { return; }
       if (frame.type !== 'changed' && frame.type !== 'removed' && frame.type !== 'resync_required') return;
+      if (readsLater()) return;
       // The tickets are read by the poll alone; the list ignores them.
       if (state.section === 'tickets') {
         if (frame.type === 'resync_required' || ticketsOnly(frame)) hint();
-      } else if (!ticketsOnly(frame)) {
-        refreshList();
+        return;
       }
+      const standing = state.open && standingName(state.sessions[state.open]);
+      const wants = frameWants(frame, state.open, Boolean(standing));
+      if (wants.list) askList();
+      if (wants.session) sessionReads.ask();
     };
     socket.onclose = () => {
       state.socket = null;
@@ -3292,7 +3597,7 @@ if (typeof document !== 'undefined') {
       if (state.section === 'tickets') {
         hint();
       } else {
-        refreshList();
+        askList();
         schedule();
       }
       const wait = state.socketRetry;

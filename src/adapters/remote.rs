@@ -11,12 +11,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::hash::Hash;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -415,6 +416,43 @@ impl RemoteRequest {
             .map(|(_, v)| v.trim())
             .filter(|v| !v.is_empty())
     }
+
+    /// The token the request carries: its bearer, or else the value of
+    /// the cookie named `cookie_name`, this host's.
+    #[must_use]
+    pub fn token(&self, cookie_name: Option<&str>) -> Option<&str> {
+        self.bearer.as_deref().or_else(|| self.cookie(cookie_name?))
+    }
+
+    /// Whether a browser's `Origin` is the page this port served:
+    /// `https` and the `Host` the request was sent to. Without either
+    /// header it is not.
+    #[must_use]
+    pub fn same_origin(&self) -> bool {
+        match (&self.origin, &self.host) {
+            (Some(origin), Some(host)) => origin.strip_prefix("https://") == Some(host.as_str()),
+            _ => false,
+        }
+    }
+
+    /// Whether only a cookie vouches for a request that changes
+    /// something (anything but a `GET`, or an upgrade). A browser sends
+    /// its cookie with any page's request to this address, so such a
+    /// one must also be `same_origin`.
+    #[must_use]
+    pub fn needs_origin(&self) -> bool {
+        self.bearer.is_none() && (self.method != "GET" || self.upgrade.is_some())
+    }
+
+    /// The token whose device's rate window the request may count in.
+    /// `None` for a cookie request from another page, which counts by
+    /// address. A browser sends no `Origin` on a page's own `GET`, so
+    /// one by cookie counts without it.
+    #[must_use]
+    pub fn window_token(&self, cookie_name: Option<&str>) -> Option<&str> {
+        self.token(cookie_name)
+            .filter(|_| !self.needs_origin() || self.same_origin())
+    }
 }
 
 /// What the frame answers: a status and a JSON body, whether the
@@ -760,14 +798,22 @@ const INBOX: usize = 64;
 /// past it, so one host on the network cannot spend another's.
 const PAIR_PER_MINUTE: usize = 6;
 const INFO_PER_MINUTE: usize = 60;
-/// Every other `/api/v1/` request per minute per source address but
-/// the event stream, so a looping client on a paired device cannot
-/// keep the frame busy.
+/// Every other `/api/v1/` request per minute but the event stream, per
+/// paired device, or per source address for a request with no live
+/// device's token, so a looping client on a paired device cannot keep
+/// the frame busy.
 pub const API_PER_MINUTE: usize = 600;
-/// How many source addresses each of those windows tracks at once.
+/// How much of that window is free again once a refusal's `Retry-After`
+/// has passed. A client reloads in bursts of many requests, so a wait
+/// for one free slot would have it refused again at its second.
+const API_RETRY_FREE: usize = API_PER_MINUTE / 10;
+/// How many source addresses, or devices, each of those windows tracks
+/// at once.
 const RATE_KEYS_MAX: usize = 256;
 /// The page's files per minute per listener: one load is three.
 const PAGE_PER_MINUTE: usize = 120;
+/// What every one of those windows slides over.
+const RATE_PERIOD: Duration = Duration::from_secs(60);
 
 const PAIR_PATH: &str = "/api/v1/pair";
 const INFO_PATH: &str = "/api/v1/info";
@@ -975,31 +1021,42 @@ impl Write for Timed {
 
 type Tls = StreamOwned<ServerConnection, Timed>;
 
+/// What a window says of one event: counted, or refused with how long
+/// to wait.
+type Allowed = Result<(), Duration>;
+
 /// Allows `max` events per `per`, counted on a sliding window.
 struct RateWindow {
     stamps: VecDeque<Instant>,
     max: usize,
+    /// How many events must leave the window before the wait it gives
+    /// is over: 1 to `max`.
+    free: usize,
     per: Duration,
 }
 
 impl RateWindow {
-    fn new(max: usize, per: Duration) -> Self {
+    fn new(max: usize, free: usize, per: Duration) -> Self {
+        debug_assert!((1..=max).contains(&free));
         Self {
             stamps: VecDeque::new(),
             max,
+            free,
             per,
         }
     }
 
-    fn allow(&mut self, now: Instant) -> bool {
+    /// Count one event, or refuse it uncounted.
+    fn allow(&mut self, now: Instant) -> Allowed {
         while self.stamps.front().is_some_and(|&t| now - t >= self.per) {
             self.stamps.pop_front();
         }
         if self.stamps.len() >= self.max {
-            return false;
+            let freed = self.stamps.get(self.free - 1).copied().unwrap_or(now);
+            return Err(self.per.saturating_sub(now - freed));
         }
         self.stamps.push_back(now);
-        true
+        Ok(())
     }
 
     /// Whether every event it counted has left the window.
@@ -1013,86 +1070,124 @@ impl RateWindow {
     }
 }
 
-/// One `RateWindow` per source address, at most `max` of them. Like
-/// `Admission`, it takes addresses and is tested with made-up ones.
-/// At the cap the stalest address's window is dropped, so rotating
-/// addresses resets this limit; the pairing window's total of failures
-/// is what bounds that case.
-struct KeyedWindows {
-    by_source: HashMap<IpAddr, RateWindow>,
+/// One `RateWindow` per key (a source address or a paired device), at
+/// most `keys_max` of them. At the cap the stalest key's window is
+/// dropped, so rotating addresses resets this limit; the pairing
+/// window's total of failures is what bounds that case.
+struct KeyedWindows<K> {
+    by_key: HashMap<K, RateWindow>,
+    keys_max: usize,
     max: usize,
-    per_source: usize,
+    free: usize,
     per: Duration,
 }
 
-impl KeyedWindows {
-    fn new(per_source: usize, per: Duration, max: usize) -> Self {
+impl<K: Copy + Eq + Hash> KeyedWindows<K> {
+    /// Windows of `max` events per `per` each, whose waits end once
+    /// `free` of them have left.
+    fn new(max: usize, free: usize, per: Duration, keys_max: usize) -> Self {
         Self {
-            by_source: HashMap::new(),
+            by_key: HashMap::new(),
+            keys_max,
             max,
-            per_source,
+            free,
             per,
         }
     }
 
-    /// Count one event from `ip`, or say it is over its window.
-    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = ip.to_canonical();
-        self.by_source.retain(|_, w| !w.is_idle(now));
-        if !self.by_source.contains_key(&ip)
-            && self.by_source.len() >= self.max
+    /// Count one event from `key`, or say how long it is to wait.
+    fn allow(&mut self, key: K, now: Instant) -> Allowed {
+        self.by_key.retain(|_, w| !w.is_idle(now));
+        if !self.by_key.contains_key(&key)
+            && self.by_key.len() >= self.keys_max
             && let Some(stalest) = self
-                .by_source
+                .by_key
                 .iter()
                 .min_by_key(|(_, w)| w.last())
-                .map(|(&ip, _)| ip)
+                .map(|(&key, _)| key)
         {
-            self.by_source.remove(&stalest);
+            self.by_key.remove(&stalest);
         }
-        self.by_source
-            .entry(ip)
-            .or_insert_with(|| RateWindow::new(self.per_source, self.per))
+        self.by_key
+            .entry(key)
+            .or_insert_with(|| RateWindow::new(self.max, self.free, self.per))
             .allow(now)
     }
 }
 
 struct Limits {
-    pair: Mutex<KeyedWindows>,
-    info: Mutex<KeyedWindows>,
-    api: Mutex<KeyedWindows>,
+    pair: Mutex<KeyedWindows<IpAddr>>,
+    info: Mutex<KeyedWindows<IpAddr>>,
+    address: Mutex<KeyedWindows<IpAddr>>,
+    device: Mutex<KeyedWindows<Uuid>>,
     page: Mutex<RateWindow>,
 }
 
 impl Limits {
     fn new() -> Self {
-        let minute = Duration::from_secs(60);
+        fn keyed<K: Copy + Eq + Hash>(max: usize, free: usize) -> Mutex<KeyedWindows<K>> {
+            Mutex::new(KeyedWindows::new(max, free, RATE_PERIOD, RATE_KEYS_MAX))
+        }
         Self {
-            pair: Mutex::new(KeyedWindows::new(PAIR_PER_MINUTE, minute, RATE_KEYS_MAX)),
-            info: Mutex::new(KeyedWindows::new(INFO_PER_MINUTE, minute, RATE_KEYS_MAX)),
-            api: Mutex::new(KeyedWindows::new(API_PER_MINUTE, minute, RATE_KEYS_MAX)),
-            page: Mutex::new(RateWindow::new(PAGE_PER_MINUTE, minute)),
+            pair: keyed(PAIR_PER_MINUTE, 1),
+            info: keyed(INFO_PER_MINUTE, 1),
+            address: keyed(API_PER_MINUTE, API_RETRY_FREE),
+            device: keyed(API_PER_MINUTE, API_RETRY_FREE),
+            page: Mutex::new(RateWindow::new(PAGE_PER_MINUTE, 1, RATE_PERIOD)),
         }
     }
 
-    /// Whether a request for `path` from `ip` is over its window:
-    /// `/pair` and `/info` their own, every other `/api/v1/` path but
-    /// the event stream one shared per source. Anything else is never
-    /// over here.
-    fn limited(&self, path: &str, ip: IpAddr) -> bool {
-        let window = match path {
-            PAIR_PATH => &self.pair,
-            INFO_PATH => &self.info,
-            EVENTS_PATH => return false,
-            p if p.starts_with(API_PREFIX) => &self.api,
-            _ => return false,
-        };
-        Self::over(window, |w| w.allow(ip, Instant::now()))
+    /// Count a request for `path` from `ip`, or say how long it is to
+    /// wait. `/pair` and `/info` have their own windows per address;
+    /// every other `/api/v1/` path but the event stream counts by
+    /// `device`, the live paired one whose token it carries, or else by
+    /// address. A device over its window never spends the address's.
+    /// Anything else is not counted here.
+    fn allow(&self, path: &str, ip: IpAddr, device: Option<Uuid>, now: Instant) -> Allowed {
+        // An IPv4-mapped IPv6 address is the same peer as its IPv4 form.
+        let ip = ip.to_canonical();
+        match path {
+            PAIR_PATH => Self::count(&self.pair, |w| w.allow(ip, now)),
+            INFO_PATH => Self::count(&self.info, |w| w.allow(ip, now)),
+            EVENTS_PATH => Ok(()),
+            p if p.starts_with(API_PREFIX) => match device {
+                Some(id) => Self::count(&self.device, |w| w.allow(id, now)),
+                None => Self::count(&self.address, |w| w.allow(ip, now)),
+            },
+            _ => Ok(()),
+        }
     }
 
     /// Count one event against `window` with `allow`; a poisoned lock
-    /// counts as over, never as open.
-    fn over<W>(window: &Mutex<W>, allow: impl FnOnce(&mut W) -> bool) -> bool {
-        window.lock().map_or(true, |mut w| !allow(&mut w))
+    /// refuses, never admits.
+    fn count<W>(window: &Mutex<W>, allow: impl FnOnce(&mut W) -> Allowed) -> Allowed {
+        window
+            .lock()
+            .map_or(Err(RATE_PERIOD), |mut w| allow(&mut w))
+    }
+}
+
+/// A wait as `Retry-After` says it: whole seconds, rounded up, and
+/// never 0.
+fn retry_after(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
+/// The live paired devices as the frame last published them, for
+/// choosing a request's rate window without asking the frame. It
+/// decides nothing else: what a token allows is the frame's answer.
+#[derive(Default)]
+struct PublishedDevices {
+    /// This host's cookie name.
+    cookie_name: Option<String>,
+    by_token_sha256: HashMap<String, Uuid>,
+}
+
+impl PublishedDevices {
+    /// The device whose window `request` counts in.
+    fn device_of(&self, request: &RemoteRequest) -> Option<Uuid> {
+        let token = request.window_token(self.cookie_name.as_deref())?;
+        self.by_token_sha256.get(&token_sha256(token)).copied()
     }
 }
 
@@ -1104,10 +1199,26 @@ struct Shared {
     wake: Arc<dyn Fn() + Send + Sync>,
     pools: Arc<Pools>,
     limits: Limits,
+    devices: Arc<RwLock<PublishedDevices>>,
     timeouts: Timeouts,
     next_subscriber: AtomicU64,
     /// 429s written since the frame last took the count.
     rate_limited: Arc<AtomicU64>,
+}
+
+impl Shared {
+    /// Count `request` in its rate window: the page's, when it is for
+    /// one of the page's files, or else the one `Limits` picks.
+    fn allow(&self, request: &RemoteRequest, ip: IpAddr, is_page: bool) -> Allowed {
+        let now = Instant::now();
+        if is_page {
+            return Limits::count(&self.limits.page, |w| w.allow(now));
+        }
+        // A poisoned lock reads as no device.
+        let devices = self.devices.read().ok();
+        let device = devices.and_then(|d| d.device_of(request));
+        self.limits.allow(&request.path, ip, device, now)
+    }
 }
 
 /// The TLS listener: an accept thread, one thread per connection,
@@ -1120,6 +1231,7 @@ pub struct RemotePort {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     rate_limited: Arc<AtomicU64>,
+    devices: Arc<RwLock<PublishedDevices>>,
 }
 
 impl RemotePort {
@@ -1146,6 +1258,7 @@ impl RemotePort {
         let (frames_tx, frames) = mpsc::sync_channel(FRAMES);
         let stop = Arc::new(AtomicBool::new(false));
         let rate_limited = Arc::new(AtomicU64::new(0));
+        let devices = Arc::new(RwLock::new(PublishedDevices::default()));
         let shared = Arc::new(Shared {
             tls,
             requests: tx,
@@ -1153,6 +1266,7 @@ impl RemotePort {
             wake: Arc::new(wake),
             pools: Arc::new(Pools::new()),
             limits: Limits::new(),
+            devices: Arc::clone(&devices),
             timeouts,
             next_subscriber: AtomicU64::new(1),
             rate_limited: Arc::clone(&rate_limited),
@@ -1207,7 +1321,26 @@ impl RemotePort {
             stop,
             thread: Some(thread),
             rate_limited,
+            devices,
         })
+    }
+
+    /// Publish the live paired devices, each as its token's hash and
+    /// its id, and the name of this host's cookie. A request carrying
+    /// one's token counts in that device's rate window from the next
+    /// request on; any other counts by its address.
+    pub fn set_devices(
+        &self,
+        cookie_name: Option<String>,
+        devices: impl IntoIterator<Item = (String, Uuid)>,
+    ) {
+        let published = PublishedDevices {
+            cookie_name,
+            by_token_sha256: devices.into_iter().collect(),
+        };
+        // The whole value is replaced, so a poisoned lock holds nothing
+        // half written.
+        *self.devices.write().unwrap_or_else(PoisonError::into_inner) = published;
     }
 
     /// How many requests were answered 429 since the last call. The
@@ -1304,18 +1437,14 @@ fn connection(tcp: TcpStream, shared: &Arc<Shared>, slot: &mut Slot) -> io::Resu
         // never waits on a busy frame. A query on them is ignored. They
         // have a rate window of their own; `/pair` and `/info` theirs.
         let page = web::page(&request.method, &request.path);
-        let over = match page {
-            Some(_) => Limits::over(&shared.limits.page, |w| w.allow(Instant::now())),
-            None => shared.limits.limited(&request.path, slot.ip),
-        };
-        if over {
+        if let Err(wait) = shared.allow(&request, slot.ip, page.is_some()) {
             shared.rate_limited.fetch_add(1, Ordering::SeqCst);
             if answer(
                 reader.get_mut(),
                 slot.is_paired(),
                 429,
                 &rate_limited(),
-                &[],
+                &[("Retry-After", retry_after(wait).to_string())],
             )? {
                 continue;
             }
@@ -1701,58 +1830,190 @@ mod tests {
         assert!(read_request(&mut r).is_err());
     }
 
-    #[test]
-    fn the_rate_window_slides() {
-        let t0 = Instant::now();
-        let mut w = RateWindow::new(2, Duration::from_secs(60));
-        assert!(w.allow(t0));
-        assert!(w.allow(t0 + Duration::from_secs(1)));
-        assert!(!w.allow(t0 + Duration::from_secs(2)));
-        assert!(w.allow(t0 + Duration::from_secs(61)));
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
     }
 
     #[test]
-    fn each_source_has_its_own_window_and_the_map_is_bounded() {
+    fn the_rate_window_slides_and_says_how_long_to_wait() {
         let t0 = Instant::now();
-        let minute = Duration::from_secs(60);
+        let mut w = RateWindow::new(2, 1, MINUTE);
+        assert_eq!(w.allow(t0), Ok(()));
+        assert_eq!(w.allow(t0 + secs(1)), Ok(()));
+        assert_eq!(w.allow(t0 + secs(2)), Err(secs(58)), "the oldest leaves");
+        assert_eq!(w.allow(t0 + secs(50)), Err(secs(10)), "none was counted");
+        assert_eq!(w.allow(t0 + secs(60)), Ok(()));
+    }
+
+    /// The API windows wait for a tenth of themselves: after a burst,
+    /// the whole minute; after spread requests, until the tenth of them
+    /// that came first has left.
+    #[test]
+    fn a_wait_lasts_until_the_free_share_has_left_the_window() {
+        let t0 = Instant::now();
+        let mut burst = RateWindow::new(100, 10, MINUTE);
+        let mut spread = RateWindow::new(100, 10, MINUTE);
+        for i in 0..100 {
+            assert_eq!(burst.allow(t0), Ok(()));
+            assert_eq!(spread.allow(t0 + Duration::from_millis(i * 500)), Ok(()));
+        }
+        let now = t0 + secs(50);
+        assert_eq!(burst.allow(now), Err(secs(10)));
+        // The tenth request came at 4.5 s.
+        let wait = spread.allow(now).unwrap_err();
+        assert_eq!(wait, Duration::from_millis(14_500));
+        for _ in 0..10 {
+            assert_eq!(spread.allow(now + wait), Ok(()));
+        }
+        assert!(spread.allow(now + wait).is_err());
+    }
+
+    #[test]
+    fn retry_after_is_whole_seconds_rounded_up_and_never_zero() {
+        for (wait, said) in [(0, 1), (1, 1), (1000, 1), (1001, 2), (59_200, 60)] {
+            assert_eq!(retry_after(Duration::from_millis(wait)), said, "{wait} ms");
+        }
+    }
+
+    #[test]
+    fn each_key_has_its_own_window_and_the_map_is_bounded() {
+        let t0 = Instant::now();
         let a = ip("192.168.1.9");
         let b = ip("192.168.1.20");
-        let mut w = KeyedWindows::new(2, minute, 3);
-        assert!(w.allow(a, t0));
-        assert!(w.allow(a, t0));
-        assert!(!w.allow(a, t0), "a is over");
-        assert!(w.allow(b, t0), "b has its own window");
-        // The mapped form is the same peer.
-        assert!(!w.allow(ip("::ffff:192.168.1.9"), t0));
-        assert_eq!(w.by_source.len(), 2);
+        let mut w = KeyedWindows::new(2, 1, MINUTE, 3);
+        assert!(w.allow(a, t0).is_ok());
+        assert!(w.allow(a, t0).is_ok());
+        assert!(w.allow(a, t0).is_err(), "a is over");
+        assert!(w.allow(b, t0).is_ok(), "b has its own window");
+        assert_eq!(w.by_key.len(), 2);
 
         // Expired windows go on the next check.
-        let later = t0 + minute;
-        assert!(w.allow(ip("10.0.0.1"), later));
-        assert_eq!(w.by_source.len(), 1, "{:?}", w.by_source.keys());
+        assert!(w.allow(ip("10.0.0.1"), t0 + MINUTE).is_ok());
+        assert_eq!(w.by_key.len(), 1, "{:?}", w.by_key.keys());
 
         // At the cap the key whose latest event is oldest makes room.
-        let mut w = KeyedWindows::new(2, minute, 3);
+        let mut w = KeyedWindows::new(2, 1, MINUTE, 3);
         for (n, at) in [(1, 0), (2, 1), (3, 2)] {
-            assert!(w.allow(IpAddr::from([10, 0, 0, n]), t0 + Duration::from_secs(at)));
+            let ip = IpAddr::from([10, 0, 0, n]);
+            assert!(w.allow(ip, t0 + secs(at)).is_ok());
         }
-        assert!(w.allow(ip("10.0.0.4"), t0 + Duration::from_secs(3)));
-        assert_eq!(w.by_source.len(), 3);
-        assert!(!w.by_source.contains_key(&ip("10.0.0.1")));
-        assert!(w.by_source.contains_key(&ip("10.0.0.4")));
+        assert!(w.allow(ip("10.0.0.4"), t0 + secs(3)).is_ok());
+        assert_eq!(w.by_key.len(), 3);
+        assert!(!w.by_key.contains_key(&ip("10.0.0.1")));
+        assert!(w.by_key.contains_key(&ip("10.0.0.4")));
     }
 
     #[test]
     fn the_api_window_answers_over_its_minute_per_source_and_never_for_events() {
         let limits = Limits::new();
+        let t0 = Instant::now();
         let a = ip("192.168.1.9");
         for _ in 0..API_PER_MINUTE {
-            assert!(!limits.limited("/api/v1/projects", a));
+            assert!(limits.allow("/api/v1/projects", a, None, t0).is_ok());
         }
-        assert!(limits.limited("/api/v1/sessions/x", a), "the 601st");
-        assert!(!limits.limited("/api/v1/events", a));
-        assert!(!limits.limited("/api/v1/projects", ip("192.168.1.20")));
-        assert!(!limits.limited("/", a), "the page has its own window");
+        let over = |ip| limits.allow("/api/v1/sessions/x", ip, None, t0).is_err();
+        assert!(over(a), "the 601st");
+        assert!(over(ip("::ffff:192.168.1.9")), "the same peer, mapped");
+        assert!(!over(ip("192.168.1.20")));
+        assert!(limits.allow("/api/v1/events", a, None, t0).is_ok());
+        assert!(
+            limits.allow("/", a, None, t0).is_ok(),
+            "the page has its own"
+        );
+    }
+
+    /// A request parsed from its head lines, as the port reads one.
+    fn parsed(line: &str, headers: &[&str]) -> RemoteRequest {
+        let text = format!(
+            "{line} HTTP/1.1\r\nHost: h:8443\r\n{}\r\n\r\n",
+            headers.join("\r\n")
+        );
+        let text = text.replace("\r\n\r\n\r\n", "\r\n\r\n");
+        read_request(&mut BufReader::new(text.as_bytes()))
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Which requests count by device: one whose token is a live
+    /// device's, by bearer, by cookie on a `GET` with or without an
+    /// `Origin`, and by cookie otherwise only from this host's page.
+    #[test]
+    fn a_live_token_picks_its_devices_window_and_anything_else_the_addresss() {
+        let device = Uuid::new_v4();
+        let published = PublishedDevices {
+            cookie_name: Some("sb".into()),
+            by_token_sha256: [(token_sha256("live"), device)].into(),
+        };
+        let get = "GET /api/v1/projects";
+        let post = "POST /api/v1/sessions/x/send";
+        let own = "Origin: https://h:8443";
+        let other_port = "Origin: https://h:9999";
+        let upgrade = [
+            "Cookie: sb=live",
+            "Upgrade: websocket",
+            "Sec-WebSocket-Key: k",
+        ];
+        for (line, headers, by_device) in [
+            (get, &["Authorization: Bearer live"][..], true),
+            (post, &["Authorization: Bearer live"], true),
+            (get, &["Cookie: sb=live"], true),
+            (get, &["Cookie: sb=live", other_port], true),
+            (post, &["Cookie: sb=live", own], true),
+            (post, &["Cookie: sb=live", other_port], false),
+            (post, &["Cookie: sb=live"], false),
+            (get, &upgrade, false),
+            (get, &["Cookie: other=live"], false),
+            (get, &["Cookie: sb=wrong"], false),
+            (get, &["Authorization: Bearer wrong"], false),
+            // The bearer is the one `authenticate` reads.
+            (
+                get,
+                &["Authorization: Bearer wrong", "Cookie: sb=live"],
+                false,
+            ),
+            (get, &[], false),
+        ] {
+            let picked = published.device_of(&parsed(line, headers));
+            assert_eq!(picked, by_device.then_some(device), "{line} {headers:?}");
+        }
+        let revoked = PublishedDevices {
+            cookie_name: Some("sb".into()),
+            ..PublishedDevices::default()
+        };
+        assert_eq!(revoked.device_of(&parsed(get, &["Cookie: sb=live"])), None);
+    }
+
+    #[test]
+    fn a_device_is_one_window_from_any_address_apart_from_the_addresses() {
+        let limits = Limits::new();
+        let t0 = Instant::now();
+        let (a, b) = (ip("192.168.1.9"), ip("192.168.1.20"));
+        let (one, two) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+        let api = "/api/v1/projects";
+        for i in 0..API_PER_MINUTE {
+            let from = if i % 2 == 0 { a } else { b };
+            assert!(limits.allow(api, from, one, t0).is_ok());
+        }
+        assert!(
+            limits.allow(api, a, one, t0).is_err(),
+            "one window for both"
+        );
+        assert!(limits.allow(api, a, two, t0).is_ok(), "another device");
+        // The refused device spent nothing of its address's window.
+        for _ in 0..API_PER_MINUTE {
+            assert!(limits.allow(api, a, None, t0).is_ok());
+        }
+        assert!(limits.allow(api, a, None, t0).is_err());
+        assert!(limits.allow(api, a, two, t0).is_ok(), "nor the reverse");
+        // `/pair` and `/info` count by address whatever the token.
+        for (path, max) in [(PAIR_PATH, PAIR_PER_MINUTE), (INFO_PATH, INFO_PER_MINUTE)] {
+            for _ in 0..max {
+                assert!(limits.allow(path, a, two, t0).is_ok());
+            }
+            assert!(limits.allow(path, a, one, t0).is_err(), "{path}");
+        }
     }
 
     #[test]

@@ -1,0 +1,12 @@
+socket list | working=0 shell-printing=0 | socket=true | requests/min=3 | frames/min=0 | 429=0 | {"waiting":3}
+socket list | working=1 shell-printing=0 | socket=true | requests/min=603 | frames/min=60 | 429=0 | {"projects":60,"projects/*/sessions":540,"waiting":3}
+socket list | working=3 shell-printing=0 | socket=true | requests/min=1803 | frames/min=180 | 429=0 | {"projects":180,"projects/*/sessions":1620,"waiting":3}
+socket conversation | working=1 shell-printing=0 | socket=true | requests/min=723 | frames/min=66 | 429=0 | {"projects":66,"projects/*/sessions":594,"sessions/*/conversation":60,"waiting":3}
+socket conversation | working=3 shell-printing=0 | socket=true | requests/min=1923 | frames/min=186 | 429=0 | {"projects":186,"projects/*/sessions":1674,"sessions/*/conversation":60,"waiting":3}
+socket shell idle | working=0 shell-printing=0 | socket=true | requests/min=3 | frames/min=0 | 429=0 | {"waiting":3}
+socket shell printing | working=0 shell-printing=1 | socket=true | requests/min=1334 | frames/min=119 | 429=0 | {"projects":121,"projects/*/sessions":1089,"sessions/*/screen":121,"waiting":3}
+socket tickets | working=0 shell-printing=0 | socket=true | requests/min=3 | frames/min=0 | 429=0 | {"waiting":3}
+socket tickets | working=3 shell-printing=0 | socket=true | requests/min=6 | frames/min=177 | 429=0 | {"waiting":3,"dispatch/tickets":3}
+no-socket list | working=0 shell-printing=0 | socket=false | requests/min=20 | frames/min=0 | 429=0 | {"waiting":20}
+no-socket list | working=1 shell-printing=0 | socket=false | requests/min=220 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180}
+no-socket list | working=3 shell-printing=0 | socket=false | requests/min=220 | frames/min=0 | 429=0 | {"waiting":20,"projects":20,"projects/*/sessions":180}
