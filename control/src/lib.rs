@@ -998,6 +998,23 @@ pub struct ItemView {
     /// How many characters the cap left out of `detail`; 0 when whole.
     #[serde(default)]
     pub detail_left_out: u64,
+    /// History lines this reply left out to fit its size cap, the oldest
+    /// first; the host still has them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_left_out: u64,
+    /// Characters of `detail` this reply left out to fit its size cap;
+    /// the host still has them, unlike those of `detail_left_out`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub detail_shortened: u64,
+    /// Characters of `body` this reply left out to fit its size cap; the
+    /// host still has them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub body_shortened: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde calls
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Grid units, not pixels.
@@ -2252,6 +2269,9 @@ mod tests {
                     closed_ms: None,
                     detail: "d".into(),
                     detail_left_out: 3,
+                    history_left_out: 0,
+                    detail_shortened: 0,
+                    body_shortened: 0,
                 }],
             },
         ];

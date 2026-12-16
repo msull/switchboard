@@ -11,7 +11,7 @@
 //! it completed (`AppAction::ItemsSaved`), so every key the owner saw is
 //! on disk.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,7 @@ use switchboard_control as wire;
 use super::action::{AppAction, AppCore, Clock, Effect, HOST_RESTARTING, Out};
 use super::model::{Activity, AgentKind, RecordId, SessionKind};
 use super::ticket_waits::unsent_line;
+use super::tickets::bytes;
 
 /// Schema of an items file. A reader takes older versions; the adapter
 /// refuses to write over a newer one.
@@ -48,6 +49,11 @@ const LINK_MAX: usize = 500;
 /// `show` stays under the roughly 30,000 characters Claude Code shows a
 /// command's output inline (`spikes/20261207-2015-item-detail-size`).
 pub const DETAIL_MAX: usize = 16_000;
+
+/// The most bytes the remote items reply's body serializes to: the remote
+/// port's 1 MiB cap less room for the envelope around it, which the cap
+/// counts too.
+pub const ITEMS_BODY_BUDGET: usize = (1 << 20) - 4096;
 
 /// Where an item stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1253,6 +1259,189 @@ pub fn item_view(item: &Item, now: SystemTime) -> wire::ItemView {
         closed_ms: item.closed_at.map(ms),
         detail: item.detail.clone(),
         detail_left_out: u64::try_from(item.detail_left_out).unwrap_or(u64::MAX),
+        history_left_out: 0,
+        detail_shortened: 0,
+        body_shortened: 0,
+    }
+}
+
+/// Fit the remote items reply's `body` (already masked, its items under
+/// `items`) within `budget` serialized bytes. A body within it is not
+/// touched. Over it, closed items are left out, the oldest close first,
+/// and counted in `closed_left_out`. If the open items alone are over it,
+/// their history lines go oldest first, then their details and then their
+/// bodies are cut to one common size, each cut counted on its item. An
+/// open item is never left out, so a store of very many can stay over.
+///
+/// Returns false, with `body` as it was, when its items do not read back
+/// as [`wire::ItemView`]s.
+#[must_use]
+pub fn fit_items_reply(body: &mut serde_json::Value, budget: usize) -> bool {
+    let mut total = bytes(body);
+    if total <= budget {
+        return true;
+    }
+    let Some(Ok(mut items)) = body.get("items").map(Vec::<wire::ItemView>::deserialize) else {
+        return false;
+    };
+    // Sized from here as they will be written, defaults included.
+    total = total - bytes(&body["items"]) + bytes(&items);
+    // By `closed_ms` and not by `state`: masking can rewrite a string.
+    let mut closed: Vec<(u64, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| item.closed_ms.map(|at| (at, i)))
+        .collect();
+    closed.sort_unstable();
+    if !closed.is_empty() {
+        total += mark_room("closed_left_out", closed.len());
+    }
+    let mut out = HashSet::new();
+    for &(_, i) in &closed {
+        if total <= budget {
+            break;
+        }
+        total -= bytes(&items[i]) + 1;
+        out.insert(i);
+    }
+    let mut i = 0;
+    items.retain(|_| {
+        let keep = !out.contains(&i);
+        i += 1;
+        keep
+    });
+    if total > budget {
+        shorten(&mut items, total, budget);
+    }
+    let Ok(fitted) = serde_json::to_value(items) else {
+        return false;
+    };
+    body["items"] = fitted;
+    if !out.is_empty() {
+        body["closed_left_out"] = out.len().into();
+    }
+    true
+}
+
+/// The most bytes a count of at most `most` under `name` adds to an
+/// object, with one over for the comma the last of a list does not have.
+fn mark_room(name: &str, most: usize) -> usize {
+    r#","":"#.len() + name.len() + most.to_string().len() + 1
+}
+
+/// Cut `items`, which are part of a body of `total` bytes, until it is
+/// within `budget`: history, then details, then bodies.
+fn shorten(items: &mut [wire::ItemView], mut total: usize, budget: usize) {
+    // Room for every mark first, so adding one never passes the budget.
+    total += items
+        .iter()
+        .map(|item| {
+            mark_room("history_left_out", item.history.len())
+                + mark_room("detail_shortened", item.detail.len())
+                + mark_room("body_shortened", item.body.len())
+        })
+        .sum::<usize>();
+    let mut lines: Vec<(u64, usize, usize)> = items
+        .iter()
+        .enumerate()
+        .flat_map(|(i, item)| {
+            item.history
+                .iter()
+                .enumerate()
+                .map(move |(n, line)| (line.at_ms, i, n))
+        })
+        .collect();
+    lines.sort_unstable();
+    let mut out = HashSet::new();
+    for (_, i, n) in lines {
+        if total <= budget {
+            break;
+        }
+        total -= bytes(&items[i].history[n]) + 1;
+        out.insert((i, n));
+    }
+    for (i, item) in items.iter_mut().enumerate() {
+        let before = item.history.len();
+        let mut n = 0;
+        item.history.retain(|_| {
+            let keep = !out.contains(&(i, n));
+            n += 1;
+            keep
+        });
+        item.history_left_out += (before - item.history.len()) as u64;
+    }
+    total = level(
+        items
+            .iter_mut()
+            .map(|item| (&mut item.detail, &mut item.detail_shortened))
+            .collect(),
+        total,
+        budget,
+    );
+    level(
+        items
+            .iter_mut()
+            .map(|item| (&mut item.body, &mut item.body_shortened))
+            .collect(),
+        total,
+        budget,
+    );
+}
+
+/// Cut `texts` to one common size, the largest that brings `total` within
+/// `budget`, adding the characters cut to each one's count; the new total.
+/// A text already within that size stays whole.
+fn level(texts: Vec<(&mut String, &mut u64)>, total: usize, budget: usize) -> usize {
+    if total <= budget {
+        return total;
+    }
+    let sizes: Vec<usize> = texts.iter().map(|(text, _)| escaped(text)).collect();
+    let rest = total - sizes.iter().sum::<usize>();
+    let fits = |most: usize| rest + sizes.iter().map(|s| *s.min(&most)).sum::<usize>() <= budget;
+    // The largest size that fits, or none of the text when none does.
+    let (mut most, mut over) = (0, sizes.iter().copied().max().unwrap_or(0));
+    while over - most > 1 {
+        let mid = most.midpoint(over);
+        if fits(mid) {
+            most = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let mut kept = rest;
+    for ((text, cut), size) in texts.into_iter().zip(sizes) {
+        if size <= most {
+            kept += size;
+            continue;
+        }
+        let mut used = 0;
+        let mut end = 0;
+        for (at, c) in text.char_indices() {
+            let next = used + escaped_char(c);
+            if next > most {
+                break;
+            }
+            used = next;
+            end = at + c.len_utf8();
+        }
+        *cut += text[end..].chars().count() as u64;
+        text.truncate(end);
+        kept += used;
+    }
+    kept
+}
+
+/// The bytes `text` serializes to inside its quotes.
+fn escaped(text: &str) -> usize {
+    text.chars().map(escaped_char).sum()
+}
+
+/// The bytes `serde_json` writes `c` as.
+fn escaped_char(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
     }
 }
 

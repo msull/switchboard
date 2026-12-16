@@ -7554,18 +7554,31 @@ changes: items stay in `<data dir>/standing-items/<name>.json`.
   the own-words input is never replaced nor its value set after it is
   made. The browser test types into it while the host amends and adds
   items, and checks focus, caret, text, the choice and the reply box.
-- **A refused read** (a reply over 1 MiB is `too_large`) is said in the
-  board's place, with any cards already drawn left under "not current",
-  and the reply box works.
+- **A long list still reads** (#632). On the content worker, after
+  masking, `fit_items_reply` fits a body past `ITEMS_BODY_BUDGET` (1 MiB
+  less 4 KiB): closed items go, the oldest close first, counted in
+  `closed_left_out`; open items are never left out, and only when they
+  alone pass the budget are their history, then details, then bodies
+  shortened and marked. The foot then reads `Done today 3 · 40 closed
+  left out` (`3+` when a left-out one may be today's) and a shortened
+  text says so; the headset adds the count to its "N closed". Closed
+  items left out cannot be fetched remotely: the Mac's card and the
+  control socket have them all. Items that do not read back from the
+  masked body are passed on whole and logged by agent name only.
+- **A refused read** (open items that no cut brings within 1 MiB are
+  `too_large`) is said in the board's place, with any cards already drawn
+  left under "not current", and the reply box works.
 
 Known gaps:
 
 - Safari on a phone with the on-screen keyboard (the fold, the buttons,
   the own-words input) is the owner's hand check; the test is headless
   Chromium.
-- How large a real agent's items reply is was not measured: near 1 MiB
-  the board does not load, here or on the headset; shrinking the reply
-  is a host change.
+- Some hundreds of open items can still pass 1 MiB after every cut
+  (titles, options, links, waits and answers are never shortened), and
+  then the board does not load, here or on the headset. The one real
+  store measured reads as 82 KB, 45 items
+  (`spikes/20261216-2134-items-read-cost`).
 - No per-option reason, held send or runner state is on the wire, so
   the page cannot disable an option for a prompt it cannot see or show
   that a send is held.

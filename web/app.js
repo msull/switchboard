@@ -1294,13 +1294,16 @@ function ticketFired(item) {
  * The items as the Mac's board groups them: open items only; Answered
  * holds an answered item and a fired ticket wait; Waiting the due ones
  * first, then by due time with none first; Needs you the rest in the
- * host's order. `doneToday` counts the closes since `dayStart`.
+ * host's order. `doneToday` counts the closes since `dayStart`, and
+ * `closedEarlier` says whether any was before it: the host leaves the
+ * oldest closed out of a long reply, so then none left out is today's.
  */
 function itemBoard(items, dayStart) {
-  const board = { needsYou: [], answered: [], waiting: [], doneToday: 0 };
+  const board = { needsYou: [], answered: [], waiting: [], doneToday: 0, closedEarlier: false };
   for (const item of items || []) {
     if (!OPEN_ITEM_STATES.includes(item.state)) {
       if (item.closed_ms != null && item.closed_ms >= dayStart) board.doneToday += 1;
+      else if (item.closed_ms != null) board.closedEarlier = true;
     } else if (item.answer || ticketFired(item)) {
       board.answered.push(item);
     } else if (item.state === 'waiting') {
@@ -1312,6 +1315,16 @@ function itemBoard(items, dayStart) {
   const dueAt = (item) => (item.waits_on && item.waits_on.due_ms != null ? item.waits_on.due_ms : -1);
   board.waiting.sort((a, b) => (Number(Boolean(b.due)) - Number(Boolean(a.due))) || (dueAt(a) - dueAt(b)));
   return board;
+}
+
+/**
+ * The line under the board: the closes of today, and how many closed
+ * items the host left out of the reply. `3+` when some of those may be
+ * today's too.
+ */
+function doneLine(board, leftOut) {
+  if (!leftOut) return `Done today ${board.doneToday}`;
+  return `Done today ${board.doneToday}${board.closedEarlier ? '' : '+'} · ${leftOut} closed left out`;
 }
 
 /** The words an item is answered with: its options, and `done` for a to-do. */
@@ -1462,6 +1475,7 @@ if (typeof module !== 'undefined' && module.exports) {
     OWN_MAX,
     standingName,
     itemBoard,
+    doneLine,
     itemWords,
     offersOther,
     ownText,
@@ -2324,14 +2338,15 @@ if (typeof document !== 'undefined') {
 
   // --- a standing agent's items board, under the reply box
 
-  // The open session's board: the agent's name, the items last read,
-  // their board, why the last read was refused, the choices and
-  // own-words text not yet sent (page memory, dropped when another
-  // session is opened, as the reply box is), the send whose reply was
-  // lost, and each drawn card by key.
+  // The open session's board: the agent's name, the items last read, how many
+  // closed ones that reply left out, their board, why the last read was
+  // refused, the choices and own-words text not yet sent (page memory,
+  // dropped when another session is opened, as the reply box is), the send
+  // whose reply was lost, and each drawn card by key.
   const items = {
     name: null,
     list: null,
+    closedLeftOut: 0,
     board: null,
     refused: null,
     staged: new Map(),
@@ -2377,6 +2392,7 @@ if (typeof document !== 'undefined') {
   function resetItems() {
     items.name = null;
     items.list = null;
+    items.closedLeftOut = 0;
     items.board = null;
     items.refused = null;
     items.staged = new Map();
@@ -2411,6 +2427,7 @@ if (typeof document !== 'undefined') {
       if (state.open !== id || items.name !== name || !isCurrent(state.held[key], reply)) return null;
       state.held[key] = { epoch: reply.epoch, revision: reply.revision };
       items.list = reply.body.items || [];
+      items.closedLeftOut = reply.body.closed_left_out || 0;
       items.refused = null;
     } catch (error) {
       if (!(error instanceof HttpError) || error.status === 401) return failed(error);
@@ -2458,7 +2475,7 @@ if (typeof document !== 'undefined') {
       const title = `${group.title} ${rows.length}`;
       if ($(`${group.id}-title`).textContent !== title) $(`${group.id}-title`).textContent = title;
     }
-    $('items-done').textContent = `Done today ${board.doneToday}`;
+    $('items-done').textContent = doneLine(board, items.closedLeftOut);
     $('items-done').hidden = !items.board;
     drawSend();
   }
@@ -2573,21 +2590,29 @@ if (typeof document !== 'undefined') {
       card.title.textContent = item.title;
     }
     const body = item.body || '';
-    if (drawn.body !== body) {
+    const bodyCut = (item.body_shortened || 0) > 0;
+    if (drawn.body !== body || drawn.bodyCut !== bodyCut) {
       drawn.body = body;
-      card.body.textContent = body;
-      card.body.hidden = !body;
+      drawn.bodyCut = bodyCut;
+      card.body.textContent = bodyCut ? `${body} (shortened for this reply)`.trimStart() : body;
+      card.body.hidden = !body && !bodyCut;
     }
     const detail = item.detail || '';
     const left = item.detail_left_out || 0;
-    if (drawn.detail !== detail || drawn.left !== left) {
+    const cut = item.detail_shortened || 0;
+    if (drawn.detail !== detail || drawn.left !== left || drawn.cut !== cut) {
       drawn.detail = detail;
       drawn.left = left;
+      drawn.cut = cut;
       if (detail) renderAnswer(document, card.detailText, detail);
       else card.detailText.textContent = '';
-      card.leftOut.textContent = left > 0 ? `${left} more characters were cut by the cap` : '';
-      card.leftOut.hidden = left === 0;
-      card.detail.hidden = !detail && left === 0;
+      // The host still has the first; the second it cut when it stored them.
+      const notes = [];
+      if (cut > 0) notes.push(`${cut} characters left out of this reply`);
+      if (left > 0) notes.push(`${left} more characters were cut by the cap`);
+      card.leftOut.textContent = notes.join(' · ');
+      card.leftOut.hidden = notes.length === 0;
+      card.detail.hidden = !detail && notes.length === 0;
     }
     let due = false;
     let status = '';

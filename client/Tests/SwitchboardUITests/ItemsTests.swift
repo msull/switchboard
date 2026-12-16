@@ -38,6 +38,29 @@ final class ItemsTests: XCTestCase {
         XCTAssertEqual(ItemBoard.words(for: body.items[3]).map(\.word), [])
     }
 
+    func testAReplyTheHostFittedSaysWhatItLeftOut() throws {
+        let json = #"""
+        {"agent":"relay","version":7,"closed_left_out":40,"items":[
+          {"key":"D5","state":"owner_todo","title":"Read it","body":"It f","detail":"","opened_ms":1000,
+           "history_left_out":3,"detail_shortened":16000,"body_shortened":12},
+          {"key":"D6","state":"owner_todo","title":"Whole","opened_ms":1000},
+          {"key":"D1","state":"done","title":"Old","opened_ms":10,"closed_ms":20}
+        ]}
+        """#
+        let body = try JSONDecoder().decode(StandingItemsBody.self, from: Data(json.utf8))
+        XCTAssertEqual(body.closedLeftOut, 40)
+        XCTAssertEqual(body.items[0].historyLeftOut, 3)
+        XCTAssertEqual(body.items[0].detailShortened, 16000)
+        XCTAssertEqual(body.items[0].bodyShortened, 12)
+        XCTAssertEqual(body.items[1].historyLeftOut, 0)
+        XCTAssertEqual(body.items[1].detailShortened, 0)
+        XCTAssertEqual(body.items[1].bodyShortened, 0)
+        XCTAssertEqual(ItemBoard(body.items, closedLeftOut: body.closedLeftOut ?? 0).closed, 41)
+
+        let whole = try JSONDecoder().decode(StandingItemsBody.self, from: Data(#"{"agent":"relay","items":[]}"#.utf8))
+        XCTAssertNil(whole.closedLeftOut)
+    }
+
     func testChosenAnswersAreTypedAsOneLineInTheBoardsOrder() {
         let board = ItemBoard([
             ItemView(key: "D5", state: "needs_answer", title: "a", options: [ItemOptionView(word: "file"), ItemOptionView(word: "no")]),
