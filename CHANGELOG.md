@@ -10,6 +10,25 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-16
+
+### Added
+
+- Open a standing agent's Items board beside its session, filter to Needs you and preview an answer before sending. Next waiting moves between carousel cards that need attention.
+
+### Changed
+
+- Dispatch puts tickets and decisions together, with project and state filters and a separate Runner & console tab.
+- Search Settings by task with Cmd+, and open worktree settings directly from Dispatch. Both desktop themes use clearer selection and waiting indicators.
+- The desktop app has a new look in both themes: a sans face for controls with the serif kept for headings and reading, teal for interaction and coral for what waits on you (they were cyan and magenta), and rounder corners.
+
+### Fixed
+
+- A draft note for one Dispatch ticket no longer appears on another ticket with the same decision ID.
+- A standing agent's items no longer stop loading on the headset and web page when the list grows large; the oldest closed items are left out first and counted.
+- The web page asks the host for much less while sessions work, waits and says so when told to slow down, and no longer shares a paired device's request limit with others on the same machine.
+- The session view no longer re-wraps or jumps late each time the conversation updates; "Updating…" shows only for a read that takes more than a second.
+
 ## [0.28.0] - 2026-12-14
 
 ### Added
