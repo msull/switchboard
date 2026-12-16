@@ -1,9 +1,5 @@
-//! The look: one serif at a real type scale on a paper ground, cyan for
-//! interaction and magenta for "needs you", hierarchy from size and
-//! whitespace instead of frames and rules. Colors are named tokens in a
-//! [`Palette`] (one per theme); the egui style is derived from them once,
-//! and every view draws with the helpers here so the same thing looks the
-//! same everywhere.
+//! Source Serif for reading and headings, sans for controls, and a
+//! single pair of signals throughout: teal for focus, coral for a request.
 #![allow(clippy::unreadable_literal)]
 
 use std::sync::Arc;
@@ -31,20 +27,20 @@ pub struct Palette {
     /// The opaque 1 px border light mode draws around a surface block.
     pub edge: Color32,
     pub text: Color32,
-    /// Cyan: primary button fill, the *working* dot.
+    /// Teal: primary button fill, the *working* dot.
     pub accent: Color32,
     /// Text on an `accent` fill: the primary button's label.
     pub on_accent: Color32,
-    /// Cyan that reads as text at small sizes (links, ghost buttons).
+    /// Teal that reads as text at small sizes (links, ghost buttons).
     pub accent_text: Color32,
-    /// Cyan one step lighter, for the *starting* dot.
+    /// Teal one step lighter, for the *starting* dot.
     pub accent_soft: Color32,
     /// User-turn block fill and its text.
     pub accent_fill: Color32,
     pub accent_on_fill: Color32,
-    /// Magenta: the *waiting on you* dot.
+    /// Coral: the *waiting on you* dot.
     pub accent_2: Color32,
-    /// Magenta that reads as text.
+    /// Coral that reads as text.
     pub accent_2_text: Color32,
     /// Neutral ramp, lightest to darkest in light mode; flipped in dark.
     pub n300: Color32,
@@ -72,28 +68,28 @@ const fn rgb(hex: u32) -> Color32 {
 
 const LIGHT: Palette = Palette {
     dark: false,
-    bg: rgb(0xe0dede),
-    surface: rgb(0xf4f3f3),
+    bg: rgb(0xdbe2e8),
+    surface: rgb(0xf6f9fb),
     raised: rgb(0xffffff),
-    pane: rgb(0xf4f3f3),
-    edge: rgb(0xbab6b6),
-    text: rgb(0x201e1d),
-    accent: rgb(0x0088b0),
+    pane: rgb(0xf6f9fb),
+    edge: rgb(0xaab9c3),
+    text: rgb(0x15232f),
+    accent: rgb(0x006c62),
     on_accent: rgb(0xffffff),
-    accent_text: rgb(0x006786),
-    accent_soft: rgb(0x62c5ee),
-    accent_fill: rgb(0xc6ecfb),
-    accent_on_fill: rgb(0x0a303e),
-    accent_2: rgb(0xd6006c),
-    accent_2_text: rgb(0xaa0b56),
-    n300: rgb(0xc4c0c0),
-    n400: rgb(0xbab6b6),
-    n500: rgb(0x9b9797),
-    n600: rgb(0x5f5c5c),
-    n700: rgb(0x605d5d),
-    n800: rgb(0x444141),
-    code_fill: rgb(0x2d2b2b),
-    code_text: rgb(0xf8f4f4),
+    accent_text: rgb(0x006057),
+    accent_soft: rgb(0x4bbaa7),
+    accent_fill: rgb(0xbcece0),
+    accent_on_fill: rgb(0x103933),
+    accent_2: rgb(0xc34334),
+    accent_2_text: rgb(0x992c24),
+    n300: rgb(0xaabac4),
+    n400: rgb(0x9aacba),
+    n500: rgb(0x778894),
+    n600: rgb(0x495c6a),
+    n700: rgb(0x384d5b),
+    n800: rgb(0x273d4d),
+    code_fill: rgb(0x17222c),
+    code_text: rgb(0xeff5fa),
     diff_add: rgb(0xe6f4ea),
     diff_add_word: rgb(0xb7e1c1),
     diff_del: rgb(0xfbe9eb),
@@ -102,33 +98,28 @@ const LIGHT: Palette = Palette {
 
 const DARK: Palette = Palette {
     dark: true,
-    bg: rgb(0x201e1d),
-    surface: rgb(0x2d2b2b),
-    // Dark keeps what it drew before these tokens existed: a block on a
-    // pane is `surface`, a pane is the ground, there is no border, and
-    // the primary label is the ground's colour.
-    raised: rgb(0x2d2b2b),
-    pane: rgb(0x201e1d),
-    // Never read in dark: `block_edge` returns no stroke there. It is the
-    // ground only because the field must hold something.
-    edge: rgb(0x201e1d),
-    text: rgb(0xf3f2f2),
-    accent: rgb(0x0088b0),
-    on_accent: rgb(0x201e1d),
-    accent_text: rgb(0x62c5ee),
-    accent_soft: rgb(0x62c5ee),
-    accent_fill: rgb(0x0a303e),
-    accent_on_fill: rgb(0xe9f8ff),
-    accent_2: rgb(0xd6006c),
-    accent_2_text: rgb(0xff90b1),
-    n300: rgb(0x444141),
-    n400: rgb(0x605d5d),
-    n500: rgb(0x7d7979),
-    n600: rgb(0x9b9797),
-    n700: rgb(0xbab6b6),
-    n800: rgb(0xd7d3d3),
-    code_fill: rgb(0x2d2b2b),
-    code_text: rgb(0xf8f4f4),
+    bg: rgb(0x11171e),
+    surface: rgb(0x1d252e),
+    raised: rgb(0x26323d),
+    pane: rgb(0x151d25),
+    edge: rgb(0x34414d),
+    text: rgb(0xe9f0f5),
+    accent: rgb(0x5ddac0),
+    on_accent: rgb(0x0b2422),
+    accent_text: rgb(0x74e1cb),
+    accent_soft: rgb(0x97ecdc),
+    accent_fill: rgb(0x143d3c),
+    accent_on_fill: rgb(0xdffbf5),
+    accent_2: rgb(0xff856f),
+    accent_2_text: rgb(0xff9b85),
+    n300: rgb(0x33414d),
+    n400: rgb(0x566773),
+    n500: rgb(0x8191a0),
+    n600: rgb(0xa1b1bf),
+    n700: rgb(0xbeccd6),
+    n800: rgb(0xd8e2ea),
+    code_fill: rgb(0x0e141a),
+    code_text: rgb(0xe9f0f5),
     diff_add: rgb(0x1f3326),
     diff_add_word: rgb(0x2f5a3b),
     diff_del: rgb(0x3d2226),
@@ -197,8 +188,7 @@ impl Palette {
     }
 }
 
-// Font families. `Proportional` is the serif; the two named families are
-// its semibold and true-italic faces, picked per text style below.
+// Keep the bundled sans for interface labels and the serif for prose.
 const SERIF: &str = "serif";
 const SERIF_BOLD: &str = "serif-bold";
 const SERIF_ITALIC: &str = "serif-italic";
@@ -243,7 +233,7 @@ pub fn fonts() -> FontDefinitions {
         .cloned()
         .unwrap_or_default();
     for (family, face) in [
-        (FontFamily::Proportional, SERIF),
+        (FontFamily::Name(SERIF.into()), SERIF),
         (bold(), SERIF_BOLD),
         (italic(), SERIF_ITALIC),
     ] {
@@ -314,18 +304,24 @@ pub fn strong() -> TextStyle {
     TextStyle::Name("strong".into())
 }
 
+/// Long-form copy, distinct from the chrome around it.
+#[must_use]
+pub fn reading() -> FontId {
+    FontId::new(14.5, FontFamily::Name(SERIF.into()))
+}
+
 fn text_styles() -> std::collections::BTreeMap<TextStyle, FontId> {
     use FontFamily::{Monospace, Proportional};
     [
         (TextStyle::Small, FontId::new(12.0, Proportional)),
         (TextStyle::Body, FontId::new(14.0, Proportional)),
-        (TextStyle::Button, FontId::new(13.0, bold())),
+        (TextStyle::Button, FontId::new(13.5, Proportional)),
         // `ui.heading` is the group title (h4).
         (TextStyle::Heading, FontId::new(19.0, bold())),
         (TextStyle::Monospace, FontId::new(12.0, Monospace)),
         (h1(), FontId::new(36.0, bold())),
         (card_title(), FontId::new(17.0, bold())),
-        (kicker_style(), FontId::new(10.5, Proportional)),
+        (kicker_style(), FontId::new(11.0, Proportional)),
         (meta(), FontId::new(13.0, Proportional)),
         (excerpt(), FontId::new(13.0, italic())),
         (brand(), FontId::new(18.0, bold())),
@@ -340,7 +336,7 @@ fn visuals(p: &Palette) -> Visuals {
     } else {
         Visuals::light()
     };
-    let radius = CornerRadius::same(2);
+    let radius = CornerRadius::same(5);
     v.panel_fill = p.bg;
     // Dialogs and popups float on paper with a hairline: the same
     // surface as the rail and the cards would blend into them.
@@ -355,7 +351,7 @@ fn visuals(p: &Palette) -> Visuals {
     v.warn_fg_color = p.accent_2_text;
     v.selection.bg_fill = p.accent.gamma_multiply(0.3);
     v.selection.stroke = Stroke::new(1.0, p.text);
-    v.window_corner_radius = CornerRadius::same(4);
+    v.window_corner_radius = CornerRadius::same(10);
     v.window_stroke = Stroke::new(1.0, p.n400);
     v.window_shadow = egui::Shadow {
         offset: [0, 12],
@@ -383,12 +379,14 @@ fn visuals(p: &Palette) -> Visuals {
     w.noninteractive.weak_bg_fill = p.surface;
     w.noninteractive.corner_radius = radius;
     // Buttons: no fill until hovered, then a 7 % text tint; pressed 14 %.
-    w.inactive.bg_fill = Color32::TRANSPARENT;
+    // The strong fill is the checkbox itself. Ghost buttons use
+    // weak_bg_fill, so an unchecked box stays visible on any surface.
+    w.inactive.bg_fill = p.text_alpha(0.22);
     w.inactive.weak_bg_fill = Color32::TRANSPARENT;
     w.inactive.bg_stroke = Stroke::NONE;
     w.inactive.fg_stroke = Stroke::new(1.0, p.text);
     w.inactive.corner_radius = radius;
-    w.hovered.bg_fill = p.text_alpha(0.07);
+    w.hovered.bg_fill = p.accent.gamma_multiply(0.42);
     w.hovered.weak_bg_fill = p.text_alpha(0.07);
     w.hovered.bg_stroke = Stroke::NONE;
     w.hovered.fg_stroke = Stroke::new(1.0, p.text);
@@ -461,23 +459,37 @@ pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(6.0);
 }
 
-/// Filled cyan button: the one primary action of a view.
+/// Current selection in a row of peers. The solid fill is reserved for
+/// actions that commit a change.
+pub fn tab(ui: &mut Ui, text: &str, current: bool) -> Response {
+    let p = palette(ui);
+    let ink = if current { p.accent_text } else { p.n700 };
+    let mut button = Button::selectable(current, RichText::new(text).color(ink))
+        .frame_when_inactive(current)
+        .corner_radius(6);
+    if current {
+        button = button.fill(p.accent_fill);
+    }
+    ui.add(button)
+}
+
+/// Filled teal button: the one primary action of a view.
 pub fn primary(ui: &mut Ui, text: &str) -> Response {
     let p = palette(ui);
     ui.add(
         Button::new(RichText::new(text).color(p.on_accent))
             .fill(p.accent)
-            .corner_radius(2),
+            .corner_radius(6),
     )
 }
 
 /// Outlined button: the secondary action next to a primary one.
 pub fn secondary(ui: &mut Ui, text: &str) -> Response {
     let p = palette(ui);
-    ui.add(Button::new(text).stroke(p.hairline()).corner_radius(2))
+    ui.add(Button::new(text).stroke(p.hairline()).corner_radius(6))
 }
 
-/// Text-only button in cyan; a 7 % tint on hover.
+/// Text-only button in teal; a 7 % tint on hover.
 pub fn ghost(ui: &mut Ui, text: &str) -> Response {
     let p = palette(ui);
     ui.add(Button::new(RichText::new(text).color(p.accent_text)).frame_when_inactive(false))
@@ -526,12 +538,12 @@ pub fn item_card(ui: &Ui) -> egui::Frame {
     let stroke = if p.dark { p.hairline() } else { block_edge(p) };
     egui::Frame::new()
         .stroke(stroke)
-        .corner_radius(2)
+        .corner_radius(6)
         .inner_margin(super::GAP)
 }
 
 fn surface_frame(p: &Palette, fill: Color32) -> egui::Frame {
-    let frame = egui::Frame::new().fill(fill).corner_radius(2);
+    let frame = egui::Frame::new().fill(fill).corner_radius(6);
     if p.dark {
         frame
     } else {
@@ -552,12 +564,9 @@ pub fn block_edge(p: &Palette) -> Stroke {
 /// Style a pane's `Ui` so the blocks and inputs drawn in it step up to
 /// `raised`: in light the pane is `surface`, and a `surface` block on it
 /// would vanish. A `Ui`'s style is inherited by its children and dropped
-/// with it, so this reaches only what the pane draws. A no-op in dark.
+/// with it, so this reaches only what the pane draws.
 pub fn on_pane(ui: &mut Ui) {
     let p = palette(ui);
-    if p.dark {
-        return;
-    }
     let v = ui.visuals_mut();
     v.faint_bg_color = p.raised;
     v.extreme_bg_color = p.raised;
@@ -673,28 +682,28 @@ mod tests {
         } = DARK;
         assert!(dark);
         let pinned = [
-            (bg, 0x201e1d),
-            (surface, 0x2d2b2b),
-            (raised, 0x2d2b2b),
-            (pane, 0x201e1d),
-            (edge, 0x201e1d),
-            (text, 0xf3f2f2),
-            (accent, 0x0088b0),
-            (on_accent, 0x201e1d),
-            (accent_text, 0x62c5ee),
-            (accent_soft, 0x62c5ee),
-            (accent_fill, 0x0a303e),
-            (accent_on_fill, 0xe9f8ff),
-            (accent_2, 0xd6006c),
-            (accent_2_text, 0xff90b1),
-            (n300, 0x444141),
-            (n400, 0x605d5d),
-            (n500, 0x7d7979),
-            (n600, 0x9b9797),
-            (n700, 0xbab6b6),
-            (n800, 0xd7d3d3),
-            (code_fill, 0x2d2b2b),
-            (code_text, 0xf8f4f4),
+            (bg, 0x11171e),
+            (surface, 0x1d252e),
+            (raised, 0x26323d),
+            (pane, 0x151d25),
+            (edge, 0x34414d),
+            (text, 0xe9f0f5),
+            (accent, 0x5ddac0),
+            (on_accent, 0x0b2422),
+            (accent_text, 0x74e1cb),
+            (accent_soft, 0x97ecdc),
+            (accent_fill, 0x143d3c),
+            (accent_on_fill, 0xdffbf5),
+            (accent_2, 0xff856f),
+            (accent_2_text, 0xff9b85),
+            (n300, 0x33414d),
+            (n400, 0x566773),
+            (n500, 0x8191a0),
+            (n600, 0xa1b1bf),
+            (n700, 0xbeccd6),
+            (n800, 0xd8e2ea),
+            (code_fill, 0x0e141a),
+            (code_text, 0xe9f0f5),
             (diff_add, 0x1f3326),
             (diff_add_word, 0x2f5a3b),
             (diff_del, 0x3d2226),
@@ -703,9 +712,14 @@ mod tests {
         for (i, (color, want)) in pinned.into_iter().enumerate() {
             assert_eq!(hex(color), want, "dark token {i} moved");
         }
-        // The dark primary label is the ground, as it was before
-        // `on_accent` existed.
-        assert_eq!(DARK.on_accent, DARK.bg);
+        for p in [DARK, LIGHT] {
+            at_least("primary button", ratio(p.on_accent, p.accent), 4.5);
+            for ground in [p.bg, p.pane, p.surface, p.raised] {
+                for ink in [p.text, p.n600, p.accent_text, p.accent_2_text] {
+                    at_least("interface text", ratio(ink, ground), 4.5);
+                }
+            }
+        }
         // Dark blocks have no border: the fill is the edge.
         assert_eq!(surface_frame(&DARK, DARK.surface).stroke, Stroke::NONE);
         assert_eq!(

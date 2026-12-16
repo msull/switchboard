@@ -7567,6 +7567,29 @@ Known gaps:
   the page cannot disable an option for a prompt it cannot see or show
   that a send is held.
 
+## Desktop decisions and settings (2026-12-16)
+
+A standing session's Items button uses the current session or carousel
+as the pane holder. It reopens the matching board, then prefers an empty
+right pane over an empty left one. A hidden pane still counts as occupied.
+If neither is free, the user chooses a side explicitly. Filtering a board
+changes the rows drawn and leaves staged answers and the message intact.
+The carousel scrolls the current card into view on a selection change so
+a manual scroll through other cards still works.
+
+On the Dispatch page the project applies to both tickets and questions.
+Text and state apply only to tickets, so an answer stays accessible even
+when its ticket is filtered out. At 850 points of available width the
+inbox gets its own column. In a smaller window it scrolls above the queue.
+Draft decision notes belong to a ticket and decision together, including
+when the same decision is opened on the ticket's plan tab.
+
+The main window's Settings dialog groups controls by task. Search matches
+all the words typed against section keywords. Dispatch opens the same
+dialog at its worktree editor. The detached Dispatch window uses the same
+editor locally. These are desktop view changes with no new stored settings,
+host calls or wire formats.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

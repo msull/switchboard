@@ -238,6 +238,9 @@ pub(super) const MAX_READING_WIDTH: f32 = 860.0;
 /// on a `Ui` lives only as long as that `Ui`), so nothing else on
 /// screen shifts.
 pub fn markdown_style(ui: &mut Ui) {
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Body, theme::reading());
     let p = theme::palette(ui);
     let visuals = &mut ui.style_mut().visuals;
     visuals.hyperlink_color = p.accent_text;

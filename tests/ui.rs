@@ -299,6 +299,7 @@ fn settings_menu_sets_the_theme() {
 fn settings_reveals_the_log_file_only_when_there_is_one() {
     let (mut harness, _) = harness();
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     assert_eq!(harness.query_all_by_label("Reveal log").count(), 0);
 
     let opener = FakeOpener::default();
@@ -306,6 +307,7 @@ fn settings_reveals_the_log_file_only_when_there_is_one() {
     let log = std::path::PathBuf::from("/tmp/sb-test/Switchboard.log");
     harness.state_mut().ui_state.log_file = Some(log.clone());
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     click(&mut harness, "Reveal log");
     assert!(actions(&harness).contains(&AppAction::RevealDocument(log.clone())));
     assert_eq!(opener.state().revealed, vec![log]);
@@ -337,6 +339,7 @@ fn the_rail_offers_a_newer_release_and_the_settings_menu_names_the_version() {
         | switchboard::core::updates::UpdateState::Ready { release: r, .. } if r.version == "9.9.9"
     ));
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     harness.get_by_label(format!("Switchboard {}", env!("CARGO_PKG_VERSION")).as_str());
 }
 
@@ -677,6 +680,7 @@ fn the_settings_menu_turns_the_scheduled_update_check_off() {
     let (mut harness, _) = harness();
     assert!(harness.state().core().settings().check_for_updates);
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     harness.get_by_label("What's new");
     click(&mut harness, "Check for updates automatically");
     assert!(actions(&harness).contains(&AppAction::SetCheckForUpdates(false)));
@@ -722,6 +726,7 @@ fn whats_new_shows_a_found_release_above_the_running_version() {
         .dispatch(AppAction::UpdateChecked(Ok(Some(release))));
     harness.run_steps(2);
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     click(&mut harness, "What's new");
     let found = harness.get_by_label("99.0.0 · 2099-01-02").rect().top();
     harness.get_by_label("NOT INSTALLED");
@@ -752,6 +757,7 @@ fn whats_new_shows_a_found_release_above_the_running_version() {
 fn whats_new_with_nothing_found_shows_only_the_built_in_changelog() {
     let mut harness = tall_harness();
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     click(&mut harness, "What's new");
     harness.get_by_label(running_heading().as_str());
     harness.get_by_label("RUNNING");
@@ -774,18 +780,16 @@ fn the_settings_menu_toggles_opening_the_terminal_on_launch() {
     assert!(harness.state().core().settings().open_terminal_on_launch);
 }
 
-/// The Settings menu's trigger word field. The fields carry hint text,
-/// not labels: editor command, then the trigger word, then the model.
+/// The trigger field in Voice & input.
 fn trigger_field<'h>(h: &'h mut Harness<'static, SwitchboardApp>) -> egui_kittest::Node<'h> {
-    h.query_all_by_role(Role::TextInput)
-        .nth(1)
-        .expect("the trigger word field")
+    h.get_by_label("Trigger word")
 }
 
 #[test]
 fn clicking_into_a_settings_field_keeps_the_menu_open() {
     let (mut harness, _) = harness();
     click(&mut harness, "Settings");
+    click(&mut harness, "Voice & input");
     harness.get_by_label("Captions while listening");
     trigger_field(&mut harness).click();
     harness.run_steps(2);
@@ -5300,6 +5304,7 @@ fn the_settings_menu_picks_the_screen_for_the_overlays_and_the_editor_follows() 
     let id = seed_claude(&mut harness, &ids);
     showing(&mut harness, View::Session(id));
     click(&mut harness, "Settings");
+    click(&mut harness, "Voice & input");
     harness.get_by_label("Overlays on");
     // Headless there is no screen list, so the choice arrives as a
     // setting; the menu shows an unplugged choice as not connected.
@@ -5455,10 +5460,10 @@ fn the_settings_menu_unlocks_and_locks_environment_setup() {
     let (mut harness, ids) = harness();
     showing(&mut harness, View::Board(ids.alpha));
     click(&mut harness, "Settings");
+    click(&mut harness, "Connections");
     click(&mut harness, "Unlock environment setup (5 min)");
     assert!(actions(&harness).contains(&AppAction::SetEnvSetup { open: true }));
     assert!(harness.state().core().env_setup_until().is_some());
-    click(&mut harness, "Settings");
     click(&mut harness, "Lock environment setup");
     assert!(actions(&harness).contains(&AppAction::SetEnvSetup { open: false }));
     assert!(harness.state().core().env_setup_until().is_none());
@@ -5489,6 +5494,7 @@ fn the_settings_menu_restarts_the_tmux_server_after_saying_what_ends() {
     showing(&mut harness, View::Board(ids.alpha));
     harness.state_mut().dispatched.clear();
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     click(&mut harness, "Restart tmux server…");
     for line in [
         "Every session, shell, command and service Switchboard runs on this Mac ends.",
@@ -5507,6 +5513,7 @@ fn the_settings_menu_restarts_the_tmux_server_after_saying_what_ends() {
     assert!(harness.query_by_label(RESTART_BODY).is_none());
     assert!(!actions(&harness).contains(&AppAction::RestartHost));
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     click(&mut harness, "Restart tmux server…");
     click(&mut harness, "Restart tmux server");
     assert!(actions(&harness).contains(&AppAction::RestartHost));
@@ -5519,6 +5526,7 @@ fn the_settings_menu_turns_the_prompt_box_off_and_on() {
     let id = seed_claude(&mut harness, &ids);
     showing(&mut harness, View::Session(id));
     click(&mut harness, "Settings");
+    click(&mut harness, "Voice & input");
     click(&mut harness, "Prompt Box editor for agent sessions");
     assert!(actions(&harness).contains(&AppAction::SetPromptBox(false)));
     harness.get_by_label("Message");
@@ -6121,6 +6129,7 @@ fn preview_while_listening_is_a_setting_that_reaches_the_editor() {
     let id = seed_claude(&mut harness, &ids);
     showing(&mut harness, View::Session(id));
     click(&mut harness, "Settings");
+    click(&mut harness, "Voice & input");
     click(&mut harness, "Preview while listening");
     assert!(harness.state().core().settings().voice.auto_preview);
     harness.run_steps(2);
@@ -8011,7 +8020,8 @@ fn revise_on_the_ticket_card_opens_the_plan_tab_and_focuses_the_box() {
 fn a_focus_request_for_an_undrawn_box_is_dropped() {
     let (dispatch, edit) = ticket_with_a_pending_finalize("plan");
     let mut harness = ticket_page_on(dispatch, Changes::default(), edit);
-    harness.state_mut().ui_state.focus_feedback = Some(egui::Id::unique(("finalize-note", "d7")));
+    harness.state_mut().ui_state.focus_feedback =
+        Some(egui::Id::unique(("finalize-note", "t1", "d7")));
     harness.run_steps(2);
     assert_eq!(harness.state().ui_state.focus_feedback, None);
     click(&mut harness, "Plan");
@@ -8632,12 +8642,7 @@ fn dispatch_page_sets_the_worktree_root() {
     );
     click(&mut harness, "Settings…");
     harness.get_by_label("/wt");
-    // Settings open at the top of the page, so the first text field is
-    // the root; the console's is far under it.
-    let field = harness
-        .query_all_by_role(Role::TextInput)
-        .next()
-        .expect("the root field");
+    let field = harness.get_by_label("Move to");
     field.focus();
     field.type_text("/tmp/wt2");
     harness.run_steps(2);
@@ -8752,6 +8757,8 @@ fn dispatch_page_folds_each_tickets_question_apart() {
 #[test]
 fn dispatch_page_folds_a_pile_of_questions_behind_their_count() {
     let (mut harness, _) = harness();
+    // A narrow window shares vertical room with the queue.
+    harness.set_size(egui::vec2(920.0, 900.0));
     let mut status = dispatch_status();
     let t = status
         .tickets
@@ -8816,6 +8823,7 @@ fn remote_devices_dialog_opens_pairing_and_revokes_a_device() {
     });
     harness.state_mut().dispatched.clear();
     click(&mut harness, "Settings");
+    click(&mut harness, "Connections");
     click(&mut harness, "Remote devices…");
     harness.get_by_label("Remote devices");
     harness.get_by_label("Vision Pro");
@@ -8936,6 +8944,7 @@ fn paired_hosts_dialog_looks_up_pairs_and_removes_a_host() {
         .state_mut()
         .dispatch(AppAction::PairedHostsLoaded(Ok(vec![old.clone()])));
     click(&mut harness, "Settings");
+    click(&mut harness, "Connections");
     click(&mut harness, "Paired hosts…");
     harness.get_by_label(switchboard::ui::hosts::CONTROL_GRANT);
     let field = harness
@@ -9028,6 +9037,7 @@ fn remote_devices_dialog_lists_the_addresses_locked_out_of_pairing() {
     });
     let locked = "Locked out: 192.168.1.9 (3 failed attempts)";
     click(&mut harness, "Settings");
+    click(&mut harness, "Connections");
     click(&mut harness, "Remote devices…");
     harness.run_steps(2);
     harness.get_by_label(
@@ -10056,6 +10066,7 @@ fn an_outlived_server_shows_a_toast_a_dialog_with_the_cost_and_a_settings_button
     assert!(actions(&harness).contains(&AppAction::DismissLanNotice));
     assert!(harness.query_by_label(OUTLIVED).is_none());
     click(&mut harness, "Settings");
+    click(&mut harness, "Connections");
     click(&mut harness, "Local network…");
     harness.get_by_label_contains("already running when Switchboard started");
 }
@@ -10181,6 +10192,7 @@ fn a_ready_update_warns_that_running_sessions_may_lose_the_local_network() {
         )
     });
     click(&mut harness, "Settings");
+    click(&mut harness, "System & updates");
     harness.get_by_label("9.9.9 is ready");
     harness.get_by_label(
         "Sessions keep running through the update, but may lose local network access until the tmux server is restarted, which ends 1 running session.",
@@ -10543,6 +10555,11 @@ fn the_header_switches_a_set_to_a_carousel_with_a_strip_that_marks_waiting() {
     assert!(harness.state().core().counts_as_waiting(id));
     assert!(chip(&harness, "● claude-agent"));
     assert!(!chip(&harness, "● build"));
+    click(&mut harness, "Next waiting · 1");
+    assert_eq!(
+        harness.state().core().active_card(set),
+        Some(PinTarget::Session(id))
+    );
 }
 
 #[test]
@@ -12596,4 +12613,132 @@ fn dismiss_lan_notice_hides_the_toast_and_keeps_the_finding() {
     switchboard::script::run(harness.state_mut(), "dismiss-lan-notice");
     assert!(harness.state().core().lan_toast().is_none());
     assert_eq!(harness.state().core().lan_outlived(), Some(7));
+}
+
+#[test]
+fn standing_board_reuses_its_pane_and_keeps_the_staged_answer_while_filtering() {
+    use switchboard::core::{PaneContent, PaneSlot};
+    let (mut h, _) = items_harness(true);
+    let ops = h.state().core().standing_record_named("ops").unwrap();
+    showing(&mut h, View::Session(ops));
+    click(&mut h, "Items · 2");
+    assert!(actions(&h).contains(&AppAction::SetSessionPaneContent {
+        record: ops,
+        slot: PaneSlot::Right,
+        content: Some(PaneContent::Items("ops".into())),
+    }));
+    click(&mut h, "merge (recommended)");
+    h.get_by_label("it merges");
+    click(&mut h, "Needs you");
+    assert!(h.query_by_label("Deploy tonight?").is_none());
+    h.get_by_label("Send 1 answer");
+    click(&mut h, "All items");
+    h.get_by_label("Deploy tonight?");
+    click(&mut h, "Items · 2");
+    assert!(h.query_by_label("Merge the branch?").is_none());
+    click(&mut h, "Items · 2");
+    h.get_by_label("Send 1 answer");
+    assert!(sent_items(&h).is_empty());
+}
+
+#[test]
+fn standing_board_never_overwrites_a_saved_pane_without_a_choice() {
+    use switchboard::core::{PaneContent, PaneSlot};
+    let (mut h, ops, _) = standing_harness("Watch.", None);
+    for (slot, content) in [
+        (PaneSlot::Left, PaneContent::Edited),
+        (PaneSlot::Right, PaneContent::Items("other".into())),
+    ] {
+        h.state_mut().dispatch(AppAction::SetSessionPaneContent {
+            record: ops,
+            slot,
+            content: Some(content),
+        });
+        h.state_mut()
+            .dispatch(AppAction::ToggleSessionPane { record: ops, slot });
+    }
+    h.run_steps(3);
+    h.state_mut().dispatched.clear();
+    click(&mut h, "Items");
+    assert!(
+        !actions(&h)
+            .iter()
+            .any(|a| matches!(a, AppAction::SetSessionPaneContent { .. }))
+    );
+    click(&mut h, "Replace left pane");
+    assert!(actions(&h).contains(&AppAction::SetSessionPaneContent {
+        record: ops,
+        slot: PaneSlot::Left,
+        content: Some(PaneContent::Items("ops".into())),
+    }));
+}
+
+#[test]
+fn settings_shortcut_searches_across_sections_and_escape_preserves_the_view() {
+    let (mut h, ids) = harness();
+    showing(&mut h, View::Board(ids.alpha));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
+    h.run_steps(3);
+    let search = h
+        .query_all_by_role(Role::TextInput)
+        .find(|node| {
+            node.accesskit_node()
+                .placeholder()
+                .is_some_and(|s| s.starts_with("Find a setting"))
+        })
+        .unwrap();
+    search.focus();
+    search.type_text("worktrees");
+    h.run_steps(2);
+    h.get_by_label("Ticket worktrees");
+    assert!(h.query_by_label("Appearance").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().ui_state.preferences.is_none());
+    assert_eq!(h.state().core().view(), View::Board(ids.alpha));
+}
+
+#[test]
+fn dispatch_notes_stay_with_their_ticket_across_project_filters() {
+    let (mut h, _) = harness();
+    let mut status = dispatch_status();
+    let mut decision = status.tickets[0].decisions[0].clone();
+    decision.multiple = false;
+    decision.options = vec!["proceed".into()];
+    status.tickets[0].decisions = vec![decision.clone()];
+    decision.ticket = "t2".into();
+    status.tickets[1].decisions = vec![decision];
+    h.state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(status)));
+    showing(&mut h, View::Dispatch);
+    h.query_all_by_label("Orchard").next().unwrap().click();
+    h.run_steps(2);
+    let field = h.get_by_role(Role::MultilineTextInput);
+    field.focus();
+    field.type_text("Orchard only");
+    h.run_steps(2);
+    h.query_all_by_label("PTA").next().unwrap().click();
+    h.run_steps(2);
+    click(&mut h, "proceed");
+    assert!(actions(&h).contains(&AppAction::DispatchDecide {
+        ticket: "t2".into(),
+        decision: "d1".into(),
+        answer: "proceed".into(),
+        note: None,
+    }));
+}
+
+#[test]
+fn dispatch_console_is_separate_from_the_queue_and_preserves_filters() {
+    let (mut h, _) = harness();
+    h.state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(dispatch_status())));
+    showing(&mut h, View::Dispatch);
+    type_into(&mut h, "Filter", "roster");
+    click(&mut h, "Runner & console");
+    h.get_by_label("Open console");
+    assert!(h.query_by_label("Filter").is_none());
+    click(&mut h, "Tickets");
+    assert_eq!(h.state().ui_state.dispatch_listing.text, "roster");
+    h.get_by_label("#9 Roster import");
 }

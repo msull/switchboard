@@ -1650,8 +1650,7 @@ pub(super) fn layout_switch(
         options.reverse();
     }
     for (label, option, hint) in options {
-        if ui
-            .selectable_label(layout == option, label)
+        if theme::tab(ui, label, layout == option)
             .on_hover_text(hint)
             .clicked()
             && layout != option

@@ -127,12 +127,13 @@ pub struct UiState {
     pub rename_draft: Option<(RecordId, String)>,
     /// The Dispatch console's command line being typed.
     pub dispatch_console_draft: String,
-    /// The Dispatch page's settings, when shown: the worktree root as
-    /// typed. `None` keeps them behind the header's button.
-    pub dispatch_settings: Option<String>,
-    /// A note typed under a decision, by decision id, sent with the
+    /// The detached Dispatch window has its own worktree dialog.
+    pub dispatch_settings: bool,
+    pub dispatch_tools: bool,
+    pub worktree_draft: String,
+    /// A note typed under a decision, by ticket and decision id, sent with the
     /// answer; a send-back from a human gate carries it to the agent.
-    pub dispatch_note_drafts: std::collections::HashMap<String, String>,
+    pub dispatch_note_drafts: HashMap<(String, String), String>,
     /// Whether a decision's question is shown past its first paragraph,
     /// by ticket and decision id (decision ids repeat across tickets),
     /// when the owner has toggled it; otherwise it follows the line count.
@@ -389,7 +390,8 @@ pub struct UiState {
     pub opaque_sent: bool,
     /// The Prompt Box editors of agent sessions and the voice runtime.
     pub prompt_boxes: prompt_box::PromptBoxes,
-    /// The Prompt Box settings being edited in the settings menu.
+    /// The preferences window, with its search and selected section.
+    pub preferences: Option<switcher::Preferences>,
     pub voice_draft: Option<switcher::VoiceDraft>,
     next_terminal_id: u64,
 }
@@ -416,7 +418,9 @@ impl Default for UiState {
             notes_draft: None,
             rename_draft: None,
             dispatch_console_draft: String::new(),
-            dispatch_settings: None,
+            dispatch_settings: false,
+            dispatch_tools: false,
+            worktree_draft: String::new(),
             dispatch_note_drafts: std::collections::HashMap::new(),
             dispatch_question_folds: std::collections::HashMap::new(),
             dispatch_artifact: None,
@@ -493,6 +497,7 @@ impl Default for UiState {
             applied_theme: None,
             opaque_sent: false,
             prompt_boxes: prompt_box::PromptBoxes::default(),
+            preferences: None,
             voice_draft: None,
             next_terminal_id: 0,
             terminals_drawn: HashSet::new(),
@@ -667,18 +672,23 @@ fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     popout::show_all(cx, ui.ctx());
     switcher::toasts(cx, ui.ctx(), None);
     prompt_box::overlays(cx, ui.ctx());
-    dialogs::show(cx, ui.ctx());
-    palette::show(cx, ui.ctx());
-    env::show(cx, ui.ctx());
-    remote::show(cx, ui.ctx());
-    hosts::show(cx, ui.ctx());
-    whats_new::show(cx, ui.ctx());
-    lan::show(cx, ui.ctx());
-    config::show(cx, ui.ctx());
-    config::show_standing(cx, ui.ctx());
-    workflow::dialog_show(cx, ui.ctx());
+    draw_dialogs(cx, ui.ctx());
     zoom::end_frame(cx, ui.ctx());
     cx.state.had_focus = ui.ctx().memory(egui::Memory::focused);
+}
+
+fn draw_dialogs(cx: &mut DrawCtx<'_>, ctx: &egui::Context) {
+    switcher::preferences(cx, ctx);
+    dialogs::show(cx, ctx);
+    palette::show(cx, ctx);
+    env::show(cx, ctx);
+    remote::show(cx, ctx);
+    hosts::show(cx, ctx);
+    whats_new::show(cx, ctx);
+    lan::show(cx, ctx);
+    config::show(cx, ctx);
+    config::show_standing(cx, ctx);
+    workflow::dialog_show(cx, ctx);
 }
 
 /// The side panel (Files, Run, Notes) beside the page: on its right by
@@ -861,6 +871,28 @@ fn side_tab_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, session: bool) {
     }
 }
 
+fn dialog_open(state: &UiState) -> bool {
+    state.add_project.is_some()
+        || state.new_session.is_some()
+        || state.palette.is_some()
+        || state.env_dialog.is_some()
+        || state.remote_dialog.is_some()
+        || state.hosts_dialog.is_some()
+        || state.whats_new_dialog
+        || state.lan_dialog
+        || state.config_dialog.is_some()
+        || state.standing_dialog.is_some()
+        || state.review_dialog.is_some()
+        || state.confirm_cleanup.is_some()
+        || state.confirm_close_ticket.is_some()
+        || state.confirm_supervisor_fresh.is_some()
+        || state.confirm_host_restart
+        || state.raw_message.is_some()
+        || state.message_links.is_some()
+        || state.delete_set.is_some()
+        || state.pane_dialog.is_some()
+}
+
 /// Esc goes back, Cmd+1..9 switch project, Cmd+0 shows the switchboard,
 /// Cmd+K opens the quick-switcher, Cmd+B, Cmd+R, and Cmd+N show the
 /// Files, Run, and Notes tabs of the side panel (again to close it
@@ -889,26 +921,15 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
     ];
     let ctx = ui.ctx();
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
-    let has_dialog = cx.state.add_project.is_some()
-        || cx.state.new_session.is_some()
-        || cx.state.palette.is_some()
-        || cx.state.env_dialog.is_some()
-        || cx.state.remote_dialog.is_some()
-        || cx.state.hosts_dialog.is_some()
-        || cx.state.whats_new_dialog
-        || cx.state.lan_dialog
-        || cx.state.config_dialog.is_some()
-        || cx.state.standing_dialog.is_some()
-        || cx.state.review_dialog.is_some()
-        || cx.state.confirm_cleanup.is_some()
-        || cx.state.confirm_close_ticket.is_some()
-        || cx.state.confirm_supervisor_fresh.is_some()
-        || cx.state.confirm_host_restart
-        || cx.state.raw_message.is_some()
-        || cx.state.message_links.is_some()
-        || cx.state.delete_set.is_some()
-        || cx.state.pane_dialog.is_some();
+    let has_dialog = dialog_open(cx.state);
 
+    if cx.state.preferences.is_some() {
+        return;
+    }
+    if !has_dialog && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+        cx.state.preferences = Some(switcher::Preferences::default());
+        return;
+    }
     if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
         cx.state.palette = Some(palette::PaletteDraft::default());
     }

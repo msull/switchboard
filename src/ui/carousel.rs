@@ -102,6 +102,23 @@ fn top_row(
                 );
             }
             super::working_set::set_more(cx, ui, set, top.name);
+            let waiting = items
+                .iter()
+                .filter(|card| Some(&card.target) != shown && cx.core.card_waits(&card.target))
+                .count();
+            if waiting > 0 && ui.available_width() > 480.0 {
+                let p = theme::palette(ui);
+                let hint = super::chord_label(super::CarouselKey::NextWaiting);
+                let text =
+                    RichText::new(format!("Next waiting · {waiting}")).color(p.accent_2_text);
+                if ui
+                    .add(egui::Button::new(text).fill(p.accent_2.gamma_multiply(0.12)))
+                    .on_hover_text(format!("Jump to the next card that needs you ({hint})"))
+                    .clicked()
+                {
+                    cx.dispatch(AppAction::NextWaitingCard);
+                }
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if let Some((open, widths)) = toggles {
                     panes::pane_toggle(
@@ -131,7 +148,7 @@ fn top_row(
     if !strip_fits {
         strip(cx, ui, set, items, shown);
     }
-    ui.add_space(4.0);
+    ui.separator();
 }
 
 /// The strip: one chip per card in strip order, the shown one lit and
@@ -144,6 +161,13 @@ fn strip(
     shown: Option<&PinTarget>,
 ) {
     let p = theme::palette(ui);
+    let last = ui.make_persistent_id(("strip-follow", set));
+    let follow = ui.data(|data| data.get_temp::<PinTarget>(last)).as_ref() != shown;
+    if let Some(target) = shown
+        && follow
+    {
+        ui.data_mut(|data| data.insert_temp(last, target.clone()));
+    }
     egui::ScrollArea::horizontal()
         .id_salt(("carousel-strip", set))
         .auto_shrink([false, true])
@@ -153,12 +177,25 @@ fn strip(
                 for item in items {
                     let waiting = cx.core.card_waits(&item.target);
                     let name = card_name(cx.core, &item.target);
-                    let text = if waiting {
-                        RichText::new(format!("● {name}")).color(p.accent_text)
+                    let active = shown == Some(&item.target);
+                    let ink = if waiting {
+                        p.accent_2_text
+                    } else if active {
+                        p.accent_text
                     } else {
-                        RichText::new(name)
+                        p.n700
                     };
-                    let mut chip = ui.selectable_label(shown == Some(&item.target), text);
+                    let title = if waiting { format!("● {name}") } else { name };
+                    let mut button =
+                        egui::Button::selectable(active, RichText::new(title).color(ink))
+                            .frame_when_inactive(active);
+                    if active {
+                        button = button.fill(p.accent_fill);
+                    }
+                    let mut chip = ui.add(button);
+                    if active && follow {
+                        chip.scroll_to_me(None);
+                    }
                     if waiting {
                         chip = chip.on_hover_text("Waiting on you");
                     }
