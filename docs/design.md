@@ -5021,11 +5021,12 @@ read runs on a thread of its own and the frame drains the answer, one
 reader per session at a time (`ConversationCache::begin_read`). An
 answer for a resume handle the session has since left (a `/clear`, a
 discard) is dropped and the current file read. While a read runs the
-cached copy stays on screen with "Updating…" on its header line; with
-no copy yet, "Loading the conversation…" and the pane snapshot sit in
-the conversation's own scroll area, so a wheel event always lands on
-it. A session in its own window is refreshed whatever the main window
-shows, since its page says it is loading until that happens.
+cached copy stays on screen, with "Updating…" on its header line once
+the read has run for about a second; with no copy yet, "Loading the
+conversation…" and the pane snapshot sit in the conversation's own
+scroll area, so a wheel event always lands on it. A session in its own
+window is refreshed whatever the main window shows, since its page says
+it is loading until that happens.
 
 Each session has its own scroll id, so an offset and a stuck flag no
 longer travel from one conversation to the next. A jump to the end
@@ -7613,6 +7614,42 @@ all the words typed against section keywords. Dispatch opens the same
 dialog at its worktree editor. The detached Dispatch window uses the same
 editor locally. These are desktop view changes with no new stored settings,
 host calls or wire formats.
+
+## The conversation's meta row (2026-12-16)
+
+An agent at work changes its transcript at every tool call, and each read
+put "Updating…" at the end of a header line that had no room for it. The
+line grew past the column, and everything under it was wrapped again,
+twice per tool call. Three rules now hold.
+
+**The row fits its column.** Its parts are measured and the width is
+shared out (`meta_row` in `src/ui/session.rs`). The counts line truncates,
+but keeps 135 points while Claude's title truncates beside it. A title
+that would get under 80 points and does not fit whole is left out, and
+then "Updating…" is, because a truncating label is never narrower than its
+ellipsis and so can widen the column too. The room for "Updating…" is kept
+whether or not it shows, so it moves nothing.
+
+**"Updating…" waits for one second of reading.** The app's `logic` keeps
+the egui input time at which each session's unbroken spell of reading
+began (`UiState::reading_since`); a read that lands and starts again in
+the same pass is one spell. A hidden window's passes do not start a spell,
+because the input time stands still there. The longest read measured took
+0.12 s (`spikes/20261216-2138-read-timing`), so the word is for a read
+that is stuck or far slower than those.
+
+**A landing asks for one more frame.** egui moves the offset of an area
+stuck to its end after it has drawn the content, and requests no repaint
+for that, so the new end could come into view as much as a second late
+(`spikes/20261216-2138-landing-frames`). Every landing, a failed one
+included, now requests that frame.
+
+Known gaps:
+
+- The read time with a cold page cache was not measured. A slower read
+  only shows the word.
+- A landing that shortens the conversation (a discard, a `/clear`), and one
+  beside a side pane in a real window, were not exercised.
 
 ## Open questions
 

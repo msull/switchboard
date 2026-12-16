@@ -1,0 +1,11 @@
+[package]
+name = "read-timing"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+switchboard = { path = "SWITCHBOARD_ROOT" }
+uuid = "1"
+
+[workspace]

@@ -1997,6 +1997,11 @@ impl ConversationCache {
         !self.reading.is_empty()
     }
 
+    /// The sessions with a read running, in no order.
+    pub fn reading(&self) -> impl Iterator<Item = RecordId> + '_ {
+        self.reading.iter().copied()
+    }
+
     /// Whether a read of `id`'s transcript is running.
     #[must_use]
     pub fn is_reading(&self, id: RecordId) -> bool {
