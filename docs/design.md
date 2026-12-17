@@ -7806,6 +7806,21 @@ Known gaps:
 - An attempt that already failed this way offers no `check` answer. On
   an agent stage its `rerun` is a new paid attempt.
 
+## Shell writes in the edited files (2026-12-17)
+
+The edited files list takes the file a `Bash` call writes from the first
+line of its command, split the way `bash` and `zsh` split words: quotes
+and escapes are removed, operators count with or without spaces, and a
+`cd` before the write places a relative target. A target that holds a
+variable, a command substitution or `~`, or a relative one after a `cd`
+to such a directory, is not listed, because only the running shell knew
+the path; nor is a relative one after a `cd` to home or with a dash
+(`cd -`, `cd -P /x`). Known gap: a second relative `cd` replaces the first
+rather than joining it, so `cd /x && cd sub && cat > f` lists `sub/f`
+where the shell writes `/x/sub/f`. No record changed and the path is derived on every read, so old
+sessions list correctly too. A wrong path saved earlier, in a pane, on a
+pinned card or as a review's plan, stays until it is removed by hand.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
