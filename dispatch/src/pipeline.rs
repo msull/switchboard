@@ -783,8 +783,9 @@ pub enum Gate {
         #[serde(rename = "in", default = "default_run_in")]
         run_in: String,
         /// The name of an earlier stage whose command gate this one
-        /// is, by reference: the same command, and a result of it at
-        /// the same clean head is reused rather than run again.
+        /// is, by reference: the same command, on any stage with a
+        /// command gate. `argv` and `per_lane` beside it are ignored.
+        /// Only a review stage reuses a result instead of running it.
         #[serde(default)]
         like: Option<String>,
         /// `allow` or `deny`: this gate's own network policy when it runs
@@ -2474,6 +2475,7 @@ impl Pipeline {
             _ => Vec::new(),
         };
         warnings.extend(p.note_warnings());
+        warnings.extend(p.like_warnings());
         Report { errors, warnings }
     }
 
@@ -3283,6 +3285,34 @@ impl Pipeline {
                     "stage {}: a note on `{answer}` is refused (no later stage reads it or reviews the work); give the gate's note to a stage with {{decisions.{decision}.note}}",
                     s.name
                 )
+            })
+            .collect()
+    }
+
+    /// A warning for each gate given by `like` that also has a command
+    /// of its own, which never runs.
+    fn like_warnings(&self) -> Vec<String> {
+        self.stages
+            .iter()
+            .filter_map(|s| match &s.gate {
+                Some(Gate::Command {
+                    argv,
+                    per_lane,
+                    like: Some(like),
+                    ..
+                }) => {
+                    let ignored = match (argv, per_lane) {
+                        (Some(_), Some(_)) => "argv and per_lane are",
+                        (Some(_), None) => "argv is",
+                        (None, Some(_)) => "per_lane is",
+                        (None, None) => return None,
+                    };
+                    Some(format!(
+                        "stage {}: its gate's {ignored} ignored; like = {like:?} runs that stage's command",
+                        s.name
+                    ))
+                }
+                _ => None,
             })
             .collect()
     }
@@ -4353,6 +4383,35 @@ writes = ["plan"]"#,
             err.contains("review-code") && err.contains("takes its network from implement"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn check_warns_of_a_command_beside_like() {
+        assert_eq!(check(&with_review_stage("")), Report::default());
+        for (own, ignored) in [
+            ("argv = [\"make\"]", "argv is"),
+            ("per_lane = { repo = [\"make\"] }", "per_lane is"),
+            (
+                "argv = [\"make\"], per_lane = { repo = [\"make\"] }",
+                "argv and per_lane are",
+            ),
+        ] {
+            let text = with_review_stage("").replace(
+                "like = \"implement\" }",
+                &format!("like = \"implement\", {own} }}"),
+            );
+            assert!(Pipeline::parse(&text).is_ok(), "{own}");
+            assert_eq!(
+                check(&text),
+                Report {
+                    errors: Vec::new(),
+                    warnings: vec![format!(
+                        "stage review-code: its gate's {ignored} ignored; like = \"implement\" runs that stage's command"
+                    )],
+                },
+                "{own}"
+            );
+        }
     }
 
     /// The back half of a multi-repository pipeline that deploys: a

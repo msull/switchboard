@@ -25125,6 +25125,172 @@ fn a_joined_review_over_lane_plans_names_every_plan() {
     assert!(fix.contains(&format!("Per {listed}.")), "{fix}");
 }
 
+// --- a command gate given by `like` on a stage that is not a review.
+
+/// `JOINED_REVIEW` with a command per lane on `implement` and, in place
+/// of the review, the stage `feedback` in each lane with `keys`.
+fn like_pipeline(env: &Env, keys: &str) -> String {
+    let start = JOINED_REVIEW
+        .find("[[stages]]\nname = \"review-code\"")
+        .unwrap();
+    let end = JOINED_REVIEW.find("[policy]").unwrap();
+    let own = "argv = [\"sh\", \"-c\", \"check\"]";
+    let decision = ", review-code = \"auto\"";
+    assert!(JOINED_REVIEW.contains(own) && JOINED_REVIEW.contains(decision));
+    format!(
+        "{}[[stages]]\nname = \"feedback\"\ncontext = \"each\"\n{keys}\n{}",
+        &JOINED_REVIEW[..start],
+        &JOINED_REVIEW[end..]
+    )
+    .replace(
+        own,
+        "per_lane = { backend = [\"make\", \"check\"], frontend = [\"npm\", \"test\"] }",
+    )
+    .replace(decision, "")
+    .replace("{worktrees}", &env.worktrees.display().to_string())
+}
+
+/// The keys that make `feedback` an agent stage.
+const FEEDBACK_AGENT: &str = "operator = \"implementer\"\nwrites = [\"notes\"]\nprompt = \"Feedback on {branch}; notes to {notes}.\"\n";
+
+const LIKE_IMPLEMENT: &str = "gate = { kind = \"command\", like = \"implement\" }\n";
+
+/// A two-lane ticket with `implement` complete in both lanes and
+/// `feedback` started in both.
+fn at_feedback(env: &mut Env, keys: &str) -> String {
+    let text = like_pipeline(env, keys);
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(env, 42, BOTH);
+    env.steps_until(&id, "the planners", |t, _| {
+        t.attempts_of("plan")
+            .filter(|a| a.session.is_some() && a.is_open())
+            .count()
+            == 2
+    });
+    finish_all(env, &id, "plan", "plan");
+    implementing(env, &id);
+    finish_all(env, &id, "implement", "notes");
+    checks_started(env, &id, "implement");
+    checks_pass(env, &id, "implement");
+    env.steps_until(&id, "feedback in both lanes", |t, _| {
+        t.attempts_of("feedback").count() == 2
+    });
+    id
+}
+
+/// Both lanes' `feedback` agents have started, and stop with their notes.
+fn feedback_stops(env: &mut Env, id: &str) {
+    env.steps_until(id, "the feedback agents", |t, _| {
+        t.attempts_of("feedback")
+            .filter(|a| a.session.is_some() && a.is_open())
+            .count()
+            == 2
+    });
+    finish_all(env, id, "feedback", "notes");
+}
+
+/// The checks of `stage` are running in both lanes.
+#[track_caller]
+fn checks_started(env: &mut Env, id: &str, stage: &str) {
+    env.steps_until(id, "each lane's checks", |t, _| {
+        t.attempts_of(stage).filter(|a| a.gate.is_some()).count() == 2
+    });
+}
+
+/// The checks of every attempt of `stage` exit 0.
+fn checks_pass(env: &Env, id: &str, stage: &str) {
+    for a in env.ticket(id).attempts_of(stage) {
+        exits(env, &format!("{id}/{stage}/{}", a.n), 0);
+    }
+}
+
+/// Each lane's `feedback` attempt ran that lane's own command of
+/// `implement`.
+#[track_caller]
+fn assert_feedback_ran_implements_checks(env: &Env, id: &str) {
+    let t = env.ticket(id);
+    for (lane, argv) in [
+        ("backend", ["make", "check"]),
+        ("frontend", ["npm", "test"]),
+    ] {
+        let runs: Vec<&Attempt> = t
+            .attempts_of("feedback")
+            .filter(|a| a.context == lane)
+            .collect();
+        assert_eq!(runs.len(), 1, "{lane}: {runs:#?}");
+        assert_eq!(runs[0].gate.as_ref().unwrap().argv, argv, "{lane}");
+    }
+}
+
+#[track_caller]
+fn feedback_completes(env: &mut Env, id: &str) {
+    checks_pass(env, id, "feedback");
+    env.steps_until(id, "feedback complete in both lanes", |t, _| {
+        t.attempts_of("feedback")
+            .filter(|a| a.state == AttemptState::Complete)
+            .count()
+            == 2
+    });
+}
+
+#[test]
+fn like_on_an_agent_stage_runs_each_lanes_command() {
+    let mut env = Env::new();
+    let id = at_feedback(&mut env, &format!("{FEEDBACK_AGENT}{LIKE_IMPLEMENT}"));
+    feedback_stops(&mut env, &id);
+    checks_started(&mut env, &id, "feedback");
+    assert_feedback_ran_implements_checks(&env, &id);
+    feedback_completes(&mut env, &id);
+}
+
+#[test]
+fn like_on_a_gate_only_stage_runs_each_lanes_command() {
+    let mut env = Env::new();
+    let id = at_feedback(&mut env, LIKE_IMPLEMENT);
+    checks_started(&mut env, &id, "feedback");
+    assert_feedback_ran_implements_checks(&env, &id);
+    feedback_completes(&mut env, &id);
+}
+
+#[test]
+fn like_wins_over_an_argv_beside_it() {
+    let mut env = Env::new();
+    let gate = "gate = { kind = \"command\", like = \"implement\", argv = [\"own\"] }\n";
+    let id = at_feedback(&mut env, &format!("{FEEDBACK_AGENT}{gate}"));
+    feedback_stops(&mut env, &id);
+    checks_started(&mut env, &id, "feedback");
+    assert_feedback_ran_implements_checks(&env, &id);
+}
+
+#[test]
+fn checks_of_a_like_gate_lost_to_a_restart_start_again() {
+    let mut env = Env::new();
+    let id = at_feedback(&mut env, &format!("{FEEDBACK_AGENT}{LIKE_IMPLEMENT}"));
+    feedback_stops(&mut env, &id);
+    checks_started(&mut env, &id, "feedback");
+    let sessions = env.sb().sessions.len();
+    // The runner dies with its children; the record says the checks
+    // were running.
+    env.repo.lock().unwrap().checks.clear();
+    env.restart();
+    let repo = Arc::clone(&env.repo);
+    env.steps_until(&id, "the checks again", |_, _| {
+        repo.lock().unwrap().checks.len() == 2
+    });
+    let mut again: Vec<Vec<String>> = repo
+        .lock()
+        .unwrap()
+        .checks
+        .iter()
+        .map(|c| c.argv.clone())
+        .collect();
+    again.sort();
+    assert_eq!(again, [["make", "check"], ["npm", "test"]]);
+    assert_feedback_ran_implements_checks(&env, &id);
+    assert_eq!(env.sb().sessions.len(), sessions, "no second agent");
+    feedback_completes(&mut env, &id);
+}
+
 /// The implementer granted `aws-dev` and `npm`, and the implement stage
 /// `npm` and `deploy`, with `switchboard-env` at a known path; the
 /// path returned.

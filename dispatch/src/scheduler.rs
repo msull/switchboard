@@ -9360,7 +9360,7 @@ impl Runner {
         lane: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
-        let Some(gate @ Gate::Command { .. }) = &stage.gate else {
+        let Some(gate) = p.command_gate(stage) else {
             return Ok(());
         };
         let argv = lane_gate_argv(gate, lane).cloned();

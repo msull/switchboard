@@ -321,9 +321,12 @@ guidance = "Address one round of review points on the branch. For each point, fi
   the review that says `keeps_commit = true` keeps its commit through
   a `fold` and raises that limit by one; it needs `fold`, not `one`.
 - **`gate = { kind = "command", like = "implement" }`** runs
-  `implement`'s checks again at the head the review accepted. A result
-  of that command at the same clean head is reused rather than run
-  again.
+  `implement`'s command for the context's lane. It works on an agent
+  stage, a gate-only stage and a review stage. Agent and gate-only
+  stages always run it. A review runs it at the head it accepted, and
+  reuses `implement`'s passing result at that same clean head rather
+  than run it again. `argv` and `per_lane` beside `like` are ignored,
+  and `dispatch check` warns about them.
 - **`review-code = "auto"`** in `[policy] decisions` starts each fix
   pass without asking. With the default `ask`, every round with open
   points is a question. `auto` pairs with `style_rounds`: rounds go
