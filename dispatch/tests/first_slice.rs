@@ -28,7 +28,7 @@ use dispatch::ticket::{
     STOP_IDLE_POLLS, ServiceState, SourceSnapshot, Ticket, TicketState,
 };
 use support::{FakeSwitchboard, SharedPort, events_of};
-use switchboard_control::{Body, DispatchRole, Liveness, RunState, SessionKind};
+use switchboard_control::{Body, DispatchRole, Launch, Liveness, RunState, SessionKind};
 
 const PROJECT: &str = "Switchboard";
 
@@ -3500,7 +3500,7 @@ fn a_claude_reviewer_runs_in_the_tree_with_its_flags_and_an_allow_rule_for_the_a
         .unwrap()
         .replace(
             "[operators.reviewer]\nkind = \"codex\"",
-            "[operators.reviewer]\nkind = \"claude\"\nargs = [\"--model\", \"haiku\"]",
+            "[operators.reviewer]\nkind = \"claude\"\nargs = [\"--model\", \"haiku\", \"--x={issue.ref} {stage}\"]",
         )
         .replace("reviewer = \"codex\"", "reviewer = \"claude\"");
     std::fs::write(&path, text).unwrap();
@@ -3547,6 +3547,7 @@ fn a_claude_reviewer_runs_in_the_tree_with_its_flags_and_an_allow_rule_for_the_a
         vec![
             "--model".to_owned(),
             "haiku".into(),
+            "--x=#7 review".into(),
             "--allowedTools".into(),
             format!("Edit(//{}/**)", attempt_dir.display()),
         ]
@@ -3561,6 +3562,38 @@ fn a_claude_reviewer_runs_in_the_tree_with_its_flags_and_an_allow_rule_for_the_a
     let reviewer = sb.sessions.iter().find(|s| s.id == run.reviewer).unwrap();
     assert_eq!(reviewer.kind, SessionKind::Claude);
     assert_eq!(reviewer.cwd, start.0);
+}
+
+/// A plan reviewer whose arg cannot be filled parks the ticket before
+/// anything of the attempt exists.
+#[test]
+fn a_refused_plan_reviewer_arg_parks_with_no_attempt() {
+    let mut env = Env::new();
+    let path = env.data.pipeline(PROJECT);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "[operators.reviewer]\nkind = \"codex\"",
+        "[operators.reviewer]\nkind = \"codex\"\nargs = [\"{decisions.nope}\"]",
+    );
+    std::fs::write(&path, text).unwrap();
+    let id = through_plan(&mut env, 7);
+    let t = env.ticket(&id);
+    env.finish(
+        &session_of(&t, "plan"),
+        &artifact_of(&t, "plan", "plan"),
+        "# plan",
+    );
+    env.steps_until(&id, "the park", |t, _| {
+        matches!(t.state, TicketState::Parked { .. })
+    });
+    let t = env.ticket(&id);
+    assert!(
+        matches!(&t.state, TicketState::Parked { reason, .. } if reason.contains("operator reviewer: args: {decisions.nope}")),
+        "{:?}",
+        t.state
+    );
+    assert_eq!(t.attempts_of("review").count(), 0);
+    assert!(!env.data.ticket_dir(&id).join("review").exists());
+    assert_eq!(env.sb().kinds_called("workflow.start"), 0);
 }
 
 /// Through the plan, its review run started.
@@ -6265,11 +6298,20 @@ waiting_on_me = 3
     )
 }
 
+/// What a held build of [`at_build`]'s ticket is called.
+const HELD_NAME: &str = "Switchboard #31 build";
+
 /// A held ticket with its investigation done and its build session
 /// launched, not yet polled: the ticket, the session and the running
 /// note's path.
 fn at_build(env: &mut Env) -> (String, String, PathBuf) {
-    std::fs::write(env.data.pipeline(PROJECT), held_pipeline(&env.worktrees)).unwrap();
+    let text = held_pipeline(&env.worktrees);
+    at_build_of(env, &text)
+}
+
+/// [`at_build`] on a `held_pipeline` with changes.
+fn at_build_of(env: &mut Env, text: &str) -> (String, String, PathBuf) {
+    std::fs::write(env.data.pipeline(PROJECT), text).unwrap();
     let id = env.take(31).id;
     env.step();
     let t = env.ticket(&id);
@@ -6304,6 +6346,170 @@ fn build_tree(env: &Env, id: &str) -> PathBuf {
     env.ticket(id).lanes[0].worktree.clone()
 }
 
+/// The name and launch flags of every `session.new` sent, in order.
+fn launches(env: &Env) -> Vec<(String, Vec<String>)> {
+    env.sb()
+        .calls
+        .iter()
+        .filter_map(|r| match &r.body {
+            Body::SessionNew { name, launch, .. } => Some((
+                name.clone(),
+                match launch {
+                    Launch::Argv(args) => args.clone(),
+                    _ => Vec::new(),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The allow rule's flags for `file`'s directory, which end the args of
+/// a Claude Code launch.
+fn write_rule(file: &std::path::Path) -> [String; 2] {
+    [
+        "--allowedTools".to_owned(),
+        format!("Edit(//{}/**)", file.parent().unwrap().display()),
+    ]
+}
+
+/// `text` with `args` (a TOML array) on operator `name`.
+fn with_args(text: &str, name: &str, args: &str) -> String {
+    let head = format!("[operators.{name}]\nkind = \"claude\"\n");
+    assert!(text.contains(&head), "no claude operator {name}");
+    text.replace(&head, &format!("{head}args = {args}\n"))
+}
+
+/// The reason the last attempt of `stage` failed.
+fn failure(env: &Env, id: &str, stage: &str) -> String {
+    match &env.ticket(id).attempts_of(stage).last().unwrap().state {
+        AttemptState::Failed { reason } => reason.clone(),
+        other => panic!("{stage} did not fail: {other:?}"),
+    }
+}
+
+/// A held session is named after its ticket and its operator's args are
+/// filled, at the first launch and at a relaunch alike; the unheld
+/// session before it keeps its operator's name.
+#[test]
+fn a_held_session_carries_the_tickets_name_and_filled_args_across_a_relaunch() {
+    let mut env = Env::new();
+    let args = r#"["--remote-control", "--x={project.name} {issue.ref} {stage}: {issue.title}", "{unknown}"]"#;
+    let text = with_args(&held_pipeline(&env.worktrees), "builder", args);
+    let text = with_args(&text, "investigator", r#"["--x={stage}"]"#);
+    let (id, session, note) = at_build_of(&mut env, &text);
+    let sent = launches(&env);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0].0, "investigator");
+    assert_eq!(sent[0].1[0], "--x=investigate");
+    let mut want = vec![
+        "--remote-control".to_owned(),
+        "--x=Switchboard #31 build: Issue 31: escape leaves the field".into(),
+        "{unknown}".into(),
+    ];
+    want.extend(write_rule(&note));
+    assert_eq!(sent[1], (HELD_NAME.to_owned(), want));
+    let now = env.now;
+    env.sb().stop(&session, now);
+    env.step();
+    let d = asked(&env, &id, "built");
+    answer(&mut env, &id, &d, "relaunch");
+    env.step();
+    let sent = launches(&env);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[2], sent[1]);
+}
+
+/// Two lanes held at once are told apart by their lane, the same after a
+/// relaunch. (A pipeline with one lane has no lane in the name: the test
+/// above.)
+#[test]
+fn two_held_lanes_carry_their_lanes_names() {
+    let mut env = Env::new();
+    let text = two_lane_pipeline(&env.worktrees).replace(
+        "prompt = \"Plan to {plan} on {branch}.\"\n",
+        "prompt = \"Plan to {plan} on {branch}.\"\ngate = { kind = \"human\", decision = \"planned\" }\n",
+    );
+    std::fs::write(env.data.pipeline(PROJECT), text).unwrap();
+    let id = env.take(21).id;
+    env.steps_until(&id, "the lanes question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "lanes")
+    });
+    let d = asked(&env, &id, "lanes");
+    answer(&mut env, &id, &d, "repo,docs");
+    env.steps_until(&id, "both planners", |t, _| {
+        t.attempts_of("plan")
+            .filter(|a| a.session.is_some())
+            .count()
+            == 2
+    });
+    let names = |env: &Env| {
+        let mut names: Vec<String> = launches(env).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        names
+    };
+    let both = ["Switchboard #21 plan docs", "Switchboard #21 plan repo"];
+    assert_eq!(names(&env), both);
+    let sessions: Vec<String> = env
+        .ticket(&id)
+        .attempts_of("plan")
+        .map(|a| a.session.clone().unwrap())
+        .collect();
+    let now = env.now;
+    for s in &sessions {
+        env.sb().stop(s, now);
+    }
+    env.steps_until(&id, "both questions", |t, _| {
+        t.pending_decisions().len() == 2
+    });
+    for d in env.pending(&id) {
+        answer(&mut env, &id, &d, "relaunch");
+    }
+    env.step();
+    assert_eq!(names(&env), [both[0], both[0], both[1], both[1]]);
+}
+
+/// An arg that cannot be filled fails a first launch, with a rerun
+/// offered; at a relaunch it asks again and the old session stays.
+#[test]
+fn a_refused_arg_fails_the_launch_and_keeps_the_old_session_at_a_relaunch() {
+    const BAD: &str = r#"["{decisions.nope}"]"#;
+    let mut env = Env::new();
+    let text = with_args(&held_pipeline(&env.worktrees), "investigator", BAD);
+    std::fs::write(env.data.pipeline(PROJECT), text).unwrap();
+    let id = env.take(30).id;
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let reason = failure(&env, &id, "investigate");
+    assert!(
+        reason.starts_with("operator investigator: args: {decisions.nope} was not set"),
+        "{reason}"
+    );
+    assert!(launches(&env).is_empty());
+
+    let mut env = Env::new();
+    let (id, session, _, d) = asked_with_note(&mut env);
+    let file = env.ticket(&id).pipeline_file;
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, with_args(&text, "builder", BAD)).unwrap();
+    let sent = launches(&env).len();
+    answer(&mut env, &id, &d, "relaunch");
+    env.step();
+    let again = asked(&env, &id, "relaunch");
+    assert!(
+        again.question.contains("{decisions.nope} was not set"),
+        "{}",
+        again.question
+    );
+    assert_eq!(launches(&env).len(), sent);
+    assert!(!env.sb().killed.contains(&session));
+    assert_eq!(
+        build_attempt(&env, &id).session.as_deref(),
+        Some(session.as_str())
+    );
+}
+
 /// The prompts of every `session.new` sent for `name`, in order.
 fn prompts_for(env: &Env, name: &str) -> Vec<String> {
     env.sb()
@@ -6326,7 +6532,7 @@ fn a_held_build_asks_at_its_first_stop_and_never_ends_on_its_own() {
     let mut env = Env::new();
     let (id, session, note) = at_build(&mut env);
     assert_eq!(env.sb().roles[&session], Some(DispatchRole::Attended));
-    let prompt = &prompts_for(&env, "builder")[0];
+    let prompt = &prompts_for(&env, HELD_NAME)[0];
     assert!(prompt.contains("held open for the owner"), "{prompt}");
     assert!(prompt.contains(&note.display().to_string()), "{prompt}");
     for _ in 0..5 {
@@ -6749,7 +6955,7 @@ fn rerun_on_a_held_build_runs_the_build_again_with_the_note() {
         "{first:?}"
     );
     assert!(env.sb().killed.contains(&session));
-    let prompt = prompts_for(&env, "builder").pop().unwrap();
+    let prompt = prompts_for(&env, HELD_NAME).pop().unwrap();
     assert!(prompt.contains("use the other endpoint"), "{prompt}");
     assert!(
         t.attempts_of("investigate")
@@ -6800,7 +7006,7 @@ fn relaunch_replaces_the_session_on_the_same_attempt_and_note() {
     assert_eq!(a.stop_at_ms, None);
     assert_eq!(a.polls_since_stop, 0);
     assert!(env.pending(&id).is_empty());
-    let prompt = prompts_for(&env, "builder").pop().unwrap();
+    let prompt = prompts_for(&env, HELD_NAME).pop().unwrap();
     assert!(prompt.contains("fresh session"), "{prompt}");
     assert!(
         prompt.contains(&format!("Read {} first", note.display())),
@@ -8815,6 +9021,76 @@ fn last_prompt_of(env: &Env, name: &str) -> String {
             _ => None,
         })
         .unwrap()
+}
+
+/// An agent code reviewer's args are filled and come before the allow
+/// rule, and so are the fix pass's, for the stage each runs in.
+#[test]
+fn a_code_reviewers_and_the_fix_passs_args_are_filled() {
+    let mut env = Env::new();
+    env.with_review_stage("ask");
+    let path = env.data.pipeline(PROJECT);
+    let args = r#"["--x={issue.ref} {stage}"]"#;
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = with_args(&with_args(&text, "style", args), "implementer", args);
+    std::fs::write(&path, text).unwrap();
+    let id = at_review(&mut env);
+    let of = |env: &Env, name: &str| {
+        launches(env)
+            .into_iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, args)| args)
+            .collect::<Vec<_>>()
+    };
+    let t = env.ticket(&id);
+    let number = t.source.number.unwrap();
+    let in_review = format!("--x=#{number} review-code");
+    let mut want = vec![in_review.clone()];
+    want.extend(write_rule(&reviewer(&t, 1, "style").feedback));
+    assert_eq!(of(&env, "style"), [want]);
+    lint_exits(&mut env, &id, 1, 0, "");
+    style_says(&mut env, &id, 1, "- src/a.rs: too long\n");
+    env.steps_until(&id, "the fix question", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .any(|d| d.name == "review-code")
+    });
+    let d = asked(&env, &id, "review-code");
+    answer(&mut env, &id, &d, "fix");
+    env.steps_until(&id, "the implementer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let firsts: Vec<String> = of(&env, "implementer")
+        .into_iter()
+        .map(|args| args[0].clone())
+        .collect();
+    assert_eq!(firsts, [format!("--x=#{number} implement"), in_review]);
+}
+
+/// A reviewer whose arg cannot be filled fails on its own, unlaunched.
+#[test]
+fn a_refused_code_reviewer_arg_fails_that_reviewer() {
+    let mut env = Env::new();
+    env.with_review_stage("ask");
+    let path = env.data.pipeline(PROJECT);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, with_args(&text, "style", r#"["{decisions.nope}"]"#)).unwrap();
+    let (id, implementer) = before_review(&mut env);
+    implementer_stops(&mut env, &id, &implementer);
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(format!("{id}/implement/1"), 0);
+    env.steps_until(&id, "the reviewer's failure", |t, _| {
+        t.attempts_of("review-code").last().is_some_and(|a| {
+            a.rounds
+                .iter()
+                .flat_map(|r| &r.reviewers)
+                .any(|r| matches!(&r.result, Some(ReviewerResult::Failed { reason }) if reason.contains("operator style: args:")))
+        })
+    });
+    assert!(launches(&env).iter().all(|(name, _)| name != "style"));
 }
 
 fn review_attempt(t: &Ticket) -> Attempt {

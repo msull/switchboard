@@ -17,11 +17,12 @@ use crate::events::{names_list, short};
 use crate::history::{self, Commits};
 use crate::pipeline::{Gate, OperatorKind, Pipeline, Stage, env_sets};
 use crate::scheduler::{
-    Ask, DirtyStep, GateStop, NO_SUCH_SESSION, Owner, RESOLUTION, Runner, SocketDown, asks_again,
-    busy, checks_env, confine_for, dirty_step, env_for, find_attempt, find_attempt_mut,
+    Ask, DirtyStep, GateStop, NO_SUCH_SESSION, Owner, RESOLUTION, Runner, SocketDown, arg_vars,
+    asks_again, busy, checks_env, confine_for, dirty_step, env_for, find_attempt, find_attempt_mut,
     gate_network, guidance_prelude, held_in, hold_if_held, idle_polls, lane_gate_argv, lane_plans,
-    latest_attempt, may_rerun, new_attempt, next_n, note_transcript, primary_tree, record_of,
-    rework_key, sent_back, session_kind, settle_file, still_listed, stopped_after_nudges, vars_for,
+    latest_attempt, may_rerun, new_attempt, next_n, note_transcript, operator_args, primary_tree,
+    record_of, rework_key, sent_back, session_kind, settle_file, still_listed,
+    stopped_after_nudges, vars_for,
 };
 use crate::scope;
 use crate::template::Vars;
@@ -495,8 +496,8 @@ impl Runner {
             return self.save_ticket(t, now_ms);
         }
         let project = a.project.clone().unwrap_or_default();
-        let prompt = match self.prompt_of(t, p, stage, &a, &round, &r, cwd, lane, &op) {
-            Ok(prompt) => prompt,
+        let (prompt, args) = match self.texts_of(t, p, stage, &a, &round, &r, cwd, lane, &op) {
+            Ok(texts) => texts,
             Err(reason) => {
                 reviewer_mut(t, key, round_n, name).result = Some(ReviewerResult::Failed {
                     reason: format!("could not start: {reason}"),
@@ -504,7 +505,7 @@ impl Runner {
                 return self.save_ticket(t, now_ms);
             }
         };
-        let (launch, session_cwd) = reviewer_launch(&op, &r.dir, cwd);
+        let (launch, session_cwd) = reviewer_launch(&op, args, &r.dir, cwd);
         let notes = format!(
             "Dispatch ticket {} · {} {} · stage {} attempt {} · round {round_n} reviewer {name}",
             t.id,
@@ -628,10 +629,10 @@ impl Runner {
     }
 
     /// An agent reviewer's whole prompt, `prompt_text` and the sentence
-    /// for its operator's environment sets; the reason it cannot start
-    /// when either is refused.
+    /// for its operator's environment sets, and its operator's filled
+    /// `args`; the reason it cannot start when any is refused.
     #[allow(clippy::too_many_arguments)]
-    fn prompt_of(
+    fn texts_of(
         &self,
         t: &Ticket,
         p: &Pipeline,
@@ -642,14 +643,15 @@ impl Runner {
         cwd: &Path,
         lane: Option<&str>,
         op: &crate::pipeline::Operator,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<(String, Vec<String>), String> {
         let mut prompt = self
             .prompt_text(t, p, stage, a, round, r, cwd, lane)
             .map_err(|err| format!("{err:#}"))?;
         // A reviewer is granted its operator's sets only: the stage's
         // are for its implementer and its checks.
         self.with_env_sentence(&mut prompt, &env_sets(Some(op), None))?;
-        Ok(prompt)
+        let args = review_args(t, p, &stage.name, lane, &r.name, op)?;
+        Ok((prompt, args))
     }
 
     /// An agent reviewer's prompt: `reviewer_prompt`, or for a resolution
@@ -1378,14 +1380,19 @@ impl Runner {
             }
         };
         let sets = env_sets(Some(&op), Some(stage));
-        if let Err(reason) = self.with_env_sentence(&mut prompt, &sets) {
-            let reason = format!(
-                "round {}: the implementer could not start: {reason}",
-                round.n
-            );
-            return self.fail_round(t, ps, key, round.n, &reason, now_ms);
-        }
-        let mut args = op.args.clone();
+        let rendered = self
+            .with_env_sentence(&mut prompt, &sets)
+            .and_then(|()| review_args(t, p, &key.0, lane, &name, &op));
+        let mut args = match rendered {
+            Ok(args) => args,
+            Err(reason) => {
+                let reason = format!(
+                    "round {}: the implementer could not start: {reason}",
+                    round.n
+                );
+                return self.fail_round(t, ps, key, round.n, &reason, now_ms);
+            }
+        };
         args.extend(op.kind.write_flags(&rdir));
         let launch = if args.is_empty() {
             wire::Launch::Shell
@@ -2740,7 +2747,13 @@ impl Runner {
             m.launched = true;
         }
         self.save_ticket(t, now_ms)?;
-        let mut args = op.args.clone();
+        let mut args = match review_args(t, p, &key.0, lane, &name, &op) {
+            Ok(args) => args,
+            Err(reason) => {
+                let reason = format!("the rewriter could not start: {reason}");
+                return self.message_failed(t, ps, p, key, &reason, now_ms);
+            }
+        };
         args.extend(op.kind.write_flags(&dir));
         let launch = if args.is_empty() {
             wire::Launch::Shell
@@ -5576,15 +5589,29 @@ pub(crate) fn apply_review_reply(t: &mut Ticket, intent: &str, made: &[wire::Mad
     }
 }
 
-/// An agent reviewer's launch and cwd: in the tree with an allow rule
-/// for its round directory `dir`, or in `dir` for a kind that writes
-/// only in its cwd.
+/// The `args` of `op`, called `name`, filled for a session of the code
+/// review stage `stage`. `Err` is why it cannot start.
+fn review_args(
+    t: &Ticket,
+    p: &Pipeline,
+    stage: &str,
+    lane: Option<&str>,
+    name: &str,
+    op: &crate::pipeline::Operator,
+) -> std::result::Result<Vec<String>, String> {
+    let vars = arg_vars(t, p, stage, lane, &BTreeMap::new(), None);
+    operator_args(name, op, &vars)
+}
+
+/// An agent reviewer's launch, with its filled `args`, and cwd: in the
+/// tree with an allow rule for its round directory `dir`, or in `dir`
+/// for a kind that writes only in its cwd.
 fn reviewer_launch(
     op: &crate::pipeline::Operator,
+    mut args: Vec<String>,
     dir: &Path,
     tree: &Path,
 ) -> (wire::Launch, std::path::PathBuf) {
-    let mut args = op.args.clone();
     let cwd = if op.kind.reviews_in_tree() {
         args.extend(op.kind.write_flags(dir));
         tree.to_path_buf()

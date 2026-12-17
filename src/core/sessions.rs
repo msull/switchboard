@@ -29,6 +29,26 @@ pub(super) enum Unsent {
     TicketLine { agent: String, key: String },
 }
 
+/// `launch` without its Remote Control flag, for a copy Dispatch makes:
+/// the flag can carry the source's name, under which the copy would show
+/// in the Claude apps. The word after a bare flag is its name unless it
+/// is a flag itself.
+pub(super) fn without_remote_control(launch: Launch) -> Launch {
+    let Launch::Argv(argv) = launch else {
+        return launch;
+    };
+    let mut kept = Vec::with_capacity(argv.len());
+    let mut words = argv.into_iter().peekable();
+    while let Some(word) = words.next() {
+        if word == "--remote-control" || word == "--rc" {
+            words.next_if(|next| !next.starts_with('-'));
+        } else if !word.starts_with("--remote-control=") && !word.starts_with("--rc=") {
+            kept.push(word);
+        }
+    }
+    Launch::Argv(kept)
+}
+
 impl AppCore {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_session(
@@ -809,7 +829,7 @@ impl AppCore {
     /// The control port's clone: the record is made now, so the asker
     /// gets its id at once and recovery can find it by its operation,
     /// and it launches once the transcript copy exists. In the source's
-    /// project and cwd, with the source's launch flags.
+    /// project and cwd, with the source's launch flags but Remote Control's.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn clone_into(
         &mut self,
@@ -867,6 +887,7 @@ impl AppCore {
             replaced: Vec::new(),
             // What the asker says this copy is for, never the source's.
             dispatch_role,
+            launch: without_remote_control(record.launch),
             ..record
         });
         out.touch(record.project);
