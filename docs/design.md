@@ -7773,6 +7773,31 @@ The owner sends the message and the agent records the decisions with
 still require Claude Code. The read-only transcript provides no signal
 that the terminal is ready for input.
 
+## A gate given by like on any stage (2026-12-17)
+
+`like = "<stage>"` on a Dispatch command gate now works on every stage
+that can have one. Before, only a code review resolved it; an agent or
+gate-only stage failed with "no checks command" (#622).
+
+- The runner resolves the gate through `Pipeline::command_gate` when it
+  starts a stage's checks, also when it starts checks lost to a runner
+  restart again. The command is the named stage's for the context's
+  lane. Agent and gate-only stages always run it; only a code review
+  reuses a passing result at the same clean head.
+- `argv` and `per_lane` beside `like` are ignored. `dispatch check`
+  warns about them, and the file still parses, so a ticket's own copy
+  keeps working.
+- `like` is stored as written and resolved on each read. A ticket
+  stopped by the old failure resolves on its next `rerun`.
+
+Known gaps:
+
+- `dispatch check` does not find a lane with no command. A `like` that
+  names a gate not covering the stage's lane still fails the attempt
+  with "no checks command for context ...".
+- An attempt that already failed this way offers no `check` answer. On
+  an agent stage its `rerun` is a new paid attempt.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

@@ -1260,7 +1260,7 @@ writes = ["notes", { name = "evidence", dir = true }]    # one evidence director
 prompt = "..."                # templates: {issue.number} {issue.title} {task.text} {lane} {lane.merge_after} {lanes} {lanes.all} {branch} {worktree} {project.root} {inputs.<artifact>} {decisions.<name>} {decisions.<name>.note}; the full list is the table below
 gate = { kind = "command", argv = ["..."], in = "root" | "lane" | "lane:<name>" }
      | { kind = "command", per_lane = { <lane> = ["..."] }, in = "lane" }
-     | { kind = "command", like = "implement" }   # an earlier stage's command gate by reference; its result at the same clean head is reused
+     | { kind = "command", like = "implement" }   # an earlier stage's command gate by reference: an agent or gate-only stage always runs it, a code review reuses that stage's passing result at the head it accepted; argv and per_lane beside like are ignored, and `dispatch check` warns
      | { kind = "command", argv = ["..."], network = "allow" | "deny" }   # under confine: this gate's network over the policy's; a like gate takes the named gate's
      | { kind = "external", check = "review-finalized" | "pr-checks" | "pr-merged" }
      | { kind = "external", check = "pr-checks", checks = "none" }   # a repository with no CI: a PR at the head is enough
@@ -1323,9 +1323,9 @@ semantics". A workflow stage names the artifact it reviews with
 
 `writes` takes a name or a table `{ name, secret = true }`. A gate-only
 stage may write only with a command gate of its own (`argv` or
-`per_lane`; not `like`, whose result is reused without running): the
-command must leave each file at the path it is given, or its exit 0
-fails the attempt and asks `rerun`. Validation refuses: `checks` in a
+`per_lane`; not `like`, since the command has to write this stage's
+files, not the named stage's): the command must leave each file at the
+path it is given, or its exit 0 fails the attempt and asks `rerun`. Validation refuses: `checks` in a
 gate-only stage's `writes` (it is the command's own log); `writes` on a
 gate-only stage that runs per lane (`each`, or `lanes` naming more than
 one), since a reader takes the stage's newest artifact whichever lane
