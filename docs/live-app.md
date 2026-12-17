@@ -490,7 +490,7 @@ has the recipe. What they leave behind and what goes wrong:
   where libgit2 cannot use the `insteadOf` rewrite.
 - CI: the apt step is `scripts/ci-apt.sh` with bounded, retried calls,
   because an unbounded `apt-get update` once hung 86 minutes; a cold
-  Rust cache makes the macOS job 20 minutes instead of 5, so caches are
+  Rust cache makes a job three to four times as long, so caches are
   saved from `main` only.
 - A pre-commit hook run takes about five minutes (fmt, clippy pedantic,
   the workspace tests, the vendored terminal's tests); run commits in
