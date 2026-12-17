@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::str::Chars;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -191,52 +193,368 @@ fn fork(text: &str, before: Option<usize>, old_id: &str, new_id: &str) -> Option
 /// the command line resolves a relative target; otherwise it stays
 /// relative for the caller's directory. `None` for a command that
 /// redirects nowhere, or only to `/dev/null`.
+///
+/// Words are split as the shell splits them, so a quoted path keeps its
+/// spaces. A path only the running shell could know is not listed: one
+/// with a variable, a command substitution or `~`, or a relative one
+/// after a `cd` to such a directory, to home or with a dash (`cd -`).
+///
+/// Limits: only the first line is read, a redirect with a descriptor or
+/// `&` (`1>out`, `&>out`) lists nothing, a second relative `cd` replaces
+/// the first rather than joining it (`cd a && cd b` gives `b`), and the
+/// shell is assumed to run with its default options.
 #[must_use]
 fn shell_write_target(command: &str) -> Option<PathBuf> {
-    let first_line = command.lines().next().unwrap_or("");
-    let tokens: Vec<&str> = first_line.split_whitespace().collect();
-    let mut dir: Option<PathBuf> = None;
-    let mut target: Option<&str> = None;
+    let tokens = shell_tokens(command.lines().next().unwrap_or(""));
+    // Empty is the caller's directory; `None` is one only the shell knows.
+    let mut dir = Some(PathBuf::new());
+    let mut outer = Vec::new();
+    let mut target: Option<&Word> = None;
     let mut i = 0;
-    while i < tokens.len() && target.is_none() {
-        let tok = tokens[i];
-        let starts_command = i == 0 || matches!(tokens[i - 1], "&&" | ";" | "||" | "|");
-        if starts_command
-            && tok == "cd"
-            && let Some(d) = tokens.get(i + 1)
-        {
-            dir = Some(PathBuf::from(unquote(d)));
-            i += 2;
-            continue;
-        }
-        if tok == ">" || tok == ">>" {
-            target = tokens.get(i + 1).copied();
-        } else if let Some(rest) = tok.strip_prefix(">>").or_else(|| tok.strip_prefix('>'))
-            && !rest.is_empty()
-            && !matches!(tok.chars().next(), Some('2' | '&'))
-        {
-            target = Some(rest);
-        } else if starts_command && tok == "tee" {
-            target = tokens[i + 1..]
-                .iter()
-                .find(|t| !t.starts_with('-'))
-                .copied();
+    while target.is_none()
+        && let Some(token) = tokens.get(i)
+    {
+        let next = match tokens.get(i + 1) {
+            Some(Token::Word(w)) => Some(w),
+            _ => None,
+        };
+        match token {
+            Token::Open => outer.push(dir.clone()),
+            Token::Close => dir = outer.pop().unwrap_or(dir),
+            Token::Write => target = next,
+            Token::Word(w) if starts_command(&tokens[..i]) => match w.text.as_str() {
+                "cd" => {
+                    dir = cd(dir, next);
+                    i += usize::from(next.is_some());
+                }
+                "tee" => {
+                    target = tokens[i + 1..]
+                        .iter()
+                        .map_while(|t| match t {
+                            Token::Word(w) => Some(w),
+                            _ => None,
+                        })
+                        .find(|w| !w.text.starts_with('-'));
+                }
+                _ => {}
+            },
+            Token::Word(_) | Token::Redirect | Token::Break => {}
         }
         i += 1;
     }
-    let target = unquote(target?);
-    if target.is_empty() || target == "/dev/null" || target.starts_with('&') {
-        return None;
+    let target = target.filter(|w| !w.unknown && !w.text.is_empty() && w.text != "/dev/null")?;
+    let path = PathBuf::from(&target.text);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(dir?.join(path))
     }
-    let path = PathBuf::from(target);
-    Some(match dir {
-        Some(d) if !path.is_absolute() => d.join(path),
-        _ => path,
-    })
 }
 
-fn unquote(s: &str) -> &str {
-    s.trim_matches(|c| c == '\'' || c == '"')
+/// The directory after a `cd` to `word`, `None` when only the shell knows
+/// it. A dash is an option or the previous directory, never a name.
+fn cd(from: Option<PathBuf>, word: Option<&Word>) -> Option<PathBuf> {
+    let word = word.filter(|w| !w.unknown && !w.text.starts_with('-'))?;
+    let to = PathBuf::from(&word.text);
+    if to.is_absolute() {
+        Some(to)
+    } else {
+        // Replaces `from` instead of joining it, a kept limit: `from`
+        // only says whether the directory is still known.
+        from.map(|_| to)
+    }
+}
+
+/// Whether the word after `before` is a command's name.
+fn starts_command(before: &[Token]) -> bool {
+    matches!(before.last(), None | Some(Token::Break | Token::Open))
+}
+
+/// One shell word with its quoting removed.
+#[derive(Default)]
+struct Word {
+    text: String,
+    /// Holds something only the running shell knows.
+    unknown: bool,
+}
+
+enum Token {
+    Word(Word),
+    /// `>`, `>>`, `>|`, `>!`, `>>|`, `>>!`: the next word is written.
+    Write,
+    /// Any other redirect, including every `&` and descriptor form.
+    Redirect,
+    /// `&&`, `||`, `;`, `|`, `&`.
+    Break,
+    Open,
+    Close,
+}
+
+/// Split one command line as `bash` and `zsh` do. A line that ends inside
+/// a quote or a group gives the tokens finished before that word.
+fn shell_tokens(line: &str) -> Vec<Token> {
+    let mut splitter = Splitter {
+        chars: line.chars().peekable(),
+        tokens: Vec::new(),
+        word: None,
+        quoted: false,
+        in_test: false,
+    };
+    while let Some(c) = splitter.chars.next() {
+        if splitter.step(c).is_none() {
+            return splitter.tokens;
+        }
+    }
+    splitter.end_word();
+    splitter.tokens
+}
+
+struct Splitter<'a> {
+    chars: Peekable<Chars<'a>>,
+    tokens: Vec<Token>,
+    /// The word being built. `Some` with no text for an empty quote.
+    word: Option<Word>,
+    /// Part of `word` is quoted or escaped, so it is no descriptor and no
+    /// `[[`.
+    quoted: bool,
+    /// Between `[[` and `]]`, where `<` and `>` compare.
+    in_test: bool,
+}
+
+impl Splitter<'_> {
+    /// Take one character and what belongs to it. `None` ends the line
+    /// there and drops the word being built.
+    fn step(&mut self, c: char) -> Option<()> {
+        match c {
+            ' ' | '\t' => self.end_word(),
+            '#' if self.word.is_none() => return None,
+            '\'' => {
+                self.quoted_word();
+                loop {
+                    match self.chars.next()? {
+                        '\'' => break,
+                        c => self.word().text.push(c),
+                    }
+                }
+            }
+            '"' => self.double_quoted()?,
+            '\\' => {
+                let c = self.chars.next()?;
+                self.quoted_word().text.push(c);
+            }
+            '$' | '`' => self.expansion(c, false)?,
+            '<' | '>' => self.redirect(c),
+            '&' | '|' | ';' => {
+                self.end_word();
+                if c == '&' && self.eat('>') {
+                    self.eat('>');
+                    self.tokens.push(Token::Redirect);
+                } else {
+                    // `&&`, `||` and `|&` are one operator.
+                    match c {
+                        '&' => {
+                            self.eat('&');
+                        }
+                        '|' => {
+                            let or = self.eat('|');
+                            if !or {
+                                self.eat('&');
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.tokens.push(Token::Break);
+                }
+            }
+            '(' => self.open()?,
+            ')' => {
+                self.end_word();
+                self.tokens.push(Token::Close);
+            }
+            _ => {
+                if c == '~' && self.word.is_none() {
+                    self.word().unknown = true;
+                }
+                self.word().text.push(c);
+            }
+        }
+        Some(())
+    }
+
+    fn word(&mut self) -> &mut Word {
+        self.word.get_or_insert_default()
+    }
+
+    fn quoted_word(&mut self) -> &mut Word {
+        self.quoted = true;
+        self.word()
+    }
+
+    /// Take the next character if it is `c`.
+    fn eat(&mut self, c: char) -> bool {
+        self.chars.next_if_eq(&c).is_some()
+    }
+
+    fn end_word(&mut self) {
+        let quoted = std::mem::take(&mut self.quoted);
+        let Some(word) = self.word.take() else { return };
+        if !quoted && word.text == "]]" {
+            self.in_test = false;
+        } else if !quoted && word.text == "[[" && self.test_may_start() {
+            self.in_test = true;
+        }
+        self.tokens.push(Token::Word(word));
+    }
+
+    /// Whether `[[` here opens a test rather than being an argument.
+    fn test_may_start(&self) -> bool {
+        match self.tokens.last() {
+            Some(Token::Word(w)) => matches!(
+                w.text.as_str(),
+                "if" | "elif" | "while" | "until" | "then" | "do" | "else" | "!" | "{"
+            ),
+            _ => starts_command(&self.tokens),
+        }
+    }
+
+    fn double_quoted(&mut self) -> Option<()> {
+        self.quoted_word();
+        loop {
+            match self.chars.next()? {
+                '"' => return Some(()),
+                c @ ('$' | '`') => self.expansion(c, true)?,
+                '\\' => {
+                    let escaped = self
+                        .chars
+                        .next_if(|c| matches!(c, '$' | '`' | '"' | '\\'))
+                        .unwrap_or('\\');
+                    self.word().text.push(escaped);
+                }
+                c => self.word().text.push(c),
+            }
+        }
+    }
+
+    /// A `$` or a backtick: mark the word unknown if it expands, and take
+    /// a whole group so that nothing inside it reads as an operator.
+    fn expansion(&mut self, c: char, in_double: bool) -> Option<()> {
+        self.word().text.push(c);
+        let close = match self.chars.peek() {
+            _ if c == '`' => '`',
+            Some('(') => ')',
+            Some('{') => '}',
+            Some('\'') if !in_double => '\'',
+            Some(&n) => {
+                // `$"…"` is translated; the quote itself is read next.
+                let expands =
+                    n.is_ascii_alphanumeric() || "_@*#?-$!".contains(n) || n == '"' && !in_double;
+                self.word().unknown |= expands;
+                return Some(());
+            }
+            None => return Some(()),
+        };
+        self.word().unknown = true;
+        if c == '$' {
+            self.chars.next();
+        }
+        skip_group(&mut self.chars, close).then_some(())
+    }
+
+    fn redirect(&mut self, c: char) {
+        let descriptor = !self.quoted
+            && self
+                .word
+                .take_if(|w| w.text.bytes().all(|b| b.is_ascii_digit()))
+                .is_some();
+        self.end_word();
+        let mut writes = c == '>' && !descriptor && !self.in_test;
+        if c == '<' {
+            // `<<<`, `<<-`, `<<`, `<&`, `<>`.
+            if self.eat('<') {
+                if !self.eat('<') {
+                    self.eat('-');
+                }
+            } else if !self.eat('&') {
+                self.eat('>');
+            }
+        } else {
+            self.eat('>');
+            if self.eat('&') {
+                writes = false;
+            } else if !self.eat('|') {
+                // `>!name` is `>` and a word in `bash`.
+                let mut ahead = self.chars.clone();
+                if ahead.next() == Some('!') && matches!(ahead.next(), None | Some(' ' | '\t')) {
+                    self.chars.next();
+                }
+            }
+        }
+        self.tokens.push(if writes {
+            Token::Write
+        } else {
+            Token::Redirect
+        });
+    }
+
+    /// An unquoted `(`: arithmetic `((…))` is passed over, since `>` only
+    /// compares there. Otherwise it is one subshell, and a second `(` is
+    /// looked at in its turn.
+    fn open(&mut self) -> Option<()> {
+        self.end_word();
+        let mut ahead = self.chars.clone();
+        if ahead.next() == Some('(') {
+            if !skip_group(&mut ahead, ')') {
+                return None;
+            }
+            if ahead.next() == Some(')') {
+                self.chars = ahead;
+                return Some(());
+            }
+        }
+        self.tokens.push(Token::Open);
+        Some(())
+    }
+}
+
+/// Pass over a group up to its `close`, with the quotes and groups nested
+/// in it; `false` when the line ends first. The borrow is mutable so that
+/// the caller's own cursor moves and splitting resumes after the group. A
+/// `'` as `close` is the end of `$'…'`. The nesting is a list, not
+/// recursion, so no transcript line can exhaust the stack.
+fn skip_group(chars: &mut Peekable<Chars<'_>>, close: char) -> bool {
+    let mut closes = vec![close];
+    while let Some(&close) = closes.last() {
+        let Some(c) = chars.next() else { return false };
+        match c {
+            _ if c == close => {
+                closes.pop();
+            }
+            '\\' => {
+                chars.next();
+            }
+            // Nothing nests in these two.
+            _ if matches!(close, '`' | '\'') => {}
+            '\'' if close != '"' => {
+                if !chars.any(|c| c == '\'') {
+                    return false;
+                }
+            }
+            '"' | '`' => closes.push(c),
+            '(' if close == ')' => closes.push(')'),
+            '$' => {
+                let nested = match chars.peek() {
+                    Some('(') => ')',
+                    Some('{') => '}',
+                    Some('\'') if close != '"' => '\'',
+                    _ => continue,
+                };
+                chars.next();
+                closes.push(nested);
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Write a transcript the way the provider does: readable by the owner
@@ -1002,7 +1320,130 @@ mod tests {
         assert_eq!(t("cargo test 2>/dev/null"), None);
         assert_eq!(t("cargo test 2>&1 | head"), None);
         assert_eq!(t("ls -la"), None);
+        let wrong: Vec<String> = SHELL_WRITES
+            .iter()
+            .flat_map(|(want, commands)| commands.iter().map(move |c| (*want, *c)))
+            .filter_map(|(want, c)| {
+                let got = t(c);
+                (got.as_deref() != want).then(|| format!("{c}: {got:?}, not {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// The file each group of command lines writes; `None` where there is
+    /// none, or only the running shell could say which.
+    const SHELL_WRITES: &[(Option<&str>, &[&str])] = &[
+        // Quoting.
+        (
+            Some("/Users/me/Library/Application Support/Switchboard/standing/ops/review.md"),
+            &[
+                r#"cd "/Users/me/Library/Application Support/Switchboard/standing/ops" && cat > review.md <<'EOF'"#,
+            ],
+        ),
+        (
+            Some("my notes.md"),
+            &[
+                r#"cat > "my notes.md""#,
+                r#"echo x | tee "my notes.md""#,
+                r"cat > my\ notes.md",
+            ],
+        ),
+        (Some("$a/f"), &["cat > '$a/f'", r"cat > \$a/f"]),
+        (Some("~/f"), &["cat > '~/f'", r#"cat > "~/f""#]),
+        (Some("/a $b/f"), &["cd '/a $b' && cat > f"]),
+        (Some("a#b"), &["cat > a#b"]),
+        // Operators with and without spaces, and a `cd` before the write.
+        (
+            Some("f"),
+            &[
+                "echo 'a > b' > f",
+                "echo x>f",
+                "x&&cat >f",
+                "(cd /x && make) && cat > f",
+                "((cd /x && make) && cat > f)",
+                "(((x>5)) && cat > f)",
+                "echo [[ > f",
+                "cat > f # it's",
+            ],
+        ),
+        (Some("out"), &["echo x >|out", "echo x >! out"]),
+        (Some("/a b/f"), &[r#"cd "/a b"; cat > f"#]),
+        (
+            Some("/x/f"),
+            &[
+                "cd /x; cat > f",
+                "cd /x&&cat >f",
+                "(cd /x && cat > f)",
+                "cd $D && cd /x && cat > f",
+            ],
+        ),
+        // An absolute target does not depend on the directory.
+        (
+            Some("/abs/f"),
+            &[
+                "cd && cat > /abs/f",
+                "cd $D && cat > /abs/f",
+                "cd -P /x && cat > /abs/f",
+            ],
+        ),
+        // Groups, arithmetic, tests and a line cut after the target.
+        (
+            Some("log.md"),
+            &[
+                r#"echo "$(date)" > log.md"#,
+                r#"cat > log.md && echo "two"#,
+                "((n>0)) && echo hi > log.md",
+                "for ((i=2; i>0; i--)); do echo a > log.md; done",
+                "[[ $a>b ]] || echo hi > log.md",
+                "if [[ $a > b ]]; then echo hi > log.md; fi",
+            ],
+        ),
+        (
+            None,
+            &[
+                // Nothing is written.
+                r#"echo "a > b""#,
+                r#"echo "$(printf "> x")""#,
+                "(( x>5 ))",
+                "[[ $a>b ]]",
+                "ls # > old.md",
+                "x > /dev/null",
+                // Only the first line is read.
+                "ls\ncat > f",
+                "cat <<EOF\necho x > f\nEOF",
+                // Descriptor and `&` forms.
+                "echo x >&2",
+                "echo x &>out",
+                "echo x 2> err",
+                "echo x 1>out",
+                // Only the shell knows the target.
+                "cat > $OUT/f",
+                r#"cat > "$OUT/f""#,
+                "cat > ${OUT}/f",
+                "cat > ~/f",
+                "cat > $(mktemp -d)/f",
+                "cat > `mktemp`",
+                r#"cat > "$(mktemp)""#,
+                r"cat > $'a\'b'",
+                // Only the shell knows the directory.
+                "cd $D && cat > f",
+                "cd ~/x && cat > f",
+                r#"cd "$(dirname "$0")" && cat > f"#,
+                "cd $D && cd sub && cat > f",
+                "cd && cat > f",
+                "cd && cd sub && cat > f",
+                "cd - && cat > f",
+                r#"cd "-" && cat > f"#,
+                // The line ends inside the target or the directory.
+                r#"cat > "my notes"#,
+                r#"cat > f""#,
+                r#"cd "/a && cat > f"#,
+                r"cat > f\",
+                "echo x > $(",
+            ],
+        ),
+    ];
 
     #[test]
     fn clone_before_writes_a_private_sibling_file() {
