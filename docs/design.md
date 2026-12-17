@@ -4838,6 +4838,18 @@ advisory: a required check that a path filter skips leaves the pull
 request pending, so branch protection lists `check`, `msrv` and the
 two `deny` entries, not `macos`.
 
+Since 2026-12-16 the `macos` job runs once a week and by hand only. Its
+277 runs from 2026-10-27 on had no failure that was macOS's alone to
+find: four Clippy failures and one real bug (git's `--before` reading a
+small number as a day of the month) that Linux failed on too, and 15
+runs with one failing test each, while Linux passed on the same commit
+(they read as timing; not each was traced). 16 attempts never got a
+runner, and pull requests waited on this job alone for nearly eight
+hours in all. Every commit from the agents' Mac has run the same
+commands through the pre-commit hook. Known gap: an update merged from
+GitHub that breaks only macOS code is first seen at the next commit on a
+Mac, at the weekly run or by the release build.
+
 ## egui 0.37 (2026-10-30)
 
 `eframe`, `egui`, `egui_extras` and `egui_kittest` moved to 0.37,
