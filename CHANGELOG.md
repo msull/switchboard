@@ -10,6 +10,20 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-17
+
+### Changed
+
+- A held Dispatch session starts under its project, ticket and stage (and lane, for a per-lane stage in a pipeline with several) instead of the operator's name, and an agent operator's `args` take the placeholders a stage prompt has, plus `{stage}`, `{project.name}` and `{issue.ref}`.
+
+### Fixed
+
+- A Dispatch command gate given by `like` now runs on agent and gate-only stages instead of failing with "no checks command"; an `argv` or `per_lane` beside `like` is ignored, and `dispatch check` warns about it.
+- A short session id given to switchboard-mcp now costs a request or two instead of one per project, once the host is updated.
+- The edited files list shows the right file when a shell write's path has a space, and no longer lists a path it cannot work out.
+- A Dispatch clone no longer takes its source session's Remote Control name.
+- Under zsh, a session whose name or argument is a single word starting with `=` now launches with it unchanged; before, the word was expanded or the launch failed.
+
 ## [0.30.0] - 2026-12-17
 
 ### Added

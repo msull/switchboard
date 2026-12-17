@@ -1,1 +1,0 @@
-Fixed: A Dispatch command gate given by `like` now runs on agent and gate-only stages instead of failing with "no checks command"; an `argv` or `per_lane` beside `like` is ignored, and `dispatch check` warns about it.
