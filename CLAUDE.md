@@ -249,7 +249,7 @@ rustup target add x86_64-unknown-linux-gnu   # once
 cargo clippy --locked -p dispatch --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
 ```
 
-The whole workspace cannot be cross-checked this way (`ring` needs a C
+The whole workspace cannot be cross-checked this way (`aws-lc-sys` needs a C
 cross compiler), so the app's Linux arms are checked by the Linux CI job alone.
 
 ## Style

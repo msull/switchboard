@@ -1,0 +1,37 @@
+== A. old build makes the identity and pairs a client
+READY 127.0.0.1:47611 spki=46b604b1ab359c2667e57f7abf038940c9d58eb6b52308ee228813368b3e4924 identity_unchanged=None
+ASN1 OID: prime256v1
+hosts
+  <host>  dc9258  127.0.0.1:47611  connected
+sessions
+sets
+== A. new build, same files: reconnect with the old pairing
+READY 127.0.0.1:47611 spki=46b604b1ab359c2667e57f7abf038940c9d58eb6b52308ee228813368b3e4924 identity_unchanged=Some(true)
+files after load:
+old/identity.json: OK
+old/devices.json: OK
+old/key.pem: OK
+hosts
+  <host>  dc9258  127.0.0.1:47611  connected
+sessions
+sets
+== A. new build, old key: a second client pairs, then reconnects
+hosts
+  <host>  dc9258  127.0.0.1:47611  connected
+sessions
+sets
+hosts
+  <host>  dc9258  127.0.0.1:47611  connected
+sessions
+sets
+== B. new build makes a new identity: pair, reconnect
+READY 127.0.0.1:47611 spki=2d1bbf9a36bc4d23999397834b85650cea6d241082bec7c1d820ed0c57dc4bd2 identity_unchanged=None
+ASN1 OID: prime256v1
+hosts
+  <host>  5cc405  127.0.0.1:47611  connected
+sessions
+sets
+hosts
+  <host>  5cc405  127.0.0.1:47611  connected
+sessions
+sets
