@@ -39,8 +39,8 @@ public enum ViewMode: String, Codable, CaseIterable, Sendable, Identifiable {
     /// offers them.
     public static func offered(for kind: SessionKind) -> [ViewMode] {
         switch kind {
-        case .claude: return [.compact, .screen, .lastResponse, .conversation]
-        case .codex, .shell: return [.compact, .screen]
+        case .claude, .codex: return [.compact, .screen, .lastResponse, .conversation]
+        case .shell: return [.compact, .screen]
         case .command, .service: return [.compact, .screen, .runOutput]
         }
     }

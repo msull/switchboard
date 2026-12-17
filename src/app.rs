@@ -2655,15 +2655,15 @@ impl SwitchboardApp {
                 Source::Pane(HostId(id.host_name()))
             }
             ContentKey::Conversation(_) => {
-                if record.kind != SessionKind::Agent(AgentKind::ClaudeCode) {
+                if !matches!(record.kind, SessionKind::Agent(_)) {
                     return Err((
                         400,
                         "no_conversation",
-                        "only a Claude Code session has a conversation".into(),
+                        "only an agent session has a conversation".into(),
                     ));
                 }
                 match &record.resume {
-                    Some(handle @ ResumeHandle::ClaudeCode { .. }) => Source::Transcript {
+                    Some(handle) => Source::Transcript {
                         handle: handle.clone(),
                         root: self
                             .core

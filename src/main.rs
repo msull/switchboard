@@ -16,7 +16,7 @@ use switchboard::adapters::paired_hosts::PairedHostFiles;
 use switchboard::adapters::project_config::FileConfigReader;
 use switchboard::adapters::store::JsonStore;
 use switchboard::adapters::tmux::TmuxHost;
-use switchboard::adapters::transcript::ClaudeTranscripts;
+use switchboard::adapters::transcript::AgentTranscripts;
 use switchboard::app::Services;
 use switchboard::core::window_fit;
 
@@ -251,7 +251,7 @@ fn main() -> eframe::Result {
                     Agents::detect(data_dir.clone()).with_item_helper(item_helper.clone()),
                 ),
                 opener: Box::new(MacOpener::detect()),
-                transcripts: std::sync::Arc::new(ClaudeTranscripts),
+                transcripts: std::sync::Arc::new(AgentTranscripts),
                 secrets: secrets.clone(),
                 host_link: Box::new(host_link(secrets, &cc.egui_ctx)),
                 project_config: Box::new(FileConfigReader::new()),

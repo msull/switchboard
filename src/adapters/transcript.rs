@@ -1,3 +1,4 @@
+//! Transcript readers. Codex rollouts are handled in `codex`.
 //! Claude Code transcript reader. The transcript is JSONL, one record
 //! per line: human prompts and tool results as `user` records, the
 //! model's messages as `assistant` records, hook and notification
@@ -24,9 +25,14 @@ use crate::ports::transcript::{
     TranscriptVersion, Turn, Usage,
 };
 
-/// Reads Claude Code transcripts from the path in the resume handle.
+mod codex;
+
+/// Reads the provider's transcript from the bound resume handle.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct ClaudeTranscripts;
+pub struct AgentTranscripts;
+
+/// Retain the original public name for callers.
+pub use AgentTranscripts as ClaudeTranscripts;
 
 /// The file a handle names, or where Claude Code really put it. The
 /// hook payload's `transcript_path` keeps a space in the project
@@ -50,26 +56,16 @@ fn locate(path: &Path) -> PathBuf {
     }
 }
 
-/// The transcript file's text behind `handle`.
-fn transcript_text(handle: &ResumeHandle) -> Result<String, String> {
+fn transcript_path(handle: &ResumeHandle) -> Option<PathBuf> {
     match handle {
-        ResumeHandle::Codex { .. } => Err("Codex transcripts are not supported yet".into()),
-        ResumeHandle::ClaudeCode {
-            transcript: None, ..
-        } => Err("no transcript path for this session".into()),
-        ResumeHandle::ClaudeCode {
-            transcript: Some(path),
-            ..
-        } => {
-            let path = locate(path);
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
-        }
+        ResumeHandle::ClaudeCode { transcript, .. } => transcript.as_deref().map(locate),
+        ResumeHandle::Codex { transcript, .. } => transcript.clone(),
     }
 }
 
-impl TranscriptReader for ClaudeTranscripts {
+impl TranscriptReader for AgentTranscripts {
     fn read(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
-        transcript_text(handle).map(|text| parse(&text))
+        self.read_masked(handle, &str::to_owned)
     }
 
     fn read_masked(
@@ -77,11 +73,11 @@ impl TranscriptReader for ClaudeTranscripts {
         handle: &ResumeHandle,
         mask: &dyn Fn(&str) -> String,
     ) -> Result<Conversation, String> {
-        transcript_text(handle).map(|text| parse_with(&text, mask, false))
+        read_conversation(handle, mask, false)
     }
 
     fn read_standing(&self, handle: &ResumeHandle) -> Result<Conversation, String> {
-        transcript_text(handle).map(|text| parse_with(&text, &|s| s.to_owned(), true))
+        self.read_standing_masked(handle, &str::to_owned)
     }
 
     fn read_standing_masked(
@@ -89,7 +85,7 @@ impl TranscriptReader for ClaudeTranscripts {
         handle: &ResumeHandle,
         mask: &dyn Fn(&str) -> String,
     ) -> Result<Conversation, String> {
-        transcript_text(handle).map(|text| parse_with(&text, mask, true))
+        read_conversation(handle, mask, true)
     }
 
     fn modified(&self, handle: &ResumeHandle) -> Option<SystemTime> {
@@ -97,19 +93,11 @@ impl TranscriptReader for ClaudeTranscripts {
     }
 
     fn version(&self, handle: &ResumeHandle) -> Option<TranscriptVersion> {
-        match handle {
-            ResumeHandle::ClaudeCode {
-                transcript: Some(path),
-                ..
-            } => {
-                let meta = std::fs::metadata(locate(path)).ok()?;
-                Some(TranscriptVersion {
-                    size: meta.len(),
-                    modified: meta.modified().ok(),
-                })
-            }
-            ResumeHandle::ClaudeCode { .. } | ResumeHandle::Codex { .. } => None,
-        }
+        let meta = std::fs::metadata(transcript_path(handle)?).ok()?;
+        Some(TranscriptVersion {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
 
     fn clone_before(&self, handle: &ResumeHandle, before: usize) -> Result<ResumeHandle, String> {
@@ -118,6 +106,20 @@ impl TranscriptReader for ClaudeTranscripts {
 
     fn clone_all(&self, handle: &ResumeHandle) -> Result<ResumeHandle, String> {
         write_fork(handle, None)
+    }
+}
+
+fn read_conversation(
+    handle: &ResumeHandle,
+    mask: &dyn Fn(&str) -> String,
+    standing: bool,
+) -> Result<Conversation, String> {
+    let path = transcript_path(handle).ok_or("no transcript path for this session")?;
+    match handle {
+        ResumeHandle::Codex { rollout_id, .. } => codex::read(&path, rollout_id, mask),
+        ResumeHandle::ClaudeCode { .. } => std::fs::read_to_string(&path)
+            .map(|text| parse_with(&text, mask, standing))
+            .map_err(|e| format!("{}: {e}", path.display())),
     }
 }
 
@@ -273,7 +275,8 @@ struct ToolResult {
     text: String,
 }
 
-/// Parse a whole transcript. Public so tests can feed it text directly.
+/// Parse a whole Claude transcript in tests.
+#[cfg(test)]
 #[must_use]
 fn parse(text: &str) -> Conversation {
     parse_with(text, &|s| s.to_owned(), false)
@@ -1335,12 +1338,12 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_not_supported() {
+    fn unbound_codex_has_no_transcript() {
         let r = ClaudeTranscripts.read(&ResumeHandle::Codex {
             rollout_id: "x".into(),
             transcript: None,
         });
-        assert!(r.unwrap_err().contains("Codex"));
+        assert!(r.unwrap_err().contains("no transcript path"));
         let handle = ResumeHandle::ClaudeCode {
             session_id: uuid::Uuid::nil(),
             transcript: Some(fixture()),

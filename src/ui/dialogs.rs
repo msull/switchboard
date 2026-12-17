@@ -86,6 +86,7 @@ fn split_patterns(text: &str) -> Vec<String> {
 pub fn show(cx: &mut DrawCtx<'_>, ctx: &Context) {
     add_project(cx, ctx);
     new_session(cx, ctx);
+    new_standing(cx, ctx);
     raw_message(cx, ctx);
     pane_dialog(cx, ctx);
     message_links(cx, ctx);
@@ -701,6 +702,100 @@ fn space_combo(cx: &DrawCtx<'_>, ui: &mut Ui, space: &mut SpaceId) {
         .response
         .labelled_by(id);
     ui.add_space(6.0);
+}
+
+pub(super) struct StandingDraft {
+    name: String,
+    agent: AgentKind,
+    instructions: String,
+}
+
+impl StandingDraft {
+    pub(super) fn new() -> Self {
+        Self {
+            name: String::new(),
+            agent: AgentKind::Codex,
+            instructions: String::new(),
+        }
+    }
+}
+
+fn new_standing(cx: &mut DrawCtx<'_>, ctx: &Context) {
+    let Some(mut draft) = cx.state.new_standing.take() else {
+        return;
+    };
+    let mut keep = true;
+    let modal = egui::Modal::new(egui::Id::unique("create-standing"))
+        .frame(egui::Frame::window(&ctx.style_of(ctx.theme())))
+        .show(ctx, |ui| {
+            let p = theme::palette(ui);
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(235.0, 425.0));
+            ui.heading("New standing agent");
+            ui.label(theme::meta_text(
+                ui,
+                "A fresh session on each restart, with its own notes, handoff and Items board.",
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for kind in [AgentKind::Codex, AgentKind::ClaudeCode] {
+                    if theme::tab(ui, kind.label(), draft.agent == kind).clicked() {
+                        draft.agent = kind;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            let label = ui.label(theme::strong_text("Agent name"));
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.name)
+                    .hint_text("release-desk")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+            let name = draft.name.trim();
+            let valid = crate::core::standing::valid_standing_name(name);
+            let duplicate = valid && cx.core.standing_record_named(name).is_some();
+            if duplicate {
+                ui.label(theme::meta_text(ui, "That agent already exists.").color(p.accent_2_text));
+            } else if !name.is_empty() && !valid {
+                let hint = "Use 1–64 letters, digits, dashes, underscores or dots. No leading dot.";
+                ui.label(theme::meta_text(ui, hint).color(p.accent_2_text));
+            } else if valid {
+                let file = draft.agent.instructions_file();
+                ui.label(theme::mono_text(ui, format!("standing/{name}/{file}")));
+            }
+            ui.add_space(6.0);
+            let label = ui.label(theme::strong_text("Instructions (optional)"));
+            egui::ScrollArea::vertical()
+                .max_height(115.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.instructions)
+                            .hint_text("Track releases and put decisions on my board.")
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(4),
+                    )
+                    .labelled_by(label.id);
+                });
+            ui.label(theme::meta_text(
+                ui,
+                "Leave blank to keep any existing instructions. Text here replaces them.",
+            ));
+            let (go, cancel) = dialog_actions(ui, "Start agent", valid && !duplicate);
+            if go {
+                cx.dispatch(AppAction::NewStanding {
+                    name: name.to_owned(),
+                    agent: draft.agent,
+                    instructions: (!draft.instructions.trim().is_empty())
+                        .then(|| draft.instructions.clone()),
+                    launch_flags: Vec::new(),
+                    remote_control: false,
+                });
+            }
+            keep = !go && !cancel;
+        });
+    if keep && !modal.should_close() {
+        cx.state.new_standing = Some(draft);
+    }
 }
 
 fn new_session(cx: &mut DrawCtx<'_>, ctx: &Context) {

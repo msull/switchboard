@@ -48,7 +48,10 @@ impl Agents {
             claude_bin: find_binary("claude", &[home.join(".claude/local/claude")]),
             codex_bin: find_binary("codex", &[]),
             claude_projects: home.join(".claude/projects"),
-            codex_sessions: home.join(".codex/sessions"),
+            codex_sessions: std::env::var_os("CODEX_HOME")
+                .filter(|dir| !dir.is_empty())
+                .map_or_else(|| home.join(".codex"), PathBuf::from)
+                .join("sessions"),
             item_helper: None,
         }
     }
@@ -196,7 +199,10 @@ impl AgentLauncher for Agents {
                     rollout_id.clone(),
                 ],
                 env,
-                resume: Some(handle.clone()),
+                resume: Some(ResumeHandle::Codex {
+                    rollout_id: rollout_id.clone(),
+                    transcript: self.transcript_path(handle),
+                }),
             }),
         }
     }
@@ -241,7 +247,9 @@ impl AgentLauncher for Agents {
                 rollout_id,
                 transcript,
             } => transcript
-                .clone()
+                .as_ref()
+                .filter(|path| path.is_file())
+                .cloned()
                 .or_else(|| self.find_codex_rollout(rollout_id)),
         }
     }
@@ -263,6 +271,11 @@ fn read_session_meta(path: &Path) -> Option<SessionMeta> {
         return None;
     }
     let payload = &v["payload"];
+    // A spawned subagent can start in exactly the parent's directory
+    // before the first discovery poll. It cannot be the pane we launched.
+    if payload["source"].get("subagent").is_some() || payload["source"] == "subagent" {
+        return None;
+    }
     let session_id = payload["session_id"]
         .as_str()
         .or_else(|| payload["id"].as_str())?
@@ -549,6 +562,12 @@ mod tests {
         write_rollout(&a.codex_sessions, "2026/09/06", "elsewhere", &other);
         assert_eq!(a.discover(AgentKind::Codex, &cwd, since).unwrap(), None);
 
+        let child = write_rollout(&a.codex_sessions, "2026/09/06", "child", &cwd);
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": "child", "cwd": cwd, "source": {"subagent": {"thread_spawn": {}}}}
+        });
+        std::fs::write(child, meta.to_string()).unwrap();
         let mine = write_rollout(&a.codex_sessions, "2026/09/06", "mine-id", &cwd);
         let handle = a.discover(AgentKind::Codex, &cwd, since).unwrap().unwrap();
         assert_eq!(
@@ -565,6 +584,10 @@ mod tests {
         };
         assert_eq!(a.transcript_path(&bare), Some(mine));
         assert!(a.transcript_exists(&bare));
+        let resumed = a
+            .prepare_resume(&bare, RecordId::new(), "ops", &cwd)
+            .unwrap();
+        assert_eq!(resumed.resume.as_ref(), Some(&handle));
         assert!(!a.transcript_exists(&ResumeHandle::Codex {
             rollout_id: "nope".into(),
             transcript: None,

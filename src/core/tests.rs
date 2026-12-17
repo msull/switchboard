@@ -19106,7 +19106,7 @@ mod items {
     }
 
     #[test]
-    fn the_base_text_teaches_both_forms_to_claude_code_only() {
+    fn the_base_text_distinguishes_codex_drafts_from_recorded_claude_answers() {
         use crate::core::standing::base_instructions;
         let helper = PathBuf::from("/bin/switchboard-item");
         let claude = base_instructions(AgentKind::ClaudeCode, Some(&helper));
@@ -19117,7 +19117,14 @@ mod items {
         assert!(claude.contains("Owner message: "), "{claude}");
         assert!(claude.contains("as one message"), "{claude}");
         let codex = base_instructions(AgentKind::Codex, Some(&helper));
-        assert!(!codex.contains("other: "), "{codex}");
+        assert!(
+            codex.contains("d7 other: ship it, but not on Friday"),
+            "{codex}"
+        );
+        assert!(codex.contains("draft replies"), "{codex}");
+        assert!(codex.contains("has not recorded an answer"), "{codex}");
+        assert!(codex.contains("Record it with answer"), "{codex}");
+        assert!(!codex.contains("as one message"), "{codex}");
         assert!(!codex.contains("Owner message"), "{codex}");
         let silent_line = format!(
             "A ticket event's line, starting \"{}\", is such a turn",

@@ -251,6 +251,13 @@ fn project_rows(
             n += 1;
         }
     }
+    let launch = if compact { "+A" } else { "+ Standing agent" };
+    if theme::ghost(ui, launch)
+        .on_hover_text("Create a standing agent")
+        .clicked()
+    {
+        cx.state.new_standing = Some(super::dialogs::StandingDraft::new());
+    }
     let add = if compact { "+" } else { "+ Add project" };
     if ui
         .add(

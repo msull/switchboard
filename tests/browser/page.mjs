@@ -138,6 +138,38 @@ try {
   await row.waitFor({ timeout: 15000 });
   assert.equal(await page.inputValue('#f-sort'), 'name');
 
+  // A bound Codex session can still show a terminal-only approval.
+  // Exercise the real page with a synthetic read-only session at phone width.
+  {
+    const probe = await ctx.newPage();
+    await probe.routeWebSocket('**/api/v1/events', () => {});
+    const session = { id: 'test', name: 'Release desk', kind: 'codex', card: 'idle', liveness: 'running', resume_id: 'thread' };
+    const bodies = {
+      me: { scope: 'read' },
+      projects: { projects: [{ id: 'p', name: 'Project' }] },
+      'projects/p/sessions': { sessions: [session] },
+      'sessions/test': { session },
+      'sessions/test/conversation': { resume_id: 'thread', turns: [{ n: 1, user: 'Check notes', final_text: 'Ready to edit.' }] },
+      'sessions/test/screen': { text: 'Approve this edit?' },
+    };
+    await probe.route('**/api/v1/**', (route) => {
+      const key = new URL(route.request().url()).pathname.slice('/api/v1/'.length);
+      return route.fulfill({ json: { epoch: 'probe', revision: 1, body: bodies[key] || {} } });
+    });
+    await probe.goto(new URL(url).origin);
+    await probe.locator('#sessions .row', { hasText: session.name }).click();
+    const turns = probe.locator('#turns', { hasText: 'Ready to edit.' });
+    await turns.waitFor();
+    await probe.click('#show-terminal');
+    await probe.locator('#session-text', { hasText: 'Approve this edit?' }).waitFor();
+    assert.ok(await turns.isHidden());
+    await fitsWidth(probe);
+    await probe.click('#show-conversation');
+    await turns.waitFor();
+    assert.ok(await probe.isHidden('#session-text'));
+    await probe.close();
+  }
+
   // 3. Opening the session shows its conversation.
   await step('open');
   await row.click();

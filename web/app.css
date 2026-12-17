@@ -94,6 +94,9 @@ button {
   color: var(--fg);
 }
 
+#codex-view { margin: 8px 0; flex-wrap: wrap; }
+#codex-view [aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+
 #send { margin-top: 8px; }
 
 #back-bottom, #ticket-back-bottom { margin-top: 16px; }

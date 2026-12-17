@@ -12,6 +12,7 @@ final class PresentationTests: XCTestCase {
 
     func testTheModesOfferedFollowTheKindAndAllButTheCardScale() {
         XCTAssertEqual(ViewMode.offered(for: .claude), [.compact, .screen, .lastResponse, .conversation])
+        XCTAssertEqual(ViewMode.offered(for: .codex), [.compact, .screen, .lastResponse, .conversation])
         XCTAssertEqual(ViewMode.offered(for: .shell), [.compact, .screen])
         XCTAssertEqual(ViewMode.offered(for: .service), [.compact, .screen, .runOutput])
         XCTAssertTrue(ViewMode.screen.scalable)
