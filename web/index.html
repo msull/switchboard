@@ -77,6 +77,10 @@
     <h2 id="session-name"></h2>
     <p id="session-meta" class="meta"></p>
     <p id="session-waiting" class="waiting" hidden></p>
+    <div id="codex-view" class="bar" role="group" aria-label="Codex view" hidden>
+      <button type="button" id="show-conversation" aria-pressed="true" aria-controls="turns">Conversation</button>
+      <button type="button" id="show-terminal" aria-pressed="false" aria-controls="session-text">Terminal</button>
+    </div>
     <pre id="session-text"></pre>
     <div id="runs" hidden>
       <h3>Runs</h3>

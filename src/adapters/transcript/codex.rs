@@ -1,14 +1,16 @@
 //! A Codex rollout contains both model input and the conversation shown
 //! to the owner. Read human and agent messages from the display events.
 //! Raw model messages duplicate them and may also contain instructions,
-//! injected context and images. Only read tool activity from that stream.
+//! injected context and images. Prefer completed command and patch events
+//! over the JavaScript that dispatched them. Older rollouts need the calls.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 
 use super::{
-    ActivityKind, Conversation, DETAIL_CAP, HashMap, Path, SystemTime, ToolDetail, Turn, Usage,
-    Value, activity, cap, num, parse_time, short, str_field,
+    Activity, ActivityKind, Conversation, DETAIL_CAP, HashMap, Path, SystemTime, ToolDetail, Turn,
+    Usage, Value, activity, cap, num, parse_time, short, str_field,
 };
 
 pub(super) fn read(
@@ -62,6 +64,17 @@ pub(super) fn read(
             _ => {}
         }
     }
+    // Retain indices until all parallel results have arrived.
+    for turn in &mut rollout.chat.turns {
+        turn.activity
+            .retain(|row| row.kind != ActivityKind::Tool || row.detail.is_some());
+        turn.tools = turn
+            .activity
+            .iter()
+            .filter(|a| a.kind == ActivityKind::Tool)
+            .count();
+        turn.errors = turn.activity.iter().filter(|a| a.error).count();
+    }
     Ok(rollout.chat)
 }
 
@@ -70,6 +83,15 @@ struct Rollout {
     chat: Conversation,
     /// A call may finish after another call, or a steering prompt.
     calls: HashMap<String, (usize, usize)>,
+    script: Script,
+}
+
+/// An exec and its waits can wrap several operations with unrelated ids.
+/// Suppress the wrapper rows only when the rollout records the work itself.
+#[derive(Default)]
+struct Script {
+    rows: Vec<(usize, usize)>,
+    structured: bool,
 }
 
 impl Rollout {
@@ -82,11 +104,14 @@ impl Rollout {
             "item_completed" => {
                 let item = &p["item"];
                 match str_field(item, "type").unwrap_or_default() {
+                    "CommandExecution" => self.completed(item, command(item, at, mask)),
+                    "FileChange" => self.patch(item, at, mask),
                     "UserMessage" | "user_message" => self.prompt(mask(&content(item)), at),
                     "AgentMessage" | "agent_message" => self.answer(item, mask(&content(item)), at),
                     _ => {}
                 }
             }
+            "patch_apply_end" => self.patch(p, at, mask),
             "task_complete" | "turn_complete" => {
                 if let Some(turn) = self.chat.turns.last_mut() {
                     turn.end = at.or(turn.end);
@@ -104,6 +129,7 @@ impl Rollout {
                     }
                 }
                 self.calls.clear();
+                self.script = Script::default();
             }
             "turn_aborted" => {
                 if let Some(turn) = self.chat.turns.last_mut() {
@@ -115,6 +141,7 @@ impl Rollout {
                     ));
                 }
                 self.calls.clear();
+                self.script = Script::default();
             }
             "thread_rolled_back" => {
                 let n = usize::try_from(num(p, "num_turns")).unwrap_or(usize::MAX);
@@ -122,6 +149,7 @@ impl Rollout {
                     .turns
                     .truncate(self.chat.turns.len().saturating_sub(n));
                 self.calls.clear();
+                self.script = Script::default();
                 self.chat.last_usage = None;
             }
             "token_count" => self.usage(&p["info"]),
@@ -185,6 +213,86 @@ impl Rollout {
         self.chat.usage = now;
     }
 
+    fn completed(&mut self, item: &Value, row: Activity) {
+        // Direct tools share an id with their completion. In code mode
+        // only the surrounding exec/wait pair has the outer call id.
+        let direct = str_field(item, "id")
+            .or_else(|| str_field(item, "call_id"))
+            .and_then(|id| self.calls.remove(id));
+        if let Some((t, i)) = direct
+            && !self.script.rows.contains(&(t, i))
+        {
+            self.chat.turns[t].activity[i] = row;
+            return;
+        }
+        for (t, i) in self.script.rows.drain(..) {
+            self.chat.turns[t].activity[i].detail = None;
+        }
+        self.script.structured = true;
+        if let Some(turn) = self.chat.turns.last_mut() {
+            demote_answer(turn);
+            turn.activity.push(row);
+        }
+    }
+
+    fn patch(&mut self, item: &Value, at: Option<SystemTime>, mask: &dyn Fn(&str) -> String) {
+        let Some(turn) = self.chat.turns.last_mut() else {
+            return;
+        };
+        let status = str_field(item, "status");
+        let ok = item["success"]
+            .as_bool()
+            .unwrap_or(status == Some("completed"))
+            && !matches!(status, Some("failed" | "declined"));
+        let mut lines = Vec::new();
+        if let Some(changes) = item["changes"].as_object() {
+            for (path, change) in changes {
+                let Some(kind @ ("add" | "update" | "delete")) = str_field(change, "type") else {
+                    continue;
+                };
+                let path = mask(path);
+                lines.push(format!("{kind} {path}"));
+                if ok {
+                    turn.changed_files.push(PathBuf::from(path));
+                }
+                if let Some(moved) = str_field(change, "move_path").map(mask) {
+                    lines.push(format!("move to {moved}"));
+                    if ok {
+                        turn.changed_files.push(PathBuf::from(moved));
+                    }
+                }
+            }
+        }
+        let summary = lines.first().map_or("Patch", String::as_str);
+        let more = if lines.len() > 1 {
+            format!(" (+{})", lines.len() - 1)
+        } else {
+            String::new()
+        };
+        let result = [
+            status.unwrap_or(if ok { "completed" } else { "failed" }),
+            str_field(item, "stdout").unwrap_or_default(),
+            str_field(item, "stderr").unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut row = activity(
+            ActivityKind::Tool,
+            format!("{}{}", short(summary, 120), more),
+            at,
+        );
+        row.error = !ok;
+        row.detail = Some(ToolDetail {
+            name: "FileChange".into(),
+            input: cap(&lines.join("\n"), DETAIL_CAP),
+            result: cap(&mask(&result), DETAIL_CAP),
+            path: None,
+        });
+        self.completed(item, row);
+    }
+
     fn tool(&mut self, p: &Value, at: Option<SystemTime>, mask: &dyn Fn(&str) -> String) {
         let kind = str_field(p, "type").unwrap_or_default();
         let id = str_field(p, "call_id");
@@ -211,9 +319,24 @@ impl Rollout {
             _ => return,
         };
         demote_answer(turn);
-        let input = mask(&input);
+        let script = matches!(name, "exec" | "wait");
+        if name != "wait" {
+            self.script = Script::default();
+        }
+        if script {
+            if self.script.structured {
+                return;
+            }
+            self.script.rows.push((n - 1, turn.activity.len()));
+        }
         let name = mask(name);
-        let args = serde_json::from_str::<Value>(&input).unwrap_or_default();
+        let mut args = serde_json::from_str::<Value>(&input).unwrap_or_default();
+        let input = if args.is_object() {
+            mask_json(&mut args, mask);
+            mask(&args.to_string())
+        } else {
+            mask(&input)
+        };
         let summary = str_field(&args, "cmd")
             .or_else(|| str_field(&args, "query"))
             .or_else(|| {
@@ -224,7 +347,7 @@ impl Rollout {
             .unwrap_or(&input);
         let mut row = activity(
             ActivityKind::Tool,
-            format!("{name}  {}", short(summary, 120)),
+            format!("{name}  {}", short(&mask(summary), 120)),
             at,
         );
         row.detail = Some(ToolDetail {
@@ -238,8 +361,49 @@ impl Rollout {
                 .insert(id.to_owned(), (n - 1, turn.activity.len()));
         }
         turn.activity.push(row);
-        turn.tools += 1;
     }
+}
+
+// JSON escaping can hide a quote or backslash in a configured secret.
+fn mask_json(value: &mut Value, mask: &dyn Fn(&str) -> String) {
+    match value {
+        Value::String(s) => *s = mask(s),
+        Value::Array(a) => a.iter_mut().for_each(|v| mask_json(v, mask)),
+        Value::Object(o) => o.values_mut().for_each(|v| mask_json(v, mask)),
+        _ => {}
+    }
+}
+
+fn command(item: &Value, at: Option<SystemTime>, mask: &dyn Fn(&str) -> String) -> Activity {
+    let args = item["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let cmd = match args.as_slice() {
+        [_, "-c" | "-lc", script, ..] => mask(script),
+        [] => "Command".into(),
+        _ => mask(&args.join(" ")),
+    };
+    let input = if let Some(cwd) = str_field(item, "cwd") {
+        format!("{}\n{cmd}", mask(cwd))
+    } else {
+        cmd.clone()
+    };
+    let code = item["exit_code"].as_i64();
+    let status = str_field(item, "status").unwrap_or_default();
+    let mut row = activity(ActivityKind::Tool, short(&cmd, 120), at);
+    row.error = code.is_some_and(|n| n != 0) || matches!(status, "failed" | "declined");
+    let result = str_field(item, "aggregated_output").unwrap_or_default();
+    let outcome = code.map_or_else(|| mask(status), |n| format!("Exit {n}"));
+    row.detail = Some(ToolDetail {
+        name: "CommandExecution".into(),
+        input: cap(&input, DETAIL_CAP),
+        result: cap(&format!("{outcome}\n{}", mask(result)), DETAIL_CAP),
+        path: None,
+    });
+    row
 }
 
 fn budget(p: &Value) -> Option<u64> {
@@ -281,6 +445,9 @@ fn demote_answer(turn: &mut Turn) {
 }
 
 fn attach_result(turn: &mut Turn, index: usize, p: &Value, mask: &dyn Fn(&str) -> String) {
+    if turn.activity[index].detail.is_none() {
+        return;
+    }
     let out = &p["output"];
     let text = match out {
         Value::String(s) => mask(s),
@@ -303,9 +470,9 @@ fn attach_result(turn: &mut Turn, index: usize, p: &Value, mask: &dyn Fn(&str) -
         })
     });
     let row = &mut turn.activity[index];
-    row.error =
-        status.is_some_and(|code| code != 0) || text.starts_with("apply_patch verification failed");
-    turn.errors += usize::from(row.error);
+    row.error = status.is_some_and(|code| code != 0)
+        || text.starts_with("apply_patch verification failed")
+        || text.starts_with("Script failed");
     if let Some(detail) = &mut row.detail {
         // Custom tools wrap the readable result in a JSON envelope.
         let body = if parsed["metadata"].is_object() {
@@ -331,6 +498,80 @@ mod tests {
             rollout_id: "ops-thread".into(),
             transcript: Some(path.into()),
         }
+    }
+
+    #[test]
+    fn code_mode_shows_completed_operations_once_and_only_lists_applied_edits() {
+        let h = handle(Path::new("tests/fixtures/codex-code-mode.jsonl"));
+        let c = AgentTranscripts.read_standing(&h).unwrap();
+        let t = &c.turns[0];
+        assert_eq!((t.activity.len(), t.tools, t.errors), (3, 3, 2));
+        assert_eq!(t.activity[0].line, "cargo test importer");
+        let cmd = t.activity[0].detail.as_ref().unwrap();
+        assert!(cmd.input.contains("/work/release"));
+        assert!(cmd.result.contains("Exit 101"));
+        assert!(cmd.result.contains("one failing assertion"));
+        assert!(t.activity[0].error);
+        assert_eq!(t.activity[1].line, "update /work/release/notes.md");
+        assert!(!t.activity[1].error);
+        assert!(t.activity[2].error);
+        assert_eq!(
+            file_refs::written_files(&c, Path::new("/elsewhere")),
+            vec![Path::new("/work/release/notes.md")]
+        );
+        assert!(!format!("{t:?}").contains("tools."));
+    }
+
+    #[test]
+    fn mixed_rollout_preserves_legacy_scripts_and_uses_structured_results_when_available() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(br#"{"type":"event_msg","payload":{"type":"user_message","message":"go"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"old","input":"legacy()"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"old","output":[{"type":"input_text","text":"Script failed"}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"patch","input":"edit()"}}
+{"type":"event_msg","payload":{"type":"patch_apply_end","success":true,"changes":{"/work/a":{"type":"add"},"/work/b":{"type":"delete"}}}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"patch","output":[{"type":"input_text","text":"Script completed"}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"new","input":"parallel()"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"a","command":["git","status"],"exit_code":0,"status":"completed"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"b","command":["false"],"exit_code":1,"status":"completed"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"new","output":[{"type":"input_text","text":"Script completed"}]}}
+"#).unwrap();
+        let c = AgentTranscripts.read(&handle(file.path())).unwrap();
+        let t = &c.turns[0];
+        assert_eq!((t.tools, t.errors), (4, 2));
+        assert!(t.activity[0].line.contains("legacy()"));
+        assert!(t.activity[0].error);
+        assert_eq!(t.activity[2].line, "git status");
+        assert!(t.activity[3].error);
+        let files = file_refs::written_files(&c, Path::new("/"));
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&"/work/a".into()));
+        assert!(files.contains(&"/work/b".into()));
+    }
+
+    #[test]
+    fn escaped_secrets_are_masked_in_decoded_arguments_and_summaries() {
+        use serde_json::json;
+        let secret = r#"secret"with\slash"#;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let prompt = json!({"type":"event_msg","payload":{"type":"user_message","message":"go"}});
+        writeln!(file, "{prompt}").unwrap();
+        for key in ["cmd", "query"] {
+            let args = json!({(key):format!("find {secret}")});
+            let row = json!({"type":"response_item","payload":{
+                "type":"function_call","name":"lookup","arguments":args.to_string()
+            }});
+            writeln!(file, "{row}").unwrap();
+        }
+        let c = AgentTranscripts
+            .read_masked(&handle(file.path()), &|s| s.replace(secret, "***"))
+            .unwrap();
+        assert_eq!(c.turns[0].tools, 2);
+        for row in &c.turns[0].activity {
+            assert_eq!(row.line, "lookup  find ***");
+            assert!(row.detail.as_ref().unwrap().input.contains("find ***"));
+        }
+        assert!(!format!("{c:?}").contains("secret"));
     }
 
     #[test]

@@ -7737,10 +7737,15 @@ The terminal remains accessible during setup and when approval is needed.
 
 The reader takes display messages from `event_msg`, including completed
 message items. Raw model input may include instructions, injected files
-or a second copy of the user's text. Only tool activity comes from
-`response_item`. Calls and results join by call id even across steering
-messages. Successful patch results supply the files list. The reader
-masks text before capping tool details, skips an incomplete line during
+or a second copy of the user's text. A script can run several commands
+and edits. The reader uses completed `CommandExecution` and `FileChange`
+items or the older `patch_apply_end` event in place of the surrounding
+`exec` and `wait` rows. Scripts with no such events remain visible.
+Direct tool calls and results join by call id across steering messages.
+Completed edits supply their file paths before any display truncation.
+The web session offers a Terminal switch even after a rollout binds.
+
+The reader masks decoded arguments and summaries, skips an incomplete line during
 a write and removes rolled-back turns. Each cumulative token snapshot
 replaces the total. Cached input is already part of Codex input, and
 the most recent usage plus the reported model window drive the desktop

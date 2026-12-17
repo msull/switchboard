@@ -1,4 +1,4 @@
-{"timestamp":"2026-12-16T16:10:00Z","type":"session_meta","payload":{"id":"ops-thread","cwd":"/work/ops","cli_version":"0.172.0","git":{"branch":"main"},"base_instructions":{"text":"INTERNAL ONLY"}}}
+{"timestamp":"2026-12-16T16:10:00Z","type":"session_meta","payload":{"id":"ops-thread","cwd":"/work/ops","cli_version":"0.142.5","git":{"branch":"main"},"base_instructions":{"text":"INTERNAL ONLY"}}}
 {"timestamp":"2026-12-16T16:10:01Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"INTERNAL ONLY"}]}}
 {"timestamp":"2026-12-16T16:10:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"INTERNAL ONLY"}]}}
 {"timestamp":"2026-12-16T16:10:03Z","type":"turn_context","payload":{"model":"gpt-5-codex"}}

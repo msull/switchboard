@@ -48,6 +48,9 @@ impl Conversation {
         self.title = self.title.map(|t| mask(&t));
         for turn in &mut self.turns {
             turn.user = mask(&turn.user);
+            for path in &mut turn.changed_files {
+                *path = mask(&path.to_string_lossy()).into();
+            }
             turn.final_text = mask(&turn.final_text);
             for a in &mut turn.activity {
                 a.line = mask(&a.line);
@@ -103,6 +106,8 @@ pub struct Turn {
     pub end: Option<SystemTime>,
     pub user: String,
     pub activity: Vec<Activity>,
+    /// Paths reported by completed edits, independent of tool display caps.
+    pub changed_files: Vec<std::path::PathBuf>,
     /// The agent's last text in the turn: its answer.
     pub final_text: String,
     pub assistant_msgs: usize,

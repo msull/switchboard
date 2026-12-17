@@ -1,6 +1,6 @@
 // Switchboard's web page: pair a browser from the pairing window's QR,
 // list the sessions (live ones by default, waiting first, narrowed by
-// state, kind, project and a name search), read one (a Claude Code
+// state, kind, project and a name search), read one (a Claude Code or Codex
 // session as its conversation, a command or service as its runs with
 // the chosen run's output or, while it runs, its screen, anything else
 // as its screen), reply, and list the files pinned in the host's sets;
@@ -390,9 +390,9 @@ function entryMark(s) {
 
 /** Codex starts with a pane until it writes its first rollout. Its
  * active turn can grow without a hook or a change to the card. */
-function conversationRead(session, previous) {
+function conversationRead(session, previous, terminal = false) {
   if (session.kind === 'codex') {
-    if (!session.resume_id) return 'pane';
+    if (terminal || !session.resume_id) return 'pane';
     if (session.card === 'working') return 'read';
   } else if (session.kind !== 'claude') {
     return 'pane';
@@ -1678,6 +1678,7 @@ if (typeof document !== 'undefined') {
     // The `entryMark` of the entry the drawn conversation was read
     // against, null when unknown, which makes the next refresh read.
     readMark: null,
+    codexTerminal: false,
     // The timer of a pending confirming re-read after a turn's boundary.
     confirm: null,
     scrollToEnd: false,
@@ -2154,6 +2155,8 @@ if (typeof document !== 'undefined') {
       state.pending = null;
       state.turns = [];
       state.resumeId = null;
+      state.codexTerminal = false;
+      $('codex-view').hidden = true;
       $('turn-list').replaceChildren();
       $('turns').hidden = true;
       $('earlier').hidden = true;
@@ -2196,10 +2199,28 @@ if (typeof document !== 'undefined') {
     state.readMark = null;
   }
 
+  // Serialize a switch with reads already in flight. An idle conversation
+  // must redraw even when the session entry has not changed since the switch.
+  function switchCodexView(terminal) {
+    const id = state.open;
+    serial(() => {
+      if (!id || state.open !== id || state.codexTerminal === terminal) return null;
+      clearConfirm();
+      state.codexTerminal = terminal;
+      showText('Loading…');
+      return loadSession();
+    });
+  }
+
   async function loadSession() {
     const id = state.open;
     const s = state.sessions[id];
     if (!s) return null;
+    const canSwitch = s.kind === 'codex' && Boolean(s.resume_id);
+    if (!canSwitch) state.codexTerminal = false;
+    $('codex-view').hidden = !canSwitch;
+    $('show-conversation').setAttribute('aria-pressed', String(!state.codexTerminal));
+    $('show-terminal').setAttribute('aria-pressed', String(state.codexTerminal));
     $('session-name').textContent = s.name;
     $('session-meta').textContent = metaText(s, Date.now());
     $('session-waiting').hidden = !s.waiting;
@@ -2212,7 +2233,7 @@ if (typeof document !== 'undefined') {
     // wait fired moves the items and not this entry.
     await loadItems(id);
     if (state.open !== id) return null;
-    const conversation = conversationRead(s, state.readMark);
+    const conversation = conversationRead(s, state.readMark, state.codexTerminal);
     if (conversation === 'keep') return null;
     if (conversation === 'read') return readLatest(id, s);
     if (hasRuns(s)) return loadRuns(id, s, {});
@@ -2409,7 +2430,7 @@ if (typeof document !== 'undefined') {
       // The lowest turn is read when this request's turn in the queue
       // comes: a refresh queued before it may have replaced the turns.
       await serial(async () => {
-        if (state.open !== id) return null;
+        if (state.open !== id || state.codexTerminal) return null;
         const lowest = earlierBefore(state.turns);
         if (lowest == null) return null;
         await loadConversation(id, lowest);
@@ -3632,6 +3653,8 @@ if (typeof document !== 'undefined') {
     $('send').addEventListener('click', send);
     $('items-send').addEventListener('click', sendItems);
     $('items').addEventListener('toggle', saveItemsOpen);
+    $('show-conversation').addEventListener('click', () => switchCodexView(false));
+    $('show-terminal').addEventListener('click', () => switchCodexView(true));
     $('earlier').addEventListener('click', loadEarlier);
     state.view = storedView();
     syncControls();

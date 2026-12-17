@@ -259,6 +259,12 @@ const WRITING_TOOLS: [&str; 5] = ["Write", "Edit", "MultiEdit", "NotebookEdit", 
 pub fn written_files(conversation: &Conversation, cwd: &std::path::Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for turn in conversation.turns.iter().rev() {
+        for file in turn.changed_files.iter().rev() {
+            let path = cwd.join(file);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
         for activity in turn.activity.iter().rev() {
             let Some(detail) = &activity.detail else {
                 continue;

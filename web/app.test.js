@@ -1011,3 +1011,12 @@ test('Codex moves from pane to conversation and a live rollout can grow without 
   assert.strictEqual(page.conversationRead(idle, page.entryMark(idle)), 'keep');
   assert.strictEqual(page.conversationRead({ ...entry, kind: 'shell' }, null), 'pane');
 });
+
+test('a bound Codex terminal stays visible across refreshes until the reader switches back', () => {
+  for (const card of ['working', 'idle']) {
+    const entry = { kind: 'codex', card, resume_id: 'thread' };
+    assert.strictEqual(page.conversationRead(entry, page.entryMark(entry), true), 'pane');
+    assert.strictEqual(page.conversationRead(entry, null, true), 'pane');
+    assert.strictEqual(page.conversationRead(entry, null, false), 'read');
+  }
+});
