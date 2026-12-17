@@ -3497,6 +3497,66 @@ fn a_parked_ticket_is_resumed_and_without_a_runner_the_tickets_still_read() {
     assert_eq!((status, code(&reply)), (503, "dispatch_off"), "{reply}");
 }
 
+/// A short id is resolved in one read: the sessions of every project
+/// whose id starts with it, by id, name and project and nothing else.
+/// A worker session, and anything in a ticket's project whatever its
+/// own op, is found only with `scope=all`; a prefix too short to be one
+/// session's is refused, so the read never lists them all.
+#[test]
+fn a_session_prefix_is_read_across_projects_and_hides_workers_without_scope_all() {
+    let mut port = port();
+    let (space, project, session) = seed(&mut port, "notes nobody asked for");
+    let ticket = project_under_op(&mut port, "2fac53cf-1a0b9b3f", &space, "#7");
+    let inside = session_under_op(&mut port, "by-hand", &ticket, "by hand");
+    let worker = session_under_op(&mut port, "2fac53cf-c6c61153", &project, "reviewer");
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+
+    let (status, info) = get(&mut port, "/api/v1/info", None);
+    assert_eq!(status, 200);
+    assert!(
+        info["body"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "session_prefix"),
+        "{info}"
+    );
+
+    let path = |id: &str| format!("/api/v1/sessions?prefix={}", &id[..8]);
+    let (status, reply) = get(&mut port, &path(&session), t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        reply["body"],
+        serde_json::json!({
+            "sessions": [{ "id": session, "name": "investigator", "project": project }]
+        })
+    );
+    for (id, name, of) in [
+        (&worker, "reviewer", &project),
+        (&inside, "by hand", &ticket),
+    ] {
+        let (status, reply) = get(&mut port, &path(id), t);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["body"], serde_json::json!({ "sessions": [] }));
+        let (status, reply) = get(&mut port, &format!("{}&scope=all", path(id)), t);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            reply["body"],
+            serde_json::json!({ "sessions": [{ "id": id, "name": name, "project": of }] })
+        );
+    }
+
+    for short in [
+        "/api/v1/sessions".to_owned(),
+        "/api/v1/sessions?scope=all".to_owned(),
+        format!("/api/v1/sessions?prefix={}&scope=all", &session[..7]),
+    ] {
+        let (status, reply) = get(&mut port, &short, t);
+        assert_eq!((status, code(&reply)), (400, "bad_request"), "{reply}");
+    }
+}
+
 /// The ids of the `session` frames a subscriber got.
 fn session_frames(port: &mut Port, s: &Subscriber) -> Vec<String> {
     resources(&events(port, s))

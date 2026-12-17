@@ -4463,6 +4463,43 @@ impl SwitchboardApp {
         out
     }
 
+    /// The sessions of every project whose id starts with `prefix`, by
+    /// id, name and project, so a device resolves a short id in one
+    /// read. Without `scope=all` a worker record is left out, as is
+    /// everything in a ticket's project.
+    fn remote_session_prefix(&self, request: &RemoteRequest) -> RemoteReply {
+        let prefix = request.param("prefix").unwrap_or_default();
+        if prefix.len() < wire::SESSION_PREFIX_MIN {
+            let message = format!(
+                "prefix must be at least {} characters",
+                wire::SESSION_PREFIX_MIN
+            );
+            return self.refuse(request, 400, "bad_request", &message, true);
+        }
+        let hidden = if request.param("scope") == Some("all") {
+            HashSet::new()
+        } else {
+            self.worker_records().sessions
+        };
+        let sessions: Vec<serde_json::Value> = self
+            .core
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .filter_map(|s| {
+                let id = s.id.0.to_string();
+                (id.starts_with(prefix) && !hidden.contains(&id)).then(|| {
+                    serde_json::json!({
+                        "id": id,
+                        "name": s.name,
+                        "project": s.project.0.to_string(),
+                    })
+                })
+            })
+            .collect();
+        self.remote_json(request, serde_json::json!({ "sessions": sessions }), &[])
+    }
+
     fn remote_runs(&self, request: &RemoteRequest, session: &str) -> RemoteReply {
         let record = parse_uuid("session", session)
             .ok()
@@ -5001,6 +5038,7 @@ impl SwitchboardApp {
             ("GET", ["projects", project, "sessions"]) => wire::Body::Sessions {
                 project: (*project).to_owned(),
             },
+            ("GET", ["sessions"]) => return Served::Now(self.remote_session_prefix(request)),
             ("GET", ["sessions", session]) => wire::Body::Session {
                 session: (*session).to_owned(),
             },
@@ -5648,7 +5686,7 @@ impl SwitchboardApp {
             "server_id": identity.server_id,
             "server_name": identity.server_name,
             "protocol": REMOTE_PROTOCOL,
-            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt", "standing_restart", "standing_answer"],
+            "capabilities": ["read", "control", "draft", "scope", "tickets", "evidence", "create", "owner_channel", "standing_items", "ask_receipt", "standing_restart", "standing_answer", "session_prefix"],
             "spki_sha256": identity.spki_sha256,
             "version": self.core.version(),
             "limits": {

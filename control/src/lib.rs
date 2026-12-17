@@ -34,6 +34,11 @@ pub const RECORD_ID_ENV: &str = "SWITCHBOARD_RECORD_ID";
 /// that one.
 pub const RECORD_TOKEN_ENV: &str = "SWITCHBOARD_RECORD_TOKEN";
 
+/// The shortest prefix a session id may be given as: the MCP server
+/// resolves nothing shorter, and the remote port refuses it, so that its
+/// prefix read is no listing of every session.
+pub const SESSION_PREFIX_MIN: usize = 8;
+
 /// Switchboard's data directory as a command run in a pane finds it:
 /// `SWITCHBOARD_DATA_DIR`, else the app's Application Support dir.
 #[must_use]
