@@ -1,0 +1,12 @@
+/bin/sh | word =ls | status 0 | argv <=ls> 
+/bin/sh | word =nosuchthing | status 0 | argv <=nosuchthing> 
+/bin/sh | word '=ls' | status 0 | argv <=ls> 
+/bin/sh | word 'a b $HOME ; `id` it'\''s' | status 0 | argv <a b $HOME ; `id` it's> 
+/bin/bash | word =ls | status 0 | argv <=ls> 
+/bin/bash | word =nosuchthing | status 0 | argv <=nosuchthing> 
+/bin/bash | word '=ls' | status 0 | argv <=ls> 
+/bin/bash | word 'a b $HOME ; `id` it'\''s' | status 0 | argv <a b $HOME ; `id` it's> 
+/bin/zsh | word =ls | status 0 | argv </bin/ls> 
+/bin/zsh | word =nosuchthing | status 1 | argv (not run) 
+/bin/zsh | word '=ls' | status 0 | argv <=ls> 
+/bin/zsh | word 'a b $HOME ; `id` it'\''s' | status 0 | argv <a b $HOME ; `id` it's> 

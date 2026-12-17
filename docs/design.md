@@ -7821,6 +7821,55 @@ where the shell writes `/x/sub/f`. No record changed and the path is derived on 
 sessions list correctly too. A wrong path saved earlier, in a pane, on a
 pinned card or as a review's plan, stays until it is removed by hand.
 
+## Held session names and operator args (2026-12-17)
+
+A held Dispatch session is named `<project> <reference> <stage>`, with
+the lane after it when the stage runs per lane and the pipeline has
+several lanes (`held_name`, `dispatch/src/scheduler.rs`). Launch and
+relaunch use the same function. Every other session keeps its
+operator's name. Nothing finds a Dispatch session by name.
+
+An agent operator's `args` are filled from the fields a stage prompt
+has (`arg_vars`, which the prompt uses too, then `operator_args`), at
+every launch of an agent session: a stage agent, a held relaunch, an
+agent code reviewer, the fix pass, the message rewriter and the plan
+reviewer. `{stage}`, `{project.name}` and `{issue.ref}` are new fields
+for both. The rules:
+
+- One arg in, one arg out. Dispatch's own write flags are added after.
+- A value's control characters and line separators become spaces.
+- An arg that only starts with `-` once filled is refused, and so is an
+  unset decision. Each launch fails the way it does for a prompt that
+  cannot be rendered; a relaunch keeps the old session and asks again.
+- Any other unknown field stays as written. `dispatch check` warns of it
+  (`Pipeline::arg_warnings`).
+
+No record or wire type changed. The filled args are the session
+record's `Launch::Argv`, so Switchboard's own resume replays them.
+
+The pane's command still goes through tmux's default-shell, so agents
+keep reading the user's shell environment. `shell_quote` now quotes a
+word that starts with `=`, which zsh would expand (spike
+`20261217-2034-pane-shell-args`).
+
+A copy Dispatch makes of a session drops its Remote Control flag and the
+name in it (`without_remote_control`, `src/core/sessions.rs`): the
+control port's clone, and the planner of a run Dispatch started. The
+source can be a held session, and the copy is not it.
+
+Known gaps:
+
+- The name is the one a session starts under. The Claude apps may
+  replace it with a generated title.
+- Which name the apps show when `--name` and `--remote-control=<name>`
+  differ, and whether the name has a length limit, are not verified.
+  Dispatch cuts neither a name nor a filled value.
+- A held session opened before the update keeps its old name until a
+  relaunch, and a runner older than the pipeline passes the braces
+  through.
+- The owner's own clone of a session with `--remote-control=<name>`
+  still carries the source's name.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

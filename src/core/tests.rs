@@ -5002,6 +5002,47 @@ mod workflow {
         assert!(planner.replaced.is_empty());
     }
 
+    /// A Dispatch run's planner may copy a held session, and is not it: no
+    /// Remote Control name. An owner's run copies the launch whole.
+    #[test]
+    fn a_dispatch_runs_planner_drops_remote_control_and_an_owners_keeps_it() {
+        let launch = |flags: &[&str]| Launch::Argv(flags.iter().map(|f| (*f).into()).collect());
+        let whole = ["--remote-control=Held one", "--model", "haiku"];
+        for (role, want) in [
+            (Some(DispatchRole::Unattended), &whole[1..]),
+            (None, &whole[..]),
+        ] {
+            let (mut core, source) = resumable_agent();
+            core.edit_session(source, &mut Out::default(), |s| s.launch = launch(&whole));
+            core.dispatch(
+                AppAction::Control {
+                    op: "w1".into(),
+                    action: crate::core::ControlAction::StartWorkflow {
+                        source,
+                        plan: PLAN.into(),
+                        definition: BUILTIN_WORKFLOW.into(),
+                        reviewer_cwd: None,
+                        reviewer_args: Vec::new(),
+                        owner_round: None,
+                        dispatch_role: role,
+                        owner_notes: None,
+                    },
+                },
+                Clock::at(100),
+            );
+            let run = run_of(&core).id;
+            core.dispatch(
+                AppAction::WorkflowCloned {
+                    run,
+                    result: Ok(claude_handle()),
+                },
+                Clock::at(130),
+            );
+            let planner = core.session(run_of(&core).planner.unwrap()).unwrap();
+            assert_eq!(planner.launch, launch(want), "{role:?}");
+        }
+    }
+
     #[test]
     fn start_needs_a_clonable_planner_and_an_absolute_plan() {
         let (mut core, _, ids) = with_records(&[codex()], |_| None);
@@ -12857,6 +12898,53 @@ mod env_sets {
             let clone = by_name(&core, name);
             assert_eq!(clone.env_sets, sets, "{name}");
             assert_eq!(clone.token_hash, None, "{name}");
+        }
+    }
+
+    /// A copy Dispatch makes must not appear in the Claude apps under its
+    /// source's Remote Control name; the rest of the flags stay.
+    #[test]
+    fn a_port_clone_drops_every_form_of_the_remote_control_flag() {
+        for flags in [
+            &["--remote-control=Held one"][..],
+            &["--rc=Held one"],
+            &["--remote-control", "Held one"],
+            &["--rc", "Held one"],
+            &["--remote-control"],
+            &["--rc"],
+        ] {
+            let p = project("p");
+            let pid = p.id;
+            let mut w = Workspace::new(p);
+            let mut r = record(pid, agent(), 0);
+            r.resume = Some(claude_handle());
+            let argv = |middle: &[&str]| {
+                let mut argv = vec!["--model", "haiku"];
+                argv.extend(middle);
+                argv.extend(["--allowedTools", "Edit"]);
+                Launch::Argv(argv.into_iter().map(str::to_owned).collect())
+            };
+            r.launch = argv(flags);
+            let source = r.id;
+            w.sessions.push(r);
+            let (mut core, _) = loaded(vec![w], vec![]);
+            control(
+                &mut core,
+                "c1",
+                ControlAction::CloneSession {
+                    source,
+                    name: "fixer".into(),
+                    prompt: "go".into(),
+                    notes: String::new(),
+                    env_sets: vec![],
+                    dispatch_role: None,
+                },
+                11,
+            );
+            let sessions = &core.workspace(pid).unwrap().sessions;
+            let clone = sessions.iter().find(|s| s.name == "fixer").unwrap();
+            assert_eq!(clone.launch, argv(&[]), "{flags:?}");
+            assert_eq!(core.session(source).unwrap().launch, argv(flags));
         }
     }
 

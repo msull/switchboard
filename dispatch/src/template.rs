@@ -1,10 +1,10 @@
-//! Prompt templates: `{name}` and `{a.b}` fields filled from a map, the
-//! rest left as written. Commands never go through this; their values
-//! travel as environment variables.
+//! Templates for prompts and agent operators' `args`: `{name}` and
+//! `{a.b}` fields filled from a map, the rest left as written. Commands
+//! never go through this; their values travel as environment variables.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The values a prompt may name.
+/// The values a prompt or an operator's arg may name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Vars(pub BTreeMap<String, String>);
 
@@ -74,6 +74,17 @@ fn is_field(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Each field `text` names: exactly those [`Vars::render`] would look up.
+#[must_use]
+pub fn field_names(text: &str) -> BTreeSet<&str> {
+    text.split('{')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .map(|(field, _)| field)
+        .filter(|field| is_field(field))
+        .collect()
 }
 
 /// Each input `text` names, as `{inputs.X}` (no stage) or
@@ -162,6 +173,25 @@ mod tests {
         );
         assert_eq!(vars.render("no fields"), "no fields");
         assert_eq!(vars.render("{notes"), "{notes");
+    }
+
+    #[test]
+    fn field_names_are_the_ones_render_would_fill() {
+        let text =
+            r#"{ticket}: {issue.ref} {} { x } {{stage}} {"model": "a", "b": {}} {a {lane} {open"#;
+        let names = field_names(text);
+        assert_eq!(
+            names,
+            BTreeSet::from(["issue.ref", "lane", "stage", "ticket"])
+        );
+        let mut vars = Vars::default();
+        for name in names {
+            vars.set(name, "v");
+        }
+        assert_eq!(
+            vars.render(text),
+            r#"v: v {} { x } {v} {"model": "a", "b": {}} {a v {open"#
+        );
     }
 
     #[test]

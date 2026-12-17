@@ -1223,7 +1223,8 @@ count = 1
 
 [operators.<name>]
 kind = "claude" | "codex" | "command"
-args = ["--model", "sonnet"]  # extra flags for the agent's command line
+args = ["--model", "sonnet"]  # extra flags for the agent's command line; each may name a prompt's fields
+                              # ({issue.ref}, {stage}; the table below) and stays one argument
 guidance = "..."
 budget_usd = 0.0              # per ticket across the operator's attempts; 0 means the project default
 argv = ["cmd", "args"]        # kind = "command" only: local tooling a code review stage runs as a reviewer
@@ -1387,16 +1388,22 @@ but this runner has no Switchboard record: start it from the Dispatch
 overview". No other child of the runner (a gate without `env`, a setup
 command, a command reviewer, a service's `before`) sees the token.
 
-A prompt's templates are these keys, plus a stage's `writes` names
-(`{notes}`, `{plan}`); the review and code review variables are
-described where they are used. A key that is not set reaches the agent
-as written.
+The templates of a prompt, and of an agent operator's `args`, are these
+keys, plus a stage's `writes` names (`{notes}`, `{plan}`); the review
+and code review variables are described where they are used, and `args`
+do not take them. A key that is not set reaches the agent as written.
+In `args` a value's control characters and line separators become
+spaces, and an arg that a value would turn into a flag stops the launch
+(the guide's [Filling an operator's args](dispatch-pipeline-guide.md#filling-an-operators-args)).
 
 | Template | Renders |
 |---|---|
 | `{ticket}` | the ticket id |
 | `{issue.number}`, `{issue.title}`, `{issue.body}`, `{issue.url}` | the source issue |
 | `{issue.key}` | a manual ticket's `--key`, or its ticket id when taken without one; empty for any other source |
+| `{issue.ref}` | how Dispatch names the ticket, whatever its source: `#12` for an issue or a pull request, a manual ticket's key or id; never empty |
+| `{stage}` | the stage the prompt or args are for; `refresh` for a rebaser bringing a branch up to its base, in its guidance and in any args it takes (one cloned from an earlier session takes none) |
+| `{project.name}` | the pipeline's `[project] name` |
 | `{task.text}`, `{task.context}` | the source as a task (title, body) |
 | `{project.root}` | the ticket's tree, or the project root for a pipeline that works in place |
 | `{worktree}`, `{branch}`, `{lane}` | the context's tree, branch and lane (`{branch}` only where a branch is cut: a lane, or the root of a pipeline with a `repo`; `{lane}` only in a lane context) |

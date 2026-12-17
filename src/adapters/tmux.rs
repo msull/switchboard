@@ -713,10 +713,12 @@ fn parse_status(line: &str) -> Option<HostStatus> {
 
 /// Single-quote `s` for `sh` unless it is made only of safe characters.
 /// Leaving plain words bare matters: tmux derives `pane_current_command`
-/// of a dead pane from the command string, and `'sh'` reads badly.
+/// of a dead pane from the command string, and `'sh'` reads badly. A word
+/// that starts with `=` is always quoted: the pane's shell is the user's,
+/// and zsh expands a bare `=ls` to the command's path.
 fn shell_quote(s: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
-    if !s.is_empty() && s.chars().all(safe) {
+    if !s.is_empty() && !s.starts_with('=') && s.chars().all(safe) {
         return s.to_owned();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -855,6 +857,8 @@ mod tests {
         assert_eq!(shell_quote("exit 3"), "'exit 3'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("=ls"), "'=ls'");
+        assert_eq!(shell_quote("--name=x"), "--name=x");
     }
 
     #[test]
@@ -1004,10 +1008,20 @@ mod tests {
 
     /// `None` when tmux is unusable here, so CI without tmux stays green.
     fn server() -> Option<Server> {
+        server_with("")
+    }
+
+    /// `server` with `extra` lines at the end of its config.
+    fn server_with(extra: &str) -> Option<Server> {
         let dir = tempfile::tempdir().expect("temp dir");
         let socket = crate::adapters::fakes::test_tmux_socket(dir.path());
         let config = dir.path().join("tmux.conf");
         TmuxHost::write_default_config(&config).expect("write config");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&config)
+            .and_then(|mut f| f.write_all(extra.as_bytes()))
+            .expect("extend config");
         let host = TmuxHost::new(&socket, Some(config));
         if let Err(e) = host.probe() {
             eprintln!("skipping tmux integration test: {e}");
@@ -1557,6 +1571,38 @@ mod tests {
                 && shot.contains("  ## Section")
                 && shot.contains(&format!("~ last line>[{first}"))
                 && shot.contains("~ last line]")
+        });
+        s.host.kill(&id).unwrap();
+    }
+
+    /// Every argv element reaches the pane's program unchanged through
+    /// tmux's default-shell, which expands a bare `=word` when it is zsh.
+    #[test]
+    fn argv_reaches_the_pane_unchanged_through_its_shell() {
+        let Some(s) = server_with(if Path::new("/bin/zsh").exists() {
+            "set -g default-shell /bin/zsh\n"
+        } else {
+            ""
+        }) else {
+            return;
+        };
+        let words = ["=nosuchthing", ";", "$HOME", "a`id`b", "", "don't"];
+        let mut command: Vec<String> = ["sh", "-c", "printf '<%s>' \"$#\" \"$@\"; sleep 30", "sh"]
+            .map(str::to_owned)
+            .to_vec();
+        command.extend(words.map(str::to_owned));
+        let id = HostId("argv".into());
+        let spec = SpawnSpec {
+            id: id.clone(),
+            cwd: std::env::temp_dir(),
+            command: Some(command),
+            env: Vec::new(),
+            scrollback: None,
+        };
+        s.host.spawn(&spec).unwrap();
+        let want = format!("<{}><{}>", words.len(), words.join("><"));
+        poll_on(Some(&s), "the words in the pane", &mut || {
+            s.host.snapshot(&id, None).unwrap().contains(&want)
         });
         s.host.kill(&id).unwrap();
     }
