@@ -1048,9 +1048,7 @@ fn no_conversation(
         return;
     }
     let p = theme::palette(ui);
-    if record.kind == SessionKind::Agent(AgentKind::Codex)
-        && error.is_none()
-        && snapshot.is_none()
+    if record.kind == SessionKind::Agent(AgentKind::Codex) && error.is_none() && snapshot.is_none()
     {
         theme::section(ui, "Codex");
         ui.label("The conversation will appear here when Codex saves its first prompt.");
