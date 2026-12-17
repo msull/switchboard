@@ -5398,6 +5398,13 @@ take a unique id prefix of at least 8 characters. An idle compaction
 (`SessionStart` of source `compact` on an `Idle` record) no longer sets
 `Working`, which after a relaunch read as busy until the next hook.
 
+Short ids (2026-12-17, #640): a session id prefix is resolved by one
+read, `GET /sessions?prefix=` (capability `session_prefix`), after
+`/info` the first time a process needs it. An older host gets the
+per-project sweep, one request per project. `/info` is read once per
+process, so a host updated under a running `switchboard-mcp` is still
+swept until that process restarts.
+
 Known gaps in the receipts:
 - A record already saved as `Working` by an idle compaction, and a
   launch or `/clear` followed by a relaunch before any prompt, still
@@ -7724,10 +7731,11 @@ second.
 No record, schema or `src/ports/` change. The windows, the published devices and
 the page's hold are memory.
 
+A paired `switchboard-mcp` counts in its own device's window, not the
+page's; the processes sharing one `hosts.json` share it.
+
 Known gaps:
 
-- `switchboard-mcp` finds a session by a short id with one request per
-  project (#640), which spends its device's window.
 - `switchboard-mcp`, a paired Switchboard and the headset ignore
   `Retry-After`.
 - Two tabs of one browser share one device's window, and neither knows
