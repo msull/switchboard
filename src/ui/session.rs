@@ -970,6 +970,7 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
             markdown,
             links: file_links,
             record: record.id,
+            codex: record.kind == SessionKind::Agent(AgentKind::Codex),
             root: &root,
             cwd: &record.cwd,
         },
@@ -1047,6 +1048,18 @@ fn no_conversation(
         return;
     }
     let p = theme::palette(ui);
+    if record.kind == SessionKind::Agent(AgentKind::Codex)
+        && error.is_none()
+        && snapshot.is_none()
+    {
+        theme::section(ui, "Codex");
+        ui.label("The conversation will appear here when Codex saves its first prompt.");
+        ui.label(theme::meta_text(
+            ui,
+            "Open Terminal to check for sign-in or a folder trust question.",
+        ));
+        return;
+    }
     ui.label(
         RichText::new("This session runs in Ghostty. Use Open in terminal to bring its window up.")
             .color(p.n700),
@@ -1302,7 +1315,7 @@ fn conversation_view(
         nudge,
         jump,
     } = toggles;
-    meta_row(ui, name, conversation, updating);
+    meta_row(ui, name, conversation, updating, prose.codex);
     ui.add_space(2.0);
     // Push the toggle into every section only on the frame it changes,
     // so single sections can still be opened and closed by hand.
@@ -1347,9 +1360,9 @@ const META_GAP: f32 = 6.0;
 /// fit is left out: the title first, then "Updating…". Room for
 /// "Updating…" is kept whether or not it shows, so its coming and going
 /// changes no other part.
-fn meta_row(ui: &mut Ui, name: &str, conversation: &Conversation, updating: bool) {
+fn meta_row(ui: &mut Ui, name: &str, conversation: &Conversation, updating: bool, codex: bool) {
     let p = theme::palette(ui);
-    let counts = meta_line(conversation);
+    let counts = meta_line(conversation, codex);
     let title = conversation
         .title
         .as_deref()
@@ -1412,18 +1425,24 @@ fn meta_row(ui: &mut Ui, name: &str, conversation: &Conversation, updating: bool
     });
 }
 
-fn meta_line(c: &Conversation) -> String {
+fn meta_line(c: &Conversation, codex: bool) -> String {
     let mut parts = vec![format!("{} turns", c.turns.len())];
     parts.extend(c.model.clone());
     parts.extend(c.branch.clone());
     if let (Some(used), Some(model)) = (c.context_tokens(), c.model.as_deref()) {
-        let window = context_window(model);
-        parts.push(format!(
-            "ctx {:.0}k / {:.0}k ({}%)",
-            f64_from(used) / 1000.0,
-            f64_from(window) / 1000.0,
-            used * 100 / window.max(1)
-        ));
+        let used_k = f64_from(used) / 1000.0;
+        if let Some(window) = c
+            .context_limit
+            .or_else(|| (!codex).then(|| context_window(model)))
+        {
+            parts.push(format!(
+                "ctx {used_k:.0}k / {:.0}k ({}%)",
+                f64_from(window) / 1000.0,
+                used.saturating_mul(100) / window.max(1)
+            ));
+        } else {
+            parts.push(format!("ctx {used_k:.0}k"));
+        }
     }
     parts.extend(c.version.as_ref().map(|v| format!("v{v}")));
     if c.start.is_some() && c.end.is_some() {
@@ -1579,7 +1598,11 @@ fn turn_block(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(GAP, 6.0);
-            theme::kicker(ui, &format!("Agent · {}", time_text(turn.end)), p.n600);
+            theme::kicker(
+                ui,
+                &format!("{} · {}", prose.speaker(), time_text(turn.end)),
+                p.n600,
+            );
             if turn.final_text.is_empty() {
                 ui.label(
                     RichText::new("no final response (interrupted or tool-only)")
@@ -1707,7 +1730,7 @@ fn agent_block(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(GAP, 6.0);
-            theme::kicker(ui, &format!("Agent · {when}"), p.n600);
+            theme::kicker(ui, &format!("{} · {when}", prose.speaker()), p.n600);
             scrolls_sideways(ui, salt, |ui| {
                 super::document::markdown_style(ui);
                 clicked = linked_prose(ui, prose, text);
@@ -1721,11 +1744,18 @@ fn agent_block(
 /// What drawing an agent's prose needs: the Markdown cache, and the
 /// file-link cache with the places a relative path resolves against.
 struct Prose<'a> {
+    codex: bool,
     markdown: &'a mut CommonMarkCache,
     links: &'a mut file_refs::Cache,
     record: RecordId,
     root: &'a Path,
     cwd: &'a Path,
+}
+
+impl Prose<'_> {
+    fn speaker(&self) -> &'static str {
+        if self.codex { "Codex" } else { "Agent" }
+    }
 }
 
 /// Draw `text` with the file paths it names as links, scanning it the

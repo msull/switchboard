@@ -388,6 +388,18 @@ function entryMark(s) {
   };
 }
 
+/** Codex starts with a pane until it writes its first rollout. Its
+ * active turn can grow without a hook or a change to the card. */
+function conversationRead(session, previous) {
+  if (session.kind === 'codex') {
+    if (!session.resume_id) return 'pane';
+    if (session.card === 'working') return 'read';
+  } else if (session.kind !== 'claude') {
+    return 'pane';
+  }
+  return previous && previous.key === entryMark(session).key ? 'keep' : 'read';
+}
+
 /**
  * Whether the entry crossed a turn's boundary between two marks: its
  * card or its last stop changed. False when either mark is unknown.
@@ -1604,6 +1616,7 @@ if (typeof module !== 'undefined' && module.exports) {
     conversationQuery,
     mergeTurns,
     entryMark,
+    conversationRead,
     turnBoundary,
     earlierBefore,
     afterSend,
@@ -2199,12 +2212,9 @@ if (typeof document !== 'undefined') {
     // wait fired moves the items and not this entry.
     await loadItems(id);
     if (state.open !== id) return null;
-    if (s.kind === 'claude') {
-      // Another session's print moves the list but not this entry; the
-      // conversation it was read against is still the one drawn.
-      if (state.readMark && state.readMark.key === entryMark(s).key) return null;
-      return readLatest(id, s);
-    }
+    const conversation = conversationRead(s, state.readMark);
+    if (conversation === 'keep') return null;
+    if (conversation === 'read') return readLatest(id, s);
     if (hasRuns(s)) return loadRuns(id, s, {});
     $('runs').hidden = true;
     return readScreen(id);

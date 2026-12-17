@@ -147,7 +147,7 @@ public struct CardWindowView: View {
     /// One side's pane: whatever that side holds, at the size drawn for
     /// it, scaled with the window and by the user's size for the side.
     private func slotPane(_ item: UnifiedSession, content: Binding<SidePane?>, factor: Double) -> some View {
-        let files = item.session.kind == .claude
+        let files = item.session.kind == .claude || item.session.kind == .codex
         let agent = ItemBoard.agent(cwd: item.session.cwd)
         // A session with no files list, or no items, has the chooser
         // where they would be.

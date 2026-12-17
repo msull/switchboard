@@ -1,0 +1,451 @@
+//! A Codex rollout contains both model input and the conversation shown
+//! to the owner. Read human and agent messages from the display events.
+//! Raw model messages duplicate them and may also contain instructions,
+//! injected context and images. Only read tool activity from that stream.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+
+use super::{
+    ActivityKind, Conversation, DETAIL_CAP, HashMap, Path, SystemTime, ToolDetail, Turn, Usage,
+    Value, activity, cap, num, parse_time, short, str_field,
+};
+
+pub(super) fn read(
+    path: &Path,
+    rollout_id: &str,
+    mask: &dyn Fn(&str) -> String,
+) -> Result<Conversation, String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    let mut rollout = Rollout::default();
+    // Read one line at a time. Base64 images and tool results can dwarf
+    // the actual conversation. A partial UTF-8 tail is normal during a write.
+    loop {
+        bytes.clear();
+        if reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let payload = &row["payload"];
+        let at = str_field(&row, "timestamp").and_then(parse_time);
+        rollout.chat.start = rollout.chat.start.or(at);
+        rollout.chat.end = at.or(rollout.chat.end);
+        match str_field(&row, "type") {
+            Some("session_meta") => {
+                if str_field(payload, "session_id")
+                    .or_else(|| str_field(payload, "id"))
+                    .is_some_and(|id| id != rollout_id)
+                {
+                    return Err("Codex rollout belongs to another session".into());
+                }
+                rollout.chat.version = str_field(payload, "cli_version").map(mask);
+                rollout.chat.branch = str_field(&payload["git"], "branch").map(mask);
+            }
+            Some("turn_context") => {
+                if let Some(model) = str_field(payload, "model").map(mask)
+                    && rollout.chat.model.as_ref() != Some(&model)
+                {
+                    rollout.chat.model = Some(model);
+                    rollout.chat.last_usage = None;
+                }
+            }
+            Some("event_msg") => rollout.event(payload, at, mask),
+            Some("response_item") => rollout.tool(payload, at, mask),
+            _ => {}
+        }
+    }
+    Ok(rollout.chat)
+}
+
+#[derive(Default)]
+struct Rollout {
+    chat: Conversation,
+    /// A call may finish after another call, or a steering prompt.
+    calls: HashMap<String, (usize, usize)>,
+}
+
+impl Rollout {
+    fn event(&mut self, p: &Value, at: Option<SystemTime>, mask: &dyn Fn(&str) -> String) {
+        match str_field(p, "type").unwrap_or_default() {
+            "user_message" => self.prompt(mask(str_field(p, "message").unwrap_or_default()), at),
+            "agent_message" => {
+                self.answer(p, mask(str_field(p, "message").unwrap_or_default()), at);
+            }
+            "item_completed" => {
+                let item = &p["item"];
+                match str_field(item, "type").unwrap_or_default() {
+                    "UserMessage" | "user_message" => self.prompt(mask(&content(item)), at),
+                    "AgentMessage" | "agent_message" => self.answer(item, mask(&content(item)), at),
+                    _ => {}
+                }
+            }
+            "task_complete" | "turn_complete" => {
+                if let Some(turn) = self.chat.turns.last_mut() {
+                    turn.end = at.or(turn.end);
+                    if let Some(answer) =
+                        str_field(p, "last_agent_message").filter(|s| !s.is_empty())
+                        && turn.final_text.is_empty()
+                    {
+                        let answer = mask(answer);
+                        if turn.activity.last().and_then(|a| a.text.as_ref()) == Some(&answer) {
+                            turn.activity.pop();
+                        } else {
+                            turn.assistant_msgs += 1;
+                        }
+                        turn.final_text = answer;
+                    }
+                }
+                self.calls.clear();
+            }
+            "turn_aborted" => {
+                if let Some(turn) = self.chat.turns.last_mut() {
+                    turn.end = at.or(turn.end);
+                    turn.activity.push(activity(
+                        ActivityKind::System,
+                        "Turn interrupted".into(),
+                        at,
+                    ));
+                }
+                self.calls.clear();
+            }
+            "thread_rolled_back" => {
+                let n = usize::try_from(num(p, "num_turns")).unwrap_or(usize::MAX);
+                self.chat
+                    .turns
+                    .truncate(self.chat.turns.len().saturating_sub(n));
+                self.calls.clear();
+                self.chat.last_usage = None;
+            }
+            "token_count" => self.usage(&p["info"]),
+            "task_started" | "turn_started" => {
+                self.chat.context_limit = budget(p).or(self.chat.context_limit);
+            }
+            _ => {}
+        }
+    }
+
+    fn prompt(&mut self, text: String, at: Option<SystemTime>) {
+        self.chat.turns.push(Turn {
+            n: self.chat.turns.len() + 1,
+            at,
+            user: if text.trim().is_empty() {
+                "[Attachment]".into()
+            } else {
+                text
+            },
+            ..Turn::default()
+        });
+    }
+
+    fn answer(&mut self, p: &Value, text: String, at: Option<SystemTime>) {
+        let Some(turn) = self.chat.turns.last_mut() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        turn.assistant_msgs += 1;
+        demote_answer(turn);
+        turn.end = at.or(turn.end);
+        if p["phase"] == "commentary" {
+            note(turn, text, at);
+        } else {
+            turn.final_text = text;
+        }
+    }
+
+    // The totals are cumulative snapshots, including repeated snapshots
+    // on rate limit updates. Cached input is a subset of input in Codex.
+    fn usage(&mut self, info: &Value) {
+        self.chat.context_limit = budget(info).or(self.chat.context_limit);
+        if let Some(last) = info.get("last_token_usage").filter(|v| v.is_object()) {
+            self.chat.last_usage = Some(tokens(last));
+        }
+        let Some(total) = info.get("total_token_usage").filter(|v| v.is_object()) else {
+            return;
+        };
+        let now = tokens(total);
+        let old = self.chat.usage;
+        if let Some(model) = &self.chat.model {
+            *self.chat.models.entry(model.clone()).or_default() += Usage {
+                input: now.input.saturating_sub(old.input),
+                cache_read: now.cache_read.saturating_sub(old.cache_read),
+                output: now.output.saturating_sub(old.output),
+                cache_create: 0,
+            };
+        }
+        self.chat.usage = now;
+    }
+
+    fn tool(&mut self, p: &Value, at: Option<SystemTime>, mask: &dyn Fn(&str) -> String) {
+        let kind = str_field(p, "type").unwrap_or_default();
+        let id = str_field(p, "call_id");
+        if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+            if let Some((t, i)) = id.and_then(|id| self.calls.remove(id)) {
+                attach_result(&mut self.chat.turns[t], i, p, mask);
+            }
+            return;
+        }
+        let n = self.chat.turns.len();
+        let Some(turn) = self.chat.turns.last_mut() else {
+            return;
+        };
+        let (name, input) = match kind {
+            "function_call" => (
+                str_field(p, "name").unwrap_or("Tool"),
+                str_field(p, "arguments").unwrap_or_default().to_owned(),
+            ),
+            "custom_tool_call" => (
+                str_field(p, "name").unwrap_or("Tool"),
+                str_field(p, "input").unwrap_or_default().to_owned(),
+            ),
+            "web_search_call" => ("Web search", p["action"].to_string()),
+            _ => return,
+        };
+        demote_answer(turn);
+        let input = mask(&input);
+        let name = mask(name);
+        let args = serde_json::from_str::<Value>(&input).unwrap_or_default();
+        let summary = str_field(&args, "cmd")
+            .or_else(|| str_field(&args, "query"))
+            .or_else(|| {
+                input
+                    .lines()
+                    .find_map(|line| line.strip_prefix("*** Update File: "))
+            })
+            .unwrap_or(&input);
+        let mut row = activity(
+            ActivityKind::Tool,
+            format!("{name}  {}", short(summary, 120)),
+            at,
+        );
+        row.detail = Some(ToolDetail {
+            name,
+            input: cap(&input, DETAIL_CAP),
+            result: String::new(),
+            path: None,
+        });
+        if let Some(id) = id {
+            self.calls
+                .insert(id.to_owned(), (n - 1, turn.activity.len()));
+        }
+        turn.activity.push(row);
+        turn.tools += 1;
+    }
+}
+
+fn budget(p: &Value) -> Option<u64> {
+    p["model_context_window"].as_u64().filter(|n| *n > 0)
+}
+
+fn tokens(v: &Value) -> Usage {
+    let input = num(v, "input_tokens");
+    let cached = num(v, "cached_input_tokens").min(input);
+    Usage {
+        input: input - cached,
+        output: num(v, "output_tokens"),
+        cache_read: cached,
+        cache_create: 0,
+    }
+}
+
+fn content(item: &Value) -> String {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| str_field(part, "text"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn note(turn: &mut Turn, text: String, at: Option<SystemTime>) {
+    let mut row = activity(ActivityKind::Text, short(&text, 140), at);
+    row.text = Some(text);
+    turn.activity.push(row);
+}
+
+fn demote_answer(turn: &mut Turn) {
+    if !turn.final_text.is_empty() {
+        let text = std::mem::take(&mut turn.final_text);
+        note(turn, text, turn.end);
+    }
+}
+
+fn attach_result(turn: &mut Turn, index: usize, p: &Value, mask: &dyn Fn(&str) -> String) {
+    let out = &p["output"];
+    let text = match out {
+        Value::String(s) => mask(s),
+        Value::Array(_) => mask(
+            &out.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| str_field(part, "text"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => mask(&out.to_string()),
+    };
+    let parsed = serde_json::from_str::<Value>(&text).unwrap_or_default();
+    let status = parsed["metadata"]["exit_code"].as_i64().or_else(|| {
+        text.lines().take(6).find_map(|l| {
+            l.strip_prefix("Process exited with code ")?
+                .parse::<i64>()
+                .ok()
+        })
+    });
+    let row = &mut turn.activity[index];
+    row.error =
+        status.is_some_and(|code| code != 0) || text.starts_with("apply_patch verification failed");
+    turn.errors += usize::from(row.error);
+    if let Some(detail) = &mut row.detail {
+        // Custom tools wrap the readable result in a JSON envelope.
+        let body = if parsed["metadata"].is_object() {
+            str_field(&parsed, "output").unwrap_or(&text)
+        } else {
+            &text
+        };
+        detail.result = cap(&mask(body), DETAIL_CAP);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+    use crate::adapters::transcript::AgentTranscripts;
+    use crate::core::{ResumeHandle, file_refs};
+    use crate::ports::transcript::TranscriptReader;
+
+    fn handle(path: &Path) -> ResumeHandle {
+        ResumeHandle::Codex {
+            rollout_id: "ops-thread".into(),
+            transcript: Some(path.into()),
+        }
+    }
+
+    #[test]
+    fn reads_messages_once_and_joins_parallel_tools_and_edits() {
+        let h = handle(Path::new("tests/fixtures/codex-small.jsonl"));
+        let c = AgentTranscripts.read(&h).unwrap();
+        assert_eq!(AgentTranscripts.read_standing(&h).unwrap(), c);
+        assert_eq!(c.turns.len(), 2);
+        assert!(!format!("{c:?}").contains("INTERNAL ONLY"));
+        let first = &c.turns[0];
+        assert_eq!(first.assistant_msgs, 2);
+        assert_eq!(first.tools, 3);
+        assert_eq!(first.errors, 0);
+        assert_eq!(first.activity[0].kind, ActivityKind::Text);
+        let a = first.activity[1].detail.as_ref().unwrap();
+        let b = first.activity[2].detail.as_ref().unwrap();
+        assert!(a.result.contains("18 passed"));
+        assert!(b.result.contains("## main"));
+        assert!(first.final_text.starts_with("All 18"));
+        assert_eq!(c.turns[1].user, "What still needs my attention?");
+        assert!(c.turns[1].final_text.contains("**D1**"));
+        assert_eq!(c.context_tokens(), Some(28_000));
+        assert_eq!(c.context_limit, Some(272_000));
+        assert_eq!(c.usage.input, 28_000);
+        assert_eq!(c.usage.cache_read, 45_000);
+        assert_eq!(c.models["gpt-5-codex"], c.usage);
+        assert_eq!(
+            file_refs::written_files(&c, Path::new("/project")),
+            vec![Path::new("/project/handoff.md")]
+        );
+        assert!(AgentTranscripts.clone_all(&h).is_err());
+    }
+
+    #[test]
+    fn reads_through_an_incomplete_tail_and_observes_the_next_write() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"go"}}
+"#,
+        )
+        .unwrap();
+        file.write_all(br#"{"type":"event_msg","payload":{"type":"agent_message","message":""#)
+            .unwrap();
+        file.write_all(b"\xc3").unwrap();
+        let h = handle(file.path());
+        let first = AgentTranscripts.version(&h).unwrap();
+        let c = AgentTranscripts.read(&h).unwrap();
+        assert!(c.turns[0].final_text.is_empty());
+        file.write_all(b"\xa9\"}}\n").unwrap();
+        assert_ne!(AgentTranscripts.version(&h).unwrap(), first);
+        let c = AgentTranscripts.read(&h).unwrap();
+        assert_eq!(c.turns[0].final_text, "é");
+    }
+
+    #[test]
+    fn masks_before_truncation_and_never_shows_private_context() {
+        use serde_json::json;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let long = format!("{}private-value", "z".repeat(DETAIL_CAP - 8));
+        for row in [
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"private-value"}}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call","call_id":"a","name":"read","arguments":long
+            }}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call_output","call_id":"a","output":long
+            }}),
+            json!({"type":"event_msg","payload":{
+                "type":"agent_message","message":"private-value"
+            }}),
+        ] {
+            writeln!(file, "{row}").unwrap();
+        }
+        let h = handle(file.path());
+        let c = AgentTranscripts
+            .read_standing_masked(&h, &|s| s.replace("private-value", "***"))
+            .unwrap();
+        assert_eq!(c.turns[0].user, "***");
+        assert_eq!(c.turns[0].final_text, "***");
+        assert!(!format!("{c:?}").contains("private"));
+    }
+
+    #[test]
+    fn failure_rollback_and_repeated_usage_snapshots() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"one"}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"bad","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"bad","output":"Process exited with code 1\nOutput:failed"}}
+{"type":"event_msg","payload":{"type":"turn_aborted"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"removed"}}
+{"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}
+{"type":"turn_context","payload":{"model":"first"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"retry"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":15}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":15}}}}
+{"type":"turn_context","payload":{"model":"second"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":20}}}}
+{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"done"}}
+"#,
+        )
+        .unwrap();
+        let c = AgentTranscripts.read(&handle(file.path())).unwrap();
+        assert_eq!(c.turns.len(), 2);
+        assert_eq!(c.turns[0].errors, 1);
+        assert_eq!(c.turns[1].user, "retry");
+        assert_eq!(c.turns[1].final_text, "done");
+        assert_eq!(c.usage.output, 20);
+        assert_eq!(c.models["first"].output, 15);
+        assert_eq!(c.models["second"].output, 5);
+    }
+
+    #[test]
+    fn refuses_a_rollout_bound_to_another_id() {
+        let path = Path::new("tests/fixtures/codex-small.jsonl");
+        assert!(read(path, "other", &str::to_owned).is_err());
+    }
+}

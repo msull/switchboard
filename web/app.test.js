@@ -1000,3 +1000,14 @@ test('a reload of 61 requests refused partway finishes by itself', async () => {
   assert.ok(shared.refusedAt.length >= 2 && shared.done !== null, JSON.stringify(shared));
   assert.strictEqual(shared.slowed, false);
 });
+
+test('Codex moves from pane to conversation and a live rollout can grow without a hook', () => {
+  const entry = { kind: 'codex', card: 'working' };
+  assert.strictEqual(page.conversationRead(entry, null), 'pane');
+  entry.resume_id = 'thread';
+  assert.strictEqual(page.conversationRead(entry, page.entryMark(entry)), 'read');
+  const idle = { ...entry, card: 'idle' };
+  assert.strictEqual(page.conversationRead(idle, page.entryMark(entry)), 'read');
+  assert.strictEqual(page.conversationRead(idle, page.entryMark(idle)), 'keep');
+  assert.strictEqual(page.conversationRead({ ...entry, kind: 'shell' }, null), 'pane');
+});

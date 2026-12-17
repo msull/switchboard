@@ -15,7 +15,9 @@ use egui::{Button, RichText, Sense, Ui, vec2};
 
 use super::{DrawCtx, GAP, theme};
 use crate::core::items::{self, BoardItem, Item, ItemState, OWN_CHOICE};
-use crate::core::{AppAction, PaneHolder, PinTarget, SetId};
+use crate::core::{
+    AgentKind, AppAction, PaneHolder, PinTarget, SessionKind, SessionRecord, SetId, SetLayout,
+};
 
 /// Room kept under the scrolling list for the card's footer: the
 /// message box's two rows and the buttons.
@@ -72,7 +74,15 @@ pub(super) fn items_view(
     let p = theme::palette(ui);
     let target = PinTarget::StandingItems(agent.to_owned());
     let present = cx.core.standing_items(agent).is_some();
-    let board = cx.core.item_board(agent, SystemTime::now(), day_start());
+    let mut board = cx.core.item_board(agent, SystemTime::now(), day_start());
+    let codex = cx
+        .core
+        .standing_record_named(agent)
+        .and_then(|id| cx.core.session(id))
+        .filter(|r| r.kind == SessionKind::Agent(AgentKind::Codex));
+    if codex.is_some() {
+        allow_local_drafts(&mut board);
+    }
     let staged = board.staged_answers(agent, &mut cx.state.item_staged, &mut cx.state.item_own);
     let message_key = items::agent_key(agent);
     theme::surface(ui)
@@ -88,19 +98,7 @@ pub(super) fn items_view(
                     if super::working_set::set_menu(cx, ui, &target) { ui.close(); }
                 });
             }
-            let filter = ui.make_persistent_id(("items-focus", agent));
-            let mut focus = ui.data(|data| data.get_temp::<bool>(filter).unwrap_or_default());
-            if present {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().button_padding.x = 7.0;
-                    for (label, on) in [("All items", false), ("Needs you", true)] {
-                        if theme::tab(ui, label, focus == on).clicked() {
-                            focus = on;
-                            ui.data_mut(|data| data.insert_temp(filter, on));
-                        }
-                    }
-                });
-            }
+            let focus = present && needs_you_only(ui, agent);
             let body_height = (ui.available_height() - FOOTER_HEIGHT).max(MIN_BODY_HEIGHT);
             egui::ScrollArea::vertical()
                 .id_salt(("items-card", agent, focus))
@@ -141,7 +139,11 @@ pub(super) fn items_view(
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().button_padding = vec2(8.0, 4.0);
-                    send_button(cx, ui, agent, staged, &message_key);
+                    if let Some(record) = codex {
+                        draft_button(cx, ui, holder, record, agent, &staged);
+                    } else {
+                        send_button(cx, ui, agent, staged, &message_key);
+                    }
                     if let PaneHolder::Set(set) = holder
                         && take_off
                         && theme::ghost_muted(ui, "Take off")
@@ -154,9 +156,113 @@ pub(super) fn items_view(
                         });
                     }
                 });
-                message_box(cx, ui, &message_key, board.message_disabled);
+                if codex.is_some() {
+                    ui.label(theme::meta_text(
+                        ui,
+                        "Review in chat before sending. Codex records your choices.",
+                    ));
+                } else {
+                    message_box(cx, ui, &message_key, board.message_disabled);
+                }
             });
         });
+}
+
+fn needs_you_only(ui: &mut Ui, agent: &str) -> bool {
+    let filter = ui.make_persistent_id(("items-focus", agent));
+    let mut focus = ui.data(|data| data.get_temp::<bool>(filter).unwrap_or_default());
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().button_padding.x = 7.0;
+        for (label, on) in [("All items", false), ("Needs you", true)] {
+            if theme::tab(ui, label, focus == on).clicked() {
+                focus = on;
+                ui.data_mut(|data| data.insert_temp(filter, on));
+            }
+        }
+    });
+
+    focus
+}
+
+/// This board can compose text locally even when direct delivery is
+/// disabled. The core and remote board retain their normal send gates.
+fn allow_local_drafts(board: &mut items::ItemBoard) {
+    for row in &mut board.needs_you {
+        for option in &mut row.options {
+            option.disabled = None;
+        }
+        if let Some(other) = &mut row.other {
+            other.disabled = None;
+        }
+    }
+}
+
+/// Move only completed choices into the agent's normal editable draft.
+/// This must never type into a pane or record an answer on its own.
+fn draft_button(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    holder: PaneHolder,
+    record: &SessionRecord,
+    agent: &str,
+    staged: &items::StagedSend,
+) {
+    let reply = items::HeldSend {
+        words: items::typed_batch(&staged.answers),
+        own: staged
+            .own
+            .iter()
+            .map(|(key, text)| items::typed_own(key, text))
+            .collect(),
+        messages: Vec::new(),
+    }
+    .text();
+    let id = record.id;
+    let enabled = !reply.is_empty() && cx.core.is_running(id) && !cx.state.sending.contains(&id);
+    let button = ui
+        .add_enabled_ui(enabled, |ui| theme::primary(ui, "Draft in Codex"))
+        .inner;
+    if !button
+        .on_hover_text(&reply)
+        .on_disabled_hover_text("Select an answer for a running Codex agent to draft a reply.")
+        .clicked()
+    {
+        return;
+    }
+
+    let append = |draft: &mut String| {
+        if !draft.is_empty() && !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        draft.push_str(&reply);
+    };
+    if cx.core.settings().prompt_box {
+        let editor = super::prompt_box::ensure_editor(cx.core, cx.services, cx.state, record);
+        let mut text = editor.core().doc().rendered();
+        append(&mut text);
+        editor.set_text(&text);
+    } else {
+        append(cx.state.input_drafts.entry(id).or_default());
+    }
+    for (key, _) in staged.answers.iter().chain(&staged.own) {
+        let choice = (agent.to_owned(), key.clone());
+        cx.state.item_staged.remove(&choice);
+        cx.state.item_own.remove(&choice);
+    }
+    let visible = match holder {
+        PaneHolder::Session(main) => main == id,
+        PaneHolder::Set(set) => {
+            cx.core
+                .working_set(set)
+                .is_some_and(|s| s.layout == SetLayout::Carousel)
+                && cx.core.active_card(set) == Some(PinTarget::Session(id))
+        }
+    };
+    if !visible {
+        cx.dispatch(AppAction::ShowSession(id));
+    }
+    cx.state.focus_message = Some(id);
 }
 
 /// The Send button: its label counts what goes, and it is disabled for

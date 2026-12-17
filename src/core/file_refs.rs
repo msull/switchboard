@@ -263,6 +263,26 @@ pub fn written_files(conversation: &Conversation, cwd: &std::path::Path) -> Vec<
             let Some(detail) = &activity.detail else {
                 continue;
             };
+            // Codex reports all successful writes together. Use the result,
+            // never the proposed patch, which can be rejected or interrupted.
+            if detail.name == "apply_patch"
+                && !activity.error
+                && let Some(files) = detail
+                    .result
+                    .strip_prefix("Success. Updated the following files:\n")
+            {
+                for file in files.lines().filter_map(|s| {
+                    s.strip_prefix("M ")
+                        .or_else(|| s.strip_prefix("A "))
+                        .or_else(|| s.strip_prefix("D "))
+                }) {
+                    let path = cwd.join(file);
+                    if !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+                continue;
+            }
             if activity.error || !WRITING_TOOLS.contains(&detail.name.as_str()) {
                 continue;
             }

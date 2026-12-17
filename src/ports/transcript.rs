@@ -34,6 +34,8 @@ pub struct Conversation {
     /// Usage of the last main-chain message: what the model currently
     /// holds in context, as opposed to the running total in `usage`.
     pub last_usage: Option<Usage>,
+    /// Model context budget reported by the provider, when available.
+    pub context_limit: Option<u64>,
 }
 
 impl Conversation {

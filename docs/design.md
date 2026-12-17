@@ -5834,8 +5834,8 @@ edit it except through the helper.
   prompt, where a paste of more than three lines is marked as pasted.
   The base text tells a Claude Code agent that an `other:` line answers
   that item only, already recorded, and that `Owner message: ` starts a
-  message to it that answers nothing. Codex gets neither form: its
-  `other` and message box are disabled with the reason its options give.
+  message to it that answers nothing. Codex has no direct board send. Desktop drafts are
+  described under Codex conversations below.
   `tests/live.rs`'s `items_typed_send_live` passed (2026-12-07, Claude
   Code 2.1.339, haiku): one `send_typed` of an option answer, an
   own-words answer with a comma and a message with a blank line and
@@ -5862,7 +5862,7 @@ Known gaps:
   session in auto mode, so the run does not separate the allow rule
   from auto mode; a pane in the default permission mode is not
   measured.
-- Codex shows its options only as text in its own reply.
+- Codex now also offers desktop drafts (see Codex conversations below).
 - A crash between a Send's save and the keys reaching the pane keeps the
   answers recorded but never typed; the agent sees them on its next
   `list`. A held send is not on the record either, so a restart drops it
@@ -7726,6 +7726,35 @@ Known gaps:
 - Whether Safari opens the socket to a host whose certificate was accepted
   by hand is not settled. Without it the page polls every 3 s under the
   same gap and hold.
+
+## Codex conversations and standing agents (2026-12-16)
+
+The existing Codex discovery step binds a session to its rollout.
+It honors `CODEX_HOME`, skips subagent metadata and resolves a missing
+transcript path on resume. The transcript adapter checks the metadata id
+when present and uses the same versioned cache for both providers.
+The terminal remains accessible during setup and when approval is needed.
+
+The reader takes display messages from `event_msg`, including completed
+message items. Raw model input may include instructions, injected files
+or a second copy of the user's text. Only tool activity comes from
+`response_item`. Calls and results join by call id even across steering
+messages. Successful patch results supply the files list. The reader
+masks text before capping tool details, skips an incomplete line during
+a write and removes rolled-back turns. Each cumulative token snapshot
+replaces the total. Cached input is already part of Codex input, and
+the most recent usage plus the reported model window drive the desktop
+context indicator.
+
+The rail creates a standing agent through `NewStanding` and opens its
+Items pane. For Codex, choices on the desktop board build an editable
+reply in the agent's composer. This works in a session or the active
+carousel card. From a separate board the action opens the session.
+Drafting never types into the terminal or changes the saved answers.
+The owner sends the message and the agent records the decisions with
+`switchboard-item`. The automatic delivery and remote control rules
+still require Claude Code. The read-only transcript provides no signal
+that the terminal is ready for input.
 
 ## Open questions
 

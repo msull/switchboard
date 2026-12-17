@@ -2264,6 +2264,7 @@ fn two_turns() -> Conversation {
                 ..Usage::default()
             },
         )]),
+        context_limit: None,
         last_usage: Some(Usage {
             input: 4_000,
             output: 12,
@@ -3642,6 +3643,7 @@ fn wrapping_conversation(title: Option<&str>) -> Conversation {
             ("claude-fable-5-1".to_owned(), usage),
             ("claude-haiku-5-5".to_owned(), usage),
         ]),
+        context_limit: None,
         last_usage: Some(Usage {
             input: 81_000,
             ..Usage::default()
@@ -9551,12 +9553,19 @@ fn due_wait(key: &str, due: &str, next: &str) -> switchboard_control::ItemCall {
 /// need the owner (a question, a to-do), one answered, one waiting past
 /// its due time, and one closed today.
 fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboard::core::SetId) {
+    agent_items_harness(running, AgentKind::ClaudeCode)
+}
+
+fn agent_items_harness(
+    running: bool,
+    kind: AgentKind,
+) -> (Harness<'static, SwitchboardApp>, switchboard::core::SetId) {
     use switchboard::core::items::{ItemStore, apply};
     use switchboard_control::{ItemCall, ItemOptionView};
     let (mut harness, _) = harness_sized(fakes::services(), egui::vec2(1400.0, 1100.0));
     let mut p = project("Standing agents", at(100));
     p.root = PathBuf::from(fakes::FakeStanding::ROOT);
-    let mut r = record(p.id, "ops", SessionKind::Agent(AgentKind::ClaudeCode), 0);
+    let mut r = record(p.id, "ops", SessionKind::Agent(kind), 0);
     r.cwd = PathBuf::from(fakes::FakeStanding::ROOT).join("ops");
     r.standing = Some(switchboard::core::Standing::default());
     r.activity = switchboard::core::Activity::Working;
@@ -9568,7 +9577,7 @@ fn items_harness(running: bool) -> (Harness<'static, SwitchboardApp>, switchboar
             id: HostId(id.host_name()),
             liveness: Liveness::Running {
                 pid: 42,
-                command: "claude".into(),
+                command: kind.label().into(),
             },
             cwd: None,
             last_activity: None,
@@ -13117,4 +13126,130 @@ fn dispatch_console_is_separate_from_the_queue_and_preserves_filters() {
     click(&mut h, "Tickets");
     assert_eq!(h.state().ui_state.dispatch_listing.text, "roster");
     h.get_by_label("#9 Roster import");
+}
+
+#[test]
+fn codex_standing_board_drafts_into_chat_without_submitting_or_overwriting() {
+    let (mut h, _) = agent_items_harness(true, AgentKind::Codex);
+    plain_message_box(&mut h);
+    let id = h.state().core().standing_record_named("ops").unwrap();
+    h.state_mut()
+        .ui_state
+        .input_drafts
+        .insert(id, "Keep the release notes.".into());
+    click_in_list(&mut h, "done");
+    click_in_list(&mut h, "merge (recommended)");
+    click(&mut h, "Draft in Codex");
+    assert_eq!(h.state().core().view(), View::Session(id));
+    assert_eq!(
+        draft(&h, id).as_deref(),
+        Some("Keep the release notes.\nd1 merge, d2 done")
+    );
+    assert!(sent_items(&h).is_empty());
+    assert!(
+        !actions(&h)
+            .iter()
+            .any(|a| matches!(a, AppAction::SendMessage { .. }))
+    );
+    let board = h.state().core().standing_items("ops").unwrap();
+    assert!(board.items[0].answer.is_none());
+}
+
+#[test]
+fn codex_standing_session_reads_the_rollout_and_drafts_in_the_open_editor() {
+    use switchboard::adapters::transcript::AgentTranscripts;
+
+    let (mut h, _) = agent_items_harness(true, AgentKind::Codex);
+    let id = h.state().core().standing_record_named("ops").unwrap();
+    let handle = ResumeHandle::Codex {
+        rollout_id: "ops-thread".into(),
+        transcript: Some(PathBuf::from("tests/fixtures/codex-small.jsonl")),
+    };
+    h.state_mut()
+        .conversations
+        .seed(id, AgentTranscripts.read_standing(&handle).unwrap());
+    showing(&mut h, View::Session(id));
+    h.get_by_label("What still needs my attention?");
+    h.get_by_label_contains("ctx 28k / 272k (10%)");
+    h.get_by_label("All 18 importer tests passed. I updated the handoff.");
+    assert!(h.query_by_label_contains("INTERNAL ONLY").is_none());
+    click(&mut h, "Items · 2");
+    h.run_steps(3);
+    click(&mut h, "hold");
+    click(&mut h, "Draft in Codex");
+    assert_eq!(
+        h.state().ui_state.prompt_boxes.editors[&id]
+            .core()
+            .doc()
+            .rendered(),
+        "d1 hold"
+    );
+    assert!(sent_items(&h).is_empty());
+}
+
+#[test]
+fn create_a_codex_standing_agent_from_the_rail_with_its_items_open() {
+    let (mut h, _) = harness();
+    click(&mut h, "+ Standing agent");
+    h.run_steps(3);
+    assert!(h.get_by_label("Start agent").accesskit_node().is_disabled());
+    type_into(&mut h, "Agent name", "release-desk");
+    type_into(&mut h, "Instructions (optional)", "Check the release.");
+    click(&mut h, "Start agent");
+    h.run_steps(3);
+    assert!(actions(&h).contains(&AppAction::NewStanding {
+        name: "release-desk".into(),
+        agent: AgentKind::Codex,
+        instructions: Some("Check the release.".into()),
+        launch_flags: vec![],
+        remote_control: false,
+    }));
+    let core = h.state().core();
+    let id = core.standing_record_named("release-desk").unwrap();
+    assert_eq!(core.view(), View::Session(id));
+    let panes = core.views().session_panes_of(id).unwrap();
+    assert!(panes.right.open);
+    assert_eq!(
+        panes.right.content,
+        Some(switchboard::core::PaneContent::Items("release-desk".into()))
+    );
+}
+
+#[test]
+fn codex_session_reads_from_disk_after_a_poll_and_on_append() {
+    use std::io::Write;
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(include_bytes!("fixtures/codex-small.jsonl"))
+        .unwrap();
+    let services = Services {
+        transcripts: Arc::new(switchboard::adapters::transcript::AgentTranscripts),
+        ..fakes::services()
+    };
+    let (mut h, ids) = harness_sized(services, egui::vec2(1200.0, 900.0));
+    let core = h.state_mut().core_mut_for_seeding();
+    let mut workspaces = core.workspaces().to_vec();
+    let r = workspaces
+        .iter_mut()
+        .flat_map(|w| &mut w.sessions)
+        .find(|r| r.id == ids.agent)
+        .unwrap();
+    r.resume = Some(ResumeHandle::Codex {
+        rollout_id: "ops-thread".into(),
+        transcript: Some(file.path().to_owned()),
+    });
+    core.seed(workspaces, vec![]);
+    showing(&mut h, View::Session(ids.agent));
+    h.state_mut().poll_now();
+    h.run_steps(3);
+    h.get_by_label("What still needs my attention?");
+    file.write_all(
+        br#"{"type":"event_msg","payload":{"type":"user_message","message":"One more thing"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"Ready for another question."}}
+"#,
+    )
+    .unwrap();
+    h.state_mut().poll_now();
+    h.run_steps(3);
+    h.get_by_label("Ready for another question.");
 }

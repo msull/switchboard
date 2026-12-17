@@ -125,6 +125,7 @@ pub struct UiState {
     pub markdown: egui_commonmark::CommonMarkCache,
     pub add_project: Option<AddProjectDraft>,
     pub new_session: Option<NewSessionDraft>,
+    new_standing: Option<dialogs::StandingDraft>,
     /// Notes text being edited in the session view, with its record.
     pub notes_draft: Option<(RecordId, String)>,
     /// A session name being edited in the session header.
@@ -420,6 +421,7 @@ impl Default for UiState {
             document_scrolled: None,
             add_project: None,
             new_session: None,
+            new_standing: None,
             notes_draft: None,
             rename_draft: None,
             dispatch_console_draft: String::new(),
@@ -564,7 +566,27 @@ pub fn draw(app: &mut SwitchboardApp, ui: &mut Ui) {
         app.set_view_columns(columns);
     }
     for action in actions {
+        // Only a creation from this window should navigate. The core
+        // also creates standing agents for scripts and remote devices.
+        let created = match &action {
+            AppAction::NewStanding { name, .. }
+                if app.core().standing_record_named(name).is_none() =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        };
         app.dispatch(action);
+        if let Some(name) = created
+            && let Some(record) = app.core().standing_record_named(&name)
+        {
+            app.dispatch(AppAction::ShowSession(record));
+            app.dispatch(AppAction::SetSessionPaneContent {
+                record,
+                slot: crate::core::PaneSlot::Right,
+                content: Some(crate::core::PaneContent::Items(name)),
+            });
+        }
     }
     app.send_editor_prompts();
 }
@@ -879,6 +901,7 @@ fn side_tab_keys(cx: &mut DrawCtx<'_>, ctx: &egui::Context, session: bool) {
 fn dialog_open(state: &UiState) -> bool {
     state.add_project.is_some()
         || state.new_session.is_some()
+        || state.new_standing.is_some()
         || state.palette.is_some()
         || state.env_dialog.is_some()
         || state.remote_dialog.is_some()
