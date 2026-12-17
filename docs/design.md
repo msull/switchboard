@@ -3682,10 +3682,10 @@ Built so far:
   and the read-model diff.
 - **A1, identity and an authenticated read-only host.** `identity.json`
   holds the server id, the display name, the self-signed certificate
-  (made with `rcgen` on first start) and its SPKI hash, and where the
-  port binds (loopback until the owner allows the local network, port
-  43187 or `SWITCHBOARD_REMOTE_PORT`); the private key is a Keychain
-  item under `remote-key:<server id>`. A certificate whose key is gone
+  (made with `rcgen` on first start, over a P-256 key) and its SPKI
+  hash, and where the port binds (loopback until the owner allows the
+  local network, port 43187 or `SWITCHBOARD_REMOTE_PORT`); the private
+  key is a Keychain item under `remote-key:<server id>`. A certificate whose key is gone
   is remade over a new key under the same id, `devices.json` is cleared
   and the dialog says so; a Keychain error keeps the identity and the
   port does not listen. The item's service and account are logged
@@ -7869,6 +7869,43 @@ Known gaps:
   through.
 - The owner's own clone of a session with `--remote-control=<name>`
   still carries the source's name.
+
+## One crypto provider and a named key type (2026-12-17)
+
+The remote port, the pinned client the app reads paired hosts with and
+`switchboard-mcp` use `rustls` 0.23.48 on `aws-lc-rs`, and `rcgen`
+0.14.12 on the same provider. rustls deprecated its `ring` provider for
+want of post-quantum key exchange, and `ureq` (updates, promptbox)
+compiles `aws-lc-rs` whatever we choose, so one provider is now built
+instead of two. Every place that makes a TLS config still names its
+provider. `Cargo.lock` still lists `ring`, through a weak feature of
+`rustls-webpki`, but nothing compiles it
+(`cargo tree --workspace --target all -e normal,build,dev -i ring`
+prints nothing). `aws-lc-sys` needs a C compiler, not `cmake`.
+
+Measured on the Mac mini (`spikes/20261217-2235-tls-provider`): a clean
+release build goes from about 41.5 s to 48.5 s, `switchboard` and
+`switchboard-mcp` each grow by about 1.5 MB, the other binaries not at
+all.
+
+Key exchange is the provider's default list: X25519MLKEM768, P-384,
+X25519, P-256. No list of our own is kept.
+
+The host key is asked for by name, `PKCS_ECDSA_P256_SHA256`, because
+the headset client hashes a P-256 `SubjectPublicKeyInfo` and no other,
+and rcgen's default moved to P-384 in 0.14.11: left to the default, a
+new host would make a key no installed client can pair with. Teaching
+the client another key type must ship in a client release before any
+host makes such a key. An existing key and `identity.json` load as they
+are, with the same hash, so no pairing is lost; nothing in a record
+changes and no schema moves.
+
+Known gaps:
+
+- The installed headset client and browsers already paired with a host
+  have not been tried against the new build; the Swift CLI, which shares
+  the pinning code, and headless Chromium have.
+- No signed, notarized bundle has been built on this lock.
 
 ## Open questions
 
