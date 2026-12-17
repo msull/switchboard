@@ -1206,7 +1206,23 @@ impl SwitchboardApp {
     /// Ask the read lane for a list; `drain_host_work` applies it.
     fn poll_host(&mut self) {
         let ask_server = self.core.lan_outlived().is_some();
-        self.host_work.list(self.host_gen, ask_server);
+        // Every Codex pane can need the owner, including hidden sets.
+        let dir = scrollback_dir(&self.services.store.data_dir());
+        let logs = self
+            .core
+            .workspaces()
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .filter(|s| s.kind == SessionKind::Agent(AgentKind::Codex))
+            .map(|s| {
+                let path = s.runs.last().map_or_else(
+                    || dir.join(format!("{}.vt", s.id.host_name())),
+                    |run| dir.join(&run.log),
+                );
+                (s.id, path)
+            })
+            .collect();
+        self.host_work.list(self.host_gen, ask_server, logs);
     }
 
     fn host_listed(&mut self, list: Vec<HostStatus>) {
@@ -1239,11 +1255,15 @@ impl SwitchboardApp {
             Done::Listed {
                 generation,
                 result,
+                codex,
                 server,
             } => {
                 match result {
                     Ok(_) if generation != self.host_gen => {
                         log::debug!("dropping a host list older than the last host change");
+                    }
+                    Ok(statuses) if !codex.is_empty() => {
+                        self.dispatch(AppAction::HostObserved { statuses, codex });
                     }
                     Ok(list) => self.host_listed(list),
                     Err(e) => log::warn!("host list failed: {e}"),
@@ -7040,6 +7060,157 @@ mod tests {
             last_activity: None,
             title: None,
         }
+    }
+
+    fn codex_core(waiting_on: Option<String>) -> (crate::core::AppCore, crate::core::RecordId) {
+        let (app, id, _) = app_with_a_pane(&fakes::FakeHost::default());
+        let mut workspaces = app.core.workspaces().to_vec();
+        let record = &mut workspaces[0].sessions[0];
+        record.kind = SessionKind::Agent(crate::core::AgentKind::Codex);
+        record.waiting_on = waiting_on;
+        let mut core = crate::core::AppCore::new();
+        core.seed(workspaces, vec![running(id)]);
+        (core, id)
+    }
+
+    #[test]
+    fn codex_status_drives_cards_counts_and_remote_views_without_hooks() {
+        use crate::core::revision::Fingerprints;
+        use crate::core::{Activity, AppCore, CardState, Clock, CodexStatus};
+        use crate::ports::host::Liveness;
+        let (mut core, id) = codex_core(None);
+        let now = Clock::at(60_000);
+        let mut pane = running(id);
+        pane.last_activity = Some(Clock::at(0).wall);
+        let observe = |core: &mut AppCore, state| {
+            let effects = core.dispatch(
+                AppAction::HostObserved {
+                    statuses: vec![pane.clone()],
+                    codex: [(id, state)].into(),
+                },
+                now,
+            );
+            assert!(effects.is_empty(), "{effects:?}");
+            assert_eq!(core.session(id).unwrap().activity, Activity::Unknown);
+        };
+        observe(&mut core, CodexStatus::Working);
+        assert_eq!(core.card_state(id), CardState::Working);
+        let mut before = Fingerprints::of(&core, now.wall);
+        for (state, reason) in [
+            (CodexStatus::Permission, "Codex needs approval"),
+            (CodexStatus::Question, "Codex has a question"),
+        ] {
+            observe(&mut core, state);
+            assert_eq!(core.card_state(id), CardState::WaitingOnYou);
+            assert!(core.state_text(id).ends_with(reason));
+            assert_eq!(core.waiting_count(), 1);
+            let waiting = core.waiting_views(now.wall);
+            assert_eq!(waiting.len(), 1);
+            assert!(waiting[0].waiting);
+            assert_eq!(waiting[0].waiting_reason.as_deref(), Some(reason));
+            let after = Fingerprints::of(&core, now.wall);
+            assert!(!before.changes(&after).is_empty());
+            before = after;
+        }
+        observe(&mut core, CodexStatus::Working);
+        assert_eq!(core.waiting_count(), 0);
+        assert!(core.waiting_views(now.wall).is_empty());
+        assert_eq!(core.waiting_reason(id), None);
+        core.dispatch(AppAction::HostListed(vec![pane]), now);
+        assert_eq!(core.card_state(id), CardState::Idle);
+        core.dispatch(
+            AppAction::HostObserved {
+                statuses: vec![running(id)],
+                codex: [(id, CodexStatus::Idle)].into(),
+            },
+            now,
+        );
+        assert_eq!(core.card_state(id), CardState::Idle);
+        let mut dead = running(id);
+        dead.liveness = Liveness::Exited { code: Some(1) };
+        core.dispatch(
+            AppAction::HostObserved {
+                statuses: vec![dead],
+                codex: [(id, CodexStatus::Permission)].into(),
+            },
+            now,
+        );
+        assert_eq!(core.card_state(id), CardState::Exited(Some(1)));
+        assert_eq!(core.waiting_reason(id), None);
+        assert_eq!(core.waiting_count(), 0);
+    }
+
+    #[test]
+    fn codex_status_counts_a_prompt_separately_from_a_dispatch_decision() {
+        use crate::core::{CardState, Clock, CodexStatus};
+        let (mut core, id) = codex_core(Some("lanes decision".into()));
+        core.dispatch(
+            AppAction::DispatchStatus(Some(crate::ports::dispatch::Status::default())),
+            Clock::at(2),
+        );
+        for (state, count) in [
+            (CodexStatus::Idle, 0),
+            (CodexStatus::Question, 1),
+            (CodexStatus::Working, 0),
+        ] {
+            core.dispatch(
+                AppAction::HostObserved {
+                    statuses: vec![running(id)],
+                    codex: [(id, state)].into(),
+                },
+                Clock::at(3),
+            );
+            assert_eq!(core.card_state(id), CardState::WaitingOnYou);
+            assert_eq!(core.waiting_count(), count);
+        }
+    }
+
+    #[test]
+    fn codex_status_reaches_the_app_before_rollout_discovery_and_never_writes() {
+        use crate::core::{AgentKind, CardState};
+        use crate::ports::host::PipeStart;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let host = fakes::FakeHost::default();
+        let (mut app, id, _) = app_with_a_pane(&host);
+        let mut workspaces = app.core.workspaces().to_vec();
+        workspaces[0].sessions[0].kind = SessionKind::Agent(AgentKind::Codex);
+        let mut pane = running(id);
+        pane.last_activity = Some(SystemTime::UNIX_EPOCH);
+        app.core_mut_for_seeding()
+            .seed(workspaces, vec![pane.clone()]);
+        let path = app.scrollback_path(&pane.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            b"\x1b]7501;state=blocked:app=codex:kind=question\x1b\\",
+        )
+        .unwrap();
+        let meta = path.metadata().unwrap();
+        host.state().pipes.insert(
+            pane.id.clone(),
+            PipeStart {
+                pid: 1,
+                device: meta.dev(),
+                inode: meta.ino(),
+                offset: 0,
+            },
+        );
+        host.state().statuses = vec![pane];
+        app.poll_host();
+        app.settle_host();
+        assert_eq!(app.core.card_state(id), CardState::WaitingOnYou);
+        assert_eq!(app.core.waiting_count(), 1);
+        assert!(app.core.session(id).unwrap().resume.is_none());
+        host.state().pipes.clear();
+        app.poll_host();
+        app.settle_host();
+        assert_eq!(app.core.card_state(id), CardState::Idle);
+        assert_eq!(app.core.waiting_count(), 0);
+        assert!(host.state().written.is_empty());
+        assert!(host.state().typed.is_empty());
+        assert!(host.state().keys.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A store holding one project with an autostart service, which the

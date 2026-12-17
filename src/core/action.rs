@@ -67,6 +67,36 @@ pub(crate) const TRUST_YES_KEYS: &[u8] = b"\x1b[B\r";
 /// The Escape key, which interrupts an agent's turn.
 pub(super) const ESCAPE: &[u8] = &[0x1b];
 
+/// A live Codex terminal indication. Display only, never a hook or a
+/// persisted part of the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexStatus {
+    Working,
+    Permission,
+    Question,
+    Authentication,
+    Idle,
+}
+
+impl CodexStatus {
+    pub(super) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Permission => Some("Codex needs approval"),
+            Self::Question => Some("Codex has a question"),
+            Self::Authentication => Some("Codex needs sign-in"),
+            Self::Working | Self::Idle => None,
+        }
+    }
+
+    pub(super) fn card(self) -> CardState {
+        match self {
+            Self::Working => CardState::Working,
+            Self::Idle => CardState::Idle,
+            Self::Permission | Self::Question | Self::Authentication => CardState::WaitingOnYou,
+        }
+    }
+}
+
 /// Which screen is showing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
@@ -726,6 +756,11 @@ pub enum AppAction {
     },
     /// Result of one `ProcessHost::list` poll.
     HostListed(Vec<HostStatus>),
+    /// Same poll, with live Codex indications for the listed panes.
+    HostObserved {
+        statuses: Vec<HostStatus>,
+        codex: HashMap<RecordId, CodexStatus>,
+    },
     Events(Vec<SessionEvent>),
     /// The shell read a Claude Code pane that has reported no hook yet:
     /// `seen` says whether it shows Claude's own folder trust prompt.
@@ -1558,9 +1593,10 @@ pub struct AppCore {
     /// this one, so that build reopens where it was left. Cleared once
     /// the user changes space.
     pub(super) saved_space: Option<SpaceId>,
-    /// Agents without hooks (Codex) whose pane has been quiet for a
-    /// while, per the last host poll: shown idle instead of working.
+    /// Quiet Codex panes, a fallback when no explicit status is available.
     pub(super) quiet: Vec<RecordId>,
+    /// Observed on the same poll as liveness, only for live Codex panes.
+    pub(super) codex_status: HashMap<RecordId, CodexStatus>,
     /// Claude Code panes sitting at a prompt of Claude's own before any
     /// hook has run (the folder trust question): the user's turn, though
     /// no event says so. Transient; the shell reports them from the
@@ -1757,8 +1793,14 @@ impl AppCore {
             AppAction::HostUnavailable(reason) => self.host_error = reason,
             // While the server restarts the old panes stay in the
             // snapshot, so the reconcile after it keeps their last output.
-            AppAction::HostListed(_) if self.host_restarting.is_some() => {}
-            AppAction::HostListed(statuses) => self.host_listed(statuses, now, &mut out),
+            AppAction::HostListed(_) | AppAction::HostObserved { .. }
+                if self.host_restarting.is_some() => {}
+            AppAction::HostListed(statuses) => {
+                self.host_listed(statuses, HashMap::new(), now, &mut out);
+            }
+            AppAction::HostObserved { statuses, codex } => {
+                self.host_listed(statuses, codex, now, &mut out);
+            }
             AppAction::RestartHost => self.restart_host(now, &mut out),
             AppAction::HostShutDown { result } => self.host_shut_down(result, now, &mut out),
             AppAction::SetHostRestartUnlock { open } => {
@@ -3143,6 +3185,7 @@ impl AppCore {
         self.in_flight.retain(|f| !gone(f.id));
         self.codex_queue.retain(|r| !gone(*r));
         self.quiet.retain(|r| !gone(*r));
+        self.codex_status.retain(|r, _| !gone(*r));
         self.prompted.retain(|r| !gone(*r));
         self.relayed.retain(|r| !gone(*r));
         self.started.retain(|r| !gone(*r));
@@ -3763,6 +3806,10 @@ impl AppCore {
             .count()
     }
 
+    pub(super) fn codex_reason(&self, id: RecordId) -> Option<&'static str> {
+        self.codex_status.get(&id)?.reason()
+    }
+
     /// Whether a session adds to the waiting counts. A session that
     /// waits only because Dispatch marked it (`waiting_on`, no waiting
     /// activity of its own) is Dispatch's decision, counted once from
@@ -3779,6 +3826,7 @@ impl AppCore {
         let only_dispatch = record.waiting_on.is_some()
             && record.asking.is_none()
             && record.activity != Activity::WaitingOnYou
+            && self.codex_reason(id).is_none()
             && !self.prompted.contains(&id);
         !(only_dispatch && self.dispatch.seen)
     }
@@ -4025,6 +4073,8 @@ impl AppCore {
                 _ if record.asking.is_some() => CardState::WaitingOnYou,
                 // Claude's own trust question, before any hook can say so.
                 _ if self.prompted.contains(&id) => CardState::WaitingOnYou,
+                // An explicit live indication beats both silence heuristics.
+                _ if self.codex_status.contains_key(&id) => self.codex_status[&id].card(),
                 // A review's agent gone quiet mid-round is most likely
                 // sitting at an approval prompt: the user's turn.
                 _ if self.stalled_agents().any(|a| a == id) => CardState::WaitingOnYou,
@@ -4034,7 +4084,7 @@ impl AppCore {
                 Activity::Working => CardState::Working,
                 Activity::Idle | Activity::Ended => CardState::Idle,
                 // Nothing reported yet: a Claude Code pane is starting until
-                // its first hook; Codex has no hooks, so it is simply busy;
+                // its first hook; an active Codex pane defaults to busy;
                 // a shell sits at its prompt.
                 Activity::Unknown => match record.kind {
                     SessionKind::Agent(AgentKind::ClaudeCode) => CardState::Starting,
@@ -4091,7 +4141,10 @@ impl AppCore {
         let label = state.label();
         let session = self.session(id);
         let reason = match state {
-            CardState::WaitingOnYou => session.and_then(|s| s.activity_reason.clone()),
+            CardState::WaitingOnYou => self
+                .codex_reason(id)
+                .map(str::to_owned)
+                .or_else(|| session.and_then(|s| s.activity_reason.clone())),
             // An idle card's pane runs, so what its Stop listed is live.
             CardState::Idle => session
                 .and_then(|s| s.pending_at_stop.as_ref())

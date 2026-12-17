@@ -397,6 +397,8 @@ impl AppCore {
     pub fn waiting_reason(&self, id: RecordId) -> Option<String> {
         if self.at_trust_prompt(id) {
             Some(TRUST_PROMPT_REASON.to_owned())
+        } else if let Some(reason) = self.codex_reason(id) {
+            Some(reason.to_owned())
         } else {
             self.session(id).and_then(|s| {
                 s.activity_reason
@@ -1025,6 +1027,7 @@ impl AppCore {
         };
         match result {
             Ok(()) => {
+                self.codex_status.remove(&id);
                 self.edit_session(id, out, |s| {
                     s.last_seen = now.wall;
                     s.activity = Activity::Unknown;

@@ -9,12 +9,15 @@
 //! lane so that order never rests on how tmux treats separate client
 //! processes, and no two pastes on one pane's buffer ever overlap.
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::core::{Composer, RecordId, shows_auto_mode_dialog};
+use crate::adapters::codex_status::Tracker;
+use crate::core::{CodexStatus, Composer, RecordId, shows_auto_mode_dialog};
 use crate::ports::host::{HostId, HostStatus, ProcessHost};
 
 /// How many trailing lines a guarded write reads for a dialog first.
@@ -93,6 +96,7 @@ pub enum Done {
     Listed {
         generation: u64,
         result: Result<Vec<HostStatus>, String>,
+        codex: HashMap<RecordId, CodexStatus>,
         server: Option<Option<u32>>,
     },
     /// The panes of one batch, in the order asked; a pane that could not
@@ -111,7 +115,11 @@ pub enum Done {
 }
 
 enum ReadJob {
-    List { generation: u64, ask_server: bool },
+    List {
+        generation: u64,
+        ask_server: bool,
+        logs: Vec<(RecordId, PathBuf)>,
+    },
     Captures(Vec<Capture>),
 }
 
@@ -191,7 +199,12 @@ impl HostWork {
     /// Queue a host list, unless one is still out: a slow tmux must not
     /// pile up polls. With `ask_server` the server's pid is read too, on
     /// the same lane. Whether it was queued.
-    pub fn list(&mut self, generation: u64, ask_server: bool) -> bool {
+    pub fn list(
+        &mut self,
+        generation: u64,
+        ask_server: bool,
+        logs: Vec<(RecordId, PathBuf)>,
+    ) -> bool {
         if self.list_out {
             return false;
         }
@@ -200,6 +213,7 @@ impl HostWork {
             .send(ReadJob::List {
                 generation,
                 ask_server,
+                logs,
             })
             .is_ok();
         self.list_out
@@ -292,20 +306,31 @@ fn guarded<T>(call: impl FnOnce() -> std::io::Result<T>) -> Result<T, String> {
 }
 
 fn read_lane(host: &dyn ProcessHost, jobs: &Receiver<ReadJob>, answers: &Answers) {
+    let mut tracker = Tracker::default();
     for job in jobs {
         answers.send(match job {
             ReadJob::List {
                 generation,
                 ask_server,
-            } => Done::Listed {
-                generation,
-                result: guarded(|| host.list()),
-                // A failed query is no answer: it must not read as "no
-                // server".
-                server: ask_server
-                    .then(|| guarded(|| host.server_pid()).ok())
-                    .flatten(),
-            },
+                logs,
+            } => {
+                let mut codex = HashMap::new();
+                let result = guarded(|| {
+                    let list = host.list_with_pipes()?;
+                    codex = tracker.observe(logs, &list);
+                    Ok(list.statuses)
+                });
+                Done::Listed {
+                    generation,
+                    codex,
+                    result,
+                    // A failed query is no answer: it must not read as "no
+                    // server".
+                    server: ask_server
+                        .then(|| guarded(|| host.server_pid()).ok())
+                        .flatten(),
+                }
+            }
             ReadJob::Captures(batch) => Done::Captured(
                 batch
                     .into_iter()
@@ -456,12 +481,12 @@ mod tests {
         let fake = FakeHost::default();
         fake.state().delay = Duration::from_millis(20);
         let mut work = work(&fake);
-        assert!(work.list(1, false));
-        assert!(!work.list(2, false), "one is out");
+        assert!(work.list(1, false, vec![]));
+        assert!(!work.list(2, false, vec![]), "one is out");
         assert!(work.capture(Vec::new()));
         assert!(!work.capture(Vec::new()), "a batch is out");
         assert_eq!(all_done(&mut work).len(), 2);
-        assert!(work.list(3, false), "the lane is free again");
+        assert!(work.list(3, false, vec![]), "the lane is free again");
         all_done(&mut work);
     }
 
@@ -490,7 +515,7 @@ mod tests {
             lines: Some(3),
             purpose: Purpose::Trust,
         }]);
-        work.list(7, false);
+        work.list(7, false, vec![]);
         let answers = all_done(&mut work);
         let [
             Done::Captured(panes),
@@ -521,7 +546,7 @@ mod tests {
             panic!("no answer");
         };
         assert!(panes[0].1.is_err());
-        assert!(work.list(1, false));
+        assert!(work.list(1, false, vec![]));
         assert!(matches!(work.wait_done(), Some(Done::Listed { .. })));
     }
 
@@ -556,25 +581,25 @@ mod tests {
         let fake = FakeHost::default();
         fake.state().server_pid = Some(77);
         let mut work = work(&fake);
-        work.list(1, false);
+        work.list(1, false, vec![]);
         let Some(Done::Listed { server, .. }) = work.wait_done() else {
             panic!("no list");
         };
         assert_eq!(server, None, "not asked");
         assert_eq!(fake.state().server_pid_asked, 0);
-        work.list(2, true);
+        work.list(2, true, vec![]);
         let Some(Done::Listed { server, .. }) = work.wait_done() else {
             panic!("no list");
         };
         assert_eq!(server, Some(Some(77)));
         fake.state().server_pid = None;
-        work.list(3, true);
+        work.list(3, true, vec![]);
         let Some(Done::Listed { server, .. }) = work.wait_done() else {
             panic!("no list");
         };
         assert_eq!(server, Some(None), "no server is an answer");
         fake.state().fail_server_pid = Some("tmux broke".into());
-        work.list(4, true);
+        work.list(4, true, vec![]);
         let Some(Done::Listed { server, .. }) = work.wait_done() else {
             panic!("no list");
         };

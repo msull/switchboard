@@ -3283,10 +3283,9 @@ tag). Schema v15.
 Known gaps:
 
 - Codex panes and shells take plain asks only.
-- A Codex agent's ask is never cleared by a prompt, the owner's or a
-  workflow's: Codex reports no hooks and no turn signal, so only
-  Dismiss question or a new spawn clears it. A Codex turn signal is a
-  separate piece of work.
+- Only Dismiss question or a new spawn clears a Codex agent's ask.
+  The terminal status described below cannot identify the sender of a
+  prompt.
 - A pane that dies with an answer pending loses it: a new spawn clears
   the ask.
 - A failed write loses the answer; the error toast ("send input to
@@ -7738,6 +7737,32 @@ Known gaps:
 - Whether Safari opens the socket to a host whose certificate was accepted
   by hand is not settled. Without it the page polls every 3 s under the
   same gap and hold.
+
+## Codex activity (2026-12-17)
+
+The terminal reports OSC 7501 changes before a rollout is bound and
+while an approval or a structured question is open. The measurements
+and a reproducible CLI probe are in
+[`spikes/20261217-2019-codex-activity`](../spikes/20261217-2019-codex-activity/).
+
+When starting a scrollback pipe, the tmux adapter saves the pane PID,
+device, inode and initial byte offset in a pane option. That boundary
+survives an app restart for the lifetime of the pane. The host poll
+reads it alongside liveness and the pipe flag. The read worker follows
+only running Codex panes, including those outside the visible set.
+It reads at most the last 256 KiB of new output per pane per poll,
+forgetting partial frames and prior state across a gap. Only complete
+recognized frames count. Missing or unverifiable pipes and unreadable
+logs leave the existing 20-second quiet rule in charge. A pane started
+before this feature has no verified offset and uses that fallback.
+
+Working survives silence. Permission, question and sign-in prompts
+count as waiting on the owner. Startup dialogs clear independently.
+Idle, done and error read as idle. A clear drops the corresponding
+indication. Liveness and explicit asks or decisions still win. Cards,
+waiting counts and remote revisions share this transient observation.
+Any program can print these bytes, so they never become saved activity,
+answer a prompt, release a queued message or advance a review.
 
 ## Codex conversations and standing agents (2026-12-16)
 

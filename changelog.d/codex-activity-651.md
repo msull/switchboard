@@ -1,0 +1,1 @@
+Added: Codex sessions and standing agents now show when they need approval or an answer. Their cards and waiting counts update on desktop, web and headset. Older sessions keep the quiet-pane fallback.
