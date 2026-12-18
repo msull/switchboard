@@ -1,0 +1,19 @@
+NAME "my notes.md" ESCAPED my%20notes.md URL http://127.0.0.1:56886/api/v1/projects/P/files/my%2520notes.md
+NAME "café.md" ESCAPED caf%C3%A9.md URL http://127.0.0.1:56886/api/v1/projects/P/files/caf%25C3%25A9.md
+NAME "a?b#c.md" ESCAPED a%3Fb%23c.md URL http://127.0.0.1:56886/api/v1/projects/P/files/a%253Fb%2523c.md
+NAME "50%.md" ESCAPED 50%25.md URL http://127.0.0.1:56886/api/v1/projects/P/files/50%2525.md
+NAME "lit%2Eb.md" ESCAPED lit%252Eb.md URL http://127.0.0.1:56886/api/v1/projects/P/files/lit%25252Eb.md
+NAME "a+b;c&d.md" ESCAPED a+b;c&d.md URL http://127.0.0.1:56886/api/v1/projects/P/files/a+b;c&d.md
+NAME "dir/x y.md" ESCAPED dir/x%20y.md URL http://127.0.0.1:56886/api/v1/projects/P/files/dir/x%2520y.md
+NAME "back\\slash.md" ESCAPED back%5Cslash.md URL http://127.0.0.1:56886/api/v1/projects/P/files/back%255Cslash.md
+NAME "%2e%2e/x" ESCAPED %252e%252e/x URL http://127.0.0.1:56886/api/v1/projects/P/files/%25252e%25252e/x
+---
+WIRE GET /api/v1/projects/P/files/my%2520notes.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/caf%25C3%25A9.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/a%253Fb%2523c.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/50%2525.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/lit%25252Eb.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/a+b;c&d.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/dir/x%2520y.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/back%255Cslash.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/%25252e%25252e/x HTTP/1.1

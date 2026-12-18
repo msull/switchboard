@@ -4415,6 +4415,17 @@ Built so far:
   address, never an IPv6 `/64`; and the per-source limits (6 `/pair`
   and 60 `/info` a minute) are unconfirmed against a browser on a
   device.
+- **Paths are percent-decoded (2026-12-18, #610).** The file route and
+  the diff route read their path through one helper,
+  `decoded_relative_path` in `src/app.rs`: the raw path is split on `/`
+  first, each segment is decoded once, and the decoded name is checked,
+  so a decoded slash never adds a segment or reaches the route table.
+  An encoded slash, an empty, `.` or `..` segment, a NUL and a bad
+  escape are refused `400 bad_request`; every later check sees the
+  decoded path. `docs/remote-client.md` has the encoding rule. Known
+  gap: the Swift client encodes every `%` twice
+  (`spikes/20261218-2152-swift-path-encode/`), so for a name with a
+  space or a non-ASCII character it still asks for the wrong file.
 - **Ticket text masked (2026-10-25).** Every ticket text the port
   sends (the list, a ticket read alone, its events, a text file of an
   attempt, and the `{decision}` or `{ticket}` a command answers) goes
@@ -7355,10 +7366,8 @@ Known gaps:
 - A pinned file's contents are not shown. That needs
   `GET projects/{id}/files/{path}`, which the host serves to paired
   devices but the page does not call; the owner decides whether it may.
-  Even then, the host does not percent-decode the path, so a name with a
-  space, non-ASCII or one of `" # < > ? \ ^ { } |` and the backtick
-  cannot be served to a browser without a host change
-  (`spikes/20261212-1558-path-bytes/`).
+  The page would encode the path as `docs/remote-client.md` says ("A
+  path in a URL").
 - With the events socket up the poll runs every 20 s, so a new pin can
   take that long to show.
 - A space whose sets pass 1 MiB in one reply is refused whole and named
