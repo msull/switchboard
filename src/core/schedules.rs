@@ -8,6 +8,23 @@ use uuid::Uuid;
 use super::action::{AppCore, Clock, Effect, Out, within_typed_hold};
 use super::{AgentKind, CardState, ProjectId, RecordId, SessionKind};
 
+/// The std-only hook recognizes this same marker. Include the response
+/// rule in the prompt so already running agents also know what to do.
+pub const WAKE_PREFIX: &str = "Switchboard scheduled wake:";
+
+#[must_use]
+pub fn is_scheduled_wake(text: &str) -> bool {
+    text.trim_start().starts_with(WAKE_PREFIX)
+}
+
+#[must_use]
+pub fn wake_prompt(message: &str) -> String {
+    let silent = super::standing::SILENT_REPLY;
+    format!(
+        "{WAKE_PREFIX} Report changes, failures and decisions. If there is nothing to report, reply only {silent}. Task: {message}"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Repeat {
     Once,
@@ -299,9 +316,13 @@ impl AppCore {
                     key,
                     host,
                     agent,
-                    text: task.message.clone(),
+                    text: wake_prompt(&task.message),
                 });
-                self.mark_typed(id, now.wall, true);
+                if agent == AgentKind::ClaudeCode {
+                    self.mark_injected_write(id, now.wall);
+                } else {
+                    self.mark_typed(id, now.wall, true);
+                }
             } else {
                 self.schedule_result(id, key, Outcome::Blocked, out);
             }
@@ -343,5 +364,8 @@ impl AppCore {
             }
         };
         out.touch(s.project);
+        if result != Outcome::Sent {
+            self.injected_writes.retain(|(r, _)| *r != id);
+        }
     }
 }

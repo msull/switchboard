@@ -20,6 +20,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::core::ResumeHandle;
+use crate::core::schedules::is_scheduled_wake;
 use crate::core::standing::is_silent_reply;
 use crate::core::ticket_waits::is_event_line;
 use crate::ports::transcript::{
@@ -118,7 +119,7 @@ fn read_conversation(
 ) -> Result<Conversation, String> {
     let path = transcript_path(handle).ok_or("no transcript path for this session")?;
     match handle {
-        ResumeHandle::Codex { rollout_id, .. } => codex::read(&path, rollout_id, mask),
+        ResumeHandle::Codex { rollout_id, .. } => codex::read(&path, rollout_id, mask, standing),
         ResumeHandle::ClaudeCode { .. } => std::fs::read_to_string(&path)
             .map(|text| parse_with(&text, mask, standing))
             .map_err(|e| format!("{}: {e}", path.display())),
@@ -576,8 +577,8 @@ fn write_private(dst: &Path, text: &str) -> std::io::Result<()> {
 
 /// Prompts that start with one of these tags are notifications or
 /// slash-command echoes, not something the user typed: they attach to
-/// the current turn as activity instead of opening a new one. A ticket
-/// event's line (`is_event_line`) is read the same way.
+/// the current turn as activity instead of opening a new one. Ticket
+/// events and scheduled wakes are read the same way.
 const SYSTEMISH: [&str; 6] = [
     "<task-notification",
     "<system-reminder",
@@ -637,7 +638,8 @@ fn is_boundary(r: &Value, content: &str) -> bool {
     {
         return false;
     }
-    str_field(r, "turnOrigin").is_some() || (is_human_prompt(r) && !systemish(content))
+    str_field(r, "turnOrigin").is_some()
+        || (is_human_prompt(r) && (!systemish(content) || switchboard_wake(content)))
 }
 
 /// A person's message queued into a running turn: an attachment, the
@@ -707,11 +709,11 @@ fn fold_record(
     }
     let opens_turn = is_human_prompt(r) && !systemish(&content);
     let meta = r.get("isMeta").and_then(Value::as_bool) == Some(true);
-    // A ticket event's line is typed, so its origin reads as a person's;
+    // A Switchboard wake is typed, so its origin reads as a person's;
     // its text says Switchboard typed it.
     let wake = (str_field(r, "turnOrigin").is_some_and(|o| WAKE_ORIGINS.contains(&o))
         && (meta || systemish(&content)))
-        || is_event_line(&content);
+        || switchboard_wake(&content);
     if !opens_turn
         && wake
         && let (Some(cur), Some(row)) = (conv.turns.last(), final_rows.last())
@@ -1129,9 +1131,13 @@ fn is_human_prompt(r: &Value) -> bool {
     }
 }
 
+fn switchboard_wake(text: &str) -> bool {
+    is_event_line(text) || is_scheduled_wake(text)
+}
+
 fn systemish(text: &str) -> bool {
     let t = text.trim_start();
-    SYSTEMISH.iter().any(|tag| t.starts_with(tag)) || is_event_line(t)
+    SYSTEMISH.iter().any(|tag| t.starts_with(tag)) || switchboard_wake(t)
 }
 
 /// One-line description of a `tool_use` block, per tool.
@@ -2063,6 +2069,39 @@ mod tests {
             assert_eq!(c.turns[1].n, 2);
             assert_eq!(c.turns[1].final_text, SILENT_REPLY);
             assert_eq!(c, p);
+        }
+
+        #[test]
+        fn scheduled_wakes_hide_only_the_exact_silent_reply_without_an_owner_joining() {
+            let prompt = crate::core::schedules::wake_prompt("check\nthe build");
+            let wake = typed(&prompt, 60);
+            let records = [
+                typed("watch", 0),
+                reply("Watching.", 5),
+                wake.clone(),
+                reply(SILENT_REPLY, 65),
+            ];
+            let c = folded(&records);
+            assert_eq!(c.turns.len(), 1);
+            assert_eq!(c.turns[0].final_text, "Watching.");
+            assert_eq!(c.turns[0].silent.as_ref().unwrap().count, 1);
+            assert_eq!(plain(&records).turns[0].final_text, SILENT_REPLY);
+            let c = folded(&[
+                typed("watch", 0),
+                reply("Watching.", 5),
+                wake.clone(),
+                reply("Build failed.", 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, "Build failed.");
+            let c = folded(&[
+                typed("watch", 0),
+                reply("Watching.", 5),
+                wake,
+                queued("prompt", "human"),
+                reply(SILENT_REPLY, 65),
+            ]);
+            assert_eq!(c.turns[0].final_text, SILENT_REPLY);
+            assert!(!systemish("Explain Switchboard scheduled wake:"));
         }
 
         #[test]

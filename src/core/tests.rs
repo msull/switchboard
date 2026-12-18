@@ -21416,7 +21416,7 @@ mod items {
             let effects = send(&mut core, &[("D1", "merge")], 10_200);
             assert!(typed(&settle(&mut core, effects, 10_200)).is_empty());
             injected(&mut core, id, 11_000);
-            assert!(core.ticket_lines.is_empty());
+            assert!(core.injected_writes.is_empty());
             assert!(core.typed.is_empty(), "{:?}", core.typed);
             // Seconds after the line, not a minute.
             assert_eq!(typed(&stop(&mut core, id, 12_000)), ["d1 merge"]);
@@ -21453,7 +21453,7 @@ mod items {
             let (mut core, id) = line_typed(None);
             core.dispatch(AppAction::InputTyped { id }, Clock::at(10_200));
             injected(&mut core, id, 11_000);
-            assert!(core.ticket_lines.is_empty());
+            assert!(core.injected_writes.is_empty());
             assert!(
                 matches!(core.typed.as_slice(), [(r, _, false)] if *r == id),
                 "{:?}",
@@ -21468,13 +21468,16 @@ mod items {
             core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
             let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
             assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
-            assert_eq!(core.ticket_lines.len(), 1);
+            assert_eq!(core.injected_writes.len(), 1);
             // A `session.send` more than a minute later, and a
             // notification before its prompt.
             core.mark_relayed(id);
             core.mark_typed(id, Clock::at(75_000).wall, true);
             injected(&mut core, id, 76_000);
-            assert!(core.ticket_lines.is_empty(), "an expired entry is dropped");
+            assert!(
+                core.injected_writes.is_empty(),
+                "an expired entry is dropped"
+            );
             assert_eq!(core.relayed, vec![id]);
             assert!(
                 matches!(core.typed.as_slice(), [(r, _, true)] if *r == id),
@@ -21491,7 +21494,7 @@ mod items {
             let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
             assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
             submitted(&mut core, id, 11_000);
-            assert!(core.ticket_lines.is_empty());
+            assert!(core.injected_writes.is_empty());
             assert!(core.relayed.is_empty());
             assert!(core.typed.is_empty());
             assert!(core.session(id).unwrap().asking.is_some());
@@ -25084,13 +25087,45 @@ mod schedules {
         assert!(!restarted.schedule_in_flight(key));
         let effects = core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
         assert!(
-            matches!(&effects[..],[Effect::SendScheduled{id:r,text,..}] if *r == id && text == "Check open decisions.\nReport blockers.")
+            matches!(&effects[..],[Effect::SendScheduled{id:r,text,..}] if *r == id && text == &crate::core::schedules::wake_prompt("Check open decisions.\nReport blockers."))
         );
         assert!(core.dispatch(check.clone(), now).is_empty());
         let done = core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
         assert_eq!(saves(&done), 1);
         assert_eq!(task(&core, id).state, State::Sent);
         assert!(core.dispatch(check, Clock::at(90_000)).is_empty());
+    }
+
+    #[test]
+    fn scheduled_hook_echo_releases_the_pane_and_counts_a_silent_stop() {
+        let (mut core, id, key) = scheduled(Repeat::Once);
+        let pid = core.session(id).unwrap().project;
+        let now = Clock::at(1000);
+        core.dispatch(AppAction::CheckSchedules(local("2026-03-06 09:00")), now);
+        core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
+        assert!(core.ready_for_prompt(id, now.wall).is_err());
+        for (at, kind) in [
+            (2000, EventKind::PromptInjected),
+            (
+                3000,
+                EventKind::Stopped {
+                    last_message: Some(crate::core::standing::SILENT_REPLY.into()),
+                    pending: None,
+                },
+            ),
+        ] {
+            core.dispatch(
+                AppAction::Events(vec![SessionEvent {
+                    record_id: Some(id),
+                    ..event(kind, at)
+                }]),
+                Clock::at(at),
+            );
+        }
+        assert!(core.ready_for_prompt(id, Clock::at(4000).wall).is_ok());
+        let standing = core.session(id).unwrap().standing.as_ref().unwrap();
+        assert_eq!(standing.silent.as_ref().unwrap().count, 1);
     }
 
     #[test]

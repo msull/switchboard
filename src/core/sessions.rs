@@ -1329,7 +1329,7 @@ impl AppCore {
         self.typed.retain(|(r, ..)| *r != id);
         self.relayed.retain(|r| *r != id);
         self.answer_typed.retain(|r| *r != id);
-        self.ticket_lines.retain(|(r, _)| *r != id);
+        self.injected_writes.retain(|(r, _)| *r != id);
         let unsent = self
             .in_hand
             .iter()

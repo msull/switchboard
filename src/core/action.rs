@@ -1599,12 +1599,12 @@ pub struct AppCore {
     /// it was the prompt: the input box may hold text until `TYPED_HOLD`
     /// passes or a prompt is submitted. Transient; a restart loses it.
     pub(super) typed: Vec<(RecordId, SystemTime, bool)>,
-    /// Records a ticket event's line was typed into, by wall clock, whose
+    /// Records a Switchboard wake was typed into, by wall clock, whose
     /// prompt has not been reported yet. The hook reports the line as
-    /// injected, so its echo clears the marks `type_ticket_line` set; an
+    /// injected, so its echo clears the marks `mark_injected_write` set; an
     /// entry older than `TYPED_HOLD` is ignored, so a line whose echo
     /// never came cannot take a later send's marks. Transient.
-    pub(super) ticket_lines: Vec<(RecordId, SystemTime)>,
+    pub(super) injected_writes: Vec<(RecordId, SystemTime)>,
     /// The latest hash seen of each standing agent's instructions file,
     /// set by the directory poll and by a save. Transient: the first poll
     /// after a start fills it again.
@@ -3175,7 +3175,7 @@ impl AppCore {
         self.in_hand.retain(|(r, ..)| !gone(*r));
         self.spawned_at.retain(|(r, _)| !gone(*r));
         self.typed.retain(|(r, ..)| !gone(*r));
-        self.ticket_lines.retain(|(r, _)| !gone(*r));
+        self.injected_writes.retain(|(r, _)| !gone(*r));
         self.standing_hashes.retain(|(r, _)| !gone(*r));
         self.turns.retain(|(r, _)| !gone(*r));
         if self.codex_pending.is_some_and(gone) {

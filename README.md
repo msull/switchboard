@@ -103,6 +103,11 @@ options on your board.
   The board shows the next send and the last delivery. You can pause,
   resume, edit, or delete a schedule. Resuming an overdue task makes it
   eligible immediately.
+- Switchboard adds `Switchboard scheduled wake:` and a short reply
+  instruction at delivery. For a routine check with nothing to report,
+  the agent can reply with exactly `NO_UPDATE`. The standing conversation
+  keeps the previous answer visible. Changes, failures, and decisions
+  should always be reported.
 - Switchboard waits for the existing session to be ready. It never launches
   an agent for a schedule. After downtime it sends one missed occurrence
   and keeps the original cadence. Sent means the message reached the pane.

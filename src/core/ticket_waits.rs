@@ -590,7 +590,7 @@ impl AppCore {
     /// a question the agent has open for them stands, and the pane reads
     /// as busy until Claude Code reports the prompt. The hook reports it
     /// as injected, which the relayed and typed marks never see, so the
-    /// line is noted in `ticket_lines` for its echo to clear them.
+    /// line is noted in `injected_writes` for its echo to clear them.
     pub(super) fn type_ticket_line(
         &mut self,
         id: RecordId,
@@ -598,10 +598,7 @@ impl AppCore {
         now: Clock,
         out: &mut Out,
     ) {
-        self.mark_relayed(id);
-        self.mark_typed(id, now.wall, true);
-        self.ticket_lines.retain(|(r, _)| *r != id);
-        self.ticket_lines.push((id, now.wall));
+        self.mark_injected_write(id, now.wall);
         self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
     }
 

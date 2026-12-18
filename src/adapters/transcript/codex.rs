@@ -4,6 +4,7 @@
 //! injected context and images. Prefer completed command and patch events
 //! over the JavaScript that dispatched them. Older rollouts need the calls.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ pub(super) fn read(
     path: &Path,
     rollout_id: &str,
     mask: &dyn Fn(&str) -> String,
+    standing: bool,
 ) -> Result<Conversation, String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
@@ -75,12 +77,18 @@ pub(super) fn read(
             .count();
         turn.errors = turn.activity.iter().filter(|a| a.error).count();
     }
+    if standing && !rollout.silent.is_empty() {
+        rollout.fold_scheduled();
+    }
     Ok(rollout.chat)
 }
 
 #[derive(Default)]
 struct Rollout {
     chat: Conversation,
+    /// Original turn numbers. Rollbacks and parallel calls need these
+    /// indices intact until the entire rollout has been read.
+    silent: HashSet<usize>,
     /// A call may finish after another call, or a steering prompt.
     calls: HashMap<String, (usize, usize)>,
     script: Script,
@@ -95,6 +103,28 @@ struct Script {
 }
 
 impl Rollout {
+    fn fold_scheduled(&mut self) {
+        for mut turn in std::mem::take(&mut self.chat.turns) {
+            if self.silent.contains(&turn.n)
+                && super::is_silent_reply(&turn.final_text)
+                && let Some(previous) = self.chat.turns.last_mut()
+            {
+                previous.activity.append(&mut turn.activity);
+                previous.changed_files.append(&mut turn.changed_files);
+                previous.tools += turn.tools;
+                previous.errors += turn.errors;
+                previous.assistant_msgs += turn.assistant_msgs;
+                previous.thinking += turn.thinking;
+                let run = previous.silent.get_or_insert_default();
+                run.count += 1;
+                run.last = turn.end;
+            } else {
+                turn.n = self.chat.turns.len() + 1;
+                self.chat.turns.push(turn);
+            }
+        }
+    }
+
     fn event(&mut self, p: &Value, at: Option<SystemTime>, mask: &dyn Fn(&str) -> String) {
         match str_field(p, "type").unwrap_or_default() {
             "user_message" => self.prompt(mask(str_field(p, "message").unwrap_or_default()), at),
@@ -127,6 +157,13 @@ impl Rollout {
                         }
                         turn.final_text = answer;
                     }
+                    // Steering prompts open their own turn, so a person
+                    // joining a scheduled task keeps the reply visible.
+                    if super::is_scheduled_wake(&turn.user)
+                        && super::is_silent_reply(&turn.final_text)
+                    {
+                        self.silent.insert(turn.n);
+                    }
                 }
                 self.calls.clear();
                 self.script = Script::default();
@@ -148,6 +185,7 @@ impl Rollout {
                 self.chat
                     .turns
                     .truncate(self.chat.turns.len().saturating_sub(n));
+                self.silent.retain(|n| *n <= self.chat.turns.len());
                 self.calls.clear();
                 self.script = Script::default();
                 self.chat.last_usage = None;
@@ -655,6 +693,44 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_codex_wakes_fold_only_after_completion_and_only_on_standing_reads() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let h = handle(file.path());
+        let task = crate::core::schedules::wake_prompt("check status");
+        let user = |text: &str| serde_json::json!({"type":"user_message","message":text});
+        let complete =
+            |text: &str| serde_json::json!({"type":"task_complete","last_agent_message":text});
+        let mut append = |payload: Value| {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"event_msg","payload":payload})
+            )
+            .unwrap();
+        };
+        append(user("watch"));
+        append(complete("Watching."));
+        append(user(&task));
+        append(serde_json::json!({"type":"agent_message","message":"NO_UPDATE"}));
+        assert_eq!(AgentTranscripts.read_standing(&h).unwrap().turns.len(), 2);
+        append(complete("NO_UPDATE"));
+        append(user(&task));
+        append(complete("Build failed."));
+        append(user(&task));
+        append(user("what happened?"));
+        append(complete("NO_UPDATE"));
+        let plain = AgentTranscripts.read(&h).unwrap();
+        assert_eq!(plain.turns.len(), 5);
+        let c = AgentTranscripts.read_standing(&h).unwrap();
+        assert_eq!(c.turns.len(), 4);
+        assert_eq!(c.turns[0].final_text, "Watching.");
+        assert_eq!(c.turns[0].silent.as_ref().unwrap().count, 1);
+        assert_eq!(c.turns[1].final_text, "Build failed.");
+        assert_eq!(c.turns[3].n, 4);
+        assert_eq!(c.turns[3].final_text, "NO_UPDATE");
+    }
+
+    #[test]
     fn failure_rollback_and_repeated_usage_snapshots() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(
@@ -687,6 +763,6 @@ mod tests {
     #[test]
     fn refuses_a_rollout_bound_to_another_id() {
         let path = Path::new("tests/fixtures/codex-small.jsonl");
-        assert!(read(path, "other", &str::to_owned).is_err());
+        assert!(read(path, "other", &str::to_owned, false).is_err());
     }
 }

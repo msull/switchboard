@@ -13345,7 +13345,10 @@ fn schedule_delivers_once_to_the_existing_pane_without_changing_the_draft() {
         app.dispatch(AppAction::CheckSchedules(due));
         app.settle_host();
     }
-    assert_eq!(host.state().written, vec![(pane, "Brief me".to_owned())]);
+    assert_eq!(
+        host.state().written,
+        vec![(pane, switchboard::core::schedules::wake_prompt("Brief me"))]
+    );
     assert_eq!(app.ui_state.input_drafts[&id], "unfinished");
     assert_eq!(
         app.core()
