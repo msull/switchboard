@@ -1584,6 +1584,63 @@ fn autostart_service_starts_and_agent_does_not() {
     assert!(app.core().notices().iter().all(|n| !n.is_error));
 }
 
+/// #296: a child of a session's process that drops the launch token, as
+/// the Dispatch runner does for the agents it starts, cannot read it back
+/// from the tmux server through its own `$TMUX`: not from the session
+/// environment, the server's, or the message log.
+#[test]
+fn a_child_without_the_token_cannot_read_it_from_tmux() {
+    let Some(gate) = Gate::new() else { return };
+    let work = gate.work_dir("work");
+    let parent = work.join("parent");
+    let child = work.join("child");
+    let mut app = gate.started();
+    let project = add_project(&mut app, &work);
+    let read_back = "{ tmux show-environment -t \"$TMUX_PANE\"; \
+                     tmux show-environment -g; \
+                     printf \"show-messages\\n\\n\" | tmux -C attach -t \"$TMUX_PANE\"; } \
+                     > child.tmp 2>&1; mv child.tmp child";
+    let command = format!(
+        "printf %s \"$SWITCHBOARD_RECORD_TOKEN\" > parent.tmp && mv parent.tmp parent; \
+         env -u SWITCHBOARD_RECORD_TOKEN sh -c '{read_back}'; sleep 60"
+    );
+    app.dispatch(AppAction::NewSession {
+        project,
+        name: "runner".into(),
+        kind: SessionKind::Command,
+        cwd: work.clone(),
+        launch: Launch::Command {
+            command,
+            shell: "/bin/sh".into(),
+        },
+        outputs: Vec::new(),
+    });
+    let id = app
+        .core()
+        .workspace(project)
+        .and_then(|w| w.sessions.iter().find(|s| s.name == "runner"))
+        .expect("session record")
+        .id;
+    wait_until(&mut app, "both files written", SHELL_START, QUICK, |_| {
+        parent.exists() && child.exists()
+    });
+    let token = fs::read_to_string(&parent).unwrap();
+    assert_eq!(token.len(), 64, "the pane got a token");
+    assert_eq!(
+        app.core().session(id).unwrap().token_hash,
+        Some(switchboard::core::token_hash(&token))
+    );
+    let seen = fs::read_to_string(&child).unwrap();
+    // Proof the child reached the server and read the session.
+    assert!(seen.contains("SWITCHBOARD_DATA_DIR="), "{seen}");
+    // The attach has a reply block of its own; the second is the log's.
+    assert!(
+        seen.matches("%begin").count() >= 2,
+        "the log was read: {seen}"
+    );
+    assert!(!seen.contains(&token), "the child read the token back");
+}
+
 /// The tmux server's pid, straight from tmux.
 fn server_pid(gate: &Gate) -> Option<u32> {
     let out = Command::new("tmux")
@@ -1634,6 +1691,7 @@ fn restarting_the_server_brings_back_only_autostart_services() {
                 cwd: work.clone(),
                 command,
                 env: Vec::new(),
+                hidden: Vec::new(),
                 scrollback: None,
             })
             .unwrap();
@@ -1693,6 +1751,7 @@ fn tmux_call_timings() {
                     cwd: dir.clone(),
                     command: Some(vec!["/bin/cat".into()]),
                     env: Vec::new(),
+                    hidden: Vec::new(),
                     scrollback: None,
                 })
                 .expect("spawn a pane");

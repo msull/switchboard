@@ -7,7 +7,8 @@
 //! Usage is `USAGE`, printed on any bad command line.
 //!
 //! Environment: `SWITCHBOARD_RECORD_ID` and `SWITCHBOARD_RECORD_TOKEN`
-//! (put in every pane by Switchboard; `exec` and `check` need both) and
+//! (put by Switchboard in the pane it starts, not in a window or split
+//! opened by hand; `exec` and `check` need both) and
 //! `SWITCHBOARD_DATA_DIR` (defaults to the app's Application Support
 //! dir). The setup commands are accepted only while the owner has
 //! unlocked environment setup in the app.

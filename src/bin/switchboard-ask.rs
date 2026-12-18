@@ -12,8 +12,9 @@
 //! agent's tool result; on a refusal it prints the app's reason.
 //!
 //! Environment: `SWITCHBOARD_RECORD_ID` and `SWITCHBOARD_RECORD_TOKEN`
-//! (put in every pane by Switchboard) and `SWITCHBOARD_DATA_DIR`
-//! (defaults to the app's Application Support dir). The token is what
+//! (put by Switchboard in the pane it starts, not in a window or split
+//! opened by hand) and `SWITCHBOARD_DATA_DIR` (defaults to the app's
+//! Application Support dir). The token is what
 //! limits a session to marking its own record.
 //!
 //! std and `switchboard_control` only, like `switchboard-env`.

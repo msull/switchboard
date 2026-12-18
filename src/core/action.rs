@@ -1152,6 +1152,12 @@ pub enum Effect {
         id: RecordId,
         spec: SpawnSpec,
     },
+    /// Take the launch token and secret values out of these records'
+    /// host sessions, which an older build left there for any client of
+    /// the host to read. Once per start, at the first host list.
+    HideHostEnv {
+        ids: Vec<RecordId>,
+    },
     /// Open (or raise) the external terminal attached to the host session.
     Attach {
         id: RecordId,
