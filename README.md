@@ -46,8 +46,8 @@ processes are a cache of them.
   and any change drops the approval.
 - **Environment sets and secrets.** Variables and AWS profiles grouped
   into sets, secrets kept in the Keychain, and values delivered to
-  processes through tmux's environment or `switchboard-env`, never on a
-  command line or in a record.
+  processes at spawn or through `switchboard-env`, never on a command
+  line or in a record. Secrets are not left in tmux's environment.
 - **Dispatch.** A separate scheduler that runs GitHub, Bitbucket or
   hand-typed tickets through pipelines of agent stages, plan and code
   review rounds, human gates, served lanes and deploys, using
@@ -390,7 +390,8 @@ between the running version and that one appear after the update.
   short; the wake socket path has a 104-byte limit). The app sets it in
   every pane it spawns, so `switchboard-env` in a shell asks the
   instance that launched it.
-- `SWITCHBOARD_RECORD_TOKEN`: set by the app in every pane, beside
+- `SWITCHBOARD_RECORD_TOKEN`: set by the app in the pane it starts
+  (not in a window or split opened by hand), beside
   `SWITCHBOARD_RECORD_ID`, and new at every spawn. `switchboard-env
   exec` sends it with `env.resolve`; the record keeps only its SHA-256.
   To try `switchboard-env` by hand, run it in a shell the app launched,
@@ -804,7 +805,7 @@ src/ports/               traits: store, host, events, agent, opener, transcript,
 src/adapters/
   store.rs               JSON store: atomic writes, .bak, flock
   updates.rs             GitHub Releases over `ureq`: the latest release parsed from the API by a conditional (`If-None-Match`), size-capped request that follows redirects only to two pinned hosts, the zip staged under `$TMPDIR/switchboard-update` and checked against its `.sha256` asset, unpacked with `ditto`, verified with `codesign` and pinned to the running app's Team ID; the swap helper that replaces the bundle after exit and relaunches, keeping the old one aside
-  tmux.rs                tmux process host on the private socket; a multi-line send pasted, or typed with its line breaks as keys (`send_typed`, `typed_body`)
+  tmux.rs                tmux process host on the private socket; a multi-line send pasted, or typed with its line breaks as keys (`send_typed`, `typed_body`); the launch token and secrets removed from the session environment and kept out of the message log (`spawn_script`, `hide_env`)
   hooks.rs               append-first event log + socket wake-up + hook settings JSON
   control.rs             the control port: operations.log (append-only, synced) and control.sock (one thread per connection, requests handed to the frame)
   remote.rs              the remote port: identity.json and devices.json, the certificate and its P-256 key, named rather than left to the library's default (`rcgen`), the pinned client a device uses, and the TLS listener (`rustls` on `aws-lc-rs`, one thread per connection, pools of 4 unauthenticated (3 per peer address, counted by a drop guard that frees the slot however the connection ends) and 12 paired, absolute deadlines before pairing (5 s handshake, 5 s head, 10 s body, enforced on each socket read beneath TLS) and the 30 s idle timeout after, every reply before pairing saying `Connection: close` and closing, per-address `/pair` and `/info` rate windows and, for other `/api/v1/` paths (600 a minute, the event stream aside), one per paired device whose live token the request carries (looked up among the hashes the frame publishes with `set_devices`) or else per address, over at most 256 of each, and the page's window, each 429 sent with `Retry-After` and counted for the frame's minute summary, the peer address on each request, requests handed to the frame 8 per pass, the page's files answered on the connection thread and the connection closed after each; a browser's `Cookie`, `Origin` and `Host` kept on the request, extra reply headers such as `Set-Cookie`, and `no-store` and `nosniff` on every JSON reply); a connection the frame accepts an upgrade on becomes a WebSocket subscriber (`tungstenite`, non-blocking, fed from a queue of 256, `resync_required` then the close on overflow); a subscriber's own text frames (`watch`, `unwatch`) and its end go to the frame as `SubscriberFrame`s; the request head read under an 8 KiB bound, a subscriber's inbound frame under 16 KiB

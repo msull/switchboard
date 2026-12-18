@@ -34,9 +34,9 @@ use crate::core::revision::Fingerprints;
 use crate::core::schedules::Outcome as ScheduleOutcome;
 use crate::core::{
     Activity, AgentKind, AppAction, AppCore, Clock, Composer, ControlAction, ControlOutcome,
-    DISPATCH_POLL, Effect, ProjectId, RECORD_TOKEN_ENV, RecordId, Resolved, ResumeHandle,
-    SessionKind, SessionRecord, SetsResolved, SpaceId, View, WorkflowId, aws_view, file_refs,
-    resolve_sets, shows_auto_mode_dialog, token_hash,
+    DISPATCH_POLL, Effect, ProjectId, RECORD_ID_ENV, RECORD_TOKEN_ENV, RecordId, Resolved,
+    ResumeHandle, SessionKind, SessionRecord, SetsResolved, SpaceId, View, WorkflowId, aws_view,
+    file_refs, resolve_sets, shows_auto_mode_dialog, token_hash,
 };
 use crate::hostwork::{Capture, DIALOG_LINES, Done, HostWork, PaneWrite, Purpose, WriteKind};
 use crate::ports::agent::AgentLauncher;
@@ -123,6 +123,21 @@ pub struct Services {
 /// secrets read from the store. Also what `.env.example` asks for.
 #[must_use]
 pub fn resolve_project_env(core: &AppCore, services: &Services, pid: ProjectId) -> Resolved {
+    let lookup = |account: &str| services.secrets.get(account).ok().flatten();
+    resolve_project_env_with(core, pid, &lookup)
+}
+
+/// The project's environment with no secret read from the store: every
+/// name and its `secret` flag, and no secret value.
+fn resolve_project_names(core: &AppCore, pid: ProjectId) -> Resolved {
+    resolve_project_env_with(core, pid, &|_| None)
+}
+
+fn resolve_project_env_with(
+    core: &AppCore,
+    pid: ProjectId,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Resolved {
     let Some(project) = core.workspace(pid).map(|w| &w.project) else {
         return Resolved::default();
     };
@@ -138,14 +153,13 @@ pub fn resolve_project_env(core: &AppCore, services: &Services, pid: ProjectId) 
     let example = std::fs::read_to_string(project.root.join(".env.example"))
         .map(|t| crate::adapters::dotenv::names(&t))
         .unwrap_or_default();
-    let lookup = |account: &str| services.secrets.get(account).ok().flatten();
     crate::core::env::resolve(
         &core.settings().env,
         pid,
         &project.env,
         &dotenv,
         &example,
-        &lookup,
+        lookup,
     )
 }
 
@@ -897,6 +911,10 @@ impl SwitchboardApp {
                 None
             }
             Effect::Spawn { id, spec } => Some(self.spawn(id, spec)),
+            Effect::HideHostEnv { ids } => {
+                self.hide_host_env(&ids);
+                None
+            }
             Effect::Attach {
                 id,
                 host,
@@ -1586,10 +1604,15 @@ impl SwitchboardApp {
     /// Start a record's pane with its environment and a fresh launch
     /// token, whose hash is on disk before the pane exists: a surviving
     /// pane still resolves after a restart, and a dead pane's token
-    /// stops working at the next spawn.
+    /// stops working at the next spawn. The token and the secrets reach
+    /// the pane's process and are not left on the host.
     fn spawn(&mut self, id: RecordId, mut spec: SpawnSpec) -> AppAction {
         spec.scrollback = Some(self.log_path(id, &spec.id));
-        spec.env = self.spawn_env(id, spec.env);
+        let (env, secrets) = self.spawn_env(id, spec.env);
+        spec.env = env;
+        spec.hidden = std::iter::once(RECORD_TOKEN_ENV.to_owned())
+            .chain(secrets)
+            .collect();
         // Two v4 uuids: 244 random bits without another crate.
         let token = format!(
             "{}{}",
@@ -1614,8 +1637,14 @@ impl SwitchboardApp {
     /// The project's environment, then the variables an outside
     /// launcher put on the record, then the launcher's own, so a later
     /// value wins. The record's come back on every spawn, so a resumed
-    /// session keeps them.
-    fn spawn_env(&self, id: RecordId, own: Vec<(String, String)>) -> Vec<(String, String)> {
+    /// session keeps them. Beside the pairs, the names flagged secret,
+    /// with or without a value: one the record or the launcher sets under
+    /// a secret's name is hidden all the same.
+    fn spawn_env(
+        &self,
+        id: RecordId,
+        own: Vec<(String, String)>,
+    ) -> (Vec<(String, String)>, Vec<String>) {
         let data_dir = (
             "SWITCHBOARD_DATA_DIR".to_owned(),
             self.services
@@ -1627,7 +1656,7 @@ impl SwitchboardApp {
         let Some(record) = self.core.session(id) else {
             let mut env = vec![data_dir];
             env.extend(own);
-            return env;
+            return (env, Vec::new());
         };
         let resolved = resolve_project_env(&self.core, &self.services, record.project);
         let missing = resolved.missing();
@@ -1645,7 +1674,67 @@ impl SwitchboardApp {
         );
         env.extend(record.env.iter().cloned());
         env.extend(own);
-        env
+        let secrets = resolved
+            .vars
+            .into_iter()
+            .filter(|v| v.secret)
+            .map(|v| v.name)
+            .collect();
+        (env, secrets)
+    }
+
+    /// Clean sessions an older build spawned, which left the token and
+    /// the secrets in the host's session environment. Nothing records
+    /// which names a pane was given, so the host removes every name it
+    /// holds that is neither the record's own nor an ordinary variable
+    /// of the project now: a secret renamed since the spawn goes too.
+    /// Secret values are not read for this; names are enough.
+    fn hide_host_env(&self, ids: &[RecordId]) {
+        let mut projects: HashMap<ProjectId, Resolved> = HashMap::new();
+        for &id in ids {
+            let Some(record) = self.core.session(id) else {
+                continue;
+            };
+            let resolved = projects
+                .entry(record.project)
+                .or_insert_with(|| resolve_project_names(&self.core, record.project));
+            let secrets: Vec<&str> = resolved
+                .vars
+                .iter()
+                .filter(|v| v.secret)
+                .map(|v| v.name.as_str())
+                .collect();
+            let hidden: Vec<String> = std::iter::once(RECORD_TOKEN_ENV)
+                .chain(secrets.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let keep: Vec<String> = ["SWITCHBOARD_DATA_DIR", RECORD_ID_ENV]
+                .into_iter()
+                .chain(
+                    resolved
+                        .vars
+                        .iter()
+                        .filter(|v| !v.secret)
+                        .map(|v| v.name.as_str()),
+                )
+                .chain(
+                    record
+                        .env
+                        .iter()
+                        .map(|(k, _)| k.as_str())
+                        .filter(|k| !secrets.contains(k)),
+                )
+                .map(str::to_owned)
+                .collect();
+            let host = HostId(id.host_name());
+            if let Err(e) = self.services.host.hide_env(&host, &hidden, &keep) {
+                log::warn!(
+                    "could not clean the session environment of {} ({}): {e}",
+                    host.0,
+                    hidden.join(", ")
+                );
+            }
+        }
     }
 
     /// Where the host pipes a session's raw output.
@@ -7347,6 +7436,7 @@ mod tests {
             cwd: PathBuf::from("/work/p"),
             command: None,
             env: Vec::new(),
+            hidden: Vec::new(),
             scrollback: None,
         };
         app.spawn(second, spec);
@@ -7407,7 +7497,7 @@ mod tests {
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
-        let env = app.spawn_env(id, vec![("SHARED".into(), "launcher".into())]);
+        let (env, _) = app.spawn_env(id, vec![("SHARED".into(), "launcher".into())]);
         let at = |key: &str, value: &str| {
             env.iter()
                 .position(|(k, v)| k == key && v == value)
@@ -7487,6 +7577,91 @@ mod tests {
         assert_ne!(second, token);
         let hash = app.core.session(id).unwrap().token_hash.clone();
         assert_eq!(hash, Some(token_hash(&second)));
+    }
+
+    /// The token and every secret name are hidden from the host at a
+    /// spawn, an ordinary variable is not; the startup cleanup removes
+    /// the same and keeps the record's own and the ordinary ones.
+    #[test]
+    fn the_token_and_secrets_are_hidden_from_the_host() {
+        let host = fakes::FakeHost::default();
+        let mut services = fakes::services();
+        services.host = std::sync::Arc::new(host.clone());
+        let mut app = SwitchboardApp::with_services(services);
+        let project = Project {
+            id: ProjectId::new(),
+            name: "p".into(),
+            root: PathBuf::from("/work/p"),
+            tags: Vec::new(),
+            notes: String::new(),
+            pinned: Vec::new(),
+            env: ProjectEnv {
+                vars: vec![
+                    crate::core::EnvVar {
+                        name: "API_KEY".into(),
+                        value: String::new(),
+                        secret: true,
+                    },
+                    crate::core::EnvVar {
+                        name: "PLAIN".into(),
+                        value: "p".into(),
+                        secret: false,
+                    },
+                ],
+                ..ProjectEnv::default()
+            },
+            env_sets: Vec::new(),
+            shown: Vec::new(),
+            created: SystemTime::UNIX_EPOCH,
+            last_active: SystemTime::UNIX_EPOCH,
+            space: SpaceId::DEFAULT,
+            op: None,
+        };
+        let pid = project.id;
+        app.core_mut_for_seeding()
+            .seed(vec![Workspace::new(project)], Vec::new());
+        app.dispatch(AppAction::Control {
+            op: "op-1".into(),
+            action: ControlAction::NewSession {
+                project: pid,
+                name: "shell".into(),
+                kind: SessionKind::Shell,
+                cwd: "/work/p".into(),
+                launch: Launch::Shell,
+                prompt: None,
+                notes: String::new(),
+                env: BTreeMap::from([
+                    ("FROM_LAUNCHER".into(), "l".into()),
+                    ("API_KEY".into(), "set-by-the-record".into()),
+                ]),
+                env_sets: Vec::new(),
+                replaces: None,
+                dispatch_role: None,
+            },
+        });
+        let id = app.core.workspace(pid).unwrap().sessions[0].id;
+        let spec = host.state().spawned.last().cloned().expect("a spawn");
+        assert_eq!(spec.hidden, [RECORD_TOKEN_ENV, "API_KEY"]);
+        assert!(spec.env.iter().any(|(k, _)| k == "PLAIN"), "{:?}", spec.env);
+
+        assert_eq!(
+            app.run_effect(crate::core::Effect::HideHostEnv { ids: vec![id] }),
+            None
+        );
+        let calls = host.state().hide_env_calls.clone();
+        assert_eq!(calls.len(), 1);
+        let (host_id, hidden, keep) = &calls[0];
+        assert_eq!(host_id.0, id.host_name());
+        assert_eq!(hidden, &[RECORD_TOKEN_ENV, "API_KEY"]);
+        assert_eq!(
+            keep,
+            &[
+                "SWITCHBOARD_DATA_DIR",
+                crate::core::RECORD_ID_ENV,
+                "PLAIN",
+                "FROM_LAUNCHER"
+            ]
+        );
     }
 
     #[test]

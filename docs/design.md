@@ -246,24 +246,29 @@ never run anything on its own.
   which keeps the argv of the client that started it. `env.resolve`
   answers only the holder of a record's launch token
   (`SWITCHBOARD_RECORD_TOKEN`, new at every spawn, its SHA-256 on the
-  record), so a session resolves only its own grants; the token is as
-  private as the pane's environment. The same token gates
-  `session.ask`, which marks only its holder's own record as asking the
-  owner something. The one other way a secret's surroundings leave the
-  app is as redacted text on the remote port: a paired device reads a
-  pane's screen with every value Switchboard holds for the project
-  replaced by its name, and Dispatch's ticket text (the list, a
-  ticket's summary and body, its events, and every text file of an
-  attempt, the checks log included) with every value of the runner's,
-  each attempt session's and every project's grants replaced the same
-  way, since no ticket names the project it runs in; that over-masks
-  rather than leaks. The match is literal: a value in an encoded form,
-  or one a `set -x` trace writes differently (a value holding `'`, `\`
-  or a newline), can pass, and a value the app never held is not
-  found. The port's key and tokens never reach a record or a log.
+  record). The same token gates `session.ask`, which marks only its
+  holder's own record as asking the owner something. The token and the
+  values of variables flagged secret reach the pane's process, and the
+  same stdin script then removes them from the tmux session environment
+  (`set-environment -r`) and keeps the `new-session` line out of tmux's
+  message log (`message-limit 0`), so tmux does not hand them to
+  another client of its socket (spike `20261217-2336-token-scrub`).
+  The one other way a secret's surroundings leave the app is as
+  redacted text on the remote port: a paired device reads a pane's
+  screen with every value Switchboard holds for the project replaced
+  by its name, and Dispatch's ticket text (the list, a ticket's
+  summary and body, its events, and every text file of an attempt, the
+  checks log included) with every value of the runner's, each attempt
+  session's and every project's grants replaced the same way, since no
+  ticket names the project it runs in; that over-masks rather than
+  leaks. The match is literal: a value in an encoded form, or one a
+  `set -x` trace writes differently (a value holding `'`, `\` or a
+  newline), can pass, and a value the app never held is not found. The
+  port's key and tokens never reach a record or a log.
   The writes (`env.set.upsert`, `env.secret.store`, `env.grant`) are
   accepted only inside a five-minute setup window the owner opens from
-  the app's Settings window, so an agent cannot grant itself a set. What a
+  the app's Settings window. How a new session is given sets is tracked
+  separately. What a
   child prints reaches the agent's tool result and the provider's
   transcript: the owner accepts that by granting a set. Scrollback can
   contain secrets that a process printed; it is stored privately, capped,
@@ -272,6 +277,17 @@ never run anything on its own.
   one. The one write is cloning a session, which puts a *new* transcript
   (a prefix of the original under a fresh id, owner-readable only)
   beside the original; spike 7 has the mechanism.
+
+  Keeping the launch token and the secret-flagged values off the tmux
+  server is all that the removal does. Processes of the same user are
+  not walled off from each other: one can type into another pane, read
+  some programs' environment (`ps -E` shows some and not others), or
+  set a tmux hook before a spawn and read the values as the session
+  starts. A window or split opened by hand inside a session gets
+  neither the token nor the secrets, so `switchboard-env` and
+  `switchboard-ask` do not work there. `.env` values and variables not
+  flagged secret stay readable in the session environment, and a
+  removed name is still listed there, as `-NAME`, without its value.
 
 ## How it looks
 
@@ -3048,8 +3064,10 @@ both give an AWS method are an error naming both. Schema v12.
   operations log; `session.screen` redacts a set's secrets too.
 - **Tokens.** The app makes a token (two v4 uuids) at every
   `Effect::Spawn`, dispatches `RecordTokenIssued` so the hash is saved
-  before the pane exists, and sets `SWITCHBOARD_RECORD_TOKEN`. A pane
-  that outlives the app still resolves; a relaunch replaces the hash.
+  before the pane exists, and sets `SWITCHBOARD_RECORD_TOKEN` in the
+  pane's process; the spawn script removes it from the tmux session
+  environment. A pane that outlives the app still resolves; a relaunch
+  replaces the hash.
   The port's clone takes the sets Dispatch names, the planner clone gets
   none, and the user's own clone keeps the source's (it continues the
   same conversation, as it keeps `env`); all three start with no hash.
@@ -3065,7 +3083,9 @@ both give an AWS method are an error naming both. Schema v12.
   whose agent, implementer, or the policy's rebaser or fixer is one.
 - **Off the argv.** `spawn` writes its `new-session -e …` line to the
   tmux client's stdin after `start-server` (spike 18), so no value,
-  launch token or pane command shows in any process listing.
+  launch token or pane command shows in any process listing. The same
+  script turns tmux's message log off first and removes the token and
+  the secrets from the session environment after.
 - **Spike 14.** A pane's `-e` variables reach a grandchild. Check (e),
   whether Claude Code with Dispatch's launch flags runs
   `<abs>/switchboard-env exec -- true` without a permission prompt, and
@@ -7926,6 +7946,74 @@ Known gaps:
   have not been tried against the new build; the Swift CLI, which shares
   the pinning code, and headless Chromium have.
 - No signed, notarized bundle has been built on this lock.
+
+## Session values off the tmux server (2026-12-17)
+
+A spawn's stdin script is now three parts: `set-option -s message-limit
+0`, the `new-session` line with its `-e` values, and one
+`set-environment -t =<id> -r <NAME>` for the launch token and for every
+variable the project's settings flag secret, whether or not it has a
+value (`SpawnSpec.hidden`, filled in `SwitchboardApp::spawn`). A value
+the record or a launcher sets under a secret's name is removed too. tmux
+runs one client's commands before it reads another's, so no other
+client sees the session with its values in place; sent as separate
+commands they were readable in between (spike
+`20261217-2336-token-scrub`, section 2). `-r` and not `-u`, because
+after `-u` a window opened later takes the value from the server's
+global environment. When the script fails, `spawn` kills the session
+it may have made.
+
+The message log needs its own line: tmux keeps every command it runs,
+`-e` values included, and any client of the socket prints them with
+`show-messages`, also after the values are removed. A limit of 0 keeps
+nothing and empties what was kept. It is a server option, so it is
+set in every script, and `apply_options` sets it again at startup.
+`apply_options` separately unsets the global token (`set-environment -g
+-u SWITCHBOARD_RECORD_TOKEN`), since a server started by an app that
+itself ran inside a pane holds that pane's token. The tmux client the
+app runs no longer passes its own token on (`TmuxHost::command`).
+
+The settings editor takes any name. tmux holds one with a `=` under the
+part before it, which is the name removed; `--` lets a name start with
+`-`; a name that is empty or starts with `=` could not be removed, so
+its pair is not set at all.
+
+Sessions an older build spawned are cleaned once per start: the first
+host list emits `Effect::HideHostEnv` for every listed record, dead
+panes included, before any autostart spawn, and the app calls
+`ProcessHost::hide_env` for each. The tmux adapter reads
+`show-environment -s` for the session (parsed as quoted strings, never
+line by line, and only names leave the parser), adds
+`update-environment`'s names to the ones the app keeps (the data dir,
+the record id, the project's ordinary variables and the record's own
+`env`), and removes the token, the current secret names, and every
+other name the session holds, in one script that starts with the
+message-limit line. Nothing records which names a pane was given, so
+this is how a secret renamed or removed since the spawn goes too. The
+processes already running keep their values. The cleanup reads nothing
+from the secret store. The session listing it reads does hold the old
+values, in memory only, and only names leave the parser.
+
+The record id stays in the environment: it is in the session name and
+is no proof of identity.
+
+Known gaps:
+
+- Processes of the same user are not walled off: a client of the
+  socket can set a hook (`after-new-session`) before a spawn and read
+  the values before they are removed (spike, section 7), type into a
+  pane, or read a program's environment where `ps -E` shows it.
+- The cleanup also removes an ordinary variable deleted from settings
+  since the spawn, and the variables an agent launcher added for that
+  launch, from the session environment; only a window opened by hand
+  in that session notices.
+- The global and project layers' ordinary values and `.env` values stay
+  in the session environment.
+- `show-messages` is now empty on the private socket.
+- An app started from inside a pane still passes that pane's secrets
+  to a server it starts.
+- A window or split opened by hand gets neither the token nor the
+  secrets.
 
 ## Open questions
 
