@@ -7524,6 +7524,14 @@ WebKit). The top `Back` sets no scroll; it is tapped near the top of
 the page, where the list lands at its top anyway. The Pins view has
 no bottom control.
 
+A conversation read belongs to the opening of the session it was asked
+for (`state.opening`, moved on by each open and each close): one that
+comes back after a Back, or after a Back and the same session opened
+again, changes nothing on the page: it does not merge its turns, take
+the one scroll to the newest turn, or touch the reopened session's
+"Earlier turns" button
+(`spikes/20261218-2025-late-earlier-scroll/`, headless Chromium).
+
 Known gaps: Safari on a phone (the floating toolbar over the button,
 the scroll with the on-screen keyboard up) is a hand check, not a
 test. Neither control restores the place the list had before the

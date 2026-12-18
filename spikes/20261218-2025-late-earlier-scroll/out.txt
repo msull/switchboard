@@ -1,0 +1,3 @@
+case A back to list: {"scrollY":0,"listVisible":true,"sessionVisible":false,"turns":"51..70 (20)","scrollCalls":[["scrollTo",0,0]],"lastTurnTop":0,"innerHeight":844}
+case B back+reopen same session: {"scrollY":3094,"listVisible":false,"sessionVisible":true,"turns":"31..70 (40)","scrollCalls":[["scrollTo",0,0]],"lastTurnTop":4179,"innerHeight":844}
+case C control: back+reopen, no earlier read: {"scrollY":3094,"listVisible":false,"sessionVisible":true,"turns":"51..70 (20)","scrollCalls":[["scrollTo",0,0]],"lastTurnTop":576,"innerHeight":844}
