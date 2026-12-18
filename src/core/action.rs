@@ -32,6 +32,7 @@ use crate::core::model::{
     SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, VOICE_KEY_ACCOUNT, Views, VoiceSettings,
     WindowFrame, WorkflowDefinition, WorkflowId, WorkingSet, Workspace,
 };
+use crate::core::remote::RemoteKeyProblem;
 use crate::ports::agent::AgentLaunch;
 use crate::ports::controller::{ControllerEvent, Direction};
 use crate::ports::events::SessionEvent;
@@ -353,6 +354,15 @@ pub enum AppAction {
         devices: Vec<PairedDevice>,
         rotated: bool,
     },
+    /// The host's key is there but cannot be used, or could not be
+    /// read: the identity and the pairings are kept as they are and the
+    /// port does not listen. Dispatched after `IdentityLoaded`, which
+    /// clears it.
+    RemoteKeyUnusable(RemoteKeyProblem),
+    /// Make a new key and certificate, which ends every pairing. The
+    /// owner's click in the Remote devices dialog and nothing else, and
+    /// only while the key is unusable.
+    RemakeRemoteIdentity,
     SetServerName(String),
     /// Where the remote port binds; a change rebinds it.
     SetRemoteListen {
@@ -1100,6 +1110,15 @@ pub enum Effect {
     /// `identity.json` and `devices.json`, the remote port's files.
     SaveIdentity(Identity),
     SaveDevices(Vec<PairedDevice>),
+    /// Replace the host's unusable key and certificate, then clear the
+    /// paired devices. The new key is stored first; if that fails it
+    /// reports `Failed` and nothing else changes. `identity.json` is
+    /// written next; if that fails it reports `Failed` and every pairing
+    /// is kept. `devices.json` is cleared last, and `IdentityLoaded`
+    /// reports the new identity with no devices. If the clear fails,
+    /// `IdentityLoaded` carries the devices the file still has, so the
+    /// owner can revoke them, and `Failed` follows it.
+    RemakeRemoteIdentity,
     /// Read `paired-hosts.json` (reports `PairedHostsLoaded`).
     LoadPairedHosts,
     /// Write `paired-hosts.json` (reports `PairedHostsSaved`).
@@ -1723,6 +1742,9 @@ pub struct AppCore {
     /// When, on the clock's `mono`, the key was remade at this launch,
     /// so the pairings made before are gone. `None` when it was kept.
     pub(super) identity_rotated_at: Option<Duration>,
+    /// Why the host's key cannot be used, while it cannot. Transient:
+    /// every start finds out again.
+    pub(super) remote_key_problem: Option<RemoteKeyProblem>,
     /// The devices paired with this host, as `devices.json` holds them.
     pub(super) devices: Vec<PairedDevice>,
     /// The pairing window while it is open. Transient.
@@ -1935,6 +1957,8 @@ impl AppCore {
                 self.env_setup_until = open.then_some(now.mono + ENV_SETUP_WINDOW);
             }
             AppAction::IdentityLoaded { .. }
+            | AppAction::RemoteKeyUnusable(_)
+            | AppAction::RemakeRemoteIdentity
             | AppAction::SetServerName(_)
             | AppAction::SetRemoteListen { .. }
             | AppAction::OpenPairing { .. }

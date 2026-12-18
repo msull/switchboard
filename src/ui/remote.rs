@@ -9,7 +9,7 @@ use egui::{Context, RichText, Ui};
 use super::{DrawCtx, GAP, cards::since_text, theme};
 use crate::adapters::remote;
 use crate::core::remote::{invite_address, invite_url};
-use crate::core::{AppAction, AppCore, PAIRING_ATTEMPTS};
+use crate::core::{AppAction, AppCore, PAIRING_ATTEMPTS, RemoteKeyProblem};
 use crate::ports::remote::Scope;
 
 /// What the dialog edits between frames: the name and port fields, the
@@ -20,6 +20,8 @@ pub struct RemoteDraft {
     pub scope: Scope,
     /// The window about to open pairs an orchestrating agent.
     pub agent: bool,
+    /// "New identity…" was clicked and waits for its confirmation.
+    pub confirm_new_identity: bool,
     /// The QR texture for the payload it encodes.
     qr: Option<(String, egui::TextureHandle)>,
 }
@@ -35,6 +37,7 @@ impl RemoteDraft {
                 .unwrap_or_default(),
             scope: Scope::Read,
             agent: false,
+            confirm_new_identity: false,
             qr: None,
         }
     }
@@ -117,6 +120,7 @@ fn host(cx: &mut DrawCtx<'_>, ui: &mut Ui, draft: &mut RemoteDraft) {
         ui,
         format!("Key {}", short_hash(&identity.spki_sha256)),
     ));
+    key_problem(cx, ui, draft);
     ui.horizontal(|ui| {
         let mut lan = identity.listen.lan;
         if ui
@@ -146,6 +150,53 @@ fn host(cx: &mut DrawCtx<'_>, ui: &mut Ui, draft: &mut RemoteDraft) {
             }
         }
     });
+}
+
+/// Why the port is not listening while the host's key is unusable, and
+/// the owner's way out: a new identity, which ends every pairing, so it
+/// asks once more.
+fn key_problem(cx: &mut DrawCtx<'_>, ui: &mut Ui, draft: &mut RemoteDraft) {
+    let Some(problem) = cx.core.remote_key_problem() else {
+        return;
+    };
+    let p = theme::palette(ui);
+    ui.label(RichText::new(capitalized(&problem.why())).color(p.accent_2_text));
+    if cx.core.read_only() {
+        return;
+    }
+    if !draft.confirm_new_identity {
+        if theme::secondary(ui, "New identity…").clicked() {
+            draft.confirm_new_identity = true;
+        }
+        return;
+    }
+    let unlock = if matches!(problem, RemoteKeyProblem::Unreadable(_)) {
+        "A locked Keychain may only need unlocking and a restart: try that first. "
+    } else {
+        ""
+    };
+    ui.label(format!(
+        "{unlock}Every paired device will have to pair again, and the key in the Keychain is replaced, so an older build can no longer read it."
+    ));
+    ui.horizontal(|ui| {
+        if theme::secondary(ui, "Make a new identity").clicked() {
+            cx.dispatch(AppAction::RemakeRemoteIdentity);
+            draft.confirm_new_identity = false;
+        }
+        if theme::ghost_muted(ui, "Cancel").clicked() {
+            draft.confirm_new_identity = false;
+        }
+    });
+}
+
+/// `text` as a sentence of its own: `why()` starts in lower case because
+/// a notice or an error may put words before it.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// The pairing window: open it with a scope, or show the code it holds.
