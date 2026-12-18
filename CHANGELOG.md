@@ -10,6 +10,21 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-17
+
+### Added
+
+- Codex sessions and standing agents now show when they need approval or an answer. Their cards and waiting counts update on desktop, web and headset. Older sessions keep the quiet-pane fallback.
+- Schedule one-time or recurring messages to standing agents and manage them from Schedules in the desktop sidebar.
+
+### Changed
+
+- The remote port and switchboard-mcp use the aws-lc-rs cryptography library and offer post-quantum key exchange; existing host keys are unchanged and new ones are still P-256.
+
+### Fixed
+
+- A session's launch token and secret environment values can no longer be read from the tmux server; running sessions are cleaned up when the app starts.
+
 ## [0.30.1] - 2026-12-17
 
 ### Changed
