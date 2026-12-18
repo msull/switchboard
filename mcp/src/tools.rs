@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use switchboard_control::SESSION_PREFIX_MIN;
 
 use crate::config::{self, Host};
 use crate::events::{self, Waited};
@@ -31,9 +32,6 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(15);
 
 /// What a `session` argument takes.
 const SESSION_ARG: &str = "Session id, or a unique prefix of at least 8 characters";
-
-/// The shortest prefix a session id may be given as.
-pub const SESSION_PREFIX_MIN: usize = 8;
 
 /// The states after which an owner-channel message changes no more
 /// without a new turn of the supervisor, so a wait ends there.
@@ -662,9 +660,8 @@ impl Conn<'_> {
         )
     }
 
-    /// Refuse a host whose `/info` does not list `name`, saying `lacks`
-    /// of it.
-    fn capability(&self, name: &str, lacks: &str) -> Result<(), String> {
+    /// The host's `/info`, read once per process.
+    fn info(&self) -> Outcome {
         let cached = self
             .call
             .server
@@ -673,43 +670,74 @@ impl Conn<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&self.host.name)
             .cloned();
-        let info = if let Some(info) = cached {
-            info
-        } else {
-            let info = self.get("/api/v1/info")?;
-            self.call
-                .server
-                .info
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(self.host.name.clone(), info.clone());
-            info
-        };
-        let has = info["capabilities"]
-            .as_array()
-            .is_some_and(|c| c.iter().any(|c| c == name));
-        if has {
-            Ok(())
-        } else {
-            Err(format!(
-                "host too old: {} runs Switchboard {}, {lacks}; update it",
-                self.host.name,
-                info["version"].as_str().unwrap_or("of an earlier version")
-            ))
+        if let Some(info) = cached {
+            return Ok(info);
         }
+        let info = self.get("/api/v1/info")?;
+        self.call
+            .server
+            .info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.host.name.clone(), info.clone());
+        Ok(info)
+    }
+
+    /// Whether the host's `/info` lists `name`.
+    fn has_capability(&self, name: &str) -> Result<bool, String> {
+        Ok(self.info()?["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c == name)))
+    }
+
+    /// Refuse a host whose `/info` does not list `name`, saying `lacks`
+    /// of it.
+    fn capability(&self, name: &str, lacks: &str) -> Result<(), String> {
+        if self.has_capability(name)? {
+            return Ok(());
+        }
+        Err(format!(
+            "host too old: {} runs Switchboard {}, {lacks}; update it",
+            self.host.name,
+            self.info()?["version"]
+                .as_str()
+                .unwrap_or("of an earlier version")
+        ))
     }
 
     /// A session's id from its id or a unique prefix of at least
-    /// `SESSION_PREFIX_MIN` characters, found among every project's
-    /// sessions. A full id costs no request; a shorter value is sent as
-    /// it is, for the host to refuse.
+    /// `SESSION_PREFIX_MIN` characters. A full id costs no request; a
+    /// shorter value is sent as it is, for the host to refuse. A prefix
+    /// costs one read, plus `/info` the first time a process needs it;
+    /// a host without the `session_prefix` capability is swept instead.
+    /// A failed read fails the call and never falls back to the sweep,
+    /// whose requests would go to a host that is already refusing.
     fn session_id(&self, value: &str) -> Result<String, String> {
         let value = segment(value)?;
         if uuid::Uuid::parse_str(value).is_ok() || value.len() < SESSION_PREFIX_MIN {
             return Ok(value.to_owned());
         }
+        // No id holds anything else, and a query would be cut at an `&`.
+        let found = if !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+        {
+            Vec::new()
+        } else if self.has_capability("session_prefix")? {
+            let listed = self.get(&format!("/api/v1/sessions?prefix={value}&scope=all"))?;
+            sessions_starting(&listed, value)
+        } else {
+            self.sweep_sessions(value)?
+        };
+        one_session(&self.host.name, value, &found)
+    }
+
+    /// The sessions whose id starts with `value`, as `(id, name)`, read
+    /// one project at a time: the only way on a host without the
+    /// `session_prefix` capability.
+    fn sweep_sessions(&self, value: &str) -> Result<Vec<(String, String)>, String> {
         let listed = self.get("/api/v1/projects?scope=all")?;
-        let mut found: Vec<(String, String)> = Vec::new();
+        let mut found = Vec::new();
         for p in listed["projects"].as_array().into_iter().flatten() {
             let Some(pid) = p["id"].as_str() else {
                 continue;
@@ -718,16 +746,9 @@ impl Conn<'_> {
                 "/api/v1/projects/{}/sessions?scope=all",
                 segment(pid)?
             ))?;
-            for s in sessions["sessions"].as_array().into_iter().flatten() {
-                if let Some(id) = s["id"].as_str()
-                    && id.starts_with(value)
-                {
-                    let name = s["name"].as_str().unwrap_or_default().to_owned();
-                    found.push((id.to_owned(), name));
-                }
-            }
+            found.extend(sessions_starting(&sessions, value));
         }
-        one_session(&self.host.name, value, &found)
+        Ok(found)
     }
 
     /// Refuse a decision or a close unless the host knows this device as
@@ -826,6 +847,21 @@ impl Conn<'_> {
             }
         }
     }
+}
+
+/// The `(id, name)` of each session in a `sessions` reply whose id
+/// starts with `value`.
+fn sessions_starting(listed: &Value, value: &str) -> Vec<(String, String)> {
+    listed["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let id = s["id"].as_str().filter(|id| id.starts_with(value))?;
+            let name = s["name"].as_str().unwrap_or_default();
+            Some((id.to_owned(), name.to_owned()))
+        })
+        .collect()
 }
 
 /// The one session `found` holds for prefix `value` on `host`, or why

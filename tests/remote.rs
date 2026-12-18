@@ -2317,6 +2317,65 @@ fn a_missing_key_at_start_remakes_the_identity_and_clears_the_devices() {
     assert!(!again.app.core().identity_rotated());
 }
 
+/// An identity and its key as the build on rcgen 0.14.10 and `ring` made
+/// them (`make_identity`, a P-256 key), for this test only: they protect
+/// nothing.
+const OLD_BUILD_IDENTITY: &str = r#"{"schema_version":1,"server_id":"6f1d2c3b-4a59-4e87-9d10-2b3c4d5e6f70","server_name":"Old build fixture","certificate":"MIIBeDCCAR6gAwIBAgIUPJKYvJ/+URqHAzN9OlhoVcPiVDMwCgYIKoZIzj0EAwIwOzE5MDcGA1UEAwwwU3dpdGNoYm9hcmQgNmYxZDJjM2ItNGE1OS00ZTg3LTlkMTAtMmIzYzRkNWU2ZjcwMCAXDTc1MDEwMTAwMDAwMFoYDzQwOTYwMTAxMDAwMDAwWjA7MTkwNwYDVQQDDDBTd2l0Y2hib2FyZCA2ZjFkMmMzYi00YTU5LTRlODctOWQxMC0yYjNjNGQ1ZTZmNzAwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASsoMtk8H4z0VuFhq6kxqA9RyPAhnKJIMClYBswvtdf9cCxlO6oQV0FBCFOweD+BzAO5wI7bZdV+Y8YjfukQRa4MAoGCCqGSM49BAMCA0gAMEUCIQC5NM6XHngGpDLUMQgcy3Cn8+O5MCps/Y+mtcsc9V21LAIgQV1/KnbfEd6BnyJmYObyPCGt5knXsffysrRINut80/g=","spki_sha256":"c33523d520304af6536a100367cc413ebb7aea082b130895ff32a7bd2384406e","created":{"secs_since_epoch":1797549191,"nanos_since_epoch":37518000},"listen":{"lan":false,"port":43187}}"#;
+const OLD_BUILD_KEY: &str = concat!(
+    "-----BEGIN PRIVATE KEY-----\n",
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgm2rmGBT1P9MyZIm4\n",
+    "4A34Qp39EiTC/fB9MVGwP/YY3O6hRANCAASsoMtk8H4z0VuFhq6kxqA9RyPAhnKJ\n",
+    "IMClYBswvtdf9cCxlO6oQV0FBCFOweD+BzAO5wI7bZdV+Y8YjfukQRa4\n",
+    "-----END PRIVATE KEY-----\n",
+);
+
+/// An installation made and paired before the move to aws-lc-rs starts
+/// with its files untouched, the same pinned hash, and its device's
+/// token still good: the provider and key-type change must never cost
+/// a pairing.
+#[test]
+fn an_identity_made_by_an_older_build_loads_with_its_hash_and_devices() {
+    let identity: switchboard::ports::remote::Identity =
+        serde_json::from_str(OLD_BUILD_IDENTITY).unwrap();
+    let token = "an-old-device-token";
+    let device = switchboard::ports::remote::PairedDevice {
+        id: uuid::Uuid::new_v4(),
+        name: "Paired before".into(),
+        scope: Scope::Read,
+        token_sha256: remote::token_sha256(token),
+        created: std::time::SystemTime::UNIX_EPOCH,
+        last_seen: None,
+        agent: false,
+    };
+    let store = FakeRemoteStore::default();
+    {
+        let mut state = store.state();
+        state.identity = Some(identity.clone());
+        state.devices.push(device.clone());
+    }
+    let secrets = FakeSecrets::default();
+    secrets
+        .state()
+        .insert(identity.key_account(), OLD_BUILD_KEY.to_owned());
+    let mut port = port_with(FakeHost::default(), secrets.clone(), store.clone());
+
+    assert_eq!(store.state().identity.as_ref(), Some(&identity));
+    assert_eq!(store.state().devices, vec![device]);
+    assert_eq!(
+        secrets.state()[&identity.key_account()],
+        OLD_BUILD_KEY,
+        "the key is not remade"
+    );
+    assert!(!port.app.core().identity_rotated());
+
+    let (_, info) = get(&mut port, "/api/v1/info", None);
+    assert_eq!(
+        info["body"]["spki_sha256"],
+        "c33523d520304af6536a100367cc413ebb7aea082b130895ff32a7bd2384406e"
+    );
+    assert_eq!(get(&mut port, "/api/v1/projects", Some(token)).0, 200);
+}
+
 #[test]
 fn two_instances_have_distinct_identities_and_a_read_only_one_does_not_listen() {
     let mut a = port();
@@ -3495,6 +3554,66 @@ fn a_parked_ticket_is_resumed_and_without_a_runner_the_tickets_still_read() {
         "{}",
     );
     assert_eq!((status, code(&reply)), (503, "dispatch_off"), "{reply}");
+}
+
+/// A short id is resolved in one read: the sessions of every project
+/// whose id starts with it, by id, name and project and nothing else.
+/// A worker session, and anything in a ticket's project whatever its
+/// own op, is found only with `scope=all`; a prefix too short to be one
+/// session's is refused, so the read never lists them all.
+#[test]
+fn a_session_prefix_is_read_across_projects_and_hides_workers_without_scope_all() {
+    let mut port = port();
+    let (space, project, session) = seed(&mut port, "notes nobody asked for");
+    let ticket = project_under_op(&mut port, "2fac53cf-1a0b9b3f", &space, "#7");
+    let inside = session_under_op(&mut port, "by-hand", &ticket, "by hand");
+    let worker = session_under_op(&mut port, "2fac53cf-c6c61153", &project, "reviewer");
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+
+    let (status, info) = get(&mut port, "/api/v1/info", None);
+    assert_eq!(status, 200);
+    assert!(
+        info["body"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "session_prefix"),
+        "{info}"
+    );
+
+    let path = |id: &str| format!("/api/v1/sessions?prefix={}", &id[..8]);
+    let (status, reply) = get(&mut port, &path(&session), t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        reply["body"],
+        serde_json::json!({
+            "sessions": [{ "id": session, "name": "investigator", "project": project }]
+        })
+    );
+    for (id, name, of) in [
+        (&worker, "reviewer", &project),
+        (&inside, "by hand", &ticket),
+    ] {
+        let (status, reply) = get(&mut port, &path(id), t);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["body"], serde_json::json!({ "sessions": [] }));
+        let (status, reply) = get(&mut port, &format!("{}&scope=all", path(id)), t);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            reply["body"],
+            serde_json::json!({ "sessions": [{ "id": id, "name": name, "project": of }] })
+        );
+    }
+
+    for short in [
+        "/api/v1/sessions".to_owned(),
+        "/api/v1/sessions?scope=all".to_owned(),
+        format!("/api/v1/sessions?prefix={}&scope=all", &session[..7]),
+    ] {
+        let (status, reply) = get(&mut port, &short, t);
+        assert_eq!((status, code(&reply)), (400, "bad_request"), "{reply}");
+    }
 }
 
 /// The ids of the `session` frames a subscriber got.

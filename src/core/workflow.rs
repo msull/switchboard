@@ -12,7 +12,7 @@ use crate::core::model::{
     OwnerNotes, RecordId, ResumeHandle, Round, RunState, SessionKind, SessionRecord, Settings,
     Verdict, WorkflowDefinition, WorkflowId, WorkflowRun,
 };
-use crate::core::sessions::next_order;
+use crate::core::sessions::{next_order, without_remote_control};
 use crate::ports::host::Liveness;
 use crate::ports::round_files::{FileStamp, Probed};
 
@@ -557,6 +557,11 @@ impl AppCore {
             // The run's mark, never the source's: an owner's run makes
             // an unmarked planner even from a Dispatch session.
             dispatch_role: run.dispatch_role,
+            launch: if run.dispatch_role.is_some() {
+                without_remote_control(source.launch)
+            } else {
+                source.launch
+            },
             ..source
         });
         // A run that opens with the owner's round waits on the planner's

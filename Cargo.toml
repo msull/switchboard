@@ -1,6 +1,6 @@
 [package]
 name = "switchboard"
-version = "0.30.0"
+version = "0.30.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Switchboard - organize, manage, and automate agent coding sessions"
@@ -69,8 +69,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 rlimit = "0.12.0"
 # No libudev, so Linux CI builds it; macOS lists ports through IOKit.
 serialport = { version = "4", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 getrandom = "0.4"
 base64 = "0.23"
 qrcode = { version = "0.15", default-features = false }

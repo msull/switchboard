@@ -17,6 +17,10 @@ pub struct SpawnSpec {
     /// `None` runs the user's login shell; `Some` runs this argv.
     pub command: Option<Vec<String>>,
     pub env: Vec<(String, String)>,
+    /// Names from `env` that the first process gets and the host does
+    /// not keep afterwards, so no other client of the host can read
+    /// them back: the launch token and secret values.
+    pub hidden: Vec<String>,
     /// Raw output stream is appended here (`pipe-pane`).
     pub scrollback: Option<PathBuf>,
 }
@@ -104,6 +108,16 @@ pub trait ProcessHost: Send + Sync {
     /// `send_line` does, for a host that cannot type a line break.
     fn send_typed(&self, id: &HostId, text: &str) -> std::io::Result<()> {
         self.send_line(id, text)
+    }
+    /// Take values out of a running session's host-side environment,
+    /// where any client of the host could read them; the processes
+    /// already running keep theirs. Removes every name in `hidden`, and
+    /// every other name the session holds that is not in `keep`, so a
+    /// secret renamed since the spawn goes too. The default does
+    /// nothing, for a host that keeps no environment of its own.
+    fn hide_env(&self, id: &HostId, hidden: &[String], keep: &[String]) -> std::io::Result<()> {
+        let _ = (id, hidden, keep);
+        Ok(())
     }
     fn kill(&self, id: &HostId) -> std::io::Result<()>;
     /// Ends every session and returns once the server has exited.

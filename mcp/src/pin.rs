@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 pub const PIN_MISMATCH: &str = "the host's key is not the pinned one";
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A client configuration that trusts only the key hashing to

@@ -669,7 +669,8 @@ impl OperatorKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Operator {
     pub kind: OperatorKind,
-    /// Extra flags for the agent's command line, such as a model.
+    /// Extra flags for the agent's command line, such as a model. Each
+    /// may name the fields a prompt may, and stays one argument.
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -783,8 +784,9 @@ pub enum Gate {
         #[serde(rename = "in", default = "default_run_in")]
         run_in: String,
         /// The name of an earlier stage whose command gate this one
-        /// is, by reference: the same command, and a result of it at
-        /// the same clean head is reused rather than run again.
+        /// is, by reference: the same command, on any stage with a
+        /// command gate. `argv` and `per_lane` beside it are ignored.
+        /// Only a review stage reuses a result instead of running it.
         #[serde(default)]
         like: Option<String>,
         /// `allow` or `deny`: this gate's own network policy when it runs
@@ -2474,6 +2476,8 @@ impl Pipeline {
             _ => Vec::new(),
         };
         warnings.extend(p.note_warnings());
+        warnings.extend(p.like_warnings());
+        warnings.extend(p.arg_warnings());
         Report { errors, warnings }
     }
 
@@ -3287,6 +3291,82 @@ impl Pipeline {
             .collect()
     }
 
+    /// A warning for each gate given by `like` that also has a command
+    /// of its own, which never runs.
+    fn like_warnings(&self) -> Vec<String> {
+        self.stages
+            .iter()
+            .filter_map(|s| match &s.gate {
+                Some(Gate::Command {
+                    argv,
+                    per_lane,
+                    like: Some(like),
+                    ..
+                }) => {
+                    let ignored = match (argv, per_lane) {
+                        (Some(_), Some(_)) => "argv and per_lane are",
+                        (Some(_), None) => "argv is",
+                        (None, Some(_)) => "per_lane is",
+                        (None, None) => return None,
+                    };
+                    Some(format!(
+                        "stage {}: its gate's {ignored} ignored; like = {like:?} runs that stage's command",
+                        s.name
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A warning for each field an agent operator's `args` name that no
+    /// launch fills: it would reach the agent's command line as written.
+    /// Not an error, since braces may be meant (inline JSON).
+    #[must_use]
+    pub fn arg_warnings(&self) -> Vec<String> {
+        let known = self.known_fields();
+        self.operators
+            .iter()
+            .filter(|(_, o)| o.kind != OperatorKind::Command)
+            .flat_map(|(name, o)| {
+                let named: BTreeSet<&str> = o
+                    .args
+                    .iter()
+                    .flat_map(|arg| crate::template::field_names(arg))
+                    .collect();
+                named.into_iter().map(move |field| (name, field))
+            })
+            .filter(|(_, field)| !known.contains(*field))
+            .map(|(name, field)| {
+                format!(
+                    "operator {name}: args names {{{field}}}, which is not a field; it stays as written"
+                )
+            })
+            .collect()
+    }
+
+    /// Every field some launch of this pipeline fills.
+    pub(crate) fn known_fields(&self) -> BTreeSet<String> {
+        let mut known: BTreeSet<String> = crate::scheduler::FIXED_FIELDS
+            .iter()
+            .map(|f| (*f).to_owned())
+            .collect();
+        for s in &self.stages {
+            known.extend(s.writes.iter().map(|w| w.name.clone()));
+            for name in produced(s) {
+                known.insert(format!("inputs.{name}"));
+                known.insert(format!("inputs.{}.{name}", s.name));
+            }
+            known.insert(format!("inputs.{}.commit", s.name));
+            known.extend(s.services.iter().map(|l| format!("services.{l}")));
+        }
+        for name in crate::scheduler::decision_names_of(self) {
+            known.insert(format!("decisions.{name}"));
+            known.insert(format!("decisions.{name}.note"));
+        }
+        known
+    }
+
     fn validate_supervisor(&self, sup: &Supervisor) -> Result<()> {
         if sup.guidance.trim().is_empty() {
             bail!("[supervisor] guidance is empty; say what the supervisor is for");
@@ -3606,6 +3686,29 @@ decisions = { lanes = "auto", finalize = "ask", budget = "ask" }
             Report {
                 errors: Vec::new(),
                 warnings: vec!["stages[0].gates is not a key the parser keeps".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn check_warns_of_an_arg_field_no_launch_fills() {
+        let text = SWITCHBOARD
+            .replace(
+                "[operators.planner]\nkind = \"claude\"\n",
+                "[operators.planner]\nkind = \"claude\"\nargs = [\"--name={issue.ref} {stage} {inputs.notes} {decisions.lanes.note}\", \"{issue.reff}\", '{\"a\": {}}']\n\n[operators.lint]\nkind = \"command\"\nargs = [\"{nope}\"]\nargv = [\"lint\"]\n",
+            )
+            .replace(
+                "[operators.reviewer]\nkind = \"codex\"\n",
+                "[operators.reviewer]\nkind = \"codex\"\nargs = [\"{feedback}\", \"{plan}\"]\n",
+            );
+        assert_eq!(
+            check(&text),
+            Report {
+                errors: Vec::new(),
+                warnings: vec![
+                    "operator planner: args names {issue.reff}, which is not a field; it stays as written".into(),
+                    "operator reviewer: args names {feedback}, which is not a field; it stays as written".into(),
+                ],
             }
         );
     }
@@ -4355,6 +4458,35 @@ writes = ["plan"]"#,
         );
     }
 
+    #[test]
+    fn check_warns_of_a_command_beside_like() {
+        assert_eq!(check(&with_review_stage("")), Report::default());
+        for (own, ignored) in [
+            ("argv = [\"make\"]", "argv is"),
+            ("per_lane = { repo = [\"make\"] }", "per_lane is"),
+            (
+                "argv = [\"make\"], per_lane = { repo = [\"make\"] }",
+                "argv and per_lane are",
+            ),
+        ] {
+            let text = with_review_stage("").replace(
+                "like = \"implement\" }",
+                &format!("like = \"implement\", {own} }}"),
+            );
+            assert!(Pipeline::parse(&text).is_ok(), "{own}");
+            assert_eq!(
+                check(&text),
+                Report {
+                    errors: Vec::new(),
+                    warnings: vec![format!(
+                        "stage review-code: its gate's {ignored} ignored; like = \"implement\" runs that stage's command"
+                    )],
+                },
+                "{own}"
+            );
+        }
+    }
+
     /// The back half of a multi-repository pipeline that deploys: a
     /// deploy in the backend lane, a tester with two served lanes, and a
     /// confirmation, all holding `my-dev`.
@@ -4594,7 +4726,7 @@ ports = [3100, 3199]
             );
             checked += 1;
         }
-        assert_eq!(checked, 18, "toml blocks in the guide");
+        assert_eq!(checked, 19, "toml blocks in the guide");
     }
 
     #[test]

@@ -9,7 +9,9 @@
 #![allow(clippy::assert_is_empty, clippy::needless_pass_by_value)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,7 +22,7 @@ use switchboard::adapters::fakes::{
     self, FakeDispatch, FakeHost, FakeOperations, FakeRemoteStore, FakeSecrets, FakeTranscripts,
 };
 use switchboard::app::Services;
-use switchboard::core::{AppAction, RecordId};
+use switchboard::core::{AppAction, ProjectId, RecordId};
 use switchboard::ports::control::OpLine;
 use switchboard::ports::dispatch::{ProjectView, Status, SupervisorView, TicketView};
 use switchboard::ports::host::{HostId, HostStatus, Liveness};
@@ -32,7 +34,7 @@ use switchboard_mcp::{Server, config, pair};
 /// The app, its port, its fakes, and an MCP server over pipes.
 struct Rig {
     app: SwitchboardApp,
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     control: PathBuf,
     remote: FakeRemoteStore,
     host: FakeHost,
@@ -862,6 +864,129 @@ fn a_session_is_named_by_a_unique_prefix_and_an_unknown_one_is_refused() {
     let (text, error) = r.tool("session", json!({ "session": unknown }));
     assert!(error, "{text}");
     assert!(text.contains("no session on box"), "{text}");
+}
+
+/// A byte proxy to `to`: its address, and how many connections it has
+/// taken. The MCP opens one connection a request, so a host paired at
+/// this address has its requests counted. The pin is on the host's key,
+/// so the bytes pass through as they are.
+fn counting_proxy(to: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    fn pipe(mut from: TcpStream, mut to: TcpStream) {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Write);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let taken = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for near in listener.incoming() {
+            let Ok(near) = near else { break };
+            taken.fetch_add(1, Ordering::SeqCst);
+            let far = TcpStream::connect(to).unwrap();
+            let (near_back, far_back) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            std::thread::spawn(move || pipe(near, far));
+            std::thread::spawn(move || pipe(far_back, near_back));
+        }
+    });
+    (address, count)
+}
+
+/// The projects [`many_projects`] leaves on the host.
+const MANY: usize = 21;
+
+/// A rig paired through a [`counting_proxy`], with `MANY` projects of
+/// one session each; the sessions' ids, the last one's a Dispatch
+/// worker.
+fn many_projects() -> (Rig, Arc<AtomicUsize>, Vec<String>) {
+    let mut r = rig();
+    let (address, count) = counting_proxy(r.addr);
+    r.addr = address;
+    r.pair("box", Scope::Read);
+    let project = r.project();
+    r.session(&project, "planner", SessionKind::Claude, Launch::Shell);
+    let mut workspaces = r.app.core().workspaces().to_vec();
+    let first = workspaces[0].clone();
+    for n in 1..MANY {
+        let mut w = first.clone();
+        w.project.id = ProjectId(uuid::Uuid::new_v4());
+        w.sessions[0].id = RecordId(uuid::Uuid::new_v4());
+        w.sessions[0].project = w.project.id;
+        w.sessions[0].name = format!("planner {n}");
+        workspaces.push(w);
+    }
+    workspaces[MANY - 1].sessions[0].op = Some("2fac53cf-c6c61153".into());
+    let ids = workspaces
+        .iter()
+        .map(|w| w.sessions[0].id.0.to_string())
+        .collect();
+    r.app.core_mut_for_seeding().seed(workspaces, Vec::new());
+    (r, count, ids)
+}
+
+/// Call `session` with `id`: its text, whether it is an error, and the
+/// requests the host got for it.
+fn counted(r: &mut Rig, count: &AtomicUsize, id: &str) -> (String, bool, usize) {
+    let before = count.load(Ordering::SeqCst);
+    let (text, error) = r.tool("session", json!({ "session": id }));
+    (text, error, count.load(Ordering::SeqCst) - before)
+}
+
+#[test]
+fn a_short_id_costs_one_lookup_however_many_projects_the_host_has() {
+    let (mut r, count, ids) = many_projects();
+    let (text, error, spent) = counted(&mut r, &count, &ids[3][..8]);
+    assert!(!error, "{text}");
+    assert!(text.contains(&ids[3]), "{text}");
+    assert_eq!(spent, 3, "`/info`, the lookup, the session");
+    // A worker's session is found too, and `/info` is not read again.
+    let worker = &ids[MANY - 1];
+    let (text, error, spent) = counted(&mut r, &count, &worker[..8]);
+    assert!(!error, "{text}");
+    assert!(text.contains(worker), "{text}");
+    assert_eq!(spent, 2, "the lookup, the session");
+    let (text, error, spent) = counted(&mut r, &count, "zzzzzzzz");
+    assert!(error, "{text}");
+    assert!(text.contains("no session on box"), "{text}");
+    assert_eq!(spent, 0, "no id holds a z");
+}
+
+#[test]
+fn a_short_id_of_two_sessions_names_both() {
+    let (mut r, count, _) = many_projects();
+    let shared = [
+        "0123abcd-0000-4000-8000-000000000001",
+        "0123abcd-0000-4000-8000-000000000002",
+    ];
+    let mut workspaces = r.app.core().workspaces().to_vec();
+    for (w, id) in workspaces[1..].iter_mut().zip(shared) {
+        w.sessions[0].id = RecordId(uuid::Uuid::parse_str(id).unwrap());
+    }
+    r.app.core_mut_for_seeding().seed(workspaces, Vec::new());
+    // Reads `/info`, so the next call is a warm one.
+    let (text, error, _) = counted(&mut r, &count, "0123abce");
+    assert!(error, "{text}");
+    let (text, error, spent) = counted(&mut r, &count, "0123abcd");
+    assert!(error, "{text}");
+    assert!(
+        text.contains(&format!("{} (planner 1)", shared[0]))
+            && text.contains(&format!("{} (planner 2)", shared[1])),
+        "{text}"
+    );
+    assert_eq!(spent, 1, "the lookup alone");
+}
+
+#[test]
+fn a_short_id_on_a_host_without_the_prefix_read_is_swept_for() {
+    let (mut r, count, ids) = many_projects();
+    r.server.info.lock().unwrap().insert(
+        "box".into(),
+        json!({ "capabilities": ["read", "control", "scope"], "version": "0.30.0" }),
+    );
+    let (text, error, spent) = counted(&mut r, &count, &ids[3][..8]);
+    assert!(!error, "{text}");
+    assert!(text.contains(&ids[3]), "{text}");
+    assert_eq!(spent, 1 + MANY + 1, "the projects, each one, the session");
 }
 
 /// A pending decision on `t1`, made at `made_ms`.

@@ -94,13 +94,18 @@ impl RemoteStore for RemoteFiles {
 /// year 4096). Returns the identity and the key as PEM, which goes to
 /// the Keychain and nowhere else. `server_id` is kept when given: a
 /// rotated key is a new identity for clients but the same installation.
+///
+/// The key type is named rather than left to rcgen: the headset client
+/// hashes a P-256 key and no other, and the library's default has
+/// moved once already (to P-384 in 0.14.11).
 pub fn make_identity(
     server_id: Option<Uuid>,
     server_name: &str,
     listen: Listen,
 ) -> Result<(Identity, String), String> {
     let server_id = server_id.unwrap_or_else(Uuid::new_v4);
-    let key = rcgen::KeyPair::generate().map_err(|e| format!("key: {e}"))?;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| format!("key: {e}"))?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
         .map_err(|e| format!("certificate: {e}"))?;
     params.distinguished_name.push(
@@ -156,11 +161,11 @@ pub fn tls_config(identity: &Identity, key_pem: &str) -> Result<Arc<ServerConfig
     Ok(Arc::new(config))
 }
 
-/// The crypto provider every connection uses: `ring`, which the tree
-/// already builds. Named explicitly so a second provider in the tree
-/// can never make the default ambiguous.
+/// The crypto provider every connection uses: `aws-lc-rs`, the one
+/// provider the tree builds. Named explicitly so a second provider in
+/// the tree can never make the default ambiguous.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A client that trusts exactly one public key, by the hash of its
@@ -1672,6 +1677,23 @@ mod tests {
         assert_eq!(short_name("host").as_deref(), Some("host"));
         assert_eq!(short_name(""), None);
         assert_eq!(short_name(".x"), None);
+    }
+
+    /// The headset client hashes only a P-256 key: a 91-byte
+    /// `SubjectPublicKeyInfo` that starts with the prefix in
+    /// `client/Sources/SwitchboardTransport/Pinning.swift`.
+    #[test]
+    fn a_new_hosts_key_is_p256() {
+        const P256_PREFIX: [u8; 26] = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        let (_, pem) = make_identity(None, "Host", Listen::default()).unwrap();
+        let spki = rcgen::KeyPair::from_pem(&pem)
+            .unwrap()
+            .subject_public_key_info();
+        assert_eq!(spki.len(), 91);
+        assert_eq!(spki[..26], P256_PREFIX);
     }
 
     #[test]

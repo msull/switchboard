@@ -4,8 +4,9 @@ import Security
 
 /// The SPKI hash the host's `/info` reports and the QR code carries:
 /// SHA-256 over the certificate's `SubjectPublicKeyInfo`, hex. The host
-/// signs with a P-256 key (rcgen's default) and the client pins nothing
-/// weaker: a certificate over another key type does not hash at all.
+/// signs with a P-256 key, which it asks for by name, and this client
+/// accepts no other: a certificate over another key type does not hash
+/// at all.
 public enum SPKI {
     /// The DER prefix of a P-256 `SubjectPublicKeyInfo`, ahead of the
     /// 65-byte uncompressed point `SecKeyCopyExternalRepresentation`

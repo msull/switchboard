@@ -1596,6 +1596,63 @@ fn only_the_first_host_poll_reconciles() {
     assert!(spawns(&again).is_empty());
 }
 
+/// Sessions an older build spawned are cleaned once, at the first host
+/// list: the listed ones, dead panes too, ahead of any autostart spawn.
+#[test]
+fn the_first_host_poll_hides_the_env_of_listed_sessions() {
+    let p = project("p");
+    let pid = p.id;
+    let mut w = Workspace::new(p);
+    let live = record(pid, SessionKind::Shell, 0);
+    let dead = record(pid, SessionKind::Shell, 1);
+    let unlisted = record(pid, SessionKind::Shell, 2);
+    let mut svc = record(pid, SessionKind::Service, 3);
+    svc.autostart = true;
+    let (live_id, dead_id, unlisted_id) = (live.id, dead.id, unlisted.id);
+    w.sessions.extend([live, dead, unlisted, svc]);
+    let (mut core, first) = loaded(vec![w], vec![running(live_id), exited(dead_id, Some(0))]);
+    let hides: Vec<(usize, &Vec<RecordId>)> = first
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            Effect::HideHostEnv { ids } => Some((i, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hides.len(), 1, "{first:?}");
+    let (at, ids) = hides[0];
+    assert_eq!(ids, &vec![live_id, dead_id]);
+    assert!(!ids.contains(&unlisted_id));
+    let spawn_at = first
+        .iter()
+        .position(|e| matches!(e, Effect::Spawn { .. }))
+        .expect("the autostart spawn");
+    assert!(at < spawn_at, "{first:?}");
+
+    let again = core.dispatch(AppAction::HostListed(vec![running(live_id)]), Clock::at(3));
+    assert!(
+        !again
+            .iter()
+            .any(|e| matches!(e, Effect::HideHostEnv { .. })),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn nothing_listed_means_nothing_to_hide() {
+    let p = project("p");
+    let pid = p.id;
+    let mut w = Workspace::new(p);
+    w.sessions.push(record(pid, SessionKind::Shell, 0));
+    let (_, effects) = loaded(vec![w], vec![]);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::HideHostEnv { .. })),
+        "{effects:?}"
+    );
+}
+
 #[test]
 fn host_poll_records_exit_code_once() {
     let (mut core, _, ids) = with_records(&[SessionKind::Shell], |s| Some(running(s.id)));
@@ -5000,6 +5057,47 @@ mod workflow {
         assert!(planner.env_sets.is_empty());
         assert_eq!(planner.token_hash, None);
         assert!(planner.replaced.is_empty());
+    }
+
+    /// A Dispatch run's planner may copy a held session, and is not it: no
+    /// Remote Control name. An owner's run copies the launch whole.
+    #[test]
+    fn a_dispatch_runs_planner_drops_remote_control_and_an_owners_keeps_it() {
+        let launch = |flags: &[&str]| Launch::Argv(flags.iter().map(|f| (*f).into()).collect());
+        let whole = ["--remote-control=Held one", "--model", "haiku"];
+        for (role, want) in [
+            (Some(DispatchRole::Unattended), &whole[1..]),
+            (None, &whole[..]),
+        ] {
+            let (mut core, source) = resumable_agent();
+            core.edit_session(source, &mut Out::default(), |s| s.launch = launch(&whole));
+            core.dispatch(
+                AppAction::Control {
+                    op: "w1".into(),
+                    action: crate::core::ControlAction::StartWorkflow {
+                        source,
+                        plan: PLAN.into(),
+                        definition: BUILTIN_WORKFLOW.into(),
+                        reviewer_cwd: None,
+                        reviewer_args: Vec::new(),
+                        owner_round: None,
+                        dispatch_role: role,
+                        owner_notes: None,
+                    },
+                },
+                Clock::at(100),
+            );
+            let run = run_of(&core).id;
+            core.dispatch(
+                AppAction::WorkflowCloned {
+                    run,
+                    result: Ok(claude_handle()),
+                },
+                Clock::at(130),
+            );
+            let planner = core.session(run_of(&core).planner.unwrap()).unwrap();
+            assert_eq!(planner.launch, launch(want), "{role:?}");
+        }
     }
 
     #[test]
@@ -12857,6 +12955,53 @@ mod env_sets {
             let clone = by_name(&core, name);
             assert_eq!(clone.env_sets, sets, "{name}");
             assert_eq!(clone.token_hash, None, "{name}");
+        }
+    }
+
+    /// A copy Dispatch makes must not appear in the Claude apps under its
+    /// source's Remote Control name; the rest of the flags stay.
+    #[test]
+    fn a_port_clone_drops_every_form_of_the_remote_control_flag() {
+        for flags in [
+            &["--remote-control=Held one"][..],
+            &["--rc=Held one"],
+            &["--remote-control", "Held one"],
+            &["--rc", "Held one"],
+            &["--remote-control"],
+            &["--rc"],
+        ] {
+            let p = project("p");
+            let pid = p.id;
+            let mut w = Workspace::new(p);
+            let mut r = record(pid, agent(), 0);
+            r.resume = Some(claude_handle());
+            let argv = |middle: &[&str]| {
+                let mut argv = vec!["--model", "haiku"];
+                argv.extend(middle);
+                argv.extend(["--allowedTools", "Edit"]);
+                Launch::Argv(argv.into_iter().map(str::to_owned).collect())
+            };
+            r.launch = argv(flags);
+            let source = r.id;
+            w.sessions.push(r);
+            let (mut core, _) = loaded(vec![w], vec![]);
+            control(
+                &mut core,
+                "c1",
+                ControlAction::CloneSession {
+                    source,
+                    name: "fixer".into(),
+                    prompt: "go".into(),
+                    notes: String::new(),
+                    env_sets: vec![],
+                    dispatch_role: None,
+                },
+                11,
+            );
+            let sessions = &core.workspace(pid).unwrap().sessions;
+            let clone = sessions.iter().find(|s| s.name == "fixer").unwrap();
+            assert_eq!(clone.launch, argv(&[]), "{flags:?}");
+            assert_eq!(core.session(source).unwrap().launch, argv(flags));
         }
     }
 

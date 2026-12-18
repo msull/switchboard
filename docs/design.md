@@ -246,24 +246,29 @@ never run anything on its own.
   which keeps the argv of the client that started it. `env.resolve`
   answers only the holder of a record's launch token
   (`SWITCHBOARD_RECORD_TOKEN`, new at every spawn, its SHA-256 on the
-  record), so a session resolves only its own grants; the token is as
-  private as the pane's environment. The same token gates
-  `session.ask`, which marks only its holder's own record as asking the
-  owner something. The one other way a secret's surroundings leave the
-  app is as redacted text on the remote port: a paired device reads a
-  pane's screen with every value Switchboard holds for the project
-  replaced by its name, and Dispatch's ticket text (the list, a
-  ticket's summary and body, its events, and every text file of an
-  attempt, the checks log included) with every value of the runner's,
-  each attempt session's and every project's grants replaced the same
-  way, since no ticket names the project it runs in; that over-masks
-  rather than leaks. The match is literal: a value in an encoded form,
-  or one a `set -x` trace writes differently (a value holding `'`, `\`
-  or a newline), can pass, and a value the app never held is not
-  found. The port's key and tokens never reach a record or a log.
+  record). The same token gates `session.ask`, which marks only its
+  holder's own record as asking the owner something. The token and the
+  values of variables flagged secret reach the pane's process, and the
+  same stdin script then removes them from the tmux session environment
+  (`set-environment -r`) and keeps the `new-session` line out of tmux's
+  message log (`message-limit 0`), so tmux does not hand them to
+  another client of its socket (spike `20261217-2336-token-scrub`).
+  The one other way a secret's surroundings leave the app is as
+  redacted text on the remote port: a paired device reads a pane's
+  screen with every value Switchboard holds for the project replaced
+  by its name, and Dispatch's ticket text (the list, a ticket's
+  summary and body, its events, and every text file of an attempt, the
+  checks log included) with every value of the runner's, each attempt
+  session's and every project's grants replaced the same way, since no
+  ticket names the project it runs in; that over-masks rather than
+  leaks. The match is literal: a value in an encoded form, or one a
+  `set -x` trace writes differently (a value holding `'`, `\` or a
+  newline), can pass, and a value the app never held is not found. The
+  port's key and tokens never reach a record or a log.
   The writes (`env.set.upsert`, `env.secret.store`, `env.grant`) are
   accepted only inside a five-minute setup window the owner opens from
-  the app's Settings window, so an agent cannot grant itself a set. What a
+  the app's Settings window. How a new session is given sets is tracked
+  separately. What a
   child prints reaches the agent's tool result and the provider's
   transcript: the owner accepts that by granting a set. Scrollback can
   contain secrets that a process printed; it is stored privately, capped,
@@ -272,6 +277,17 @@ never run anything on its own.
   one. The one write is cloning a session, which puts a *new* transcript
   (a prefix of the original under a fresh id, owner-readable only)
   beside the original; spike 7 has the mechanism.
+
+  Keeping the launch token and the secret-flagged values off the tmux
+  server is all that the removal does. Processes of the same user are
+  not walled off from each other: one can type into another pane, read
+  some programs' environment (`ps -E` shows some and not others), or
+  set a tmux hook before a spawn and read the values as the session
+  starts. A window or split opened by hand inside a session gets
+  neither the token nor the secrets, so `switchboard-env` and
+  `switchboard-ask` do not work there. `.env` values and variables not
+  flagged secret stay readable in the session environment, and a
+  removed name is still listed there, as `-NAME`, without its value.
 
 ## How it looks
 
@@ -3048,8 +3064,10 @@ both give an AWS method are an error naming both. Schema v12.
   operations log; `session.screen` redacts a set's secrets too.
 - **Tokens.** The app makes a token (two v4 uuids) at every
   `Effect::Spawn`, dispatches `RecordTokenIssued` so the hash is saved
-  before the pane exists, and sets `SWITCHBOARD_RECORD_TOKEN`. A pane
-  that outlives the app still resolves; a relaunch replaces the hash.
+  before the pane exists, and sets `SWITCHBOARD_RECORD_TOKEN` in the
+  pane's process; the spawn script removes it from the tmux session
+  environment. A pane that outlives the app still resolves; a relaunch
+  replaces the hash.
   The port's clone takes the sets Dispatch names, the planner clone gets
   none, and the user's own clone keeps the source's (it continues the
   same conversation, as it keeps `env`); all three start with no hash.
@@ -3065,7 +3083,9 @@ both give an AWS method are an error naming both. Schema v12.
   whose agent, implementer, or the policy's rebaser or fixer is one.
 - **Off the argv.** `spawn` writes its `new-session -e …` line to the
   tmux client's stdin after `start-server` (spike 18), so no value,
-  launch token or pane command shows in any process listing.
+  launch token or pane command shows in any process listing. The same
+  script turns tmux's message log off first and removes the token and
+  the secrets from the session environment after.
 - **Spike 14.** A pane's `-e` variables reach a grandchild. Check (e),
   whether Claude Code with Dispatch's launch flags runs
   `<abs>/switchboard-env exec -- true` without a permission prompt, and
@@ -3681,10 +3701,10 @@ Built so far:
   and the read-model diff.
 - **A1, identity and an authenticated read-only host.** `identity.json`
   holds the server id, the display name, the self-signed certificate
-  (made with `rcgen` on first start) and its SPKI hash, and where the
-  port binds (loopback until the owner allows the local network, port
-  43187 or `SWITCHBOARD_REMOTE_PORT`); the private key is a Keychain
-  item under `remote-key:<server id>`. A certificate whose key is gone
+  (made with `rcgen` on first start, over a P-256 key) and its SPKI
+  hash, and where the port binds (loopback until the owner allows the
+  local network, port 43187 or `SWITCHBOARD_REMOTE_PORT`); the private
+  key is a Keychain item under `remote-key:<server id>`. A certificate whose key is gone
   is remade over a new key under the same id, `devices.json` is cleared
   and the dialog says so; a Keychain error keeps the identity and the
   port does not listen. The item's service and account are logged
@@ -5396,6 +5416,13 @@ it again, and gains `ask_status` and `withdraw_ask`; its session tools
 take a unique id prefix of at least 8 characters. An idle compaction
 (`SessionStart` of source `compact` on an `Idle` record) no longer sets
 `Working`, which after a relaunch read as busy until the next hook.
+
+Short ids (2026-12-17, #640): a session id prefix is resolved by one
+read, `GET /sessions?prefix=` (capability `session_prefix`), after
+`/info` the first time a process needs it. An older host gets the
+per-project sweep, one request per project. `/info` is read once per
+process, so a host updated under a running `switchboard-mcp` is still
+swept until that process restarts.
 
 Known gaps in the receipts:
 - A record already saved as `Working` by an idle compaction, and a
@@ -7723,10 +7750,11 @@ second.
 No record, schema or `src/ports/` change. The windows, the published devices and
 the page's hold are memory.
 
+A paired `switchboard-mcp` counts in its own device's window, not the
+page's; the processes sharing one `hosts.json` share it.
+
 Known gaps:
 
-- `switchboard-mcp` finds a session by a short id with one request per
-  project (#640), which spends its device's window.
 - `switchboard-mcp`, a paired Switchboard and the headset ignore
   `Retry-After`.
 - Two tabs of one browser share one device's window, and neither knows
@@ -7797,6 +7825,200 @@ The owner sends the message and the agent records the decisions with
 `switchboard-item`. The automatic delivery and remote control rules
 still require Claude Code. The read-only transcript provides no signal
 that the terminal is ready for input.
+
+## A gate given by like on any stage (2026-12-17)
+
+`like = "<stage>"` on a Dispatch command gate now works on every stage
+that can have one. Before, only a code review resolved it; an agent or
+gate-only stage failed with "no checks command" (#622).
+
+- The runner resolves the gate through `Pipeline::command_gate` when it
+  starts a stage's checks, also when it starts checks lost to a runner
+  restart again. The command is the named stage's for the context's
+  lane. Agent and gate-only stages always run it; only a code review
+  reuses a passing result at the same clean head.
+- `argv` and `per_lane` beside `like` are ignored. `dispatch check`
+  warns about them, and the file still parses, so a ticket's own copy
+  keeps working.
+- `like` is stored as written and resolved on each read. A ticket
+  stopped by the old failure resolves on its next `rerun`.
+
+Known gaps:
+
+- `dispatch check` does not find a lane with no command. A `like` that
+  names a gate not covering the stage's lane still fails the attempt
+  with "no checks command for context ...".
+- An attempt that already failed this way offers no `check` answer. On
+  an agent stage its `rerun` is a new paid attempt.
+
+## Shell writes in the edited files (2026-12-17)
+
+The edited files list takes the file a `Bash` call writes from the first
+line of its command, split the way `bash` and `zsh` split words: quotes
+and escapes are removed, operators count with or without spaces, and a
+`cd` before the write places a relative target. A target that holds a
+variable, a command substitution or `~`, or a relative one after a `cd`
+to such a directory, is not listed, because only the running shell knew
+the path; nor is a relative one after a `cd` to home or with a dash
+(`cd -`, `cd -P /x`). Known gap: a second relative `cd` replaces the first
+rather than joining it, so `cd /x && cd sub && cat > f` lists `sub/f`
+where the shell writes `/x/sub/f`. No record changed and the path is derived on every read, so old
+sessions list correctly too. A wrong path saved earlier, in a pane, on a
+pinned card or as a review's plan, stays until it is removed by hand.
+
+## Held session names and operator args (2026-12-17)
+
+A held Dispatch session is named `<project> <reference> <stage>`, with
+the lane after it when the stage runs per lane and the pipeline has
+several lanes (`held_name`, `dispatch/src/scheduler.rs`). Launch and
+relaunch use the same function. Every other session keeps its
+operator's name. Nothing finds a Dispatch session by name.
+
+An agent operator's `args` are filled from the fields a stage prompt
+has (`arg_vars`, which the prompt uses too, then `operator_args`), at
+every launch of an agent session: a stage agent, a held relaunch, an
+agent code reviewer, the fix pass, the message rewriter and the plan
+reviewer. `{stage}`, `{project.name}` and `{issue.ref}` are new fields
+for both. The rules:
+
+- One arg in, one arg out. Dispatch's own write flags are added after.
+- A value's control characters and line separators become spaces.
+- An arg that only starts with `-` once filled is refused, and so is an
+  unset decision. Each launch fails the way it does for a prompt that
+  cannot be rendered; a relaunch keeps the old session and asks again.
+- Any other unknown field stays as written. `dispatch check` warns of it
+  (`Pipeline::arg_warnings`).
+
+No record or wire type changed. The filled args are the session
+record's `Launch::Argv`, so Switchboard's own resume replays them.
+
+The pane's command still goes through tmux's default-shell, so agents
+keep reading the user's shell environment. `shell_quote` now quotes a
+word that starts with `=`, which zsh would expand (spike
+`20261217-2034-pane-shell-args`).
+
+A copy Dispatch makes of a session drops its Remote Control flag and the
+name in it (`without_remote_control`, `src/core/sessions.rs`): the
+control port's clone, and the planner of a run Dispatch started. The
+source can be a held session, and the copy is not it.
+
+Known gaps:
+
+- The name is the one a session starts under. The Claude apps may
+  replace it with a generated title.
+- Which name the apps show when `--name` and `--remote-control=<name>`
+  differ, and whether the name has a length limit, are not verified.
+  Dispatch cuts neither a name nor a filled value.
+- A held session opened before the update keeps its old name until a
+  relaunch, and a runner older than the pipeline passes the braces
+  through.
+- The owner's own clone of a session with `--remote-control=<name>`
+  still carries the source's name.
+
+## One crypto provider and a named key type (2026-12-17)
+
+The remote port, the pinned client the app reads paired hosts with and
+`switchboard-mcp` use `rustls` 0.23.48 on `aws-lc-rs`, and `rcgen`
+0.14.12 on the same provider. rustls deprecated its `ring` provider for
+want of post-quantum key exchange, and `ureq` (updates, promptbox)
+compiles `aws-lc-rs` whatever we choose, so one provider is now built
+instead of two. Every place that makes a TLS config still names its
+provider. `Cargo.lock` still lists `ring`, through a weak feature of
+`rustls-webpki`, but nothing compiles it
+(`cargo tree --workspace --target all -e normal,build,dev -i ring`
+prints nothing). `aws-lc-sys` needs a C compiler, not `cmake`.
+
+Measured on the Mac mini (`spikes/20261217-2235-tls-provider`): a clean
+release build goes from about 41.5 s to 48.5 s, `switchboard` and
+`switchboard-mcp` each grow by about 1.5 MB, the other binaries not at
+all.
+
+Key exchange is the provider's default list: X25519MLKEM768, P-384,
+X25519, P-256. No list of our own is kept.
+
+The host key is asked for by name, `PKCS_ECDSA_P256_SHA256`, because
+the headset client hashes a P-256 `SubjectPublicKeyInfo` and no other,
+and rcgen's default moved to P-384 in 0.14.11: left to the default, a
+new host would make a key no installed client can pair with. Teaching
+the client another key type must ship in a client release before any
+host makes such a key. An existing key and `identity.json` load as they
+are, with the same hash, so no pairing is lost; nothing in a record
+changes and no schema moves.
+
+Known gaps:
+
+- The installed headset client and browsers already paired with a host
+  have not been tried against the new build; the Swift CLI, which shares
+  the pinning code, and headless Chromium have.
+- No signed, notarized bundle has been built on this lock.
+
+## Session values off the tmux server (2026-12-17)
+
+A spawn's stdin script is now three parts: `set-option -s message-limit
+0`, the `new-session` line with its `-e` values, and one
+`set-environment -t =<id> -r <NAME>` for the launch token and for every
+variable the project's settings flag secret, whether or not it has a
+value (`SpawnSpec.hidden`, filled in `SwitchboardApp::spawn`). A value
+the record or a launcher sets under a secret's name is removed too. tmux
+runs one client's commands before it reads another's, so no other
+client sees the session with its values in place; sent as separate
+commands they were readable in between (spike
+`20261217-2336-token-scrub`, section 2). `-r` and not `-u`, because
+after `-u` a window opened later takes the value from the server's
+global environment. When the script fails, `spawn` kills the session
+it may have made.
+
+The message log needs its own line: tmux keeps every command it runs,
+`-e` values included, and any client of the socket prints them with
+`show-messages`, also after the values are removed. A limit of 0 keeps
+nothing and empties what was kept. It is a server option, so it is
+set in every script, and `apply_options` sets it again at startup.
+`apply_options` separately unsets the global token (`set-environment -g
+-u SWITCHBOARD_RECORD_TOKEN`), since a server started by an app that
+itself ran inside a pane holds that pane's token. The tmux client the
+app runs no longer passes its own token on (`TmuxHost::command`).
+
+The settings editor takes any name. tmux holds one with a `=` under the
+part before it, which is the name removed; `--` lets a name start with
+`-`; a name that is empty or starts with `=` could not be removed, so
+its pair is not set at all.
+
+Sessions an older build spawned are cleaned once per start: the first
+host list emits `Effect::HideHostEnv` for every listed record, dead
+panes included, before any autostart spawn, and the app calls
+`ProcessHost::hide_env` for each. The tmux adapter reads
+`show-environment -s` for the session (parsed as quoted strings, never
+line by line, and only names leave the parser), adds
+`update-environment`'s names to the ones the app keeps (the data dir,
+the record id, the project's ordinary variables and the record's own
+`env`), and removes the token, the current secret names, and every
+other name the session holds, in one script that starts with the
+message-limit line. Nothing records which names a pane was given, so
+this is how a secret renamed or removed since the spawn goes too. The
+processes already running keep their values. The cleanup reads nothing
+from the secret store. The session listing it reads does hold the old
+values, in memory only, and only names leave the parser.
+
+The record id stays in the environment: it is in the session name and
+is no proof of identity.
+
+Known gaps:
+
+- Processes of the same user are not walled off: a client of the
+  socket can set a hook (`after-new-session`) before a spawn and read
+  the values before they are removed (spike, section 7), type into a
+  pane, or read a program's environment where `ps -E` shows it.
+- The cleanup also removes an ordinary variable deleted from settings
+  since the spawn, and the variables an agent launcher added for that
+  launch, from the session environment; only a window opened by hand
+  in that session notices.
+- The global and project layers' ordinary values and `.env` values stay
+  in the session environment.
+- `show-messages` is now empty on the private socket.
+- An app started from inside a pane still passes that pane's secrets
+  to a server it starts.
+- A window or split opened by hand gets neither the token nor the
+  secrets.
 
 ## Open questions
 

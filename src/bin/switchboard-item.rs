@@ -11,8 +11,9 @@
 //! nothing chained to it.
 //!
 //! Environment: `SWITCHBOARD_RECORD_ID` and `SWITCHBOARD_RECORD_TOKEN`
-//! (put in every pane by Switchboard) and `SWITCHBOARD_DATA_DIR`
-//! (defaults to the app's Application Support dir). The token is what
+//! (put by Switchboard in the pane it starts, not in a window or split
+//! opened by hand) and `SWITCHBOARD_DATA_DIR` (defaults to the app's
+//! Application Support dir). The token is what
 //! limits an agent to its own items.
 //!
 //! std and `switchboard_control` only, like `switchboard-ask`.

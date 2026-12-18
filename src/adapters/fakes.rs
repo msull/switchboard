@@ -284,6 +284,9 @@ pub struct FakeHostState {
     pub shutdowns: usize,
     /// `shut_down` fails with this message (a server that would not exit).
     pub fail_shutdown: Option<String>,
+    /// Every `hide_env` call, oldest first: the session, the names to
+    /// remove and the names to keep.
+    pub hide_env_calls: Vec<(HostId, Vec<String>, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -320,6 +323,12 @@ impl ProcessHost for FakeHost {
     }
     fn spawn(&self, spec: &SpawnSpec) -> std::io::Result<()> {
         self.state().spawned.push(spec.clone());
+        Ok(())
+    }
+    fn hide_env(&self, id: &HostId, hidden: &[String], keep: &[String]) -> std::io::Result<()> {
+        self.state()
+            .hide_env_calls
+            .push((id.clone(), hidden.to_vec(), keep.to_vec()));
         Ok(())
     }
     fn status(&self, id: &HostId) -> std::io::Result<HostStatus> {

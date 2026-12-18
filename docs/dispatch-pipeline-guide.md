@@ -188,7 +188,9 @@ Code, whose Stop is the signal that an attempt finished. `guidance`
 opens every prompt the operator gets. It is the place for what holds
 across the operator's stages, such as which files to read first and
 what not to do. Guidance is advisory: nothing stops an agent from
-ignoring it.
+ignoring it. `args` are extra flags for its command line, and may name
+the fields a prompt may; see
+[Filling an operator's args](#filling-an-operators-args).
 
 **The plan review** is a workflow stage. It names a `review` operator,
 not an `operator`. That operator carries a `[operators.<name>.review]`
@@ -321,9 +323,12 @@ guidance = "Address one round of review points on the branch. For each point, fi
   the review that says `keeps_commit = true` keeps its commit through
   a `fold` and raises that limit by one; it needs `fold`, not `one`.
 - **`gate = { kind = "command", like = "implement" }`** runs
-  `implement`'s checks again at the head the review accepted. A result
-  of that command at the same clean head is reused rather than run
-  again.
+  `implement`'s command for the context's lane. It works on an agent
+  stage, a gate-only stage and a review stage. Agent and gate-only
+  stages always run it. A review runs it at the head it accepted, and
+  reuses `implement`'s passing result at that same clean head rather
+  than run it again. `argv` and `per_lane` beside `like` are ignored,
+  and `dispatch check` warns about them.
 - **`review-code = "auto"`** in `[policy] decisions` starts each fix
   pass without asking. With the default `ask`, every round with open
   points is a question. `auto` pairs with `style_rounds`: rounds go
@@ -1029,6 +1034,53 @@ asking the session to commit or by `relaunch`. A held stage refuses
 `confirm`, a Codex operator (Codex reports no Stop to ask at), and an
 empty `writes`; a human gate on a workflow stage is refused too. See
 [Stage semantics](dispatch.md#stage-semantics).
+
+**The session's name.** A held session starts under the project, the
+ticket and the stage, for example `Orchard #649 build`, so two held
+tickets are told apart wherever sessions are listed. When the stage
+runs per lane and the pipeline has several lanes, the lane follows:
+`Orchard #649 build backend`. A relaunch starts under the same name.
+Every other session is named after its operator.
+
+### Filling an operator's args
+
+An agent operator's `args` take the fields a stage prompt takes
+([the table](dispatch.md#the-pipeline-file)), filled for each launch:
+
+```toml fragment
+[operators.builder]
+kind = "claude"
+args = ["--remote-control", "--model", "opus"]
+```
+
+- Each entry stays one argument, spaces and quotes included; no shell
+  splits or expands it. `"--x={project.name} {issue.ref}"` is one
+  argument.
+- To name the ticket use `{issue.ref}`: `#649` for a GitHub issue, the
+  key or id of a manual ticket. `{issue.key}` is filled for manual
+  tickets only, and `{ticket}` is Dispatch's own id.
+- In a value, each control character (a line break, say) and Unicode
+  line separator becomes a space. The text you wrote is left alone.
+- An entry that does not start with `-` and would once filled (a title
+  such as `--help`) stops the launch, since the agent would read it as a
+  flag. Write the flag and the field in one entry, `--flag={issue.title}`.
+  A ticket runs on its own copy of the file, so reload the copy with
+  `dispatch restart` after the fix.
+- A name that is not a field stays as written, and `dispatch check`
+  warns of it. A `{decisions.<name>}` nothing asks stops the launch.
+- Review sessions' args are filled too, the plan reviewer's included. A
+  `kind = "command"` reviewer runs its `argv` as written. An agent
+  cloned from an earlier session (a rebaser, a fixer) keeps that
+  session's flags, without its Remote Control flag, and takes none of
+  its operator's.
+
+**Remote Control.** Write a bare `--remote-control`: the Claude apps
+list the session under its name, which for a held session carries the
+ticket. For a different name write it in the same entry, for example
+`"--remote-control={project.name} {issue.ref}"`; which of the two names
+the apps show then has not been checked. Either way it is the name the
+session starts under: the apps may later replace it with a title of
+their own.
 
 ## 6. Trying it
 

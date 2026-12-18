@@ -2493,8 +2493,8 @@ impl Runner {
         let n = next_n(t, REFRESH);
         let dir = self.attempt_dir(t, REFRESH, n, &name)?;
         let notes = dir.join("notes.md");
-        let mut vars = vars_for(t, p, Some(&name));
-        vars.set("notes", notes.display().to_string());
+        let artifacts = BTreeMap::from([("notes".to_owned(), notes.clone())]);
+        let vars = arg_vars(t, p, REFRESH, Some(&name), &artifacts, None);
         let guidance = p
             .operators
             .get(operator)
@@ -2538,8 +2538,9 @@ impl Runner {
         );
         let spec = AgentSpec {
             operator: operator.to_owned(),
+            vars,
             prompt,
-            artifacts: BTreeMap::from([("notes".to_owned(), notes)]),
+            artifacts,
             clone_of,
             pr: None,
             rework: None,
@@ -8167,6 +8168,7 @@ impl Runner {
         let rework = t.rework.contains_key(&key).then_some(key);
         let env_sets = env_sets(p.operators.get(&operator), Some(stage));
         let spec = AgentSpec {
+            vars: arg_vars(t, p, &stage.name, lane, &artifacts, evidence.as_ref()),
             operator,
             prompt,
             artifacts,
@@ -8320,6 +8322,15 @@ impl Runner {
         if let Err(reason) = self.with_env_sentence(&mut prompt, &spec.env_sets) {
             return self.fail_attempt(t, ps, stage, n, &reason, now_ms);
         }
+        // A clone launches with its source's flags and takes none here.
+        let args = if spec.clone_of.is_some() {
+            Vec::new()
+        } else {
+            match operator_args(&spec.operator, operator, &spec.vars) {
+                Ok(args) => args,
+                Err(reason) => return self.fail_attempt(t, ps, stage, n, &reason, now_ms),
+            }
+        };
         if let Some(key) = &spec.rework {
             t.rework.remove(key);
         }
@@ -8334,8 +8345,15 @@ impl Runner {
                 dispatch_role: Some(spec.role),
             }
         } else {
+            let mut name = spec.operator;
+            if spec.role == wire::DispatchRole::Attended
+                && let Some(s) = p.stages.iter().find(|s| s.name == stage)
+            {
+                name = held_name(t, p, s, ctx);
+            }
             let text = SessionText {
-                name: spec.operator,
+                name,
+                args,
                 prompt,
                 notes,
                 env: spec.env,
@@ -8483,8 +8501,8 @@ impl Runner {
             |l| crate::base::lane_start(t, p, l),
         );
         let rebase = rebase_clause(t, p, lane, &base);
-        let mut vars = vars_for(t, p, lane);
-        vars.set("notes", notes.display().to_string());
+        let artifacts = BTreeMap::from([("notes".to_owned(), notes.clone())]);
+        let vars = arg_vars(t, p, &a.stage, lane, &artifacts, None);
         // Only a rebase reads the owner's `recheck` notes; a fixer's
         // work is the failing checks.
         let mut prompt = match remedy {
@@ -8561,9 +8579,10 @@ impl Runner {
             p.stages.iter().find(|s| s.name == a.stage),
         );
         let spec = AgentSpec {
+            vars,
             operator,
             prompt,
-            artifacts: BTreeMap::from([("notes".to_owned(), notes)]),
+            artifacts,
             clone_of,
             pr: Some(record),
             rework: None,
@@ -9150,6 +9169,18 @@ impl Runner {
         if let Err(reason) = self.with_env_sentence(&mut prompt, &env_sets) {
             return Ok(Err(reason));
         }
+        let vars = arg_vars(
+            t,
+            p,
+            &stage.name,
+            ctx.lane,
+            &a.artifacts,
+            a.evidence.as_ref(),
+        );
+        let args = match operator_args(&operator_name, operator, &vars) {
+            Ok(args) => args,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let project = match self.ensure_project(t, ps, p, now_ms) {
             Ok(id) => id,
             Err(e) if e.is::<SocketDown>() => return Err(e),
@@ -9158,7 +9189,8 @@ impl Runner {
         let dir = self.attempt_dir(t, &a.stage, a.n, &a.context)?;
         log::info!("ticket {} {}/{} relaunched", t.id, a.stage, a.context);
         let text = SessionText {
-            name: operator_name,
+            name: held_name(t, p, stage, &a.context),
+            args,
             prompt,
             notes: session_notes(t, &a.stage, a.n, ", relaunched"),
             env,
@@ -9360,7 +9392,7 @@ impl Runner {
         lane: Option<&str>,
         now_ms: u64,
     ) -> Result<()> {
-        let Some(gate @ Gate::Command { .. }) = &stage.gate else {
+        let Some(gate) = p.command_gate(stage) else {
             return Ok(());
         };
         let argv = lane_gate_argv(gate, lane).cloned();
@@ -9924,7 +9956,7 @@ impl Runner {
     ) -> Result<()> {
         let reviewer_name = stage.review.clone().unwrap_or_default();
         let operator = p.operators.get(&reviewer_name);
-        let Some(review) = operator.and_then(|o| o.review.clone()) else {
+        let Some((operator, review)) = operator.and_then(|o| Some((o, o.review.clone()?))) else {
             return self.park(
                 t,
                 ps,
@@ -9949,12 +9981,13 @@ impl Runner {
             let why = format!("{subject} was not written by a session");
             return self.park(t, ps, &format!("stage {}: {why}", stage.name), now_ms);
         };
-        // Rendered before anything is written, so a template naming a
-        // decision with no value holds the ticket at no cost.
-        let vars = vars_for(t, p, lane);
-        let definition = match definition_of(&reviewer_name, review.clone(), &vars) {
-            Ok(definition) => definition,
-            Err(e) => return self.park(t, ps, &format!("stage {}: {e:#}", stage.name), now_ms),
+        // Rendered before anything is written, so a template or an arg
+        // that cannot be filled holds the ticket at no cost.
+        let vars = arg_vars(t, p, &stage.name, lane, &BTreeMap::new(), None);
+        let texts = plan_reviewer_texts(&reviewer_name, operator, review.clone(), &vars);
+        let (definition, mut reviewer_args) = match texts {
+            Ok(texts) => texts,
+            Err(why) => return self.park(t, ps, &format!("stage {}: {why}", stage.name), now_ms),
         };
         let owner_notes =
             plan_review_notes(t, p, &vars, lane, &stage.name, &review, &reviewer_name);
@@ -9968,7 +10001,6 @@ impl Runner {
         // the ticket's tree, with the code and the trust the earlier
         // agents already granted; one that can only write in its cwd
         // runs in the attempt directory and is told where the tree is.
-        let mut reviewer_args = operator.map(|o| o.args.clone()).unwrap_or_default();
         let reviewer_cwd = match primary_tree(t, p) {
             Some(tree) if review.reviewer.reviews_in_tree() => {
                 reviewer_args.extend(review.reviewer.write_flags(&dir));
@@ -12420,6 +12452,8 @@ pub(crate) fn record_of<'t>(t: &'t mut Ticket, stage: &str, n: u32) -> &'t mut A
 struct AgentSpec {
     operator: String,
     prompt: String,
+    /// What the operator's `args` are filled from, by [`arg_vars`].
+    vars: Vars,
     artifacts: BTreeMap<String, PathBuf>,
     clone_of: Option<String>,
     pr: Option<PullRequestRecord>,
@@ -13468,13 +13502,7 @@ fn stage_prompt(
     artifacts: &BTreeMap<String, PathBuf>,
     evidence: Option<&Evidence>,
 ) -> Result<(String, BTreeMap<String, String>)> {
-    let mut vars = vars_for(t, p, lane);
-    for (name, path) in artifacts {
-        vars.set(name.clone(), path.display().to_string());
-    }
-    if let Some(ev) = evidence {
-        vars.set(ev.name.clone(), ev.dir.display().to_string());
-    }
+    let vars = arg_vars(t, p, &stage.name, lane, artifacts, evidence);
     let guidance = &p.operators[operator].guidance;
     let template = stage.prompt.as_deref().unwrap_or_default();
     let mut env = input_env(&vars, &format!("{guidance}\n{template}"));
@@ -13489,6 +13517,83 @@ fn stage_prompt(
         + &guidance_prelude(guidance, &vars)?
         + &vars.render_checked(template)?;
     Ok((prompt, env))
+}
+
+/// The fields an attempt of stage `stage` fills, in its prompt and in its
+/// operator's `args`: the ticket's, then the attempt's own files.
+/// `stage` is the attempt's, which for the refresh rebaser is no stage of
+/// the pipeline.
+pub(crate) fn arg_vars(
+    t: &Ticket,
+    p: &Pipeline,
+    stage: &str,
+    lane: Option<&str>,
+    artifacts: &BTreeMap<String, PathBuf>,
+    evidence: Option<&Evidence>,
+) -> Vars {
+    let mut vars = vars_for(t, p, lane);
+    vars.set("stage", stage);
+    for (name, path) in artifacts {
+        vars.set(name.clone(), path.display().to_string());
+    }
+    if let Some(ev) = evidence {
+        vars.set(ev.name.clone(), ev.dir.display().to_string());
+    }
+    vars
+}
+
+/// `text` on one line: each control character and Unicode line or
+/// paragraph separator as a space. An issue's title is anyone's text, and
+/// this one reaches a command line and a session list.
+fn one_line(text: &str) -> String {
+    text.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
+}
+
+/// `operator`'s `args` filled from `vars`, one element out for each one
+/// in. `Err` says why a launch must not go ahead: an arg names a decision
+/// this runner did not set, or a value would turn an arg that is not a
+/// flag into one.
+pub(crate) fn operator_args(
+    name: &str,
+    operator: &crate::pipeline::Operator,
+    vars: &Vars,
+) -> std::result::Result<Vec<String>, String> {
+    let vars = Vars(
+        vars.0
+            .iter()
+            .map(|(key, value)| (key.clone(), one_line(value)))
+            .collect(),
+    );
+    operator
+        .args
+        .iter()
+        .map(|arg| {
+            let filled = vars
+                .render_checked(arg)
+                .map_err(|e| format!("operator {name}: args: {e:#}"))?;
+            if filled.starts_with('-') && !arg.starts_with('-') {
+                return Err(format!(
+                    "operator {name}: the arg {arg:?} starts with \"-\" once filled, so the agent would read it as a flag; write it in one word with its flag, as --flag={arg}, then reload the ticket's pipeline copy with dispatch restart"
+                ));
+            }
+            Ok(filled)
+        })
+        .collect()
+}
+
+/// What a held session is called: the owner picks it out of a list, so it
+/// names the project, the ticket and the stage, and the lane when the
+/// stage can be held in several at once.
+fn held_name(t: &Ticket, p: &Pipeline, stage: &Stage, ctx: &str) -> String {
+    let mut name = format!("{} {} {}", p.project.name, t.source.reference(), stage.name);
+    if stage.runs_per_lane() && p.lanes.len() > 1 {
+        name.push(' ');
+        name.push_str(ctx);
+    }
+    one_line(&name)
 }
 
 /// The running note of `stage`'s attempt when the stage is held, else
@@ -13518,6 +13623,8 @@ struct HeldCtx<'a> {
 /// the next; `fresh_session` adds the rest.
 struct SessionText {
     name: String,
+    /// The operator's, filled by [`operator_args`].
+    args: Vec<String>,
     prompt: String,
     notes: String,
     env: BTreeMap<String, String>,
@@ -13537,7 +13644,7 @@ fn fresh_session(
     dir: &Path,
     text: SessionText,
 ) -> Body {
-    let mut args = operator.args.clone();
+    let mut args = text.args;
     args.extend(operator.kind.write_flags(dir));
     let launch = if args.is_empty() {
         wire::Launch::Shell
@@ -14065,6 +14172,18 @@ fn carried_owner_notes(t: &Ticket, a: &Attempt) -> bool {
                 })
             )
     })
+}
+
+/// What a plan review sends for its reviewer `operator`, called `name`:
+/// the definition and the filled `args`, or why either cannot be filled.
+fn plan_reviewer_texts(
+    name: &str,
+    operator: &crate::pipeline::Operator,
+    review: crate::pipeline::Review,
+    vars: &Vars,
+) -> std::result::Result<(wire::Definition, Vec<String>), String> {
+    let definition = definition_of(name, review, vars).map_err(|e| format!("{e:#}"))?;
+    Ok((definition, operator_args(name, operator, vars)?))
 }
 
 /// The definition a reviewer operator installs, with Dispatch's
@@ -14622,7 +14741,33 @@ fn issue_key(t: &Ticket) -> String {
     t.source.manual_name().unwrap_or_default().to_owned()
 }
 
-/// The prompt's fields for a ticket in a context.
+/// The fields [`vars_for`] sets by a fixed name, whatever the pipeline;
+/// some only where they apply, as `{lane}`. `Pipeline::arg_warnings`
+/// reads it, and a test holds it to what `vars_for` sets.
+pub(crate) const FIXED_FIELDS: &[&str] = &[
+    "ticket",
+    "stage",
+    "project.name",
+    "project.root",
+    "issue.number",
+    "issue.title",
+    "issue.body",
+    "issue.url",
+    "issue.key",
+    "issue.ref",
+    "task.text",
+    "task.context",
+    "lanes",
+    "lanes.all",
+    "base.branch",
+    "lane",
+    "lane.merge_after",
+    "branch",
+    "worktree",
+];
+
+/// The fields of a ticket in a context, for a prompt or an operator's
+/// `args`.
 pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
     let mut vars = Vars::default();
     vars.set("ticket", t.id.clone())
@@ -14631,6 +14776,14 @@ pub(crate) fn vars_for(t: &Ticket, p: &Pipeline, lane: Option<&str>) -> Vars {
         .set("issue.body", t.source.body.clone())
         .set("issue.url", t.source.url.clone().unwrap_or_default())
         .set("issue.key", issue_key(t))
+        .set("issue.ref", t.source.reference())
+        .set("project.name", p.project.name.clone())
+        .set(
+            "stage",
+            p.stages
+                .get(t.stage)
+                .map_or(String::new(), |s| s.name.clone()),
+        )
         .set("task.text", t.source.title.clone())
         .set("task.context", t.source.body.clone())
         .set(
@@ -14742,7 +14895,7 @@ fn decision_vars(vars: &mut Vars, t: &Ticket, p: &Pipeline, lane: Option<&str>) 
 }
 
 /// Every decision a gate of the pipeline or Dispatch asks, by name.
-fn decision_names_of(p: &Pipeline) -> BTreeSet<&str> {
+pub(crate) fn decision_names_of(p: &Pipeline) -> BTreeSet<&str> {
     p.gate_decisions()
         .into_iter()
         .chain(DECISIONS.iter().copied())
@@ -16892,6 +17045,108 @@ prompt = "Write {notes}."
             field(&vars_for(&issue, &p, None), "issue.key").as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn stage_project_name_and_issue_ref_are_fields_for_every_source() {
+        let p = lanes_pipeline();
+        let mut issue = crate::ticket::blank();
+        issue.source.kind = "github".into();
+        issue.source.number = Some(42);
+        for (mut t, reference) in [
+            (issue, "#42"),
+            (manual_ticket(Some("ABC-123")), "ABC-123"),
+            (manual_ticket(None), "9f8e7d6c"),
+        ] {
+            t.stage = 1;
+            assert_eq!(
+                vars_for(&t, &p, None).render("{project.name} {issue.ref} {stage}"),
+                format!("P {reference} implement")
+            );
+            // The attempt's stage, not the one the ticket is at.
+            assert_eq!(
+                arg_vars(&t, &p, REFRESH, None, &BTreeMap::new(), None).render("{stage}"),
+                REFRESH
+            );
+        }
+    }
+
+    /// `dispatch check` warns of a field that is not in the list, so
+    /// every field a launch sets must be in it.
+    #[test]
+    fn every_field_set_is_one_the_check_knows() {
+        let mut p = lanes_pipeline();
+        p.stages[3].services = vec!["B".into()];
+        let mut t = notes_ticket(&[
+            ("investigate", "root", "/root.md"),
+            ("implement", "A", "/impl-a.md"),
+        ]);
+        t.lanes = vec![crate::ticket::chosen_lane("A")];
+        let mut deploy = new_attempt(
+            "deploy",
+            1,
+            "A",
+            AttemptKind::GateOnly,
+            AttemptState::Complete,
+            BTreeMap::from([("checks".to_owned(), PathBuf::from("/checks.log"))]),
+            0,
+        );
+        deploy.head = Some("abc".into());
+        t.attempts.push(deploy);
+        let known = p.known_fields();
+        let artifacts = BTreeMap::from([("notes".to_owned(), PathBuf::from("/n.md"))]);
+        let mut set = BTreeSet::new();
+        for lane in [None, Some("A")] {
+            set.extend(
+                arg_vars(&t, &p, "read", lane, &artifacts, None)
+                    .0
+                    .into_keys(),
+            );
+        }
+        for family in [
+            "lane",
+            "inputs.notes",
+            "inputs.implement.notes",
+            "inputs.deploy.checks",
+            "inputs.deploy.commit",
+            "services.B",
+        ] {
+            assert!(set.contains(family), "the ticket exercises {family}");
+        }
+        let unknown: Vec<&String> = set.difference(&known).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn operator_args_fill_each_arg_in_place_and_refuse_a_made_up_flag() {
+        let mut operator = lanes_pipeline().operators["agent"].clone();
+        let mut vars = Vars::default();
+        vars.set("issue.title", "one\ntwo\u{1b}[31m\u{2028}three")
+            .set("dash", "--dangerously-skip-permissions");
+        let mut filled = |args: &[&str]| {
+            operator.args = args.iter().map(|a| (*a).to_owned()).collect();
+            operator_args("agent", &operator, &vars)
+        };
+        assert_eq!(
+            filled(&["--x", "{issue.title}", "a\nb {nope} {}", "--y={dash}"]).unwrap(),
+            [
+                "--x",
+                "one two [31m three",
+                "a\nb {nope} {}",
+                "--y=--dangerously-skip-permissions"
+            ]
+        );
+        let refused = filled(&["--model", "{dash}"]).unwrap_err();
+        for part in [
+            "operator agent",
+            "\"{dash}\"",
+            "--flag={dash}",
+            "dispatch restart",
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        let unset = filled(&["--x={decisions.nope}"]).unwrap_err();
+        assert!(unset.contains("{decisions.nope} was not set"), "{unset}");
     }
 
     #[test]

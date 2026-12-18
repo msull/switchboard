@@ -27,12 +27,19 @@ pub const SOCKET_FILE: &str = "control.sock";
 /// they belong to without relying on cwd.
 pub const RECORD_ID_ENV: &str = "SWITCHBOARD_RECORD_ID";
 
-/// Injected into every pane beside the record id: a random token, new at
-/// every spawn, whose hash is the record's `token_hash`. A record id is
+/// Injected into the pane the app starts, beside the record id, and kept
+/// off the tmux server, so a window or split opened by hand has none: a
+/// random token, new at every spawn, whose hash is the record's
+/// `token_hash`. A record id is
 /// no proof of identity; holding this is what lets `env.resolve` answer,
 /// and what lets `session.ask` mark the holder's own record, and only
 /// that one.
 pub const RECORD_TOKEN_ENV: &str = "SWITCHBOARD_RECORD_TOKEN";
+
+/// The shortest prefix a session id may be given as: the MCP server
+/// resolves nothing shorter, and the remote port refuses it, so that its
+/// prefix read is no listing of every session.
+pub const SESSION_PREFIX_MIN: usize = 8;
 
 /// Switchboard's data directory as a command run in a pane finds it:
 /// `SWITCHBOARD_DATA_DIR`, else the app's Application Support dir.

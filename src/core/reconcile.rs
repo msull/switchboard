@@ -271,6 +271,17 @@ impl AppCore {
         }
         if self.store_loaded && !self.reconciled {
             self.reconciled = true;
+            // Dead panes too: their session environment is still there.
+            let hosted: Vec<RecordId> = self
+                .workspaces
+                .iter()
+                .flat_map(|w| &w.sessions)
+                .filter(|s| self.host_status(s.id).is_some())
+                .map(|s| s.id)
+                .collect();
+            if !hosted.is_empty() {
+                out.push(Effect::HideHostEnv { ids: hosted });
+            }
             self.autostart_services(None, now, out);
         }
     }
@@ -592,6 +603,7 @@ pub(super) fn spawn_spec(record: &SessionRecord) -> SpawnSpec {
         cwd: record.cwd.clone(),
         command,
         env: vec![(RECORD_ID_ENV.into(), record.id.0.to_string())],
+        hidden: Vec::new(),
         scrollback: None,
     }
 }
