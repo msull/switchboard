@@ -1054,6 +1054,25 @@ impl NoteRoute {
 /// carries its note.
 const NOTE_ACTED_ON: &str = "the stage it acts on";
 
+/// Why a note on `accept` at review question `name` is refused, naming
+/// the answers that do carry one, of those in `options`.
+fn review_accept_refusal(name: &str, options: &[String]) -> String {
+    let takes: Vec<String> = options
+        .iter()
+        .filter(|o| matches!(o.as_str(), "fix" | "more"))
+        .map(|o| format!("`{o}`"))
+        .collect();
+    let alternative = if takes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", or answer {} with the note when it is work to be done",
+            takes.join(" or ")
+        )
+    };
+    format!("no agent reads a note on `accept` at `{name}`; accept without one{alternative}")
+}
+
 /// Whether `answer` is a gate's answer that moves the ticket on to the
 /// next stage, so its note is read by a later agent stage alone.
 fn moves_on(answer: &str) -> bool {
@@ -3044,6 +3063,16 @@ impl Pipeline {
             NoteUse::Park => NoteRoute::Goes(Vec::new()),
             NoteUse::Unread if (name, answer) == ("pr", "recheck") => {
                 NoteRoute::Refused(self.pr_recheck_refusal(stage))
+            }
+            // The names mirror the arms of `note_use` in lib.rs.
+            NoteUse::Unread
+                if answer == "accept"
+                    && matches!(
+                        name,
+                        "review-code" | "review-cap" | dispatch_control::RESOLUTION
+                    ) =>
+            {
+                NoteRoute::Refused(review_accept_refusal(name, options))
             }
             NoteUse::Unread => NoteRoute::Refused(format!(
                 "no agent reads a note on `{answer}` at `{name}`; answer without one"
@@ -6260,6 +6289,45 @@ gate = { kind = "human", decision = "tried", confirm = true TRY_EXTRA }
                 "{name} {answer}"
             );
         }
+    }
+
+    /// `accept` at a review question takes no note, and the refusal names
+    /// the answer that does, of those the decision offers.
+    #[test]
+    fn a_note_on_accept_at_a_review_question_is_refused_naming_the_fix_answer() {
+        let p = Pipeline::parse(&noted(REVIEW, "", "")).unwrap();
+        for (name, takes, lacks) in [
+            ("review-code", "fix", "more"),
+            ("resolution", "fix", "more"),
+            ("review-cap", "more", "fix"),
+        ] {
+            let options = opts(&[takes, "accept", "park"]);
+            let NoteRoute::Refused(why) = p.note_route("review-code", name, "accept", &options)
+            else {
+                panic!("a note on accept at {name} is refused");
+            };
+            assert_eq!(
+                why,
+                format!(
+                    "no agent reads a note on `accept` at `{name}`; accept without one, or answer `{takes}` with the note when it is work to be done"
+                )
+            );
+            assert!(!why.contains(&format!("`{lacks}`")), "{why}");
+            assert_eq!(
+                p.note_route("review-code", name, takes, &options),
+                goes(&[NOTE_ACTED_ON])
+            );
+        }
+        // Neither offered: no answer is named that the decision refuses.
+        let NoteRoute::Refused(why) = p.note_route(
+            "review-code",
+            "review-code",
+            "accept",
+            &opts(&["accept", "park"]),
+        ) else {
+            panic!("refused");
+        };
+        assert!(why.ends_with("accept without one"), "{why}");
     }
 
     /// `NOTED` with no code review and a plan review of the plan
