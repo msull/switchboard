@@ -9424,8 +9424,7 @@ impl Runner {
         let Some(gate) = p.command_gate(stage) else {
             return Ok(());
         };
-        let argv = lane_gate_argv(gate, lane).cloned();
-        let Some(argv) = argv.filter(|v| !v.is_empty()) else {
+        let Some(argv) = lane_gate_command(gate, lane).cloned() else {
             let reason = format!("no checks command for context {}", a.context);
             return self.fail_attempt(t, ps, &a.stage, a.n, &reason, now_ms);
         };
@@ -12446,6 +12445,14 @@ pub(crate) fn lane_gate_argv<'g>(gate: &'g Gate, lane: Option<&str>) -> Option<&
     };
     lane.and_then(|l| per_lane.as_ref().and_then(|m| m.get(l)))
         .or(argv.as_ref())
+}
+
+/// The command a gate runs in a lane, or `None` when it has none:
+/// `lane_gate_argv` with an empty argv counted as missing. The gate runners
+/// (`start_gate`, `start_checks`), the code-review reuse check and
+/// `dispatch check` ask this, so they agree on which lanes have one.
+pub(crate) fn lane_gate_command<'g>(gate: &'g Gate, lane: Option<&str>) -> Option<&'g Vec<String>> {
+    lane_gate_argv(gate, lane).filter(|v| !v.is_empty())
 }
 
 /// The latest attempt of stage `stage` in context `ctx`.
