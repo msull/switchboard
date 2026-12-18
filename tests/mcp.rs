@@ -279,6 +279,7 @@ impl Rig {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ));
         let id = made(&reply, RecordKind::Session);

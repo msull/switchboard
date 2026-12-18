@@ -531,6 +531,7 @@ impl Runner {
                 env_sets: env_sets(Some(&op), None),
                 replaces: None,
                 dispatch_role: Some(wire::DispatchRole::Unattended),
+                proof: None,
             },
             now_ms,
         )?;
@@ -1436,6 +1437,7 @@ impl Runner {
                 env_sets: sets,
                 replaces: None,
                 dispatch_role: Some(wire::DispatchRole::Unattended),
+                proof: None,
             },
             now_ms,
         )?;
@@ -2801,6 +2803,7 @@ impl Runner {
                 env_sets: sets,
                 replaces: None,
                 dispatch_role: Some(wire::DispatchRole::Unattended),
+                proof: None,
             },
             now_ms,
         )?;

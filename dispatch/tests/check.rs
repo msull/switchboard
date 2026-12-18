@@ -6,6 +6,10 @@ use std::process::{Command, Output};
 
 const ORCHARD: &str = include_str!("../../pipelines/examples/Orchard.toml");
 
+/// The warning for a file whose sets could not be checked against the
+/// runner's grants.
+const NOT_CHECKED: &str = "warning: the runner's environment grants could not be read";
+
 fn cli(data: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dispatch"))
         .args(args)
@@ -59,8 +63,11 @@ fn a_broken_file_lists_every_problem_and_exits_one_changing_nothing() {
         "{stdout}"
     );
     // The example draws no note warning: each gate's `proceed` or `done`
-    // has an agent stage after it.
-    assert!(stdout.contains("2 errors, 1 warning"), "{stdout}");
+    // has an agent stage after it. It names environment sets, and with
+    // no Switchboard socket the runner's grants cannot be read: one
+    // warning says so, and the exit code is the errors' alone.
+    assert!(stdout.contains("2 errors, 2 warnings"), "{stdout}");
+    assert!(stdout.contains(NOT_CHECKED), "{stdout}");
     assert!(stdout.contains("warning: stages["), "{stdout}");
     assert!(
         stdout.contains(".gates is not a key the parser keeps"),
@@ -100,7 +107,9 @@ fn an_example_whose_gate_notes_nobody_reads_warns_and_exits_zero() {
         "{stdout}"
     );
     assert!(!stdout.contains("stage inspect:"), "{stdout}");
-    assert!(stdout.trim_end().ends_with("ok, 1 warning"), "{stdout}");
+    // Its sets are not checked: there is no Switchboard socket here.
+    assert!(stdout.contains(NOT_CHECKED), "{stdout}");
+    assert!(stdout.trim_end().ends_with("ok, 2 warnings"), "{stdout}");
 }
 
 #[test]

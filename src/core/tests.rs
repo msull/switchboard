@@ -8553,6 +8553,7 @@ mod control {
             env_sets: Vec::new(),
             replaces: None,
             dispatch_role: None,
+            proof: None,
         }
     }
 
@@ -8604,6 +8605,7 @@ mod control {
                     notes: String::new(),
                     env_sets: Vec::new(),
                     dispatch_role: mark,
+                    proof: None,
                 },
                 2,
             );
@@ -8861,6 +8863,7 @@ mod control {
                 notes: String::new(),
                 env_sets: Vec::new(),
                 dispatch_role: None,
+                proof: None,
             },
             12,
         );
@@ -8998,6 +9001,7 @@ mod control {
                 notes: "Dispatch ticket 1, rebase".into(),
                 env_sets: Vec::new(),
                 dispatch_role: None,
+                proof: None,
             },
             10,
         );
@@ -9053,6 +9057,7 @@ mod control {
                 notes: String::new(),
                 env_sets: Vec::new(),
                 dispatch_role: None,
+                proof: None,
             },
             12,
         );
@@ -12895,6 +12900,176 @@ mod env_sets {
         );
     }
 
+    /// Makes `runner` the Dispatch runner, with `stored` sets in the
+    /// settings and `granted` on its record, and gives its latest spawn
+    /// the token `rt`; returns the proof that names it.
+    fn make_runner(
+        core: &mut AppCore,
+        runner: RecordId,
+        stored: &[&str],
+        granted: &[&str],
+    ) -> crate::core::LaunchProof {
+        core.settings.dispatch_runner = Some(runner);
+        core.settings.env_sets = stored.iter().map(|n| set(n, vec![], None)).collect();
+        core.edit_session(runner, &mut crate::core::action::Out::default(), |s| {
+            s.env_sets = granted.iter().map(|&n| n.to_owned()).collect();
+        });
+        core.dispatch(
+            AppAction::RecordTokenIssued {
+                id: runner,
+                hash: crate::core::token_hash("rt"),
+            },
+            Clock::at(2),
+        );
+        crate::core::LaunchProof {
+            session: runner.0.to_string(),
+            token: "rt".into(),
+        }
+    }
+
+    fn new_with(
+        pid: ProjectId,
+        sets: &[&str],
+        proof: Option<crate::core::LaunchProof>,
+    ) -> ControlAction {
+        ControlAction::NewSession {
+            project: pid,
+            name: "worker".into(),
+            kind: agent(),
+            cwd: "/tmp/proj".into(),
+            launch: Launch::Shell,
+            prompt: None,
+            notes: String::new(),
+            env: BTreeMap::new(),
+            env_sets: sets.iter().map(|&n| n.to_owned()).collect(),
+            replaces: None,
+            dispatch_role: None,
+            proof,
+        }
+    }
+
+    fn clone_with(
+        source: RecordId,
+        sets: &[&str],
+        proof: Option<crate::core::LaunchProof>,
+    ) -> ControlAction {
+        ControlAction::CloneSession {
+            source,
+            name: "worker".into(),
+            prompt: "go".into(),
+            notes: String::new(),
+            env_sets: sets.iter().map(|&n| n.to_owned()).collect(),
+            dispatch_role: None,
+            proof,
+        }
+    }
+
+    /// Only the Dispatch runner, proven by its launch token, starts a
+    /// session with sets over the port, and only sets stored and granted
+    /// to it; any other such request is refused whole, naming the set and
+    /// the grant command, with nothing made and nothing saved.
+    #[test]
+    fn port_sets_need_the_runners_proof_and_its_grants() {
+        type Make =
+            fn(ProjectId, RecordId, &[&str], Option<crate::core::LaunchProof>) -> ControlAction;
+        let makers: [(&str, Make); 2] = [
+            ("new", |pid, _, sets, proof| new_with(pid, sets, proof)),
+            ("clone", |_, source, sets, proof| {
+                clone_with(source, sets, proof)
+            }),
+        ];
+        for (op_kind, make) in makers {
+            let p = project("p");
+            let pid = p.id;
+            let mut w = Workspace::new(p);
+            let mut src = record(pid, agent(), 0);
+            src.resume = Some(claude_handle());
+            let source = src.id;
+            w.sessions.push(src);
+            let mut other = record(pid, SessionKind::Service, 0);
+            other.token_hash = Some(crate::core::token_hash("ot"));
+            let other_id = other.id;
+            w.sessions.push(other);
+            let runner = record(pid, SessionKind::Service, 0);
+            let runner_id = runner.id;
+            w.sessions.push(runner);
+            let (mut core, _) = loaded(vec![w], vec![]);
+            let proof = make_runner(&mut core, runner_id, &["dev", "prod"], &["dev"]);
+            let with_token = |token: &str| {
+                Some(crate::core::LaunchProof {
+                    session: proof.session.clone(),
+                    token: token.into(),
+                })
+            };
+            let not_runner = "only the Dispatch runner may start a session with environment sets";
+            let cases: [(&str, Vec<&str>, Option<crate::core::LaunchProof>, &str); 6] = [
+                ("none", vec!["dev"], None, not_runner),
+                (
+                    "other",
+                    vec!["dev"],
+                    Some(crate::core::LaunchProof {
+                        session: other_id.0.to_string(),
+                        token: "ot".into(),
+                    }),
+                    not_runner,
+                ),
+                (
+                    "wrong",
+                    vec!["dev"],
+                    with_token("nope"),
+                    "token does not match",
+                ),
+                ("empty", vec!["dev"], with_token(""), "token does not match"),
+                (
+                    "ungranted",
+                    vec!["dev", "prod"],
+                    Some(proof.clone()),
+                    "environment set prod was not attached: it is not granted to the Dispatch \
+                     runner. In the setup window, run: switchboard-env grant --runner prod",
+                ),
+                (
+                    "unstored",
+                    vec!["gone"],
+                    Some(proof.clone()),
+                    "switchboard-env grant --runner gone",
+                ),
+            ];
+            let count = |core: &AppCore| core.workspace(pid).unwrap().sessions.len();
+            let before = count(&core);
+            for (case, sets, given, why) in cases {
+                let op = format!("{op_kind}-{case}");
+                let e = control(&mut core, &op, make(pid, source, &sets, given), 3);
+                assert_eq!(saves(&e), 0, "{op}");
+                let error = refusal(&mut core, &op).unwrap_or_default();
+                assert!(error.contains(why), "{op}: {error}");
+                assert!(error.contains("environment set"), "{op}: {error}");
+                if why == not_runner || why == "token does not match" {
+                    assert!(
+                        error.contains("switchboard-env grant --session <session id> dev"),
+                        "{op}: {error}"
+                    );
+                }
+                assert_eq!(count(&core), before, "{op}");
+            }
+            let op = format!("{op_kind}-ok");
+            control(&mut core, &op, make(pid, source, &["dev"], Some(proof)), 3);
+            assert_eq!(refusal(&mut core, &op), None, "{op}");
+            let made = core
+                .workspace(pid)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.name == "worker")
+                .cloned()
+                .unwrap();
+            assert_eq!(made.env_sets, ["dev"], "{op}");
+            // A request naming no sets needs no proof, as before.
+            let op = format!("{op_kind}-bare");
+            control(&mut core, &op, make(pid, source, &[], None), 4);
+            assert_eq!(refusal(&mut core, &op), None, "{op}");
+        }
+    }
+
     #[test]
     fn a_port_session_keeps_its_sets_and_a_port_clone_takes_only_the_asked_ones() {
         let p = project("p");
@@ -12906,7 +13081,11 @@ mod env_sets {
         r.token_hash = Some("h".into());
         let source = r.id;
         w.sessions.push(r);
+        let runner = record(pid, SessionKind::Service, 0);
+        let runner_id = runner.id;
+        w.sessions.push(runner);
         let (mut core, _) = loaded(vec![w], vec![]);
+        let proof = make_runner(&mut core, runner_id, &["aws-dev", "ci"], &["aws-dev", "ci"]);
         control(
             &mut core,
             "n1",
@@ -12922,6 +13101,7 @@ mod env_sets {
                 env_sets: vec!["aws-dev".into()],
                 replaces: None,
                 dispatch_role: None,
+                proof: Some(proof.clone()),
             },
             10,
         );
@@ -12949,6 +13129,7 @@ mod env_sets {
                     notes: String::new(),
                     env_sets: sets.clone(),
                     dispatch_role: None,
+                    proof: Some(proof.clone()),
                 },
                 11,
             );
@@ -12995,6 +13176,7 @@ mod env_sets {
                     notes: String::new(),
                     env_sets: vec![],
                     dispatch_role: None,
+                    proof: None,
                 },
                 11,
             );

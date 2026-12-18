@@ -508,12 +508,23 @@ fn decisions() -> Result<()> {
 }
 
 /// `dispatch check <project|file>`: every problem of each file, and
-/// exit 1 when any has an error. It reads the files and writes nothing.
+/// exit 1 when any has an error. It reads the files and writes nothing;
+/// for a file that names environment sets it asks Switchboard which are
+/// granted to the runner, and a set that is not is a warning.
 fn check(arg: &str) -> Result<()> {
     let targets = check::resolve(&DataDir::from_env()?, arg)?;
     let mut failed = false;
+    // Asked once, and only for a file that names a set.
+    let mut grants: Option<Result<Vec<String>, String>> = None;
     for target in &targets {
-        let report = check::check_path(target);
+        let report = check::check_path_with_grants(target, || {
+            grants
+                .get_or_insert_with(|| match SocketPort::from_env() {
+                    Ok(mut port) => check::runner_grants(&mut port),
+                    Err(e) => Err(format!("{e:#}")),
+                })
+                .clone()
+        });
         failed |= !report.errors.is_empty();
         say!("{}", check::render(&target.path, &report));
     }

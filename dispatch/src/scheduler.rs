@@ -201,6 +201,31 @@ impl RunnerCredentials {
     }
 }
 
+/// `request` with the runner's proof added, when it is a `session.new`
+/// or `session.clone` that names environment sets and the runner has
+/// credentials; `None` sends it as it is. The app attaches sets only for
+/// the runner's own record and token. The proof is added here, on the
+/// way out, so the request a ledger keeps never holds the token; with no
+/// credentials the app refuses the request, naming the set.
+fn with_proof(request: &Request, credentials: Option<&RunnerCredentials>) -> Option<Request> {
+    let creds = credentials?;
+    let mut proven = request.clone();
+    let proof = match &mut proven.body {
+        Body::SessionNew {
+            env_sets, proof, ..
+        }
+        | Body::SessionClone {
+            env_sets, proof, ..
+        } if !env_sets.is_empty() => proof,
+        _ => return None,
+    };
+    *proof = Some(wire::LaunchProof {
+        session: creds.record.clone(),
+        token: creds.token.clone(),
+    });
+    Some(proven)
+}
+
 /// The executable `name` beside the running one (the app bundle's
 /// `Contents/MacOS`), when that file exists.
 #[must_use]
@@ -1151,7 +1176,10 @@ impl Runner {
         request: &Request,
     ) -> std::io::Result<Reply> {
         let started = std::time::Instant::now();
-        let result = self.port.call(request);
+        let result = match with_proof(request, self.credentials.as_ref()) {
+            Some(proven) => self.port.call(&proven),
+            None => self.port.call(request),
+        };
         self.health.borrow_mut().port_call(ticket, started, &result);
         result
     }
@@ -8343,6 +8371,7 @@ impl Runner {
                 notes,
                 env_sets: spec.env_sets,
                 dispatch_role: Some(spec.role),
+                proof: None,
             }
         } else {
             let mut name = spec.operator;
@@ -13663,6 +13692,7 @@ fn fresh_session(
         env_sets: text.env_sets,
         replaces: None,
         dispatch_role: Some(text.role),
+        proof: None,
     }
 }
 
@@ -16284,6 +16314,87 @@ gate = { kind = "human", decision = "inspect" }
             .unwrap()
             .stage = 2;
         assert!(rerun_of(&read, &p).is_empty());
+    }
+
+    /// Keeps every request it is sent and answers each `launched`.
+    #[derive(Clone, Default)]
+    struct Recording(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
+    impl crate::port::Port for Recording {
+        fn call(&mut self, request: &Request) -> std::io::Result<Reply> {
+            self.0.lock().unwrap().push(request.clone());
+            Ok(Reply::Launched { made: Vec::new() })
+        }
+    }
+
+    #[test]
+    fn only_a_launch_naming_sets_carries_the_runners_proof() {
+        let new = |sets: Vec<String>| Body::SessionNew {
+            project: "p".into(),
+            name: "n".into(),
+            session_kind: wire::SessionKind::Claude,
+            cwd: "/r".into(),
+            launch: wire::Launch::Shell,
+            prompt: None,
+            notes: String::new(),
+            env: std::collections::BTreeMap::new(),
+            env_sets: sets,
+            replaces: None,
+            dispatch_role: None,
+            proof: None,
+        };
+        let clone = |sets: Vec<String>| Body::SessionClone {
+            source: "s".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            notes: String::new(),
+            env_sets: sets,
+            dispatch_role: None,
+            proof: None,
+        };
+        let proof_of = |body: &Body| match body {
+            Body::SessionNew { proof, .. } | Body::SessionClone { proof, .. } => proof.clone(),
+            _ => None,
+        };
+        for creds in [
+            Some(RunnerCredentials {
+                record: "runner".into(),
+                token: "rt".into(),
+            }),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = Recording::default();
+            let mut r = Runner::new(
+                DataDir::new(dir.path()),
+                Box::new(port.clone()),
+                Box::new(crate::git::FakeRepo::default()),
+            );
+            r.credentials.clone_from(&creds);
+            let bodies = [
+                new(vec!["dev".into()]),
+                clone(vec!["dev".into()]),
+                new(Vec::new()),
+                clone(Vec::new()),
+            ];
+            for (i, body) in bodies.iter().enumerate() {
+                let request = Request::new(format!("o{i}"), body.clone());
+                r.call(None, &request).unwrap();
+                // The caller's own request, which a ledger keeps, is untouched.
+                assert_eq!(proof_of(&request.body), None);
+            }
+            let sent: Vec<_> = port
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|q| proof_of(&q.body))
+                .collect();
+            let want = creds.as_ref().map(|_| wire::LaunchProof {
+                session: "runner".into(),
+                token: "rt".into(),
+            });
+            assert_eq!(sent, [want.clone(), want, None, None], "{creds:?}");
+        }
     }
 
     struct NoPort;

@@ -944,6 +944,7 @@ impl Runner {
                     env_sets: Vec::new(),
                     replaces: replaces.clone(),
                     dispatch_role: Some(wire::DispatchRole::Attended),
+                    proof: None,
                 },
                 now_ms,
             )?;
