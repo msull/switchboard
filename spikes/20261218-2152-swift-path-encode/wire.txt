@@ -1,0 +1,10 @@
+56886
+WIRE GET /api/v1/projects/P/files/my%2520notes.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/caf%25C3%25A9.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/a%253Fb%2523c.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/50%2525.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/lit%25252Eb.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/a+b;c&d.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/dir/x%2520y.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/back%255Cslash.md HTTP/1.1
+WIRE GET /api/v1/projects/P/files/%25252e%25252e/x HTTP/1.1

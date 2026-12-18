@@ -1,0 +1,5 @@
+data volume type: apfs
+created as NFD: b'cafe\xcc\x81.md' NFC form: b'caf\xc3\xa9.md'
+listdir returns: [b'cafe\xcc\x81.md']
+openat with NFC name: found
+openat with NFD name: found

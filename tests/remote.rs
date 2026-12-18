@@ -1527,6 +1527,112 @@ fn pin_set(
     set
 }
 
+/// The spellings of a path both routes refuse `400 bad_request`: an
+/// encoded slash, a dot or empty segment in either spelling, a NUL, and
+/// an escape that is cut, not hex or not UTF-8. `docs/plan.md` and
+/// `plan.md` exist where they are sent, so none is refused for missing.
+const REFUSED_PATHS: &[&str] = &[
+    "docs%2Fplan.md",
+    "%2e%2e/plan.md",
+    "docs/%2e%2e/plan.md",
+    "%2E%2E",
+    "%2e",
+    "docs//plan.md",
+    "docs/./plan.md",
+    "plan.md/",
+    "a%00b.md",
+    "%zz",
+    "cut%2",
+    "%+f",
+    "%ff",
+];
+
+/// The spellings of a path both routes read, each with the file it
+/// names: every segment is decoded once, a plus is a plus, and a
+/// backslash is an ordinary character.
+const DECODED_PATHS: &[(&str, &str)] = &[
+    ("docs/plan.md", "docs/plan.md"),
+    ("plan.md", "plan.md"),
+    ("my%20notes.md", "my notes.md"),
+    ("caf%C3%A9.md", "café.md"),
+    ("50%25.md", "50%.md"),
+    ("a%2Bb.md", "a+b.md"),
+    ("a+b.md", "a+b.md"),
+    ("%252e", "%2e"),
+    #[cfg(unix)]
+    ("docs%5Ca.md", "docs\\a.md"),
+];
+
+/// `file.read` decodes each segment of the path once and checks the
+/// decoded names: a name with a space or an accent is read, an encoded
+/// slash or dot segment is refused, and a dotenv name or a symlink is
+/// answered as its plain spelling is.
+#[test]
+fn a_files_path_is_percent_decoded_once_per_segment() {
+    let mut port = port();
+    let (space, _, _) = seed(&mut port, "");
+    let dir = tempfile::Builder::new()
+        .prefix("sbpath")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    for (_, name) in DECODED_PATHS {
+        std::fs::write(dir.path().join(name), format!("text of {name}\n")).unwrap();
+    }
+    std::fs::write(dir.path().join(".env"), "API_TOKEN=tok-5e3cr3t\n").unwrap();
+    let project = project_with_root(&mut port, &space, dir.path());
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    let mut read = |path: &str| {
+        get(
+            &mut port,
+            &format!("/api/v1/projects/{project}/files/{path}"),
+            t,
+        )
+    };
+
+    for (sent, name) in DECODED_PATHS {
+        let (status, reply) = read(sent);
+        assert_eq!(status, 200, "{sent}: {reply}");
+        assert_eq!(reply["body"]["path"], *name, "{sent}");
+        assert_eq!(reply["body"]["text"], format!("text of {name}\n"), "{sent}");
+    }
+    for sent in REFUSED_PATHS {
+        let (status, reply) = read(sent);
+        assert_eq!(
+            (status, code(&reply)),
+            (400, "bad_request"),
+            "{sent}: {reply}"
+        );
+    }
+
+    let (status, plain) = read(".env");
+    assert_eq!((status, code(&plain)), (400, "failed"), "{plain}");
+    let (status, decoded) = read("%2eenv");
+    assert_eq!((status, code(&decoded)), (400, "failed"), "{decoded}");
+    assert_eq!(decoded["error"], plain["error"]);
+    assert!(!decoded.to_string().contains("tok-5e3cr3t"), "{decoded}");
+
+    // A symlink, as a directory or as the file, is refused by the walk
+    // through its decoded name as through its plain one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(dir.path().join("docs"), dir.path().join("sub")).unwrap();
+        symlink(dir.path().join("plan.md"), dir.path().join("link.md")).unwrap();
+        for (plain, encoded) in [("sub/plan.md", "%73ub/plan.md"), ("link.md", "%6cink.md")] {
+            let (status, through_plain) = read(plain);
+            assert_eq!(status, 400, "{plain}: {through_plain}");
+            let (status, through_encoded) = read(encoded);
+            assert_eq!(status, 400, "{encoded}: {through_encoded}");
+            assert_eq!(
+                through_encoded["error"], through_plain["error"],
+                "{encoded}"
+            );
+        }
+    }
+}
+
 /// `file.read` (§4.3): a file some working set pins is read whole,
 /// masked of the project's secrets, with its size and modification
 /// time; a dotenv file is refused though pinned, a file over the
@@ -5217,6 +5323,65 @@ fn a_sessions_edited_files_list_with_counts_and_each_reads_as_a_masked_diff() {
     ] {
         let (status, reply) = get(&mut port, &format!("/api/v1/sessions/{session}/{route}"), t);
         assert!(status == 400 || status == 404, "{route}: {status} {reply}");
+    }
+}
+
+/// `session.diff` decodes its path as `file.read` does: each segment
+/// once, with the same spellings read and the same ones refused.
+#[test]
+fn a_diffs_path_is_percent_decoded_once_per_segment() {
+    use switchboard::ports::changes::{DiffBody, DiffLine, FileDiff, Hunk, LineKind};
+    let mut working = FakeWorking::at(std::path::Path::new("/tmp"), "abc123");
+    for (_, name) in DECODED_PATHS {
+        working.diffs.insert(
+            (*name).to_owned(),
+            FileDiff {
+                body: DiffBody::Hunks(vec![Hunk {
+                    old_start: 1,
+                    new_start: 1,
+                    lines: vec![DiffLine {
+                        kind: LineKind::Added,
+                        text: format!("text of {name}"),
+                        ..DiffLine::default()
+                    }],
+                }]),
+                ..FileDiff::default()
+            },
+        );
+    }
+    let mut port = port_working(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        FakeDispatch::default(),
+        working,
+    );
+    port.transcripts.set(Some(edited_conversation()));
+    let (_, _, session) = seed(&mut port, "");
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+    launched(&mut port, &session);
+    let mut read = |path: &str| {
+        get(
+            &mut port,
+            &format!("/api/v1/sessions/{session}/diff/abc123/{path}"),
+            t,
+        )
+    };
+
+    for (sent, name) in DECODED_PATHS {
+        let (status, reply) = read(sent);
+        assert_eq!(status, 200, "{sent}: {reply}");
+        let line = &reply["body"]["body"]["hunks"][0]["lines"][0];
+        assert_eq!(line["text"], format!("text of {name}"), "{sent}");
+    }
+    for sent in REFUSED_PATHS {
+        let (status, reply) = read(sent);
+        assert_eq!(
+            (status, code(&reply)),
+            (400, "bad_request"),
+            "{sent}: {reply}"
+        );
     }
 }
 

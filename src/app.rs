@@ -3134,20 +3134,12 @@ impl SwitchboardApp {
     }
 
     /// A diff's base, a commit as the files list named it, and its
-    /// path, a file under the project root with no `.` or `..` component.
+    /// path, as [`decoded_relative_path`] reads it.
     fn diff_params(base: &str, path: &[&str]) -> Result<(String, PathBuf), &'static str> {
         if !(4..=64).contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("base is a commit, as the files list names it");
         }
-        let relative = PathBuf::from(path.join("/"));
-        let clean = relative.components().next().is_some()
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)));
-        if !clean {
-            return Err("the path is relative to the project root, with no . or .. component");
-        }
-        Ok((base.to_owned(), relative))
+        Ok((base.to_owned(), decoded_relative_path(path)?))
     }
 
     /// Where a page is anchored, from `from` (a turn number or `last`)
@@ -3169,7 +3161,8 @@ impl SwitchboardApp {
     }
 
     /// A pinned file by its project and its path under the root; the
-    /// path is checked here before the walk checks it again.
+    /// path is decoded and checked here ([`decoded_relative_path`])
+    /// before the walk checks it again.
     fn remote_file_route(
         &mut self,
         request: &RemoteRequest,
@@ -3183,20 +3176,12 @@ impl SwitchboardApp {
                 return Served::Now(self.refuse(request, 400, "failed", &reason, true));
             }
         };
-        let relative = PathBuf::from(path.join("/"));
-        let clean = !path.is_empty()
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)));
-        if !clean {
-            return Served::Now(self.refuse(
-                request,
-                400,
-                "bad_request",
-                "the path is relative to the project root, with no . or .. component",
-                true,
-            ));
-        }
+        let relative = match decoded_relative_path(path) {
+            Ok(relative) => relative,
+            Err(reason) => {
+                return Served::Now(self.refuse(request, 400, "bad_request", reason, true));
+            }
+        };
         self.remote_content(
             request,
             &ContentKey::File(project, relative),
@@ -7092,6 +7077,28 @@ fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
     mask(&mut item.detail);
 }
 
+/// A path under a project's root from the raw segments a request named
+/// it by, each percent-decoded once and only then checked, so an escape
+/// cannot carry a name past the checks. A decoded name is one component:
+/// one that is empty, `.` or `..`, or holds a `/` or a NUL, is refused.
+fn decoded_relative_path(segments: &[&str]) -> Result<PathBuf, &'static str> {
+    const REFUSED: &str = "the path is relative to the project root, one name per segment, \
+         each percent-encoded once, with no empty, `.` or `..` segment \
+         and no `/` or NUL in a name";
+    let mut relative = PathBuf::new();
+    for segment in segments {
+        let name = content::percent_decoded(segment).ok_or(REFUSED)?;
+        if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\0']) {
+            return Err(REFUSED);
+        }
+        relative.push(name);
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(REFUSED);
+    }
+    Ok(relative)
+}
+
 /// One edited file's diff: the base of the repository holding `dir` as
 /// of `since`, then `path` (absolute) against it, named relative to the
 /// repository's top.
@@ -7132,6 +7139,55 @@ mod tests {
     use crate::core::{AppAction, ControlAction, Launch};
     use crate::core::{RECORD_TOKEN_ENV, token_hash};
     use crate::ports::host::SpawnSpec;
+
+    /// A request's path segments are decoded once each and checked as
+    /// decoded, so no escape names a directory, a parent or a NUL.
+    #[test]
+    fn path_segments_are_decoded_once_and_checked_as_decoded() {
+        let read = |raw: &str| super::decoded_relative_path(&raw.split('/').collect::<Vec<_>>());
+        for (raw, path) in [
+            ("docs/plan.md", "docs/plan.md"),
+            ("my%20notes.md", "my notes.md"),
+            ("caf%C3%A9.md", "café.md"),
+            ("50%25.md", "50%.md"),
+            ("a%2Bb.md", "a+b.md"),
+            ("a+b.md", "a+b.md"),
+            ("%252e", "%2e"),
+            ("%252e%252e/x.md", "%2e%2e/x.md"),
+            ("a%3Fb%23c.md", "a?b#c.md"),
+        ] {
+            assert_eq!(read(raw), Ok(PathBuf::from(path)), "{raw}");
+        }
+        #[cfg(unix)]
+        {
+            let path = read("docs%5Ca.md").unwrap();
+            assert_eq!(path.components().count(), 1, "{path:?}");
+            assert_eq!(path, PathBuf::from("docs\\a.md"));
+        }
+        for raw in [
+            "",
+            "docs%2Fplan.md",
+            "%2Fetc%2Fpasswd",
+            "..%2Fx",
+            "../plan.md",
+            "%2e%2e/plan.md",
+            ".%2e/plan.md",
+            "docs/%2e%2e/plan.md",
+            "%2E%2E",
+            "%2e",
+            "docs//plan.md",
+            "docs/./plan.md",
+            "plan.md/",
+            "a%00b.md",
+            "%zz",
+            "cut%2",
+            "%+f",
+            "%ff",
+        ] {
+            assert!(read(raw).is_err(), "{raw}: {:?}", read(raw));
+        }
+        assert!(super::decoded_relative_path(&[]).is_err());
+    }
 
     /// A ticket read alone keeps its notes and body to the long cap,
     /// while a `text` in the same reply, an event's, stays short.

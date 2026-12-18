@@ -1,0 +1,1 @@
+Fixed: The remote port's file and diff routes now percent-decode each path segment once, so a file with a space or a non-ASCII name can be asked for; a literal % must be sent as %25, and an encoded slash, an empty or dot segment (docs//a.md, docs/./a.md, a.md/) and a NUL are refused.

@@ -437,9 +437,12 @@ pub enum Source {
     },
 }
 
-/// `text` with its `%XX` escapes read back, as a device sends a search
-/// query; `None` for a cut escape or bytes that are not UTF-8. The port
-/// leaves every other part of a request as sent, ids and numbers only.
+/// `text` with its `%XX` escapes read back once, as a device sends a
+/// search query or one segment of a file's path; `None` for a `%` not
+/// followed by two hex digits or bytes that are not UTF-8. A `+` stays a
+/// plus. What the text may hold is the caller's to check: `%00` reads
+/// back as a NUL and `%2F` as a slash. The port leaves every other part
+/// of a request as sent, ids, names and numbers only.
 #[must_use]
 pub fn percent_decoded(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -447,7 +450,12 @@ pub fn percent_decoded(text: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            let hex = bytes.get(i + 1..i + 3)?;
+            // `from_str_radix` takes a sign, so `%+f` would read as 15.
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -2037,6 +2045,18 @@ mod tests {
         assert_eq!(percent_decoded("cut%2"), None);
         assert_eq!(percent_decoded("%zz"), None);
         assert_eq!(percent_decoded("%ff"), None);
+    }
+
+    /// An escape is exactly two hex digits, read once; a plus is a plus,
+    /// and a NUL is the caller's to refuse.
+    #[test]
+    fn an_escape_is_two_hex_digits_read_once() {
+        assert_eq!(percent_decoded("%+f"), None);
+        assert_eq!(percent_decoded("%-f"), None);
+        assert_eq!(percent_decoded("%00").as_deref(), Some("\0"));
+        assert_eq!(percent_decoded("%252e").as_deref(), Some("%2e"));
+        assert_eq!(percent_decoded("a+b").as_deref(), Some("a+b"));
+        assert_eq!(percent_decoded("%c3%a9").as_deref(), Some("é"));
     }
 
     /// Items over the budget that do not read back are passed on masked
