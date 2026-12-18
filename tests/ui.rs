@@ -3959,38 +3959,82 @@ fn updating_shows_only_for_a_read_that_lasts() {
     harness.state_mut().conversations.finish_read(id);
 }
 
+/// Whether a host worker's reply is among the repaint requests egui lists.
+/// `repaint_causes()` lags one pass, so a reply made in the latest pass
+/// shows only after the next.
+fn host_replied(harness: &Harness<'static, SwitchboardApp>) -> bool {
+    harness
+        .ctx
+        .repaint_causes()
+        .iter()
+        .any(|cause| cause.file.ends_with("hostwork.rs"))
+}
+
 /// The area's offset moves to a new end only after the frame that drew
 /// it, so that frame has to ask for the next.
+///
+/// The host is polled once a second of real time, and the reply asks for
+/// a frame too. On a slow machine one can reach the landing's frame,
+/// which then proves nothing: such a landing is done again, with a longer
+/// conversation, because the same turn count would not move the offset to
+/// a new end.
 #[test]
 fn a_landing_asks_for_the_frame_that_scrolls_to_the_new_end() {
     let transcripts = FakeTranscripts::with(long_conversation(30));
     let (mut harness, ids, id) = long_session(&transcripts);
     open_at_end(&mut harness, id, 30);
-    harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
-    harness.run_steps(2);
-    transcripts.hold();
-    transcripts.set(Some(long_conversation(32)));
-    harness.state_mut().dispatch(AppAction::ShowSession(id));
-    // Long enough for what coming back animates to end, which asks for
-    // frames of its own.
-    harness.run_steps(READ_LONG);
-    assert!(harness.state().conversations.is_reading(id));
     let delay = |harness: &Harness<'static, SwitchboardApp>| {
         harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
     };
-    assert!(delay(&harness) > Duration::ZERO, "settled");
-    transcripts.release();
-    // The frames take the answer, as in the app: `poll_now` would also
-    // queue host work, whose reply asks for a frame of its own.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while harness.state().conversations.is_reading(id) {
-        assert!(Instant::now() < deadline, "the read never answered");
-        std::thread::yield_now();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Five tries: a reply needs a poll to fall due inside the landing's one
+    // frame, so even two in a row is rare.
+    for turns in [32, 34, 36, 38, 40] {
+        harness.state_mut().dispatch(AppAction::ShowBoard(ids.beta));
+        harness.run_steps(2);
+        transcripts.hold();
+        transcripts.set(Some(long_conversation(turns)));
+        harness.state_mut().dispatch(AppAction::ShowSession(id));
+        // Long enough for what coming back animates to end, which asks for
+        // frames of its own. A host reply in the last of these steps asks
+        // for one as well, and egui answers one request with two frames;
+        // after them only the held read's own, later, requests are left.
+        harness.run_steps(READ_LONG);
+        while delay(&harness) == Duration::ZERO {
+            assert!(
+                Instant::now() < deadline,
+                "never settled before {turns} turns: {:?}",
+                harness.ctx.repaint_causes()
+            );
+            std::thread::yield_now();
+            harness.run_steps(1);
+        }
+        assert!(harness.state().conversations.is_reading(id));
+        transcripts.release();
+        // The frames take the answer, as in the app: `poll_now` would also
+        // queue host work, whose reply asks for a frame of its own.
+        while harness.state().conversations.is_reading(id) {
+            assert!(
+                Instant::now() < deadline,
+                "the read of {turns} turns never answered"
+            );
+            std::thread::yield_now();
+            harness.run_steps(1);
+        }
+        let landing = delay(&harness);
+        // A reply in the frame before the landing's carries over into it,
+        // and is listed now; one in the landing's own is listed after the
+        // next.
+        let before = host_replied(&harness);
         harness.run_steps(1);
+        if before || host_replied(&harness) {
+            continue;
+        }
+        assert_eq!(landing, Duration::ZERO);
+        assert!(answer_in_view(&harness, turns), "at the new end");
+        return;
     }
-    assert_eq!(delay(&harness), Duration::ZERO);
-    harness.run_steps(1);
-    assert!(answer_in_view(&harness, 32), "at the new end");
+    panic!("a host reply disturbed every landing, so none was checked");
 }
 
 #[test]
