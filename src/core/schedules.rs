@@ -351,6 +351,10 @@ impl AppCore {
             return;
         };
         task.state = match result {
+            // The prompt mark set when the write was queued stays, so
+            // `schedule_ready` holds this agent for `TYPED_HOLD` and a
+            // pane that refuses the write is not claimed, and saved, on
+            // every poll.
             Outcome::Blocked => State::Active,
             Outcome::Failed => State::Failed,
             Outcome::Sent => {

@@ -25216,6 +25216,27 @@ mod schedules {
     }
 
     #[test]
+    fn a_blocked_send_waits_out_the_prompt_hold_before_it_is_claimed_again() {
+        let (mut core, id, key) = scheduled(Repeat::Once);
+        let pid = core.session(id).unwrap().project;
+        let check = AppAction::CheckSchedules(local("2026-03-06 09:00"));
+        let now = Clock::at(1000);
+        assert_eq!(saves(&core.dispatch(check.clone(), now)), 1);
+        let sent = core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        assert!(matches!(&sent[..], [Effect::SendScheduled { .. }]));
+        let back = core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Blocked), now);
+        assert_eq!(saves(&back), 1);
+        assert_eq!(task(&core, id).state, State::Active);
+        assert!(!core.schedule_in_flight(key));
+        // Each claim is two saves of the workspace, so the polls of the
+        // next minute must leave a refused message alone.
+        for later in [2000, 30_000, 59_000] {
+            assert!(core.dispatch(check.clone(), Clock::at(later)).is_empty());
+        }
+        assert_eq!(saves(&core.dispatch(check, Clock::at(62_000))), 1);
+    }
+
+    #[test]
     fn schedule_skips_missed_occurrences_without_drifting() {
         let fri = local("2026-03-06 09:00");
         let sun = local("2026-03-08 11:35");
