@@ -10474,6 +10474,88 @@ fn sent_items(harness: &Harness<'static, SwitchboardApp>) -> Vec<AppAction> {
         .collect()
 }
 
+/// The bounds of the one widget labelled `label`.
+fn bounds_of(harness: &Harness<'static, SwitchboardApp>, label: &str) -> egui::accesskit::Rect {
+    harness
+        .get_by_label(label)
+        .accesskit_node()
+        .bounding_box()
+        .expect("drawn")
+}
+
+#[test]
+fn the_items_footer_starts_at_the_margin_under_the_message_box() {
+    let (harness, _) = items_harness(true);
+    let send = bounds_of(&harness, "Send 0 answers");
+    let filter = bounds_of(&harness, "All items");
+    assert!(
+        (send.x0 - filter.x0).abs() < 0.5,
+        "Send starts at {}, the filter at {}",
+        send.x0,
+        filter.x0
+    );
+    let message = bounds_of(&harness, "Message");
+    assert!(message.y1 <= send.y0, "{message:?} runs into {send:?}");
+}
+
+#[test]
+fn the_longest_send_label_wraps_inside_a_200_pt_pane() {
+    use switchboard::core::{PaneContent, PaneSlot, SetLayout};
+    let (mut harness, desk) = items_harness(true);
+    let card = PinTarget::Session(harness.state().core().workspaces()[0].sessions[0].id);
+    harness.state_mut().dispatch(AppAction::NewWorkingSet {
+        name: Some("Pane".into()),
+        clone_of: None,
+        with: Some(card.clone()),
+        columns: 24,
+    });
+    let sets = harness.state().core().working_sets();
+    let set = sets.iter().find(|s| s.id != desk).expect("the new set").id;
+    for action in [
+        AppAction::SetSetLayout {
+            set,
+            layout: SetLayout::Carousel,
+        },
+        AppAction::SetPaneContent {
+            set,
+            card,
+            slot: PaneSlot::Right,
+            content: Some(PaneContent::Items("ops".into())),
+        },
+        AppAction::SetCarouselBar {
+            set,
+            slot: PaneSlot::Right,
+            permille: 0,
+        },
+    ] {
+        harness.state_mut().dispatch(action);
+    }
+    showing(&mut harness, View::WorkingSet(set));
+    harness.run_steps(2);
+    let short = bounds_of(&harness, "Send 0 answers");
+    // The message box is as wide as the pane's content: 200 less the margins.
+    let content = bounds_of(&harness, "Message");
+    assert!((content.x1 - content.x0 - 172.0).abs() < 1.0, "{content:?}");
+
+    let state = &mut harness.state_mut().ui_state;
+    for (key, word) in [("D1", "merge"), ("D2", "done")] {
+        state
+            .item_staged
+            .insert(("ops".into(), key.into()), word.into());
+    }
+    state.item_messages.insert("ops".into(), "thanks".into());
+    // One frame to measure the row, one to draw it at that height.
+    harness.run_steps(3);
+    let long = bounds_of(&harness, "Send 2 answers + message");
+    let message = bounds_of(&harness, "Message");
+    assert!((long.x0 - content.x0).abs() < 0.5, "{long:?}");
+    assert!(long.x1 <= content.x1 + 0.5, "{long:?} past {content:?}");
+    assert!((message.x1 - content.x1).abs() < 0.5, "the card widened");
+    assert!(long.y1 - long.y0 > short.y1 - short.y0, "not wrapped");
+    assert!((long.y1 - short.y1).abs() < 0.5, "the row left its place");
+    assert!(message.y1 <= long.y0, "{message:?} runs into {long:?}");
+}
+
 #[test]
 fn chosen_options_are_sent_together_in_card_order() {
     let (mut harness, _) = items_harness(true);

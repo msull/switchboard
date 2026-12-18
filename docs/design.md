@@ -8269,6 +8269,28 @@ Known gaps:
 - A close repeated after the first was answered reads `not_closable`,
   not the first's success; only a decide is answered from the record.
 
+## Disabled primary buttons and the items footer (2026-12-18)
+
+A disabled primary button, such as Send on the items card, now reads as
+one (#630). Drawing only: no record, action or effect changed.
+
+**The look** is `theme::primary`'s, so every caller has it. egui fades a
+disabled `Ui` to half opacity, which moves the fill and the label toward
+the same ground: the label's contrast fell to 1.58 in light and 1.91 in
+dark. Disabled, `primary` draws at full opacity instead, with the
+colours of `theme::disabled_primary`: `n600` on `bg` with a hairline. A
+theme test holds that pair to 4.5 in both palettes, and another draws a
+disabled `primary` and reads back the fill and label it painted.
+
+**The items footer** already started at the card's margin since ae4a99e;
+a UI test keeps it there. Two
+things beside it were wrong. The message box overlapped Send by 2 pt,
+because egui never makes a scroll area shorter than 64 pt, and the card
+reserved less. And in a 200 pt pane `Send N answers + message` was wider
+than the content and widened the card past the pane. The buttons now
+wrap, and the list gives up the height they took in the last frame, so
+a change of height settles one frame later.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
