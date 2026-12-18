@@ -6,9 +6,12 @@
 //! A restart of the tmux server lives here too: what it would end, the
 //! refusal, and the same reconcile over the empty server that follows.
 
+use std::collections::HashMap;
 use std::time::SystemTime;
 
-use crate::core::action::{AppCore, Clock, Effect, FlightKind, HOST_RESTART_PAUSE, Out, View};
+use crate::core::action::{
+    AppCore, Clock, CodexStatus, Effect, FlightKind, HOST_RESTART_PAUSE, Out, View,
+};
 use crate::core::dispatch::{RunnerStanding, RunnerStop, attempt_open, ticket_source};
 use crate::core::model::{
     AgentKind, CardState, Launch, ProjectId, RUNS_KEPT, RecordId, Run, SavedView, SessionKind,
@@ -17,8 +20,7 @@ use crate::core::model::{
 use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
 use crate::ports::store::{Loaded, StoreError};
 
-/// An agent without hooks whose pane has printed nothing for this long is
-/// shown idle: it is waiting at its prompt, or for the user.
+/// Fallback for Codex panes without a live terminal indication.
 const QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub use switchboard_control::{RECORD_ID_ENV, RECORD_TOKEN_ENV};
@@ -203,7 +205,13 @@ impl AppCore {
 
     /// Replaces the host snapshot. The first poll after the store loaded
     /// is the reconcile, which also brings autostart services back.
-    pub(super) fn host_listed(&mut self, statuses: Vec<HostStatus>, now: Clock, out: &mut Out) {
+    pub(super) fn host_listed(
+        &mut self,
+        statuses: Vec<HostStatus>,
+        mut codex: HashMap<RecordId, CodexStatus>,
+        now: Clock,
+        out: &mut Out,
+    ) {
         // A pane that vanished (killed from outside, or the server died)
         // takes its output time with it; keep that on the record first.
         let gone: Vec<_> = self
@@ -221,6 +229,13 @@ impl AppCore {
             self.keep_last_output(id, out);
         }
         self.host = statuses;
+        codex.retain(|&id, _| {
+            self.is_running(id)
+                && self
+                    .session(id)
+                    .is_some_and(|s| s.kind == SessionKind::Agent(AgentKind::Codex))
+        });
+        self.codex_status = codex;
         self.quiet = self
             .workspaces
             .iter()
@@ -550,7 +565,7 @@ impl AppCore {
         // This list must launch nothing itself, even as the first one to
         // succeed: the runner waits below.
         self.reconciled = true;
-        self.host_listed(Vec::new(), now, out);
+        self.host_listed(Vec::new(), HashMap::new(), now, out);
         self.prompted.clear();
         self.dialogs.clear();
         let comes_back = at_click != RunnerAfterRestart::NotRunByApp

@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod artifacts;
 pub mod bonjour;
+pub(crate) mod codex_status;
 pub mod control;
 pub mod controller;
 pub mod diff;

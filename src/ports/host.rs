@@ -2,6 +2,7 @@
 //! product; a fake plays scripted state in tests. From the process-host
 //! spike's proposed trait.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -48,12 +49,35 @@ pub struct HostInfo {
     pub persistent: bool,
 }
 
+/// A scrollback pipe's boundary, owned by the live pane. Log files
+/// append across restarts, so a path alone cannot identify a launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipeStart {
+    pub pid: u32,
+    pub device: u64,
+    pub inode: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct HostList {
+    pub statuses: Vec<HostStatus>,
+    pub pipes: HashMap<HostId, PipeStart>,
+}
+
 pub trait ProcessHost: Send + Sync {
     /// Usable at all? The app shows the reason when not (tmux missing).
     fn probe(&self) -> Result<HostInfo, String>;
     /// Every session on the host, warm or dead-but-kept. One call, for
     /// the whole board.
     fn list(&self) -> std::io::Result<Vec<HostStatus>>;
+    /// Include verified raw log boundaries when the host supports them.
+    fn list_with_pipes(&self) -> std::io::Result<HostList> {
+        Ok(HostList {
+            statuses: self.list()?,
+            ..HostList::default()
+        })
+    }
     /// Fails if a session with this id already exists.
     fn spawn(&self, spec: &SpawnSpec) -> std::io::Result<()>;
     fn status(&self, id: &HostId) -> std::io::Result<HostStatus>;

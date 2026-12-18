@@ -90,9 +90,12 @@ options on your board.
   the end of the agent's current draft. Review the message and send it
   when ready. Items stay open until the agent records your answers.
   Restart existing standing agents to pick up the new instructions.
-- **Keep the terminal handy.** Codex does not provide the Claude Code
-  turn hooks. Switchboard leaves approval prompts, automatic delivery
-  between turns and conversation cloning on their existing paths.
+- **Spot a blocked turn.** When Codex reports an approval or a question,
+  the card says **Waiting on you** and joins the waiting list. Open the
+  terminal to respond. A quiet turn can still show **Working**, and
+  a finished turn goes **Idle** immediately. If the pane predates this
+  update or Codex sends no status, 20 seconds of silence still means
+  **Idle**. No Codex configuration changes are needed.
 
 ## Desktop workflow
 
@@ -827,6 +830,7 @@ src/adapters/
   standing.rs            standing agents' directories under <data dir>/standing/: the instructions file written through the store's atomic path (capped, no symlinks, only a direct child of the root), its base text rewritten above the marker on Restart with the owner's bytes kept, its hash, and `handoff.md`'s modified time
   items.rs               standing agents' items files under <data dir>/standing-items/: one per lower-case name, written through the store's atomic path with a `.bak`, read falling back to it, a newer version never written over, no symlinks, only a direct child of the root
   round_files.rs         round files on disk: a workflow's probed, snapshotted into the data dir and deleted; the names in a directory listed, which finds a ticket's plan review rounds
+  codex_status.rs        live OSC 7501 activity from the current pane’s raw scrollback on the host read lane
   scrollback.rs          read the pipe-pane stream back as plain text (cold sessions); the masked tail with its overlap and the log's version for the remote port
   artifacts.rs           a run's declared outputs: glob under the cwd, modified since the run began
   agents.rs              Claude Code / Codex launch, resume, preflight, discovery

@@ -23,7 +23,9 @@ use crate::ports::dispatch::{
     Status,
 };
 use crate::ports::events::{EventSource, SessionEvent};
-use crate::ports::host::{HostId, HostInfo, HostStatus, ProcessHost, SpawnSpec};
+use crate::ports::host::{
+    HostId, HostInfo, HostList, HostStatus, PipeStart, ProcessHost, SpawnSpec,
+};
 use crate::ports::opener::Opener;
 use crate::ports::project_config::{ProjectConfig, ProjectConfigReader};
 use crate::ports::remote::{Advertisement, Advertiser, Identity, PairedDevice, RemoteStore};
@@ -251,6 +253,7 @@ impl Store for MemoryStore {
 #[derive(Debug, Default)]
 pub struct FakeHostState {
     pub statuses: Vec<HostStatus>,
+    pub pipes: HashMap<HostId, PipeStart>,
     /// Every write fails with this message (a pane that died).
     pub fail_write: Option<String>,
     /// What `snapshot` returns per pane; unknown panes read as empty.
@@ -311,6 +314,12 @@ impl ProcessHost for FakeHost {
     fn list(&self) -> std::io::Result<Vec<HostStatus>> {
         self.take_time();
         Ok(self.state().statuses.clone())
+    }
+    fn list_with_pipes(&self) -> std::io::Result<HostList> {
+        Ok(HostList {
+            statuses: self.list()?,
+            pipes: self.state().pipes.clone(),
+        })
     }
     fn spawn(&self, spec: &SpawnSpec) -> std::io::Result<()> {
         self.state().spawned.push(spec.clone());

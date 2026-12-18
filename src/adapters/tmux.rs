@@ -13,12 +13,15 @@
 
 use std::io;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use crate::core::RECORD_TOKEN_ENV;
-use crate::ports::host::{HostId, HostInfo, HostStatus, Liveness, ProcessHost, SpawnSpec};
+use crate::ports::host::{
+    HostId, HostInfo, HostList, HostStatus, Liveness, PipeStart, ProcessHost, SpawnSpec,
+};
 
 /// Oldest tmux that has `new-session -e`, `pane_dead_status` and
 /// `source-file -`.
@@ -345,7 +348,28 @@ impl TmuxHost {
         let shell = format!("cat >> {}", shell_quote(&path.to_string_lossy()));
         // `-o` only starts the pipe when none is running, so re-asserting
         // it at reattach does not toggle it off.
-        self.run(&["pipe-pane", "-o", "-t", &pane_target(id), &shell])?;
+        let target = pane_target(id);
+        // Keep the cursor in the pane, so it survives an app restart and
+        // disappears with the pane. Only the pipe command is essential.
+        // Capture the length before cat can append the first frame.
+        let mut args = vec!["pipe-pane", "-o", "-t", &target, &shell];
+        let marker;
+        if let Ok(meta) =
+            std::fs::symlink_metadata(path).or_else(|_| std::fs::File::create_new(path)?.metadata())
+            && meta.is_file()
+        {
+            marker = format!("#{{pane_pid}}:{}:{}:{}", meta.dev(), meta.ino(), meta.len());
+            args.extend([
+                ";",
+                "set-option",
+                "-pF",
+                "-t",
+                &target,
+                "@sb_log_start",
+                &marker,
+            ]);
+        }
+        self.run(&args)?;
         Ok(())
     }
 }
@@ -377,25 +401,39 @@ impl ProcessHost for TmuxHost {
     }
 
     fn list(&self) -> io::Result<Vec<HostStatus>> {
-        let out = match self.run(&["list-panes", "-a", "-F", STATUS_FORMAT]) {
+        Ok(self.list_with_pipes()?.statuses)
+    }
+
+    fn list_with_pipes(&self) -> io::Result<HostList> {
+        let format = format!("#{{pane_pipe}}\t#{{@sb_log_start}}\t{STATUS_FORMAT}");
+        let out = match self.run(&["list-panes", "-a", "-F", &format]) {
             Ok(out) => out,
             // No server means no sessions, which is the normal cold start.
-            Err(e) if is_no_server(&e) => return Ok(Vec::new()),
+            Err(e) if is_no_server(&e) => return Ok(HostList::default()),
             Err(e) => return Err(e),
         };
-        let mut statuses: Vec<HostStatus> = Vec::new();
+        let mut list = HostList::default();
         for line in out.lines() {
-            let Some(status) = parse_status(line) else {
+            let mut fields = line.splitn(3, '\t');
+            let piped = fields.next() == Some("1");
+            let start = fields.next().and_then(parse_pipe_start);
+            let Some(status) = fields.next().and_then(parse_status) else {
                 log::warn!("{}", unparseable(line));
                 continue;
             };
             // A session's first pane stands for the session; the app
             // never opens more windows, so extras are the user's doing.
-            if !statuses.iter().any(|s| s.id == status.id) {
-                statuses.push(status);
+            if !list.statuses.iter().any(|s| s.id == status.id) {
+                if piped
+                    && let Some(start) = start
+                    && matches!(status.liveness, Liveness::Running {pid, ..} if pid == start.pid)
+                {
+                    list.pipes.insert(status.id.clone(), start);
+                }
+                list.statuses.push(status);
             }
         }
-        Ok(statuses)
+        Ok(list)
     }
 
     fn spawn(&self, spec: &SpawnSpec) -> io::Result<()> {
@@ -756,6 +794,16 @@ fn unparseable(line: &str) -> String {
         line.split('\t').count(),
         line.len()
     )
+}
+
+fn parse_pipe_start(text: &str) -> Option<PipeStart> {
+    let mut parts = text.split(':');
+    Some(PipeStart {
+        pid: parts.next()?.parse().ok()?,
+        device: parts.next()?.parse().ok()?,
+        inode: parts.next()?.parse().ok()?,
+        offset: parts.next()?.parse().ok()?,
+    })
 }
 
 /// One `STATUS_FORMAT` line into a status; `None` for a malformed line.
@@ -1677,6 +1725,43 @@ unset me="3"; export unset me;
         s.host.write_line(&id, "just one line").unwrap();
         expect_bytes(&s, &out, b"just one line\r");
         s.host.kill(&id).unwrap();
+    }
+
+    #[test]
+    fn codex_status_follows_the_real_pipe_and_ignores_a_prior_launch() {
+        use crate::adapters::codex_status::Tracker;
+        use crate::core::{CodexStatus, RecordId};
+
+        let Some(s) = server() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("codex.vt");
+        std::fs::write(
+            &log,
+            b"\x1b]7501;state=blocked:app=codex:kind=permission\x07",
+        )
+        .unwrap();
+        let record = RecordId::new();
+        let id = HostId(record.host_name());
+        s.host
+            .spawn(&shell_spec(&id.0, dir.path(), Some(log.clone())))
+            .unwrap();
+        let mut tracker = Tracker::default();
+        let mut read = || {
+            let list = s.host.list_with_pipes().unwrap();
+            tracker
+                .observe(vec![(record, log.clone())], &list)
+                .get(&record)
+                .copied()
+        };
+        assert_eq!(read(), None);
+        type_line(
+            &s.host,
+            &id,
+            r"printf '\033]7501;state=blocked:app=codex:kind=question\033\\'",
+        );
+        poll("live question", || read() == Some(CodexStatus::Question));
+        s.host.run(&["pipe-pane", "-t", &pane_target(&id)]).unwrap();
+        poll("lost pipe", || read().is_none());
     }
 
     #[test]
