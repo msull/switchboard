@@ -4871,6 +4871,94 @@ fn a_rule_sets_hours_are_typed_in_its_header_and_it_cannot_be_arranged() {
     );
 }
 
+/// Types "48" over the hours in a rule set's header and leaves the
+/// field focused, with nothing dispatched yet.
+fn type_hours_over(harness: &mut Harness<'static, SwitchboardApp>) {
+    harness.get_by_label("Sessions active in the last").focus();
+    harness.run_steps(1);
+    harness.key_press(egui::Key::Backspace);
+    harness.key_press(egui::Key::Backspace);
+    harness
+        .get_by_label("Sessions active in the last")
+        .type_text("48");
+    harness.step();
+    let field = harness.get_by_label("Sessions active in the last");
+    assert_eq!(field.value().as_deref(), Some("48"));
+    assert!(field.is_focused());
+}
+
+/// The hours a rule set has stored, as its header field shows them.
+fn stored_hours(harness: &Harness<'static, SwitchboardApp>, set: switchboard::core::SetId) -> u32 {
+    let Some(switchboard::core::SetRule::Recent { hours, .. }) =
+        harness.state().core().working_set(set).unwrap().rule
+    else {
+        panic!("not a rule set");
+    };
+    hours
+}
+
+#[test]
+fn escape_in_a_rule_sets_hours_field_puts_the_old_hours_back() {
+    let (mut harness, ids) = harness();
+    let (set, _) = recent_set_of_one(&mut harness, &ids);
+    let old = stored_hours(&harness, set);
+    type_hours_over(&mut harness);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    let acts = actions(&harness);
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, AppAction::SetRuleHours { .. } | AppAction::Back)),
+        "{acts:?}"
+    );
+    assert_eq!(stored_hours(&harness, set), old);
+    assert_eq!(
+        harness
+            .get_by_label("Sessions active in the last")
+            .value()
+            .as_deref(),
+        Some(old.to_string().as_str())
+    );
+    assert_eq!(harness.state().core().view(), View::WorkingSet(set));
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(
+        actions(&harness).contains(&AppAction::Back),
+        "the next Escape is Back"
+    );
+}
+
+/// With a dialog open the key gate leaves the Escape to the dialog, so
+/// the field has to read the key itself. The terminal dialog has no
+/// field of its own and leaves this one focused.
+#[test]
+fn escape_under_a_dialog_puts_a_rule_sets_old_hours_back() {
+    let (mut harness, ids) = harness();
+    let (set, id) = recent_set_of_one(&mut harness, &ids);
+    let old = stored_hours(&harness, set);
+    type_hours_over(&mut harness);
+    harness.state_mut().ui_state.pane_dialog = Some(id);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .get_by_label("Sessions active in the last")
+            .is_focused()
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().ui_state.pane_dialog.is_none());
+    assert_eq!(actions(&harness), vec![]);
+    assert_eq!(stored_hours(&harness, set), old);
+    assert_eq!(
+        harness
+            .get_by_label("Sessions active in the last")
+            .value()
+            .as_deref(),
+        Some(old.to_string().as_str())
+    );
+}
+
 #[test]
 fn a_rule_sets_running_only_and_card_size_are_set_in_its_header() {
     let (mut harness, ids) = harness();

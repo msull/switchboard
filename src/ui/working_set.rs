@@ -1708,6 +1708,7 @@ fn rule_line(
     card_scale: u32,
 ) {
     let SetRule::Recent { hours, .. } = rule;
+    let cancel = cx.state.cancel_rename;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let label = ui
@@ -1724,10 +1725,17 @@ fn rule_line(
             cx.state.set_hours = Some((set, draft));
         }
         if response.lost_focus() {
-            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            // The key gate spends the Escape that leaves the field and
+            // names the field instead; under a dialog it leaves the key
+            // in the input.
+            let escape =
+                cancel == Some(response.id) || ui.input(|i| i.key_pressed(egui::Key::Escape));
             let typed = cx.state.set_hours.take().filter(|(id, _)| *id == set);
-            if !escape
-                && let Some(asked) = typed.and_then(|(_, d)| d.trim().parse::<u32>().ok())
+            if escape {
+                // This frame drew the draft; the next draws the stored
+                // hours, and nothing else asks for it.
+                ui.ctx().request_repaint();
+            } else if let Some(asked) = typed.and_then(|(_, d)| d.trim().parse::<u32>().ok())
                 && asked != hours
             {
                 cx.dispatch(AppAction::SetRuleHours { set, hours: asked });
