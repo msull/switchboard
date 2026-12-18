@@ -7959,11 +7959,15 @@ and escapes are removed, operators count with or without spaces, and a
 variable, a command substitution or `~`, or a relative one after a `cd`
 to such a directory, is not listed, because only the running shell knew
 the path; nor is a relative one after a `cd` to home or with a dash
-(`cd -`, `cd -P /x`). Known gap: a second relative `cd` replaces the first
-rather than joining it, so `cd /x && cd sub && cat > f` lists `sub/f`
-where the shell writes `/x/sub/f`. No record changed and the path is derived on every read, so old
-sessions list correctly too. A wrong path saved earlier, in a pane, on a
-pinned card or as a review's plan, stays until it is removed by hand.
+(`cd -`, `cd -P /x`). A relative `cd` joins the directory before it, so
+`cd /x && cd sub && cat > f` lists `/x/sub/f`; an absolute one replaces
+it; and a relative one after a directory only the shell knows stays
+unknown until an absolute `cd`. Known limits: the join is lexical, so a
+`CDPATH` or a symlinked parent (`cd ..` through a link) can leave the
+shell in another directory than the one listed. No record changed and the
+path is derived on every read, so old sessions list correctly too. A wrong
+path saved earlier, in a pane, on a pinned card or as a review's plan,
+stays until it is removed by hand.
 
 ## Held session names and operator args (2026-12-17)
 

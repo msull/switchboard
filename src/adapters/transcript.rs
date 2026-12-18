@@ -201,9 +201,10 @@ fn fork(text: &str, before: Option<usize>, old_id: &str, new_id: &str) -> Option
 /// after a `cd` to such a directory, to home or with a dash (`cd -`).
 ///
 /// Limits: only the first line is read, a redirect with a descriptor or
-/// `&` (`1>out`, `&>out`) lists nothing, a second relative `cd` replaces
-/// the first rather than joining it (`cd a && cd b` gives `b`), and the
-/// shell is assumed to run with its default options.
+/// `&` (`1>out`, `&>out`) lists nothing, and a relative `cd` is joined
+/// lexically, so a `CDPATH` or a symlinked parent (`cd ..` through a link)
+/// can leave the shell in another directory than the one listed. The shell
+/// is assumed to run with its default options.
 #[must_use]
 fn shell_write_target(command: &str) -> Option<PathBuf> {
     let tokens = shell_tokens(command.lines().next().unwrap_or(""));
@@ -260,9 +261,7 @@ fn cd(from: Option<PathBuf>, word: Option<&Word>) -> Option<PathBuf> {
     if to.is_absolute() {
         Some(to)
     } else {
-        // Replaces `from` instead of joining it, a kept limit: `from`
-        // only says whether the directory is still known.
-        from.map(|_| to)
+        from.map(|d| d.join(to))
     }
 }
 
@@ -1367,6 +1366,7 @@ mod tests {
                 "echo x>f",
                 "x&&cat >f",
                 "(cd /x && make) && cat > f",
+                "(cd /a && cd b) && cat > f",
                 "((cd /x && make) && cat > f)",
                 "(((x>5)) && cat > f)",
                 "echo [[ > f",
@@ -1384,6 +1384,21 @@ mod tests {
                 "cd $D && cd /x && cat > f",
             ],
         ),
+        // A relative `cd` joins the directory before it, an absolute one
+        // replaces it, and a group's end restores the one before the group.
+        (
+            Some("/a/b/f"),
+            &["cd /a && cd b && cat > f", "(cd /a && cd b && cat > f)"],
+        ),
+        (Some("a/b/f"), &["cd a && cd b && cat > f"]),
+        (
+            Some("/b/f"),
+            &[
+                "cd a && cd /b && cat > f",
+                "cd /a && cd $D && cd /b && cat > f",
+            ],
+        ),
+        (Some("/a/f"), &["cd /a && (cd b && make) && cat > f"]),
         // An absolute target does not depend on the directory.
         (
             Some("/abs/f"),
@@ -1437,6 +1452,7 @@ mod tests {
                 "cd ~/x && cat > f",
                 r#"cd "$(dirname "$0")" && cat > f"#,
                 "cd $D && cd sub && cat > f",
+                "cd /a && cd $D && cd b && cat > f",
                 "cd && cat > f",
                 "cd && cd sub && cat > f",
                 "cd - && cat > f",
