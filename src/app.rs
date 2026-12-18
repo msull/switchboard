@@ -31,6 +31,7 @@ use crate::content::{
     WATCH_IDLE, Watch, redact,
 };
 use crate::core::revision::Fingerprints;
+use crate::core::schedules::Outcome as ScheduleOutcome;
 use crate::core::{
     Activity, AgentKind, AppAction, AppCore, Clock, Composer, ControlAction, ControlOutcome,
     DISPATCH_POLL, Effect, ProjectId, RECORD_ID_ENV, RECORD_TOKEN_ENV, RecordId, Resolved,
@@ -926,7 +927,8 @@ impl SwitchboardApp {
                     result: self.attach(&host, &title, &cwd),
                 })
             }
-            Effect::SendInput { .. }
+            Effect::SendScheduled { .. }
+            | Effect::SendInput { .. }
             | Effect::SendMessage { .. }
             | Effect::SendAnswer { .. }
             | Effect::SendTyped { .. }
@@ -1055,6 +1057,23 @@ impl SwitchboardApp {
                 kind: WriteKind::Line(text),
                 guard: false,
             },
+            Effect::SendScheduled {
+                id,
+                key,
+                host,
+                text,
+                agent,
+            } => PaneWrite {
+                what: format!("send a scheduled message to {}", host.0),
+                host,
+                kind: WriteKind::Scheduled {
+                    id,
+                    key,
+                    text,
+                    agent,
+                },
+                guard: false,
+            },
             Effect::SendMessage {
                 id,
                 host,
@@ -1103,6 +1122,13 @@ impl SwitchboardApp {
             Ok(()) => None,
             // The lane is gone, so no `Done` will ever settle it.
             Err(write) => {
+                if let WriteKind::Scheduled { id, key, .. } = write.kind {
+                    self.dispatch_inner(AppAction::ScheduleResult(
+                        id,
+                        key,
+                        ScheduleOutcome::Failed,
+                    ));
+                }
                 if let WriteKind::Message { id, text, from } = write.kind {
                     self.settle_message(id, text, from, false);
                 }
@@ -1257,6 +1283,9 @@ impl SwitchboardApp {
         } else {
             AppAction::HostObserved { statuses, codex }
         });
+        self.dispatch_inner(AppAction::CheckSchedules(
+            chrono::Local::now().naive_local(),
+        ));
     }
 
     /// What the host workers answered since the last pass, each result
@@ -1326,6 +1355,14 @@ impl SwitchboardApp {
     /// Settle a finished pane write: its message's draft, then a notice if
     /// it failed.
     fn drain_wrote(&mut self, write: PaneWrite, result: Result<(), String>) {
+        if let WriteKind::Scheduled { id, key, .. } = write.kind {
+            let outcome = if result.is_ok() {
+                ScheduleOutcome::Sent
+            } else {
+                ScheduleOutcome::Failed
+            };
+            self.dispatch_inner(AppAction::ScheduleResult(id, key, outcome));
+        }
         if let WriteKind::Message { id, text, from } = write.kind {
             self.settle_message(id, text, from, result.is_ok());
         }
@@ -1342,6 +1379,10 @@ impl SwitchboardApp {
             WriteKind::Message { id, text, from } => {
                 self.settle_message(id, text.clone(), from, false);
                 (text, false)
+            }
+            WriteKind::Scheduled { id, key, .. } => {
+                self.dispatch_inner(AppAction::ScheduleResult(id, key, ScheduleOutcome::Blocked));
+                return;
             }
             WriteKind::Line(text) => (text, false),
             WriteKind::Answer(text) | WriteKind::Typed(text) => (text, true),
@@ -7345,6 +7386,65 @@ mod tests {
         assert!(host.state().written.is_empty());
         assert!(host.state().typed.is_empty());
         assert!(host.state().keys.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_poll_that_carries_a_codex_status_still_checks_the_schedules() {
+        use crate::core::schedules::{Change, Repeat, State, wake_prompt};
+        use crate::core::{AgentKind, CardState};
+        use crate::ports::host::PipeStart;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let host = fakes::FakeHost::default();
+        let (mut app, id, _) = app_with_a_pane(&host);
+        let mut workspaces = app.core.workspaces().to_vec();
+        let record = &mut workspaces[0].sessions[0];
+        record.kind = SessionKind::Agent(AgentKind::Codex);
+        record.standing = Some(crate::core::Standing::default());
+        let mut pane = running(id);
+        pane.last_activity = Some(SystemTime::UNIX_EPOCH);
+        app.core_mut_for_seeding()
+            .seed(workspaces, vec![pane.clone()]);
+        let path = app.scrollback_path(&pane.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"\x1b]7501;state=idle:app=codex\x1b\\").unwrap();
+        let meta = path.metadata().unwrap();
+        host.state().pipes.insert(
+            pane.id.clone(),
+            PipeStart {
+                pid: 1,
+                device: meta.dev(),
+                inode: meta.ino(),
+                offset: 0,
+            },
+        );
+        host.state()
+            .snapshots
+            .insert(pane.id.clone(), "› Ask anything\n  model · cwd".into());
+        host.state().statuses = vec![pane.clone()];
+        app.dispatch(AppAction::Schedule(
+            id,
+            Change::Save {
+                key: None,
+                message: "Brief me".into(),
+                due: chrono::Local::now().naive_local() - chrono::Duration::minutes(1),
+                repeat: Repeat::Once,
+            },
+        ));
+        // Only the poll leads to the send: nothing here dispatches the
+        // check itself.
+        for _ in 0..3 {
+            app.poll_host();
+            app.settle_host();
+        }
+        assert_eq!(app.core.card_state(id), CardState::Idle);
+        assert_eq!(
+            host.state().written,
+            vec![(pane.id, wake_prompt("Brief me"))]
+        );
+        let standing = app.core.session(id).unwrap().standing.as_ref().unwrap();
+        assert_eq!(standing.schedules[0].state, State::Sent);
         std::fs::remove_file(path).unwrap();
     }
 

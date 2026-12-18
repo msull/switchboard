@@ -13253,3 +13253,112 @@ fn codex_session_reads_from_disk_after_a_poll_and_on_append() {
     h.run_steps(3);
     h.get_by_label("Ready for another question.");
 }
+
+#[test]
+fn schedule_board_creates_pauses_edits_and_deletes_a_message() {
+    let (mut h, id, _) = standing_harness("", None);
+    click(&mut h, "Schedules");
+    h.run_steps(3);
+    click(&mut h, "New schedule");
+    h.run_steps(3);
+    type_into(&mut h, "Message", "Review open decisions");
+    h.run_steps(3);
+    click(&mut h, "Daily");
+    h.run_steps(3);
+    click(&mut h, "Save schedule");
+    h.run_steps(3);
+    h.get_by_label("Review open decisions");
+    click(&mut h, "Pause");
+    click(&mut h, "Edit");
+    h.run_steps(3);
+    click(&mut h, "Weekly");
+    h.run_steps(3);
+    click(&mut h, "Save schedule");
+    h.run_steps(3);
+    click(&mut h, "Resume");
+    let tasks = &h
+        .state()
+        .core()
+        .session(id)
+        .unwrap()
+        .standing
+        .as_ref()
+        .unwrap()
+        .schedules;
+    assert_eq!(
+        tasks[0].repeat,
+        switchboard::core::schedules::Repeat::Weekly
+    );
+    click(&mut h, "Delete");
+    click(&mut h, "Confirm delete");
+    h.run_steps(3);
+    h.get_by_label("No scheduled messages yet.");
+}
+
+#[test]
+fn schedule_delivers_once_to_the_existing_pane_without_changing_the_draft() {
+    use switchboard::core::schedules::{Change, Repeat, State};
+    let host = FakeHost::default();
+    let mut app = test_app(fake_services(
+        FakeOpener::default(),
+        FakeSecrets::default(),
+        host.clone(),
+    ));
+    let mut ws = Workspace::new(project("Standing agents", at(100)));
+    let mut agent = record(
+        ws.project.id,
+        "ops",
+        SessionKind::Agent(AgentKind::ClaudeCode),
+        0,
+    );
+    agent.standing = Some(switchboard::core::Standing::default());
+    agent.activity = Activity::Idle;
+    let id = agent.id;
+    let pane = HostId(id.host_name());
+    ws.sessions.push(agent);
+    app.core_mut_for_seeding().seed(
+        vec![ws],
+        vec![HostStatus {
+            id: pane.clone(),
+            liveness: Liveness::Running {
+                pid: 42,
+                command: "claude".into(),
+            },
+            cwd: None,
+            last_activity: None,
+            title: None,
+        }],
+    );
+    host.state().snapshots.insert(pane.clone(), "❯".into());
+    app.ui_state.input_drafts.insert(id, "unfinished".into());
+    let due = chrono::Local::now().naive_local();
+    app.dispatch(AppAction::Schedule(
+        id,
+        Change::Save {
+            key: None,
+            message: "Brief me".into(),
+            due,
+            repeat: Repeat::Once,
+        },
+    ));
+    for _ in 0..2 {
+        app.dispatch(AppAction::CheckSchedules(due));
+        app.settle_host();
+    }
+    assert_eq!(
+        host.state().written,
+        vec![(pane, switchboard::core::schedules::wake_prompt("Brief me"))]
+    );
+    assert_eq!(app.ui_state.input_drafts[&id], "unfinished");
+    assert_eq!(
+        app.core()
+            .session(id)
+            .unwrap()
+            .standing
+            .as_ref()
+            .unwrap()
+            .schedules[0]
+            .state,
+        State::Sent
+    );
+}

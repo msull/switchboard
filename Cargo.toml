@@ -40,7 +40,7 @@ path = "src/bin/switchboard-item.rs"
 
 [dependencies]
 anyhow = "1"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 dispatch-control = { path = "dispatch-control" }
 eframe = "0.37"

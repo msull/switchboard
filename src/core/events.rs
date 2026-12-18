@@ -34,14 +34,23 @@ impl AppCore {
         }
     }
 
-    /// Drop `id`'s ticket-line entry and say whether it was live: typed
+    /// Switchboard types ticket and scheduled wakes through the pane.
+    /// Their injected echo must release the prompt hold just like a typed one.
+    pub(super) fn mark_injected_write(&mut self, id: RecordId, now: SystemTime) {
+        self.mark_relayed(id);
+        self.mark_typed(id, now, true);
+        self.injected_writes.retain(|(r, _)| *r != id);
+        self.injected_writes.push((id, now));
+    }
+
+    /// Drop `id`'s injected write entry and say whether it was live: typed
     /// within `TYPED_HOLD` of `now`.
-    fn take_ticket_line(&mut self, id: RecordId, now: SystemTime) -> bool {
+    fn take_injected_write(&mut self, id: RecordId, now: SystemTime) -> bool {
         let live = self
-            .ticket_lines
+            .injected_writes
             .iter()
             .any(|(r, at)| *r == id && within_typed_hold(now, *at));
-        self.ticket_lines.retain(|(r, _)| *r != id);
+        self.injected_writes.retain(|(r, _)| *r != id);
         live
     }
 
@@ -190,10 +199,10 @@ impl AppCore {
         // `session.send` is marked when it is sent.
         let typed = event.kind == EventKind::PromptSubmitted;
         let injected = event.kind == EventKind::PromptInjected;
-        // A ticket event's line arrives as injected, so its echo clears
+        // A Switchboard wake arrives as injected, so its echo clears
         // the marks it set itself; never the owner's keys.
-        let ticket_line = (typed || injected) && self.take_ticket_line(id, now.wall);
-        if ticket_line && injected {
+        let injected_write = (typed || injected) && self.take_injected_write(id, now.wall);
+        if injected_write && injected {
             self.relayed.retain(|r| *r != id);
             self.typed.retain(|(r, _, prompt)| !(*r == id && *prompt));
         }

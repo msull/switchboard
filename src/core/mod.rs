@@ -20,6 +20,7 @@ pub mod paired_hosts;
 pub mod reconcile;
 pub mod remote;
 pub mod revision;
+pub mod schedules;
 mod sessions;
 pub mod standing;
 pub mod ticket_waits;

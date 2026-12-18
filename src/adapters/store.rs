@@ -357,7 +357,7 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing schema_version".to_string())?;
     match version {
-        // v2 to v23 added optional fields and variants only (v8: the
+        // v2 to v24 added optional fields and variants only (v8: the
         // project's space; v9: the control port's operation id, the
         // outside waiting reason, the pending-launch mark and the last
         // stop time; v10: a session's launcher environment; v11: when a
@@ -371,10 +371,11 @@ pub fn migrate(value: serde_json::Value) -> Result<Workspace, String> {
         // agent's run of silent replies and when it last replied; v21:
         // what Dispatch said a session or a run is for; v22: the owner's
         // notes a run's reviewer is given; v23: whether a standing agent
-        // asks for Remote Control, and whether its last launch did), so an
+        // asks for Remote Control, and whether its last launch did; v24:
+        // scheduled standing agent messages), so an
         // older document reads with their defaults; it is written back at
         // the current version.
-        1..=23 => serde_json::from_value(value)
+        1..=24 => serde_json::from_value(value)
             .map(|mut w: Workspace| {
                 w.schema_version = SCHEMA_VERSION;
                 w

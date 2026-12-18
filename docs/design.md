@@ -5082,6 +5082,17 @@ thread, a virtualised turn list is the follow-up.
 
 ## Standing agents (2026-11-09)
 
+The desktop Schedules board stores owner-written messages on the standing
+record (workspace schema 24). A successful host listing checks due local
+times, oldest first per agent. Claude Code uses turn readiness. Codex uses
+idle status and a check for its composer in the pane. A waiting agent is
+never launched or resumed. The writer sends the marked message only
+after the workspace records the attempt. A successful write advances to
+the next future occurrence on the original local calendar, collapsing
+missed repeats. A blocked write waits, a failure needs a manual retry,
+and an interrupted attempt remains unconfirmed across restart.
+
+
 A standing agent is a session record whose identity is its directory,
 `<data dir>/standing/<name>/`, of either agent kind. The directory holds
 its instructions, in the kind's file (`AgentKind::instructions_file`:
@@ -5152,6 +5163,15 @@ Known gaps:
 
 ### Silent turns
 
+Switchboard prefixes scheduled deliveries with `Switchboard scheduled wake:`
+and includes the silent reply rule in each prompt. The saved message stays
+unchanged. The Claude Code hook and transcript recognize this prefix like a
+ticket event. The Codex standing reader checks the same prefix on completed
+turns, then folds an exact silent reply into the preceding turn after
+processing rollbacks and tool results. A steering message starts a new turn
+and keeps its reply visible. A manual paste of the reserved prefix can also
+match, so the marker carries no authorization.
+
 A Claude Code standing agent woken by something other than a person (a
 background task's or monitor's notification, a fired wakeup or cron, a
 subagent's report) may answer with exactly `NO_UPDATE`
@@ -5179,8 +5199,8 @@ the card reads working during the wake and idle after.
   hook input says nothing of where a prompt came from, so a pasted copy
   of the prefix counts too, as a pasted `<system-reminder>` does.
   `session.send` and Machinery sends stay a person's turn. The echo
-  clears the line's own marks: `type_ticket_line` notes the record in
-  `AppCore::ticket_lines`, and a `PromptInjected` within `TYPED_HOLD`
+  clears the line's own marks: scheduled wakes and ticket events both
+  use `mark_injected_write` to note the record in `AppCore::injected_writes`, and a `PromptInjected` within `TYPED_HOLD`
   drops it, the `relayed` mark and a prompt-kind `typed` mark (never the
   owner's keys), so a board answer can go at the next `Stop`. A
   notification that reaches the hook before the line's echo takes those
@@ -5226,8 +5246,8 @@ the card reads working during the wake and idle after.
 
 Known gaps:
 
-- Codex standing agents are never silent and are not taught the token:
-  no injected signal is known for Codex.
+- Codex has no general injected-turn hook. Only Switchboard scheduled
+  wakes support silent replies, in the standing transcript reader.
 - Other Claude Code transcript versions: the fold rests on `turnOrigin`
   as 2.1.332 writes it. With no recognised origin nothing is folded and
   the token shows as written.

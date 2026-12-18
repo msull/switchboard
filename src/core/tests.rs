@@ -21473,7 +21473,7 @@ mod items {
             let effects = send(&mut core, &[("D1", "merge")], 10_200);
             assert!(typed(&settle(&mut core, effects, 10_200)).is_empty());
             injected(&mut core, id, 11_000);
-            assert!(core.ticket_lines.is_empty());
+            assert!(core.injected_writes.is_empty());
             assert!(core.typed.is_empty(), "{:?}", core.typed);
             // Seconds after the line, not a minute.
             assert_eq!(typed(&stop(&mut core, id, 12_000)), ["d1 merge"]);
@@ -21510,7 +21510,7 @@ mod items {
             let (mut core, id) = line_typed(None);
             core.dispatch(AppAction::InputTyped { id }, Clock::at(10_200));
             injected(&mut core, id, 11_000);
-            assert!(core.ticket_lines.is_empty());
+            assert!(core.injected_writes.is_empty());
             assert!(
                 matches!(core.typed.as_slice(), [(r, _, false)] if *r == id),
                 "{:?}",
@@ -21525,13 +21525,16 @@ mod items {
             core.session_mut(id).unwrap().asking = Some(Ask::note("which?", Clock::at(6).wall));
             let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
             assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
-            assert_eq!(core.ticket_lines.len(), 1);
+            assert_eq!(core.injected_writes.len(), 1);
             // A `session.send` more than a minute later, and a
             // notification before its prompt.
             core.mark_relayed(id);
             core.mark_typed(id, Clock::at(75_000).wall, true);
             injected(&mut core, id, 76_000);
-            assert!(core.ticket_lines.is_empty(), "an expired entry is dropped");
+            assert!(
+                core.injected_writes.is_empty(),
+                "an expired entry is dropped"
+            );
             assert_eq!(core.relayed, vec![id]);
             assert!(
                 matches!(core.typed.as_slice(), [(r, _, true)] if *r == id),
@@ -21548,7 +21551,7 @@ mod items {
             let gate = Some(vec![asking("active", vec![pending("d1", "x", None)])]);
             assert_eq!(typed(&poll(&mut core, gate, 10_000)).len(), 1);
             submitted(&mut core, id, 11_000);
-            assert!(core.ticket_lines.is_empty());
+            assert!(core.injected_writes.is_empty());
             assert!(core.relayed.is_empty());
             assert!(core.typed.is_empty());
             assert!(core.session(id).unwrap().asking.is_some());
@@ -25075,5 +25078,178 @@ mod session_panes {
         let qid = core.session(ids[2]).unwrap().project;
         core.dispatch(AppAction::RemoveProject(qid), Clock::at(24));
         assert!(core.views().session_panes.is_empty());
+    }
+}
+
+mod schedules {
+    use super::*;
+    use crate::core::schedules::{Change, Outcome, Repeat, State};
+    use chrono::NaiveDateTime;
+
+    fn local(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    fn scheduled(repeat: Repeat) -> (AppCore, RecordId, Uuid) {
+        let mut w = Workspace::new(project("Standing agents"));
+        let mut s = record(w.project.id, agent(), 0);
+        let id = s.id;
+        s.standing = Some(crate::core::Standing::default());
+        s.activity = Activity::Idle;
+        w.sessions.push(s);
+        let (mut core, _) = loaded(vec![w], vec![running(id)]);
+        let effects = core.dispatch(
+            AppAction::Schedule(
+                id,
+                Change::Save {
+                    key: None,
+                    message: "Check open decisions.\nReport blockers.".into(),
+                    due: local("2026-03-06 09:00"),
+                    repeat,
+                },
+            ),
+            Clock::at(1),
+        );
+        assert_eq!(saves(&effects), 1);
+        let key = task(&core, id).key;
+        (core, id, key)
+    }
+
+    fn task(core: &AppCore, id: RecordId) -> &crate::core::schedules::Schedule {
+        &core
+            .session(id)
+            .unwrap()
+            .standing
+            .as_ref()
+            .unwrap()
+            .schedules[0]
+    }
+
+    #[test]
+    fn schedule_saves_before_delivery_and_survives_restart_without_duplicates() {
+        let (mut core, id, key) = scheduled(Repeat::Once);
+        let pid = core.session(id).unwrap().project;
+        let now = Clock::at(10);
+        let check = AppAction::CheckSchedules(local("2026-03-06 09:00"));
+        assert!(
+            core.dispatch(AppAction::CheckSchedules(local("2026-03-06 08:59")), now)
+                .is_empty()
+        );
+        let effects = core.dispatch(check.clone(), now);
+        assert!(matches!(&effects[..], [Effect::Save(_)]));
+        let saved = serde_json::to_value(&core.workspaces()[0]).unwrap();
+        let w = crate::adapters::store::migrate(saved).unwrap();
+        let (mut restarted, _) = loaded(vec![w], vec![running(id)]);
+        assert!(restarted.dispatch(check.clone(), now).is_empty());
+        assert!(!restarted.schedule_in_flight(key));
+        let effects = core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        assert!(
+            matches!(&effects[..],[Effect::SendScheduled{id:r,text,..}] if *r == id && text == &crate::core::schedules::wake_prompt("Check open decisions.\nReport blockers."))
+        );
+        assert!(core.dispatch(check.clone(), now).is_empty());
+        let done = core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
+        assert_eq!(saves(&done), 1);
+        assert_eq!(task(&core, id).state, State::Sent);
+        assert!(core.dispatch(check, Clock::at(90_000)).is_empty());
+    }
+
+    #[test]
+    fn scheduled_hook_echo_releases_the_pane_and_counts_a_silent_stop() {
+        let (mut core, id, key) = scheduled(Repeat::Once);
+        let pid = core.session(id).unwrap().project;
+        let now = Clock::at(1000);
+        core.dispatch(AppAction::CheckSchedules(local("2026-03-06 09:00")), now);
+        core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
+        assert!(core.ready_for_prompt(id, now.wall).is_err());
+        for (at, kind) in [
+            (2000, EventKind::PromptInjected),
+            (
+                3000,
+                EventKind::Stopped {
+                    last_message: Some(crate::core::standing::SILENT_REPLY.into()),
+                    pending: None,
+                },
+            ),
+        ] {
+            core.dispatch(
+                AppAction::Events(vec![SessionEvent {
+                    record_id: Some(id),
+                    ..event(kind, at)
+                }]),
+                Clock::at(at),
+            );
+        }
+        assert!(core.ready_for_prompt(id, Clock::at(4000).wall).is_ok());
+        let standing = core.session(id).unwrap().standing.as_ref().unwrap();
+        assert_eq!(standing.silent.as_ref().unwrap().count, 1);
+    }
+
+    #[test]
+    fn schedule_waits_for_idle_and_handles_failure_and_pause() {
+        let (mut core, id, key) = scheduled(Repeat::Daily);
+        let pid = core.session(id).unwrap().project;
+        let now = Clock::at(10);
+        let check = AppAction::CheckSchedules(local("2026-03-09 10:15"));
+        core.session_mut(id).unwrap().activity = Activity::Working;
+        assert!(core.dispatch(check.clone(), now).is_empty());
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        core.dispatch(AppAction::Schedule(id, Change::Pause(key)), now);
+        assert!(core.dispatch(check.clone(), now).is_empty());
+        core.dispatch(AppAction::Schedule(id, Change::Resume(key)), now);
+        assert_eq!(saves(&core.dispatch(check.clone(), now)), 1);
+        let effects = core.dispatch(
+            AppAction::SaveFinished(pid, Err(StoreError::Io("disk full".into()))),
+            now,
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendScheduled { .. }))
+        );
+        assert_eq!(task(&core, id).state, State::Failed);
+        core.dispatch(AppAction::Schedule(id, Change::Resume(key)), now);
+        core.dispatch(check, now);
+        core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
+        assert_eq!(task(&core, id).due, local("2026-03-10 09:00"));
+    }
+
+    #[test]
+    fn a_blocked_send_waits_out_the_prompt_hold_before_it_is_claimed_again() {
+        let (mut core, id, key) = scheduled(Repeat::Once);
+        let pid = core.session(id).unwrap().project;
+        let check = AppAction::CheckSchedules(local("2026-03-06 09:00"));
+        let now = Clock::at(1000);
+        assert_eq!(saves(&core.dispatch(check.clone(), now)), 1);
+        let sent = core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        assert!(matches!(&sent[..], [Effect::SendScheduled { .. }]));
+        let back = core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Blocked), now);
+        assert_eq!(saves(&back), 1);
+        assert_eq!(task(&core, id).state, State::Active);
+        assert!(!core.schedule_in_flight(key));
+        // Each claim is two saves of the workspace, so the polls of the
+        // next minute must leave a refused message alone.
+        for later in [2000, 30_000, 59_000] {
+            assert!(core.dispatch(check.clone(), Clock::at(later)).is_empty());
+        }
+        assert_eq!(saves(&core.dispatch(check, Clock::at(62_000))), 1);
+    }
+
+    #[test]
+    fn schedule_skips_missed_occurrences_without_drifting() {
+        let fri = local("2026-03-06 09:00");
+        let sun = local("2026-03-08 11:35");
+        for (repeat, next) in [
+            (Repeat::Hourly, "2026-03-08 12:00"),
+            (Repeat::Weekdays, "2026-03-09 09:00"),
+            (Repeat::Weekly, "2026-03-13 09:00"),
+        ] {
+            assert_eq!(repeat.after(fri, sun), Some(local(next)));
+        }
+        assert_eq!(
+            Repeat::Weekdays.after(fri, fri),
+            Some(local("2026-03-09 09:00"))
+        );
     }
 }

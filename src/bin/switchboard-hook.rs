@@ -412,21 +412,23 @@ fn parse_value(json: &str, i: &mut usize, depth: usize) -> Option<Json> {
 /// How a ticket event's line starts: `core::ticket_waits::EVENT_PREFIX`
 /// and its colon, spelled out because this binary is std-only.
 const TICKET_EVENT_PREFIX: &str = "Switchboard ticket event, not the owner:";
+const SCHEDULE_PREFIX: &str = "Switchboard scheduled wake:";
 
 /// A turn the owner did not start: a background task's notification, a
 /// harness reminder or a subagent's hand-back, which Claude Code
 /// delivers as prompts (see `spikes/17-prompt-origin` and
-/// `spikes/20-stop-pending`), or a ticket event's line, which
-/// Switchboard types but the owner did not write. The hand-back tag is
+/// `spikes/20-stop-pending`), or a ticket event or scheduled wake, which
+/// Switchboard types automatically. The hand-back tag is
 /// matched without its `>` because it carries `from="…"`. The hook input
 /// says nothing of where a prompt came from, so the text is the only
 /// signal, and a pasted copy of a tag counts too.
 fn is_injected(prompt: &str) -> bool {
-    const TAGS: [&str; 4] = [
+    const TAGS: [&str; 5] = [
         "<task-notification>",
         "<system-reminder>",
         "<agent-message",
         TICKET_EVENT_PREFIX,
+        SCHEDULE_PREFIX,
     ];
     let prompt = prompt.trim_start();
     TAGS.iter().any(|tag| prompt.starts_with(tag))
@@ -707,6 +709,23 @@ mod tests {
             false,
         );
         assert!(!other.contains("injected"));
+    }
+
+    #[test]
+    fn scheduled_wakes_are_injected_and_the_task_stays_private() {
+        use switchboard::core::schedules::{WAKE_PREFIX, wake_prompt};
+        assert_eq!(SCHEDULE_PREFIX, WAKE_PREFIX);
+        let prompt = wake_prompt("private task\nsecond line");
+        let line = build_line(
+            "UserPromptSubmit",
+            &[("prompt".into(), prompt)],
+            None,
+            false,
+        );
+        assert!(line.contains(r#""injected":true"#));
+        assert!(!line.contains("private task"));
+        assert!(!is_injected("Explain Switchboard scheduled wake:"));
+        assert!(!is_injected("Switchboard scheduled wake tomorrow"));
     }
 
     #[test]
