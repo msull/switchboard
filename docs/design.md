@@ -2148,7 +2148,11 @@ the removal reads back, so a retry killed mid-removal stays retryable.
 A command that waits more than two seconds for the writer lock logs a
 line naming the holder, which writes `pid <n>: <command>` into the
 lock file. Gap: fetches, lane setup, rebases, port calls and PR reads
-on active tickets still run under a step's lock.
+on active tickets still run under a step's lock. One fetch or push in a
+pass is stopped after about 309 seconds at most ("A limit on Dispatch's
+network git calls"), but while a remote stays silent every ticket that
+fetches from it waits out its own limit, pass after pass, with the lock
+held each time. The `gh` calls in `github.rs` still wait without a limit.
 
 `dispatch restart <ticket> [<stage>] [--keep | --discard] [--dry-run] [--note <text> | --file <path>]` (`src/restart.rs`) gives a
 ticket a fixed pipeline: it puts the ticket at its stage, or an earlier
@@ -8302,6 +8306,54 @@ reserved less. And in a 200 pt pane `Send N answers + message` was wider
 than the content and widened the card past the pane. The buttons now
 wrap, and the list gives up the height they took in the last frame, so
 a change of height settles one frame later.
+
+## A limit on Dispatch's network git calls (2026-12-18)
+
+A fetch whose server accepts the connection and never answers does not
+end by itself, and one held the runner, and the data lock with it, for as
+long as the connection stayed open. `GitCli`'s three calls to a remote in
+a pass (`fetch`, `fetch_pull`, `push_with_lease`) now run through
+`network_output`, under `NetLimits`:
+
+- Stall, 60 s: git and ssh give up by themselves. Over https that is
+  under 1000 bytes a second for that long; over ssh it is
+  `ConnectTimeout=60` with `ServerAliveInterval=15` and
+  `ServerAliveCountMax=4`, since each covers a silence the other misses.
+- Cap, 300 s for the whole call, and the one limit that always holds: a
+  TLS handshake that is never answered and an ssh command that reads no
+  option are seen by no setting (`spikes/20261218-2326-fetch-stall/`). It
+  also cuts a transfer that is slow but moving, such as the first fetch
+  of a large repository over a slow link.
+- Grace, 5 s between TERM and KILL, sent to the call's own process
+  group. Git removes its lock files on TERM.
+
+The cap covers the reading of git's output as well as its exit, because a
+helper that outlives git can hold a pipe open. The group is then stopped
+as for any other expiry, and git's own exit status decides when it had
+already exited. A stop cannot reach a process that left the group, so the
+pipes are waited for two seconds more and then left. The longest one call
+takes is therefore cap, grace, two seconds for the killed group and two
+for the pipes: about 309 s.
+
+None of the three can prompt: git's prompt is off, ssh runs in batch mode
+with the configured `core.sshCommand`, and credential helpers still run.
+Their errors name the call and the remote and carry git's message, with
+the credentials in any URL removed, and not the command line.
+
+A call that was stopped is an error like any other, and each caller does
+with it what it did before. A push that was stopped may or may not have
+reached the remote. `push_lane` logs it and records nothing as pushed,
+and the next pass does not push again: the `pr` stage's reading of the
+pull request's head is the fallback.
+
+Known gaps:
+
+- A lock file left by a stop that lands while git moves a ref fails the
+  next fetch of that clone. Dispatch does not delete it; the error of the
+  stopped fetch says it is left for the owner to remove.
+- A runner that is itself stopped during a fetch leaves git running, since
+  git leads its own group. A plain stall still ends by the stall limits; a
+  TLS handshake that is never answered can outlive the runner.
 
 ## Open questions
 

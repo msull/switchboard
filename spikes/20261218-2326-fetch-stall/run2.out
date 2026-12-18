@@ -1,0 +1,13 @@
+F. banner sent, then silence; ServerAliveInterval=2 CountMax=2, no ConnectTimeout (25s watchdog)
+  exit=128 after 4s: Connection to 127.0.0.1 port 59538 timed out fatal: Could not read from remote repository.  Please make sure you have the correct access rights and the reposit
+G. same with ConnectTimeout=3
+  exit=137 after 25s: 
+H. a stale ref lock (what a SIGKILL during ref update leaves) fails the next fetch
+error: cannot lock ref 'refs/remotes/o/main': Unable to create '$T/c/.git/refs/remotes/o/main.lock': File exists.
+
+Another git process seems to be running in this repository, or the lock file may be stale
+  exit=1
+I. banner then silence; ConnectTimeout=3 plus ServerAliveInterval=2 CountMax=2
+  exit=128 after 4s: Connection to 127.0.0.1 port 59538 timed out fatal: Could not read from remote repository.  Please make sure you have the correct access rights and the reposit
+J. fake ssh that sleeps (a command through core.sshCommand): only a wall-clock cap ends it; no ssh option is read
+  exit=137 after 25s: 

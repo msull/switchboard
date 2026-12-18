@@ -6,7 +6,9 @@
 
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -55,12 +57,14 @@ pub trait Repo: Send {
     /// copy of the project's hooks.
     fn enable_hooks(&mut self, dir: &Path) -> Result<()>;
     /// `git fetch <remote> --prune` in `dir`, so a cut starts from what
-    /// the remote has now.
+    /// the remote has now. Stopped, and an error, when it stalls or takes
+    /// longer than the runner allows one network call.
     fn fetch(&mut self, dir: &Path, remote: &str) -> Result<()>;
     /// `remote` in `dir` points at `url`: added, or its URL set.
     fn ensure_remote(&mut self, dir: &Path, remote: &str, url: &str) -> Result<()>;
     /// A GitHub pull request's head fetched from `remote` in `dir` as
-    /// `<remote>/pr/<number>`, whichever fork it comes from.
+    /// `<remote>/pr/<number>`, whichever fork it comes from. Limited as
+    /// `fetch` is.
     fn fetch_pull(&mut self, dir: &Path, remote: &str, number: u64) -> Result<()>;
     /// `git worktree add <dir> -b <branch> <start>` in `repo`, where
     /// `start` is a ref like `origin/main`.
@@ -134,7 +138,9 @@ pub trait Repo: Send {
     /// touching the tree or any ref; empty when it merges cleanly.
     fn conflicting_files(&self, dir: &Path, head: &str, onto: &str) -> Result<Vec<String>>;
     /// `git push --force-with-lease` of `branch` to `remote` from `dir`,
-    /// replacing the remote branch only while it is at `expected`.
+    /// replacing the remote branch only while it is at `expected`. Limited
+    /// as `fetch` is; a push that was stopped is an error, and whether it
+    /// reached the remote is not known.
     fn push_with_lease(
         &mut self,
         dir: &Path,
@@ -415,6 +421,38 @@ pub struct GitCli {
     /// Arguments put after `--quiet` on every clone: none, but for a
     /// test that holds one with an upload-pack of its own.
     clone_extra: Vec<String>,
+    /// How long a fetch or a push may take.
+    net: NetLimits,
+    /// The process groups of the fetches and pushes it stopped; it exists
+    /// only so tests can check that each group is gone.
+    #[cfg(test)]
+    stopped: Vec<u32>,
+}
+
+/// How long a git call to a remote may take. A field of `GitCli`, so a
+/// test sets its own.
+#[derive(Debug, Clone, Copy)]
+struct NetLimits {
+    /// How long a connection may stay silent before git or ssh gives up
+    /// by itself. Neither sees every stall: a TLS handshake that is never
+    /// answered is one they miss.
+    stall: Duration,
+    /// How long the whole call may take, the reading of what it printed
+    /// included: the one limit that always holds.
+    cap: Duration,
+    /// Between TERM and KILL. Git removes its lock files on TERM; one
+    /// left by a KILL fails the next fetch.
+    grace: Duration,
+}
+
+impl Default for NetLimits {
+    fn default() -> Self {
+        Self {
+            stall: Duration::from_secs(60),
+            cap: Duration::from_secs(300),
+            grace: Duration::from_secs(5),
+        }
+    }
 }
 
 /// Whether process group `pgid` has a member. Signal 0 delivers nothing;
@@ -737,9 +775,17 @@ fn kill_group(pgid: u32) {
         .output();
 }
 
-/// How long a killed clone's group is waited for before its job is
-/// removed: about nine times the longest wait measured under load
-/// (220 ms; spike `20261212-1227-clone-kill-race`).
+/// `kill -TERM -- -<pgid>`.
+fn term_group(pgid: u32) {
+    let _ = command("kill")
+        .args(["-TERM", "--", &format!("-{pgid}")])
+        .stderr(Stdio::null())
+        .output();
+}
+
+/// How long a killed group is waited for, before a clone's job is
+/// removed or a stopped network call returns: about nine times the
+/// longest wait measured under load (220 ms; spike `20261212-1227-clone-kill-race`).
 const KILLED_GROUP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether process group `pgid` has no member left within `limit`,
@@ -828,6 +874,246 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// How a git call to a remote ended.
+#[derive(Debug)]
+enum Ran {
+    /// Git exited by itself, whatever its status.
+    Done(Output),
+    /// It was still running when its time ran out, and was stopped.
+    Stopped {
+        stderr: Vec<u8>,
+        /// The process group it led.
+        pgid: u32,
+    },
+}
+
+/// `cmd`, a git call to a remote, set up to give up by itself when the
+/// connection goes silent, and to ask for nothing: git's own prompt is
+/// off and ssh runs in batch mode, as for a clone (`clone_command`). It
+/// leads a process group of its own, so the helpers it starts can be
+/// stopped with it. `ssh` is the ssh command git would use.
+fn limit_network(cmd: &mut Command, limits: &NetLimits, ssh: &str) {
+    // A zero would turn each of these settings off.
+    let stall = limits.stall.as_secs().max(1);
+    // `ConnectTimeout` covers a server that never sends its banner,
+    // `ServerAlive*` one that goes silent after it; neither covers both
+    // (spike `20261218-2326-fetch-stall`).
+    let alive = (stall / 4).max(1);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env(
+            "GIT_SSH_COMMAND",
+            format!(
+                "{ssh} -o BatchMode=yes -o ConnectTimeout={stall} \
+                 -o ServerAliveInterval={alive} -o ServerAliveCountMax=4"
+            ),
+        )
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", stall.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+}
+
+/// What a child prints on one pipe, read on a thread of its own so a
+/// full pipe never blocks the child. The thread ends at the pipe's end,
+/// or at the first thing it reads after this is dropped.
+struct PipeReader {
+    chunks: Receiver<Vec<u8>>,
+    got: Vec<u8>,
+    ended: bool,
+}
+
+impl PipeReader {
+    fn new(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        let (tx, chunks) = channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            chunks,
+            got: Vec::new(),
+            ended: false,
+        }
+    }
+
+    /// Takes in what was read so far; whether the pipe has ended. A
+    /// bounded number of chunks, so a child that prints without end cannot
+    /// hold the caller here past its limit.
+    fn poll(&mut self) -> bool {
+        for _ in 0..1024 {
+            if self.ended {
+                break;
+            }
+            match self.chunks.try_recv() {
+                Ok(chunk) => self.got.extend(chunk),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.ended = true,
+            }
+        }
+        self.ended
+    }
+}
+
+/// `done` asked every 10 ms until it holds or `limit` has passed;
+/// whether it held.
+fn held_within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The process group `child` leads stopped: TERM, up to `grace` for it to
+/// go, then KILL and up to `KILLED_GROUP_WAIT`. Reaps `child`. A child
+/// the kernel will not let go of is left behind rather than waited on.
+fn stop_group(child: &mut std::process::Child, grace: Duration) {
+    let pgid = child.id();
+    let mut gone = || matches!(child.try_wait(), Ok(Some(_))) && !group_alive(pgid);
+    term_group(pgid);
+    if held_within(grace, &mut gone) {
+        return;
+    }
+    kill_group(pgid);
+    if !held_within(KILLED_GROUP_WAIT, gone) {
+        log::warn!("process group {pgid} is still there after a KILL");
+    }
+}
+
+/// `cmd`, a git call to a remote, run under `limits`; `ssh` as for
+/// `limit_network`. The cap covers git's exit and the end of both its
+/// pipes, since a helper that outlives git can hold one open. When it
+/// passes, the group is stopped, and the pipes get `KILLED_GROUP_WAIT`
+/// more: a process that left the group may still hold one, and its reader
+/// is then left to end by itself. Git's own exit status counts when it
+/// had exited before the cap.
+fn network_output(mut cmd: Command, limits: &NetLimits, ssh: &str) -> Result<Ran> {
+    limit_network(&mut cmd, limits, ssh);
+    let deadline = Instant::now() + limits.cap;
+    let mut child = cmd.spawn().context("start git")?;
+    let pgid = child.id();
+    let mut stdout = PipeReader::new(child.stdout.take().context("git's stdout")?);
+    let mut stderr = PipeReader::new(child.stderr.take().context("git's stderr")?);
+    let mut pause = Duration::from_millis(10);
+    // Whether the group may still hold a member we own. Once git is reaped
+    // and the group is seen empty, its id is free for a stranger's group,
+    // so it is never signalled after that.
+    let mut group_left = true;
+    let status = loop {
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(e) => {
+                stop_group(&mut child, limits.grace);
+                return Err(e).context("wait for git");
+            }
+        };
+        if let Some(status) = status {
+            // Both are polled before they are combined: `&&` would skip
+            // the second whenever the first is still open, and its pipe
+            // would fill.
+            let out_done = stdout.poll();
+            let err_done = stderr.poll();
+            if out_done && err_done {
+                return Ok(Ran::Done(Output {
+                    status,
+                    stdout: stdout.got,
+                    stderr: stderr.got,
+                }));
+            }
+            group_left = group_left && group_alive(pgid);
+            // `group_alive` starts a process, so a pipe held open for
+            // long is asked about less and less often.
+            pause = (pause * 2).min(Duration::from_millis(200));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break status;
+        }
+        std::thread::sleep(pause.min(left));
+    };
+    if group_left {
+        stop_group(&mut child, limits.grace);
+    }
+    held_within(KILLED_GROUP_WAIT, || {
+        let out_done = stdout.poll();
+        let err_done = stderr.poll();
+        out_done && err_done
+    });
+    Ok(match status {
+        Some(status) => Ran::Done(Output {
+            status,
+            stdout: stdout.got,
+            stderr: stderr.got,
+        }),
+        None => Ran::Stopped {
+            stderr: stderr.got,
+            pgid,
+        },
+    })
+}
+
+/// The last three lines git printed before it was stopped, in brackets
+/// after a space; empty when it printed none.
+fn last_lines(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", lines[lines.len().saturating_sub(3)..].join("; "))
+}
+
+/// The error for `what`, a git call to a remote that exited by itself
+/// and did not do its work. It names the call, not the command: that
+/// would put the ssh command and the limits in front of git's message.
+fn network_failure(what: &str, out: &Output) -> anyhow::Error {
+    anyhow::anyhow!(scrub_userinfo(&format!(
+        "{what} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+/// `text` with the `user[:password]@` of every URL in it removed: git
+/// repeats a remote's URL in its errors.
+fn scrub_userinfo(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + "://".len());
+        clean.push_str(before);
+        let host_end = after
+            .find(|c: char| c == '/' || c == '\'' || c == '"' || c.is_whitespace())
+            .unwrap_or(after.len());
+        let user_end = after[..host_end].rfind('@').map_or(0, |i| i + 1);
+        rest = &after[user_end..];
+    }
+    clean.push_str(rest);
+    clean
+}
+
 /// How a rebase Dispatch ran ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rebased {
@@ -863,6 +1149,39 @@ fn rebase_message(stderr: &str, status: std::process::ExitStatus) -> String {
 }
 
 impl GitCli {
+    /// `git <args>` in `dir`, a call to a remote, under this runner's
+    /// limits. `what` names it for a log line and an error.
+    fn network(&mut self, dir: &Path, what: &str, args: &[&str]) -> Result<Ran> {
+        let mut cmd = git_in(dir);
+        cmd.args(args);
+        let ran = network_output(cmd, &self.net, &ssh_command(dir))
+            .with_context(|| scrub_userinfo(what))?;
+        if let Ran::Stopped { pgid, .. } = &ran {
+            log::warn!(
+                "{}: {} timed out after {:?}; process group {pgid} was stopped",
+                dir.display(),
+                scrub_userinfo(what),
+                self.net.cap
+            );
+            #[cfg(test)]
+            self.stopped.push(*pgid);
+        }
+        Ok(ran)
+    }
+
+    /// A fetch through `network`, an error unless git says it worked.
+    fn network_fetch(&mut self, dir: &Path, what: &str, args: &[&str]) -> Result<()> {
+        match self.network(dir, what, args)? {
+            Ran::Done(out) if out.status.success() => Ok(()),
+            Ran::Done(out) => Err(network_failure(what, &out)),
+            Ran::Stopped { stderr, .. } => bail!(scrub_userinfo(&format!(
+                "{what} timed out after {:?} and was stopped{}; if the next fetch reports a lock file, it is left for you to remove",
+                self.net.cap,
+                last_lines(&stderr)
+            ))),
+        }
+    }
+
     /// `git rebase <args>` at `dir`, aborted when it stops.
     fn rebase(&self, dir: &Path, args: &[&str]) -> Result<Rebased> {
         // A rebase someone else began is theirs: starting another would
@@ -1039,8 +1358,11 @@ impl Repo for GitCli {
     }
 
     fn fetch(&mut self, dir: &Path, remote: &str) -> Result<()> {
-        output(git_in(dir).args(["fetch", "--quiet", "--prune", remote]))?;
-        Ok(())
+        self.network_fetch(
+            dir,
+            &format!("fetch of {remote}"),
+            &["fetch", "--quiet", "--prune", remote],
+        )
     }
 
     fn ensure_remote(&mut self, dir: &Path, remote: &str, url: &str) -> Result<()> {
@@ -1058,13 +1380,16 @@ impl Repo for GitCli {
     }
 
     fn fetch_pull(&mut self, dir: &Path, remote: &str, number: u64) -> Result<()> {
-        output(git_in(dir).args([
-            "fetch",
-            "--quiet",
-            remote,
-            &format!("+refs/pull/{number}/head:refs/remotes/{remote}/pr/{number}"),
-        ]))?;
-        Ok(())
+        self.network_fetch(
+            dir,
+            &format!("fetch of pull request {number} from {remote}"),
+            &[
+                "fetch",
+                "--quiet",
+                remote,
+                &format!("+refs/pull/{number}/head:refs/remotes/{remote}/pr/{number}"),
+            ],
+        )
     }
 
     fn worktree_add(&mut self, repo: &Path, dir: &Path, branch: &str, start: &str) -> Result<()> {
@@ -1333,12 +1658,16 @@ impl Repo for GitCli {
     ) -> Result<Push> {
         let refname = format!("refs/heads/{branch}");
         let spec = format!("{refname}:{refname}");
-        let mut cmd = git_in(dir);
-        cmd.args(["push", "--porcelain"])
-            .arg(format!("--force-with-lease={refname}:{expected}"))
-            .arg(remote)
-            .arg(&spec);
-        let out = cmd.output().with_context(|| format!("run {cmd:?}"))?;
+        let what = format!("push of {branch} to {remote}");
+        let lease = format!("--force-with-lease={refname}:{expected}");
+        let out = match self.network(dir, &what, &["push", "--porcelain", &lease, remote, &spec])? {
+            Ran::Done(out) => out,
+            Ran::Stopped { stderr, .. } => bail!(scrub_userinfo(&format!(
+                "{what} timed out after {:?} and was stopped{}; whether it reached the remote is unknown",
+                self.net.cap,
+                last_lines(&stderr)
+            ))),
+        };
         let stdout = String::from_utf8_lossy(&out.stdout);
         // Porcelain lines are `<flag>\t<from>:<to>\t<summary>`; the flag
         // says what happened to the ref whatever the exit status.
@@ -1351,11 +1680,7 @@ impl Repo for GitCli {
             Some(["=", ..]) if ok => Ok(Push::UpToDate),
             Some(["+" | " " | "*", ..]) if ok => Ok(Push::Pushed),
             Some(["!", _, summary, ..]) if summary.contains("(stale info)") => Ok(Push::Refused),
-            _ => bail!(
-                "{cmd:?} exited {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            _ => Err(network_failure(&what, &out)),
         }
     }
 
@@ -6460,5 +6785,432 @@ mod tests {
             &["config", "--local", "core.sshCommand", "my-ssh -i k"],
         );
         assert_eq!(ssh_command(root.path()), "my-ssh -i k");
+    }
+
+    /// Limits that stop a call early. The cap is below the stall, so only
+    /// the cap can end it.
+    const SHORT: NetLimits = NetLimits {
+        stall: Duration::from_secs(30),
+        cap: Duration::from_millis(600),
+        grace: Duration::from_millis(200),
+    };
+
+    /// Long enough for a leader that exits at once to be seen to have
+    /// exited before the cap, on a loaded machine too.
+    const HELD: NetLimits = NetLimits {
+        cap: Duration::from_secs(5),
+        ..SHORT
+    };
+
+    /// Far above what any limit here adds up to, and far below how long
+    /// the silent ends stay silent: it tells a stop from a hang.
+    const NOT_HUNG: Duration = Duration::from_secs(40);
+
+    fn limited(net: NetLimits) -> GitCli {
+        GitCli {
+            net,
+            ..GitCli::default()
+        }
+    }
+
+    /// A port of this machine that accepts every connection and never
+    /// answers, until the test process ends.
+    fn silent_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+            }
+        });
+        port
+    }
+
+    /// The lock files and half-written packs under `dir`.
+    fn leftovers(dir: &Path, into: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                leftovers(&path, into);
+            } else if name.starts_with("tmp_pack_") || path.extension().is_some_and(|e| e == "lock")
+            {
+                into.push(path);
+            }
+        }
+    }
+
+    /// A fetch of `origin` in `clone` under `SHORT` is stopped, leaves no
+    /// process and no lock, and one after the remote is repointed works.
+    fn assert_stopped_then_fetchable(root: &Path, clone: &Path) {
+        let mut cli = limited(SHORT);
+        let start = Instant::now();
+        let e = cli.fetch(clone, "origin").unwrap_err().to_string();
+        assert!(start.elapsed() < NOT_HUNG, "{:?}", start.elapsed());
+        assert!(
+            e.starts_with("fetch of origin timed out after 600ms and was stopped"),
+            "{e}"
+        );
+        assert!(e.contains("it is left for you to remove"), "{e}");
+        assert_eq!(cli.stopped.len(), 1);
+        assert!(!group_alive(cli.stopped[0]));
+        let mut left = Vec::new();
+        leftovers(&clone.join(".git"), &mut left);
+        assert!(left.is_empty(), "{left:?}");
+
+        let origin = root.join("p-origin");
+        sh(&origin, &["commit", "-q", "--allow-empty", "-m", "new"]);
+        let mut cli = GitCli::default();
+        cli.ensure_remote(clone, "origin", origin.to_str().unwrap())
+            .unwrap();
+        cli.fetch(clone, "origin").unwrap();
+        assert_eq!(
+            sh(clone, &["rev-parse", "origin/main"]),
+            sh(&origin, &["rev-parse", "HEAD"])
+        );
+    }
+
+    #[test]
+    fn a_fetch_from_a_silent_http_server_is_stopped_and_the_clone_fetches_again() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = origin_and_clone(root.path(), "p");
+        let url = format!("http://127.0.0.1:{}/x.git", silent_port());
+        sh(&clone, &["remote", "set-url", "origin", &url]);
+        assert_stopped_then_fetchable(root.path(), &clone);
+    }
+
+    /// `body` as an executable script at `path`.
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `origin_and_clone`, the clone's remote over ssh through a fake
+    /// `ssh` that runs `body`.
+    fn clone_over_fake_ssh(root: &Path, body: &str) -> PathBuf {
+        let clone = origin_and_clone(root, "p");
+        let ssh = root.join("fake-ssh");
+        script(&ssh, body);
+        sh(
+            &clone,
+            &[
+                "config",
+                "--local",
+                "core.sshCommand",
+                ssh.to_str().unwrap(),
+            ],
+        );
+        sh(
+            &clone,
+            &["remote", "set-url", "origin", "ssh://example.invalid/x.git"],
+        );
+        clone
+    }
+
+    #[test]
+    fn a_fetch_over_an_ssh_that_never_answers_is_stopped_and_the_clone_fetches_again() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = clone_over_fake_ssh(root.path(), "exec sleep 120");
+        assert_stopped_then_fetchable(root.path(), &clone);
+    }
+
+    #[test]
+    fn a_silent_http_server_ends_a_fetch_by_gits_own_stall_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = origin_and_clone(root.path(), "p");
+        let url = format!("http://127.0.0.1:{}/x.git", silent_port());
+        sh(&clone, &["remote", "set-url", "origin", &url]);
+        let mut cli = limited(NetLimits {
+            stall: Duration::from_secs(1),
+            cap: Duration::from_secs(60),
+            ..SHORT
+        });
+        let e = cli.fetch(&clone, "origin").unwrap_err().to_string();
+        assert!(e.starts_with("fetch of origin failed"), "{e}");
+        assert!(e.contains("Operation too slow"), "{e}");
+        assert!(cli.stopped.is_empty());
+    }
+
+    #[test]
+    fn a_push_to_a_silent_server_is_stopped_with_its_outcome_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = origin_and_clone(root.path(), "p");
+        let url = format!("http://127.0.0.1:{}/x.git", silent_port());
+        sh(&clone, &["remote", "set-url", "origin", &url]);
+        let mut cli = limited(SHORT);
+        let start = Instant::now();
+        let e = cli
+            .push_with_lease(&clone, "origin", "main", "")
+            .unwrap_err()
+            .to_string();
+        assert!(start.elapsed() < NOT_HUNG, "{:?}", start.elapsed());
+        assert!(
+            e.starts_with("push of main to origin timed out after 600ms and was stopped"),
+            "{e}"
+        );
+        assert!(
+            e.ends_with("whether it reached the remote is unknown"),
+            "{e}"
+        );
+        assert_eq!(cli.stopped.len(), 1);
+        assert!(!group_alive(cli.stopped[0]));
+    }
+
+    #[test]
+    fn a_fetch_that_finishes_in_time_works_and_one_that_fails_says_so_briefly() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = origin_and_clone(root.path(), "p");
+        let origin = root.path().join("p-origin");
+        sh(&origin, &["commit", "-q", "--allow-empty", "-m", "new"]);
+        let new = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&origin, &["update-ref", "refs/pull/7/head", "HEAD"]);
+        let mut cli = GitCli::default();
+        cli.fetch(&clone, "origin").unwrap();
+        assert_eq!(sh(&clone, &["rev-parse", "origin/main"]), new);
+        cli.fetch_pull(&clone, "origin", 7).unwrap();
+        assert_eq!(sh(&clone, &["rev-parse", "origin/pr/7"]), new);
+
+        sh(
+            &clone,
+            &["config", "--local", "core.sshCommand", "ssh -i /k/id"],
+        );
+        let pull = cli.fetch_pull(&clone, "origin", 8).unwrap_err();
+        let pull = pull.to_string();
+        assert!(
+            pull.starts_with("fetch of pull request 8 from origin failed (exit status: "),
+            "{pull}"
+        );
+        let gone = root.path().join("gone");
+        sh(
+            &clone,
+            &["remote", "set-url", "origin", gone.to_str().unwrap()],
+        );
+        let fetch = cli.fetch(&clone, "origin").unwrap_err().to_string();
+        assert!(
+            fetch.starts_with("fetch of origin failed (exit status: "),
+            "{fetch}"
+        );
+        assert!(fetch.contains("gone"), "git's own message: {fetch}");
+        let push = cli
+            .push_with_lease(&clone, "origin", "main", "")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            push.starts_with("push of main to origin failed (exit status: "),
+            "{push}"
+        );
+        for text in [pull, fetch, push] {
+            for part in ["GIT_", "/k/id", "hooksPath", "BatchMode"] {
+                assert!(!text.contains(part), "{part} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_network_call_names_no_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = origin_and_clone(root.path(), "p");
+        let silent = silent_port();
+        // Bound and dropped, so nothing listens there.
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        for (url, net) in [
+            (
+                format!("https://user:secret@127.0.0.1:{silent}/x.git"),
+                SHORT,
+            ),
+            (
+                format!("http://user:secret@127.0.0.1:{closed}/x.git"),
+                NetLimits::default(),
+            ),
+        ] {
+            sh(&clone, &["remote", "set-url", "origin", &url]);
+            let mut cli = limited(net);
+            let fetch = cli.fetch(&clone, "origin").unwrap_err();
+            let push = cli
+                .push_with_lease(&clone, "origin", "main", "")
+                .unwrap_err();
+            for e in [fetch, push] {
+                let text = format!("{e:#}");
+                assert!(text.contains("origin"), "{text}");
+                assert!(!text.contains("secret"), "{text}");
+                assert!(!text.contains("user:"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn credentials_are_removed_from_every_url_in_a_text() {
+        for (text, clean) in [
+            ("to ssh://u@host/x", "to ssh://host/x"),
+            (
+                "unable to access 'https://u:p@host/x.git/': no",
+                "unable to access 'https://host/x.git/': no",
+            ),
+            (
+                "https://u:p@ss@one and http://t@two\nhttps://three/a@b",
+                "https://one and http://two\nhttps://three/a@b",
+            ),
+            ("\"https://host\" me@here", "\"https://host\" me@here"),
+            ("no address, git@host:x", "no address, git@host:x"),
+            ("", ""),
+        ] {
+            assert_eq!(scrub_userinfo(text), clean);
+        }
+    }
+
+    #[test]
+    fn a_network_call_cannot_prompt_and_is_told_when_to_give_up() {
+        let mut cmd = git_in("/d");
+        cmd.args(["fetch", "origin"]);
+        let args = |cmd: &Command| -> Vec<_> { cmd.get_args().map(ToOwned::to_owned).collect() };
+        let before = args(&cmd);
+        limit_network(&mut cmd, &NetLimits::default(), "ssh -i /k/id");
+        assert_eq!(args(&cmd), before, "nothing goes in the argv");
+        let env = |name: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(env("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+        assert_eq!(
+            env("GIT_SSH_COMMAND").as_deref(),
+            Some(
+                "ssh -i /k/id -o BatchMode=yes -o ConnectTimeout=60 \
+                 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+            )
+        );
+        assert_eq!(env("GIT_HTTP_LOW_SPEED_LIMIT").as_deref(), Some("1000"));
+        assert_eq!(env("GIT_HTTP_LOW_SPEED_TIME").as_deref(), Some("60"));
+    }
+
+    /// `sh -c <script>` in `dir`, standing in for git.
+    fn fake_git(dir: &Path, script: &str) -> Command {
+        let mut cmd = command("sh");
+        cmd.args(["-c", script]).current_dir(dir);
+        cmd
+    }
+
+    #[test]
+    fn a_network_call_leads_its_own_group_and_its_output_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        // More than a pipe holds, on both.
+        let cmd = fake_git(
+            dir.path(),
+            "ps -o pgid= -p $$ > pgid; echo $$ > pid; \
+             head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2; exit 3",
+        );
+        let Ran::Done(out) = network_output(cmd, &NetLimits::default(), "ssh").unwrap() else {
+            panic!("stopped");
+        };
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!((out.stdout.len(), out.stderr.len()), (300_000, 300_000));
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("pgid").trim(), read("pid").trim());
+    }
+
+    #[test]
+    fn a_network_call_that_ignores_term_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = fake_git(
+            dir.path(),
+            "trap '' TERM; echo one >&2; while :; do sleep 1; done",
+        );
+        let limits = NetLimits {
+            cap: Duration::from_secs(2),
+            ..SHORT
+        };
+        let start = Instant::now();
+        let Ran::Stopped { stderr, pgid } = network_output(cmd, &limits, "ssh").unwrap() else {
+            panic!("it never exits by itself");
+        };
+        assert!(start.elapsed() < NOT_HUNG, "{:?}", start.elapsed());
+        assert!(!group_alive(pgid));
+        assert_eq!(last_lines(&stderr), " (one)");
+    }
+
+    #[test]
+    fn a_helper_that_outlives_git_and_holds_its_output_open_is_stopped_at_the_cap() {
+        for code in [0, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmd = fake_git(
+                dir.path(),
+                &format!("echo $$ > group; sleep 120 & echo $! > pid; echo said; exit {code}"),
+            );
+            let start = Instant::now();
+            let Ran::Done(out) = network_output(cmd, &HELD, "ssh").unwrap() else {
+                panic!("git had exited by itself");
+            };
+            assert!(start.elapsed() < NOT_HUNG, "{:?}", start.elapsed());
+            assert_eq!(out.status.code(), Some(code), "git's own status");
+            assert_eq!(out.stdout, b"said\n");
+            let group = std::fs::read_to_string(dir.path().join("group")).unwrap();
+            assert!(!group_alive(group.trim().parse().unwrap()));
+            assert!(!alive(written_pid(dir.path())));
+        }
+    }
+
+    #[test]
+    fn a_fetch_whose_ssh_leaves_a_helper_behind_fails_by_gits_own_status() {
+        let root = tempfile::tempdir().unwrap();
+        // The helper holds only stderr, so git sees the connection end
+        // and exits, and the pipe outlives it.
+        let clone = clone_over_fake_ssh(
+            root.path(),
+            &format!(
+                "sleep 120 </dev/null >/dev/null & echo $! > '{}'\necho refused >&2\nexit 1",
+                root.path().join("pid").display()
+            ),
+        );
+        let mut cli = limited(HELD);
+        let start = Instant::now();
+        let e = cli.fetch(&clone, "origin").unwrap_err().to_string();
+        assert!(start.elapsed() < NOT_HUNG, "{:?}", start.elapsed());
+        assert!(e.starts_with("fetch of origin failed"), "{e}");
+        assert!(e.contains("refused"), "{e}");
+        assert!(!alive(written_pid(root.path())));
+    }
+
+    #[test]
+    fn a_process_that_left_the_group_and_holds_the_output_open_is_not_waited_for() {
+        /// Ends the process by its pid, whatever the test came to.
+        struct Ended(u32);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &self.0.to_string()])
+                    .status();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Job control puts a background job in a group of its own. `bash`,
+        // since `dash` has none without a terminal.
+        let mut cmd = command("bash");
+        cmd.args([
+            "-c",
+            "set -m; sleep 120 & echo $! > pid; echo $$ > group; echo said",
+        ])
+        .current_dir(dir.path());
+        let start = Instant::now();
+        let ran = network_output(cmd, &HELD, "ssh").unwrap();
+        let took = start.elapsed();
+        let outside = written_pid(dir.path());
+        let _ended = Ended(outside);
+        assert!(took < NOT_HUNG, "{took:?}");
+        let Ran::Done(out) = ran else {
+            panic!("git had exited by itself");
+        };
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"said\n");
+        let (group, read) = ps_field("pgid", outside);
+        assert_eq!(group, outside, "in a group of its own, alive: {read}");
+        let led = std::fs::read_to_string(dir.path().join("group")).unwrap();
+        assert!(!group_alive(led.trim().parse().unwrap()));
     }
 }

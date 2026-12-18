@@ -1,0 +1,22 @@
+A. https, accept and never answer, no limits (20s watchdog)
+./run.sh: line 11: 73294 Killed: 9               "$@" > /dev/null 2> "$T/err"
+  exit=137 after 20s; stderr: 
+  (killed by 20s watchdog: still hanging)
+B. https, http.lowSpeedLimit=1000 http.lowSpeedTime=3
+  exit=128 after 3s; stderr: fatal: unable to access 'http://127.0.0.1:57663/x.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 3 seconds 
+./run.sh: line 8: 74692 Terminated: 15          ( sleep 20; kill -KILL $p 2> /dev/null; echo watchdog >> "$T/wd" )
+B2. same through env GIT_HTTP_LOW_SPEED_LIMIT/TIME
+  exit=128 after 3s; stderr: fatal: unable to access 'http://127.0.0.1:57663/x.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 3 seconds 
+./run.sh: line 8: 75748 Terminated: 15          ( sleep 20; kill -KILL $p 2> /dev/null; echo watchdog >> "$T/wd" )
+C. ssh (real ssh), no options (20s watchdog)
+./run.sh: line 11: 77779 Killed: 9               "$@" > /dev/null 2> "$T/err"
+  exit=137 after 20s; stderr: 
+  (killed by 20s watchdog: still hanging)
+D. ssh BatchMode + ServerAliveInterval=2 ServerAliveCountMax=2 (no ConnectTimeout)
+./run.sh: line 11: 79080 Killed: 9               "$@" > /dev/null 2> "$T/err"
+  exit=137 after 20s; stderr: 
+  (killed by 20s watchdog: still hanging)
+E. ssh BatchMode + ConnectTimeout=3
+  exit=128 after 3s; stderr: Connection timed out during banner exchange Connection to 127.0.0.1 port 57663 timed out fatal: Could not read from remote repository.  Please make sure you have the correct access rights and the re
+./run.sh: line 8: 79791 Terminated: 15          ( sleep 20; kill -KILL $p 2> /dev/null; echo watchdog >> "$T/wd" )
+./run.sh: line 28: 73289 Terminated: 15          python3 -I "$H/silent.py" > "$T/port"
