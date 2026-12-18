@@ -1148,6 +1148,7 @@ fn item_fold(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
 /// The standing agents' lines, kept out of `step` for length.
 fn standing_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     match w {
+        ["standing-schedules"] => app.ui_state.open_schedules(),
         ["standing-new", n, rest @ ..] => {
             const USAGE: &str = "standing-new <name> [claude|codex] [remote-control]";
             let (rest, remote_control) = match rest {

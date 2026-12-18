@@ -53,6 +53,12 @@ pub struct Capture {
 pub enum WriteKind {
     /// Text then Enter.
     Line(String),
+    Scheduled {
+        id: RecordId,
+        key: uuid::Uuid,
+        text: String,
+        agent: crate::core::AgentKind,
+    },
     /// A queued delivery's line, then Enter: one refused at a dialog is
     /// put back to go later.
     Answer(String),
@@ -319,11 +325,58 @@ fn read_lane(host: &dyn ProcessHost, jobs: &Receiver<ReadJob>, answers: &Answers
     }
 }
 
+// Codex has no turn hooks. A quiet pane alone could be an approval
+// dialog, so require a composer near the bottom and no active turn.
+fn scheduled_prompt(screen: &str, agent: crate::core::AgentKind) -> bool {
+    if screen.trim().is_empty() || shows_auto_mode_dialog(screen) {
+        return false;
+    }
+    let mut composer = false;
+    for (index, line) in screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(6)
+        .enumerate()
+    {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("esc to interrupt")
+            || lower.contains("esc to cancel")
+            || lower.contains("enter to confirm")
+        {
+            return false;
+        }
+        if index < 3
+            && let Some(text) = line.strip_prefix('›')
+        {
+            // Codex uses the same arrow for numbered choices.
+            if text.trim_start().starts_with(char::is_numeric)
+                && text
+                    .trim_start()
+                    .split_once('.')
+                    .is_some_and(|(n, _)| n.parse::<usize>().is_ok())
+            {
+                return false;
+            }
+            composer = true;
+        }
+    }
+    agent == crate::core::AgentKind::ClaudeCode || composer
+}
+
 fn write_lane(host: &dyn ProcessHost, jobs: &Receiver<PaneWrite>, answers: &Answers) {
     for write in jobs {
-        // Best effort: the dialog can still come between this read and
-        // the write. A read that fails writes as before.
-        if write.guard
+        // A dialog can still appear between this read and the write.
+        // Unattended sends wait if the screen could not be read.
+        if let WriteKind::Scheduled { agent, .. } = &write.kind {
+            if !guarded(|| host.snapshot(&write.host, Some(DIALOG_LINES)))
+                .is_ok_and(|screen| scheduled_prompt(&screen, *agent))
+            {
+                answers.send(Done::Blocked { write });
+                continue;
+            }
+        } else if write.guard
             && guarded(|| host.snapshot(&write.host, Some(DIALOG_LINES)))
                 .is_ok_and(|screen| shows_auto_mode_dialog(&screen))
         {
@@ -331,9 +384,10 @@ fn write_lane(host: &dyn ProcessHost, jobs: &Receiver<PaneWrite>, answers: &Answ
             continue;
         }
         let result = guarded(|| match &write.kind {
-            WriteKind::Line(text) | WriteKind::Answer(text) | WriteKind::Message { text, .. } => {
-                host.send_line(&write.host, text)
-            }
+            WriteKind::Scheduled { text, .. }
+            | WriteKind::Line(text)
+            | WriteKind::Answer(text)
+            | WriteKind::Message { text, .. } => host.send_line(&write.host, text),
             WriteKind::Typed(text) => host.send_typed(&write.host, text),
             WriteKind::Keys(bytes) => host.write(&write.host, bytes),
         });
@@ -582,6 +636,51 @@ mod tests {
     }
 
     const DIALOG: &str = "────────────────────────────────\n Teach auto mode about your environment?\n Auto mode works better when it knows your environment.\n ❯ 1. Yes\n   2. Not now\n Enter to confirm · Esc to cancel\n";
+
+    #[test]
+    fn scheduled_writes_wait_for_a_codex_composer_and_avoid_dialogs() {
+        use crate::core::AgentKind::{ClaudeCode, Codex};
+        assert!(!scheduled_prompt(DIALOG, ClaudeCode));
+        assert!(!scheduled_prompt("", ClaudeCode));
+        assert!(!scheduled_prompt(
+            "› 1. Yes, proceed
+  2. No",
+            Codex
+        ));
+        assert!(!scheduled_prompt(
+            "Working (Esc to interrupt)
+› Ask anything",
+            Codex
+        ));
+        assert!(!scheduled_prompt("A previous reply", Codex));
+        let fake = FakeHost::default();
+        let mut lane = work(&fake);
+        let mut scheduled = line("a", "check");
+        scheduled.kind = WriteKind::Scheduled {
+            id: RecordId::new(),
+            key: uuid::Uuid::new_v4(),
+            text: "check".into(),
+            agent: Codex,
+        };
+        for (screen, allowed) in [
+            (DIALOG, false),
+            (
+                "› Ask anything
+  model · cwd",
+                true,
+            ),
+        ] {
+            fake.state()
+                .snapshots
+                .insert(scheduled.host.clone(), screen.to_owned());
+            lane.write(scheduled.clone()).unwrap();
+            assert_eq!(
+                matches!(lane.wait_done(), Some(Done::Wrote { result: Ok(()), .. })),
+                allowed
+            );
+        }
+        assert_eq!(fake.state().written.len(), 1);
+    }
 
     fn guarded_line(pane: &str, text: &str) -> PaneWrite {
         PaneWrite {

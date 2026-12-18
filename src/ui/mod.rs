@@ -34,6 +34,7 @@ pub mod remote;
 mod run;
 mod runbar;
 pub mod runs;
+mod schedules;
 mod session;
 mod switchboard;
 mod switcher;
@@ -125,6 +126,7 @@ pub struct UiState {
     pub markdown: egui_commonmark::CommonMarkCache,
     pub add_project: Option<AddProjectDraft>,
     pub new_session: Option<NewSessionDraft>,
+    schedules: Option<schedules::Board>,
     new_standing: Option<dialogs::StandingDraft>,
     /// Notes text being edited in the session view, with its record.
     pub notes_draft: Option<(RecordId, String)>,
@@ -401,6 +403,12 @@ pub struct UiState {
     next_terminal_id: u64,
 }
 
+impl UiState {
+    pub(crate) fn open_schedules(&mut self) {
+        self.schedules = Some(schedules::Board::default());
+    }
+}
+
 impl Default for UiState {
     #[allow(clippy::too_many_lines)] // one line per field
     fn default() -> Self {
@@ -421,6 +429,7 @@ impl Default for UiState {
             document_scrolled: None,
             add_project: None,
             new_session: None,
+            schedules: None,
             new_standing: None,
             notes_draft: None,
             rename_draft: None,
@@ -707,6 +716,7 @@ fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
 fn draw_dialogs(cx: &mut DrawCtx<'_>, ctx: &egui::Context) {
     switcher::preferences(cx, ctx);
     dialogs::show(cx, ctx);
+    schedules::show(cx, ctx);
     palette::show(cx, ctx);
     env::show(cx, ctx);
     remote::show(cx, ctx);
@@ -902,6 +912,7 @@ fn dialog_open(state: &UiState) -> bool {
     state.add_project.is_some()
         || state.new_session.is_some()
         || state.new_standing.is_some()
+        || state.schedules.is_some()
         || state.palette.is_some()
         || state.env_dialog.is_some()
         || state.remote_dialog.is_some()
