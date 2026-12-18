@@ -2596,6 +2596,59 @@ slots = 1
         );
     }
 
+    /// `accept` at a review question says in its route that it takes no
+    /// note, and refuses one; a ticket that already holds such a note
+    /// keeps it and claims no route for it.
+    #[test]
+    fn a_note_on_a_reviews_accept_is_refused_and_an_old_one_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = handler(dir.path());
+        let id = waiting_on_a_gate(&mut h);
+        let mut t = h.runner.load_ticket(&id).unwrap();
+        t.decisions[0].name = "review-code".into();
+        t.decisions[0].options = vec!["fix".into(), "accept".into(), "park".into()];
+        h.runner.save_ticket(&mut t, 1_100).unwrap();
+        let shown = |h: &mut Handler| {
+            let Reply::Ticket(view) =
+                h.handle(&Request::new("t", Body::Ticket { id: id.clone() }), 1_500)
+            else {
+                panic!("ticket")
+            };
+            view.decisions[0].clone()
+        };
+        let routes = shown(&mut h).note_routes;
+        assert_eq!(routes[0].answer, "fix");
+        assert!(routes[0].refusal.is_none(), "{routes:?}");
+        assert_eq!(routes[1].answer, "accept");
+        let why = routes[1].refusal.clone().expect("accept takes no note");
+        assert!(why.contains("accept without one, or answer `fix`"), "{why}");
+        let refused = decide(&mut h, &id, "accept", Some("take points 1 and 3"));
+        assert!(
+            matches!(&refused, Reply::Failed { reason } if reason.contains(&why)),
+            "{refused:?}"
+        );
+        let mut t = h.runner.load_ticket(&id).unwrap();
+        assert!(t.decisions[0].pending());
+        assert!(t.decisions[0].refusals.is_empty());
+
+        t.decisions[0].state = DecisionState::Answered {
+            answer: "accept".into(),
+            note: Some("take points 1 and 3".into()),
+            by: "you".into(),
+            at_ms: 1_600,
+            acted: true,
+        };
+        h.runner.save_ticket(&mut t, 1_600).unwrap();
+        let old = shown(&mut h);
+        assert!(old.note_routes.is_empty(), "{:?}", old.note_routes);
+        assert!(
+            serde_json::to_string(&old)
+                .unwrap()
+                .contains("take points 1 and 3"),
+            "{old:?}"
+        );
+    }
+
     #[test]
     fn only_revise_on_finalize_needs_a_note() {
         let decision = |name: &str, options: &[&str]| Decision {

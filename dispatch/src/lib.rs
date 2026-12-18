@@ -157,6 +157,8 @@ pub enum NoteUse {
 /// What becomes of a note given with `answer` to decision `name`. The
 /// arms follow `act_on_answers` in the scheduler, in its order, since
 /// that is where a note is read; a new answer there needs a line here.
+/// `accept` at a review question is `Unread`: it closes the round's
+/// points and starts no fix pass, so a note on it would have no reader.
 #[must_use]
 #[allow(clippy::match_same_arms)] // the loop's order, arm for arm
 pub fn note_use(name: &str, answer: &str) -> NoteUse {
@@ -164,16 +166,14 @@ pub fn note_use(name: &str, answer: &str) -> NoteUse {
     match (name, answer) {
         ("lanes", _)
         | ("rerun", "check" | "keep" | "accept")
-        | ("pr" | crate::base::BASE, "recheck") => Unread,
+        | ("pr" | crate::base::BASE, "recheck")
+        | ("review-code" | "review-cap" | dispatch_control::RESOLUTION, "accept") => Unread,
         // `refresh`, and a merge decision under whatever name the
         // pipeline gives it.
         (_, "recheck") => Rebase,
         ("finalize", "finalize") | ("paused", "continue") => Forward,
         ("finalize", "revise") => Read,
-        (
-            "review-code" | "review-cap" | dispatch_control::RESOLUTION,
-            "fix" | "accept" | "more",
-        ) => Read,
+        ("review-code" | "review-cap" | dispatch_control::RESOLUTION, "fix" | "more") => Read,
         ("message", "accept" | "rewrite") => Unread,
         (_, "proceed" | "done") => Forward,
         (_, "rerun") => Read,
@@ -310,15 +310,15 @@ mod tests {
             ("lanes", &[("web, api", Unread), ("park", Unread)]),
             (
                 "review-cap",
-                &[("accept", Read), ("more", Read), ("park", Park)],
+                &[("accept", Unread), ("more", Read), ("park", Park)],
             ),
             (
                 "review-code",
-                &[("fix", Read), ("accept", Read), ("park", Park)],
+                &[("fix", Read), ("accept", Unread), ("park", Park)],
             ),
             (
                 "resolution",
-                &[("fix", Read), ("accept", Read), ("park", Park)],
+                &[("fix", Read), ("accept", Unread), ("park", Park)],
             ),
             (
                 "message",

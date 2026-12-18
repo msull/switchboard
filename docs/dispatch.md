@@ -2310,8 +2310,9 @@ it. Nothing is stored: the line is derived from the decision's note
 and the round's `open_points` each time it is read. A decision names
 no round, so an answered one that has been acted on is read against
 the round that was last when it was answered, and only when that
-round took the note; an ignored or stale answer says no selection. An
-`accept` note says none: no fix pass reads it.
+round took the note; an ignored or stale answer says no selection. A
+note on `accept` is refused at `decide`, the question still waiting: no
+fix pass would read it.
 
 **A pull request's fix is checked against the reviewed files.** On a
 ticket taken from pull requests, the prompt says the branch is someone
@@ -4064,7 +4065,7 @@ and one against the real one:
 | `dispatch decide ... fix --note "take points 1, 3 and 5"` over five points | `decide` prints `fix note selects points 1, 3, 5 of 5`; `show` prints the note and the line under round 1 before the runner's pass and after (`decide_and_show_say_which_points_a_fix_note_selects`) |
 | The same with "take 1 and 3 or maybe 2" | Both say `fix note names no clear selection: all 5 points passed` (`decide_and_show_say_a_doubtful_fix_note_passes_every_point`) |
 | "also update c.rs" on a pull request's round, then on an issue's | The first names `c.rs, checked after the fix`; the second names no file (`a_fix_note_on_a_pull_request_names_its_files`) |
-| `accept` with a note | No line (`an_accept_note_says_no_selection`) |
+| `accept` with a note | Refused (exit 64), saying to accept without one or answer `fix` with it; the ticket file is unchanged, the question still waits, and `accept` without a note is taken (`an_accept_note_is_refused_and_the_question_still_waits`) |
 | The fix answers the selected points `fixed` | Round two lists the other two under "Left out by the fix note", none open, none carried (`the_points_a_fix_note_left_out_are_listed_apart_and_not_carried`) |
 | `fix --note "only the error handling points"`; the fixer fixes 1, 3, 5, skips 2 with a reason and 4 without | The prompt offers the skip; round two lists 2 under "Left out by the fix note" and carries 4; its reviewers are told not to raise 2; the cap question names 2 with its reason, unnumbered, and says `more --note`, never `fix --note` (`a_point_the_fixer_skips_under_an_unnumbered_note_is_closed_and_listed`) |
 | The same response with no note, a numbered note, or "skip 2, it is wrong" | 2 and 4 stay open; the prompt offers no skip (`a_skip_without_an_unnumbered_note_leaves_the_point_open`) |

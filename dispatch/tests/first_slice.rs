@@ -29737,18 +29737,25 @@ fn pull_request_asked() -> (Env, String) {
 /// `dispatch decide <id> <the round question> <answer> --note <note>`,
 /// its standard output.
 fn decide_text(env: &Env, id: &str, answer: &str, note: &str) -> String {
+    let out = decide_output(env, id, answer, Some(note));
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `dispatch decide <id> <the round question> <answer>`, with `--note`
+/// when there is one, whether it is taken or refused.
+fn decide_output(env: &Env, id: &str, answer: &str, note: Option<&str>) -> std::process::Output {
     let d = env
         .pending(id)
         .into_iter()
         .find(|d| d.name == "review-code")
         .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
-        .args(["decide", id, &d.id, answer, "--note", note])
+    std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        .args(["decide", id, &d.id, answer])
+        .args(note.map(|n| ["--note", n]).into_iter().flatten())
         .env("DISPATCH_DATA_DIR", &env.data.root)
         .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8(out.stdout).unwrap()
+        .unwrap()
 }
 
 /// `decide` says which points a fix note selects, and `show` says it
@@ -29801,14 +29808,29 @@ fn a_fix_note_on_a_pull_request_names_its_files() {
     assert!(!said.contains("c.rs"), "{said}");
 }
 
-/// `accept` with a note says no selection: no fix pass reads it.
+/// `accept` with a note is refused before anything is written, since no
+/// fix pass would read it; without one it is taken.
 #[test]
-fn an_accept_note_says_no_selection() {
+fn an_accept_note_is_refused_and_the_question_still_waits() {
     let mut env = Env::new();
     let (id, _) = five_points_asked(&mut env);
-    let said = decide_text(&env, &id, "accept", "take points 1 and 3");
-    assert!(!said.contains("fix note"), "{said}");
+    let file = env.data.ticket_file(&id);
+    let before = std::fs::read(&file).unwrap();
+    let out = decide_output(&env, &id, "accept", Some("take points 1 and 3"));
+    assert_eq!(out.status.code(), Some(64), "{out:?}");
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains("no agent reads a note on `accept` at `review-code`; accept without one, or answer `fix` with the note when it is work to be done"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(env.pending(&id).iter().any(|d| d.name == "review-code"));
+
+    let out = decide_output(&env, &id, "accept", None);
+    assert!(out.status.success(), "{out:?}");
+    assert!(env.pending(&id).iter().all(|d| d.name != "review-code"));
     let shown = show_text(&env, &id);
+    assert!(!shown.contains("take points 1 and 3"), "{shown}");
     assert!(!shown.contains("fix note"), "{shown}");
 }
 

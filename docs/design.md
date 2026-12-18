@@ -5687,13 +5687,15 @@ given with an answer is either read by an agent or refused at `decide`,
 never saved for no one. The rule is one function, `note_use(name,
 answer)` in `dispatch/src/lib.rs`, which follows the arms of the
 runner's answer loop: `Read` (a `revise`, a `rerun` or send-back, a
-review's `fix`/`accept`/`more`: the answer's own action carries the
-note), `Forward` (`finalize`, `continue`, `proceed`, `done`: the action
-reads no note), `Rebase` (`recheck` on `refresh` or on a merge decision
+review's `fix`/`more`: the answer's own action carries the note),
+`Forward` (`finalize`, `continue`, `proceed`, `done`: the action reads
+no note), `Rebase` (`recheck` on `refresh` or on a merge decision
 under whatever name the pipeline gives it: a rebaser reads the note if
 a conflict starts one), `Park`, and `Unread` (`lanes`, `rerun` answered
 `check`/`keep`/`accept`, `recheck` on `pr` or `base`, `reuse`/`fresh`,
-`message` answers, `retry`, `relaunch`, `stuck`). `Pipeline::note_route`
+`message` answers, `retry`, `relaunch`, `stuck`, and `accept` on
+`review-code`, `review-cap` and `resolution`: it closes the points and
+starts no pass that could read a note, #587). `Pipeline::note_route`
 turns it into where the note goes, read off the ticket's frozen copy
 alone, so nothing is stored and no record changed.
 

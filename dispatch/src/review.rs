@@ -3350,12 +3350,13 @@ impl Runner {
     /// `fix` authorises the fix pass, `accept` takes the reviewed head
     /// (the checks run at it next), `more` at the cap authorises one
     /// fix pass and one review pass beyond it. The note on a `fix` or
-    /// `more` is kept on the round as its fix pass's scope. A head that
-    /// moved since the question makes the answer stale: `decide` refuses
-    /// it first, through `asked_head`, which mirrors the guards here
-    /// (change them together), and one that moves after the answer parks
-    /// the ticket with the two heads named, as any unexpected movement
-    /// does.
+    /// `more` is kept on the round as its fix pass's scope; `accept`
+    /// starts no pass to read one, so `decide` refuses a note with it and
+    /// that arm reads no note. A head that moved since the question makes
+    /// the answer stale: `decide` refuses it first, through `asked_head`,
+    /// which mirrors the guards here (change them together), and one that
+    /// moves after the answer parks the ticket with the two heads named,
+    /// as any unexpected movement does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn review_answer(
         &mut self,
