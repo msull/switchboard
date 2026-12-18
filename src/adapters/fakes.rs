@@ -527,9 +527,40 @@ pub struct FakeDispatch {
     pub ask_devices: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// Every call made, in order, shared so a test can read it back.
     pub calls: Arc<Mutex<Vec<DispatchBody>>>,
+    /// Hold the answer to each ticket command (decide, resume, close,
+    /// park) until the test sends one `()`; a dropped sender holds
+    /// nothing. Set `blocks` too, or the app waits with it.
+    pub hold: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+    /// The reasons the next calls fail with, oldest first, one per call
+    /// that is not a status.
+    pub fail_calls: Arc<Mutex<Vec<String>>>,
+    /// Ticket commands break the connection instead of being answered,
+    /// after they were recorded.
+    pub lose_commands: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeDispatch {
+    /// The reply the test scripted for a call, if any; blocks a ticket
+    /// command until the test releases it.
+    fn scripted_reply(&self, body: &DispatchBody) -> Option<std::io::Result<DispatchReply>> {
+        let command = matches!(
+            body,
+            DispatchBody::Decide { .. }
+                | DispatchBody::Resume { .. }
+                | DispatchBody::Close { .. }
+                | DispatchBody::Park { .. }
+        );
+        if command && let Some(hold) = &self.hold {
+            let _ = hold.lock().unwrap().recv();
+        }
+        if command && self.lose_commands.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(Err(std::io::Error::other("connection reset")));
+        }
+        let mut fails = self.fail_calls.lock().unwrap();
+        (!matches!(body, DispatchBody::Status) && !fails.is_empty())
+            .then(|| Ok(DispatchReply::failed(fails.remove(0))))
+    }
+
     /// The text held for `path`, refused with its size past the bound
     /// as Dispatch refuses it, else `no such file`.
     fn artifact_reply(&self, path: &Path) -> DispatchReply {
@@ -683,6 +714,9 @@ impl DispatchPort for FakeDispatch {
             return Err(std::io::Error::other("no runner"));
         };
         self.calls.lock().unwrap().push(body.clone());
+        if let Some(reply) = self.scripted_reply(body) {
+            return reply;
+        }
         if let Some(reply) = self.owner_channel_reply(status, body) {
             return Ok(reply);
         }

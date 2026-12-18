@@ -8730,3 +8730,371 @@ fn the_keychain_item_is_logged_before_the_key_is_read() {
         .unwrap_or_else(|| panic!("the key was never read: {trail:#?}"));
     assert!(named < read, "named after the read: {trail:#?}");
 }
+
+const DECIDE_T1: &str = "/api/v1/dispatch/tickets/t1/decide";
+const FRONTEND: &str = r#"{"decision":"d1","answer":"frontend"}"#;
+const BACKEND: &str = r#"{"decision":"d1","answer":"backend"}"#;
+
+/// A request running on its own client thread.
+type Posted = std::thread::JoinHandle<std::io::Result<(u16, String)>>;
+
+/// A port whose Dispatch holds the answer to every ticket command until
+/// `release`, so a test decides what arrives while one is under way.
+struct HeldPort {
+    port: Port,
+    calls: Arc<std::sync::Mutex<Vec<dispatch_control::Body>>>,
+    fails: Arc<std::sync::Mutex<Vec<String>>>,
+    lose: Arc<std::sync::atomic::AtomicBool>,
+    /// Dropped with the port, which lets a held answer go.
+    releases: std::sync::mpsc::Sender<()>,
+}
+
+impl HeldPort {
+    fn new() -> Self {
+        let (releases, hold) = std::sync::mpsc::channel();
+        let dispatch = FakeDispatch {
+            status: Some(tickets_status()),
+            blocks: true,
+            hold: Some(Arc::new(std::sync::Mutex::new(hold))),
+            ..FakeDispatch::default()
+        };
+        let calls = Arc::clone(&dispatch.calls);
+        let fails = Arc::clone(&dispatch.fail_calls);
+        let lose = Arc::clone(&dispatch.lose_commands);
+        let mut port = port_built(
+            FakeHost::default(),
+            FakeSecrets::default(),
+            FakeRemoteStore::default(),
+            dispatch,
+        );
+        port.app
+            .dispatch(AppAction::DispatchStatus(Some(tickets_status())));
+        Self {
+            port,
+            calls,
+            fails,
+            lose,
+            releases,
+        }
+    }
+
+    /// A device paired with `control` scope: its token.
+    fn device(&mut self, agent: bool, name: &str) -> String {
+        pair_as(
+            &mut self.port,
+            Scope::Control,
+            agent,
+            name,
+            &serde_json::json!({}),
+        )
+    }
+
+    fn post(&self, token: &str, path: &str, body: &str) -> Posted {
+        let (addr, config) = (self.port.addr, Arc::clone(&self.port.client));
+        let (token, path, body) = (token.to_owned(), path.to_owned(), body.to_owned());
+        std::thread::spawn(move || http(addr, &config, "POST", &path, Some(&token), &body))
+    }
+
+    /// The ticket commands Dispatch was sent, in order.
+    fn commands(&self) -> Vec<dispatch_control::Body> {
+        let calls = self.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|b| !matches!(b, dispatch_control::Body::Status))
+            .cloned()
+            .collect()
+    }
+
+    /// Serve requests, delivering no answer, until `done`.
+    fn serve_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done(self) {
+            assert!(std::time::Instant::now() < deadline, "waited for {what}");
+            self.port.app.serve_pending();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Serve until Dispatch has been sent `n` commands in all.
+    fn sent(&mut self, n: usize) {
+        self.serve_until("the call", |h| h.commands().len() == n);
+    }
+
+    /// Serve until `n` device requests wait on commands under way.
+    fn waiting(&mut self, n: usize) {
+        self.serve_until("the repeat", |h| h.port.app.ticket_calls_waiting() == n);
+    }
+
+    /// Let the oldest held command be answered.
+    fn release(&self) {
+        self.releases.send(()).expect("the fake listens");
+    }
+
+    /// The reply to a request the app answers by itself, while Dispatch
+    /// still holds the command under way.
+    fn refused(&mut self, posted: Posted) -> (u16, serde_json::Value) {
+        self.serve_until("the refusal", |_| posted.is_finished());
+        Self::reply(posted)
+    }
+
+    /// The reply to a request whose command was released.
+    fn answered(&mut self, posted: Posted) -> (u16, serde_json::Value) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !posted.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "no reply");
+            self.port
+                .app
+                .await_dispatch_status(Duration::from_millis(20));
+            self.port.app.serve_pending();
+        }
+        Self::reply(posted)
+    }
+
+    fn reply(posted: Posted) -> (u16, serde_json::Value) {
+        let (status, text) = posted.join().unwrap().expect("http");
+        (status, serde_json::from_str(&text).expect("JSON"))
+    }
+
+    /// Two posts of one request, the second taken while the first is
+    /// under way, then one answer released: both replies.
+    fn repeated(&mut self, token: &str, path: &str, body: &str) -> [(u16, serde_json::Value); 2] {
+        let sent = self.commands().len();
+        let first = self.post(token, path, body);
+        self.sent(sent + 1);
+        let second = self.post(token, path, body);
+        self.waiting(2);
+        self.release();
+        let replies = [self.answered(first), self.answered(second)];
+        assert_eq!(self.commands().len(), sent + 1, "one call for {path}");
+        replies
+    }
+}
+
+#[test]
+fn a_repeated_decide_under_way_is_sent_once_and_gets_the_firsts_reply() {
+    let mut held = HeldPort::new();
+    let token = held.device(false, "Vision Pro");
+    let [first, second] = held.repeated(&token, DECIDE_T1, FRONTEND);
+    assert_eq!((first.0, second.0), (200, 200), "{} {}", first.1, second.1);
+    assert_eq!(first.1["body"]["decision"]["id"], "d1");
+    assert_eq!(first.1["body"], second.1["body"]);
+}
+
+#[test]
+fn another_answer_to_a_decision_under_way_is_refused() {
+    let mut held = HeldPort::new();
+    let token = held.device(false, "Vision Pro");
+    let first = held.post(&token, DECIDE_T1, FRONTEND);
+    held.sent(1);
+    let second = held.post(&token, DECIDE_T1, BACKEND);
+    let (status, reply) = held.refused(second);
+    assert_eq!((status, code(&reply)), (409, "in_flight"), "{reply}");
+    held.release();
+    let (status, reply) = held.answered(first);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(held.commands().len(), 1);
+}
+
+#[test]
+fn a_decide_under_way_from_another_device_or_the_mac_is_not_shared() {
+    let mut held = HeldPort::new();
+    let one = held.device(false, "Vision Pro");
+    let two = held.device(false, "laptop");
+    let first = held.post(&one, DECIDE_T1, FRONTEND);
+    held.sent(1);
+    let second = held.post(&two, DECIDE_T1, FRONTEND);
+    let (status, reply) = held.refused(second);
+    assert_eq!((status, code(&reply)), (409, "in_flight"), "{reply}");
+    held.release();
+    let (status, reply) = held.answered(first);
+    assert_eq!(status, 200, "{reply}");
+
+    // The Mac's own, with nothing waiting on it.
+    held.port.app.dispatch(mac_decide());
+    held.sent(2);
+    let during = held.post(&one, DECIDE_T1, FRONTEND);
+    let (status, reply) = held.refused(during);
+    assert_eq!((status, code(&reply)), (409, "in_flight"), "{reply}");
+    held.release();
+    assert!(held.port.app.await_dispatch_status(Duration::from_secs(5)));
+    let after = held.post(&one, DECIDE_T1, FRONTEND);
+    held.sent(3);
+    held.release();
+    let (status, reply) = held.answered(after);
+    assert_eq!(status, 200, "{reply}");
+}
+
+/// The owner's click on `frontend` for `d1`.
+fn mac_decide() -> AppAction {
+    AppAction::DispatchDecide {
+        ticket: "t1".into(),
+        decision: "d1".into(),
+        answer: "frontend".into(),
+        note: None,
+    }
+}
+
+#[test]
+fn a_failure_reaches_the_repeat_waiting_on_it_too() {
+    let mut held = HeldPort::new();
+    let token = held.device(false, "Vision Pro");
+    held.fails.lock().unwrap().push("the lock is held".into());
+    for (status, reply) in held.repeated(&token, DECIDE_T1, FRONTEND) {
+        assert_eq!((status, code(&reply)), (400, "failed"), "{reply}");
+        assert_eq!(reply["error"]["message"], "the lock is held");
+    }
+    let third = held.post(&token, DECIDE_T1, FRONTEND);
+    held.sent(2);
+    held.release();
+    let (status, reply) = held.answered(third);
+    assert_eq!(status, 200, "{reply}");
+}
+
+/// How a command under way ends with no success.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Failed,
+    ConnectionLost,
+    TimedOut,
+}
+
+/// No command holds up the next one once it failed, lost its connection
+/// or timed out, whoever started it.
+#[test]
+fn a_command_after_one_that_failed_or_timed_out_is_sent() {
+    use std::sync::atomic::Ordering;
+    for end in [End::Failed, End::ConnectionLost, End::TimedOut] {
+        for from_mac in [true, false] {
+            let case = format!("{end:?}, from the Mac: {from_mac}");
+            let mut held = HeldPort::new();
+            let token = held.device(false, "Vision Pro");
+            match end {
+                End::Failed => held.fails.lock().unwrap().push("no".into()),
+                End::ConnectionLost => held.lose.store(true, Ordering::SeqCst),
+                // The late reply fails, so it shows if the next call takes it.
+                End::TimedOut => held.fails.lock().unwrap().push("late".into()),
+            }
+            let first = if from_mac {
+                held.port.app.dispatch(mac_decide());
+                None
+            } else {
+                Some(held.post(&token, DECIDE_T1, FRONTEND))
+            };
+            held.sent(1);
+            if end == End::TimedOut {
+                held.port.app.age_ticket_calls();
+                held.port.app.serve_pending();
+            } else {
+                held.release();
+                // The status is answered after the command, so both are in.
+                assert!(
+                    held.port.app.await_dispatch_status(Duration::from_secs(5)),
+                    "{case}"
+                );
+                held.lose.store(false, Ordering::SeqCst);
+            }
+            if let Some(first) = first {
+                let (status, reply) = held.refused(first);
+                let want = match end {
+                    End::Failed => (400, "failed"),
+                    End::ConnectionLost => (503, "dispatch_off"),
+                    End::TimedOut => (504, "no_answer"),
+                };
+                assert_eq!((status, code(&reply)), want, "{case}: {reply}");
+            }
+
+            // Another answer; the same one after a timeout is
+            // `a_late_reply_is_not_given_to_the_repeat_sent_after_the_timeout`.
+            let next = held.post(&token, DECIDE_T1, BACKEND);
+            held.waiting(1);
+            if end == End::TimedOut {
+                held.release();
+            }
+            held.sent(2);
+            held.release();
+            let (status, reply) = held.answered(next);
+            assert_eq!(status, 200, "{case}: {reply}");
+
+            // The Mac's own next command goes out as well.
+            held.port.app.dispatch(mac_decide());
+            held.sent(3);
+        }
+    }
+}
+
+/// A timed-out command keeps its claim on its own reply, so the same
+/// command sent again is answered by the second call and not the first.
+#[test]
+fn a_late_reply_is_not_given_to_the_repeat_sent_after_the_timeout() {
+    for from_mac in [true, false] {
+        let mut held = HeldPort::new();
+        let token = held.device(false, "Vision Pro");
+        held.fails.lock().unwrap().push("late".into());
+        let first = if from_mac {
+            held.port.app.dispatch(mac_decide());
+            None
+        } else {
+            Some(held.post(&token, DECIDE_T1, FRONTEND))
+        };
+        held.sent(1);
+        held.port.app.age_ticket_calls();
+        held.port.app.serve_pending();
+        if let Some(first) = first {
+            let (status, reply) = held.refused(first);
+            assert_eq!((status, code(&reply)), (504, "no_answer"), "{reply}");
+        }
+
+        let second = held.post(&token, DECIDE_T1, FRONTEND);
+        held.waiting(1);
+        // The first one's answer, a failure; only then does Dispatch
+        // take the second call.
+        held.release();
+        held.sent(2);
+        let commands = held.commands();
+        assert_eq!(commands[0], commands[1], "the same command twice");
+        held.release();
+        let (status, reply) = held.answered(second);
+        assert_eq!(status, 200, "from the Mac: {from_mac}: {reply}");
+        assert_eq!(reply["body"]["decision"]["id"], "d1");
+    }
+}
+
+#[test]
+fn a_repeated_park_close_or_resume_is_sent_once_and_they_exclude_each_other() {
+    for (ticket, verb) in [("t1", "park"), ("t3", "close"), ("t3", "resume")] {
+        let mut held = HeldPort::new();
+        let token = held.device(false, "Vision Pro");
+        let path = format!("/api/v1/dispatch/tickets/{ticket}/{verb}");
+        for (status, reply) in held.repeated(&token, &path, "{}") {
+            assert_eq!(status, 200, "{verb}: {reply}");
+            assert_eq!(reply["body"]["ticket"]["id"], ticket);
+        }
+    }
+
+    let mut held = HeldPort::new();
+    let token = held.device(false, "Vision Pro");
+    let park = held.post(&token, "/api/v1/dispatch/tickets/t1/park", "{}");
+    held.sent(1);
+    let close = held.post(&token, "/api/v1/dispatch/tickets/t1/close", "{}");
+    let (status, reply) = held.refused(close);
+    assert_eq!((status, code(&reply)), (409, "in_flight"), "{reply}");
+    held.release();
+    let (status, reply) = held.answered(park);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(held.commands().len(), 1);
+}
+
+#[test]
+fn an_agents_repeated_decide_is_sent_once_under_its_name() {
+    let mut held = HeldPort::new();
+    let token = held.device(true, "laptop");
+    for (status, reply) in held.repeated(&token, DECIDE_T1, FRONTEND) {
+        assert_eq!(status, 200, "{reply}");
+    }
+    let commands = held.commands();
+    assert!(
+        matches!(&commands[..], [dispatch_control::Body::Decide { by: Some(by), .. }]
+            if by == "mcp:laptop"),
+        "{commands:?}"
+    );
+}
