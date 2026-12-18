@@ -4115,7 +4115,10 @@ Built so far:
   (`sup-…`) and the owner's own stay. `?scope=all` on `projects`,
   `sessions`, `waiting` and the `events` subscription lists and
   announces them, and a worker record is still read by its id, for
-  the ticket view to come. Frames for a worker record go to `scope=all`
+  the ticket view to come. The sets routes (`spaces/{id}/sets`,
+  `sets/{id}`) likewise leave out the pins of worker records, a Recent
+  set's worker sessions among them, but never the set, unless asked
+  with `?scope=all`. Frames for a worker record go to `scope=all`
   subscribers alone. The control socket is untouched, so Dispatch sees
   everything as before.
 - **On the headset (2026-10-14).** Scene restoration is ruled out: a
