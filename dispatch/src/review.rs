@@ -17,12 +17,12 @@ use crate::events::{names_list, short};
 use crate::history::{self, Commits};
 use crate::pipeline::{Gate, OperatorKind, Pipeline, Stage, env_sets};
 use crate::scheduler::{
-    Ask, DirtyStep, GateStop, NO_SUCH_SESSION, Owner, RESOLUTION, Runner, SocketDown, arg_vars,
-    asks_again, busy, checks_env, confine_for, dirty_step, env_for, find_attempt, find_attempt_mut,
-    gate_network, guidance_prelude, held_in, hold_if_held, idle_polls, lane_gate_command,
-    lane_plans, latest_attempt, may_rerun, new_attempt, next_n, note_transcript, operator_args,
-    primary_tree, record_of, rework_key, sent_back, session_kind, settle_file, still_listed,
-    stopped_after_nudges, vars_for,
+    Ask, DirtyStep, GateStop, NO_SUCH_SESSION, Owner, RESOLUTION, Runner, SendBack, SocketDown,
+    arg_vars, asks_again, busy, checks_env, confine_for, dirty_step, env_for, find_attempt,
+    find_attempt_mut, gate_network, guidance_prelude, held_in, hold_if_held, idle_polls,
+    lane_gate_command, lane_plans, latest_attempt, may_rerun, new_attempt, next_n, note_transcript,
+    operator_args, primary_tree, record_of, rework_key, sent_back, session_kind, settle_file,
+    still_listed, stopped_after_nudges, vars_for,
 };
 use crate::scope;
 use crate::template::Vars;
@@ -4378,6 +4378,59 @@ pub(crate) fn skipped_listing(skips: &[FixSkip], answer: Option<&str>) -> String
     let Some(first) = skips.first() else {
         return String::new();
     };
+    let mut out = skipped_rows(skips);
+    match answer {
+        Some(answer) => {
+            let _ = write!(
+                out,
+                "\n\nTo send one back, ask for it by id in the note (naming it is not enough): {answer} --note \"also fix {}\".",
+                first.id
+            );
+        }
+        None => {
+            let _ = write!(
+                out,
+                "\n\n`check` and `rerun` do not send one back; ask for it by id (\"also fix {}\") in the note of a later `fix` or `more`, if a review question comes.",
+                first.id
+            );
+        }
+    }
+    out
+}
+
+/// The fixer's skips for a human gate after a finished review: the
+/// points, a line about those carried from an earlier review (a rerun
+/// may have had one fixed, which no round answered), then what `back`
+/// says of sending one back. Empty when there are none.
+pub(crate) fn gate_skipped_listing(skips: &[FixSkip], back: &SendBack) -> String {
+    if skips.is_empty() {
+        return String::new();
+    }
+    let mut out = skipped_rows(skips);
+    if skips.iter().any(|s| unqualified(&s.id).is_some()) {
+        out.push_str(
+            "\nA point whose id starts with `a<number>/` was skipped in an earlier review, and may have been fixed since by what a rerun asked for.",
+        );
+    }
+    out.push_str("\n\n");
+    match back {
+        SendBack::Reviewed(target) => {
+            let _ = write!(
+                out,
+                "`rerun` with a note sends one back, to `{target}`, and code review runs again after it. The note must say the point in words (\"also fix <what the point says>\"): that agent is given the note, not the review's points, so an id alone tells it nothing."
+            );
+        }
+        SendBack::NoReview => out.push_str(
+            "Sending one back is not offered here: `rerun` does not go to an agent whose work a code review reads again.",
+        ),
+        SendBack::NoRerun => out.push_str("Sending one back is not offered here."),
+    }
+    out
+}
+
+/// The heading over the fixer's skips and each with its reason, at most
+/// `LISTED_POINTS`.
+fn skipped_rows(skips: &[FixSkip]) -> String {
     let cut = |s: &str| {
         let head: String = s.chars().take(100).collect();
         if s.chars().count() > 100 {
@@ -4403,22 +4456,6 @@ pub(crate) fn skipped_listing(skips: &[FixSkip], answer: Option<&str>) -> String
             "\nand {} more in `dispatch show`",
             skips.len() - LISTED_POINTS
         );
-    }
-    match answer {
-        Some(answer) => {
-            let _ = write!(
-                out,
-                "\n\nTo send one back, ask for it by id in the note (naming it is not enough): {answer} --note \"also fix {}\".",
-                first.id
-            );
-        }
-        None => {
-            let _ = write!(
-                out,
-                "\n\n`check` and `rerun` do not send one back; ask for it by id (\"also fix {}\") in the note of a later `fix` or `more`, if a review question comes.",
-                first.id
-            );
-        }
     }
     out
 }
@@ -5950,6 +5987,58 @@ mod tests {
             "{rerun}"
         );
         assert!(rerun.contains("\"also fix r1/lint-2\""), "{rerun}");
+    }
+
+    #[test]
+    fn a_gates_skip_listing_names_only_what_the_question_offers() {
+        let skip = |id: String| FixSkip {
+            id,
+            text: "src/a.rs:2: bravo".into(),
+            reason: "the note keeps to errors".into(),
+        };
+        let own = [skip("r1/lint-2".into())];
+        let reviewed = SendBack::Reviewed("implement".into());
+        assert_eq!(gate_skipped_listing(&[], &reviewed), "");
+        let rows = "\n\nSkipped by the fixer under the fix note (closed, not numbered):\nr1/lint-2: src/a.rs:2: bravo\n  because: the note keeps to errors\n\n";
+        assert_eq!(
+            gate_skipped_listing(&own, &reviewed),
+            format!(
+                "{rows}`rerun` with a note sends one back, to `implement`, and code review runs again after it. The note must say the point in words (\"also fix <what the point says>\"): that agent is given the note, not the review's points, so an id alone tells it nothing."
+            )
+        );
+        assert_eq!(
+            gate_skipped_listing(&own, &SendBack::NoReview),
+            format!(
+                "{rows}Sending one back is not offered here: `rerun` does not go to an agent whose work a code review reads again."
+            )
+        );
+        assert_eq!(
+            gate_skipped_listing(&own, &SendBack::NoRerun),
+            format!("{rows}Sending one back is not offered here.")
+        );
+        // One carried point is enough for the line, said once.
+        let carried = [
+            skip("a1/r1/lint-2".into()),
+            skip("a1/r1/lint-3".into()),
+            skip("r1/lint-1".into()),
+        ];
+        let listing = gate_skipped_listing(&carried, &SendBack::NoRerun);
+        assert_eq!(
+            listing
+                .matches("was skipped in an earlier review, and may have been fixed since")
+                .count(),
+            1,
+            "{listing}"
+        );
+        let many: Vec<FixSkip> = (0..LISTED_POINTS + 3)
+            .map(|k| skip(format!("r1/lint-{k}")))
+            .collect();
+        let listing = gate_skipped_listing(&many, &reviewed);
+        assert_eq!(listing.matches("because: ").count(), LISTED_POINTS);
+        assert!(
+            listing.contains("\nand 3 more in `dispatch show`\n\n`rerun` with"),
+            "{listing}"
+        );
     }
 
     #[test]

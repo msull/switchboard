@@ -29497,6 +29497,399 @@ fn a_converged_review_lists_the_fixers_skips_in_its_summary_and_show() {
     );
 }
 
+/// The heading over the fixer's skips in a question.
+const SKIPPED_HEADING: &str = "Skipped by the fixer under the fix note (closed, not numbered):";
+
+/// What a question says of a skip carried from an earlier review.
+const CARRIED_LINE: &str =
+    "was skipped in an earlier review, and may have been fixed since by what a rerun asked for.";
+
+/// What a question says of a `rerun` that no code review follows.
+const NO_REVIEW_FOLLOWS: &str = "Sending one back is not offered here: `rerun` does not go to an agent whose work a code review reads again.";
+
+/// Round `n` of the review at hand clean and its checks green, so the
+/// attempt completes.
+fn review_converges(env: &mut Env, id: &str, n: u32) {
+    round_started(env, id, n as usize);
+    lint_exits(env, id, n, 0, "");
+    style_says(env, id, n, "No findings.");
+    env.steps_until(id, "the final checks", |t, _| {
+        let a = review_attempt(t);
+        a.gate.is_some() || a.state == AttemptState::Complete
+    });
+    let key = checks_key(&env.ticket(id), n);
+    exits(env, &key, 0);
+    env.steps_until(id, "the review completing", |t, _| {
+        review_attempt(t).state == AttemptState::Complete
+    });
+}
+
+/// A review that converged with point 2 skipped and the rest fixed.
+fn converged_with_a_skip(env: &mut Env) -> (String, Vec<String>) {
+    let (id, points) = five_points_asked(env);
+    fix_noted(env, &id, Some(UNNUMBERED));
+    fix_pass(
+        env,
+        &id,
+        1,
+        "fix00001",
+        &skip_response(&points, &[1, 3, 4, 5]),
+        0,
+    );
+    review_converges(env, &id, 2);
+    (id, points)
+}
+
+/// The pending `inspect` question, waited for.
+fn inspect_asked(env: &mut Env, id: &str) -> Decision {
+    env.steps_until(id, "the inspect question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "inspect")
+    });
+    pending_named(env, id, "inspect").unwrap()
+}
+
+/// `inspect` answered `rerun` with `note`; the second implementer
+/// passes its checks and the second review converges in its first round.
+fn sent_back_and_reviewed_again(env: &mut Env, id: &str, note: &str) {
+    env.inspect(id, "rerun", Some(note));
+    env.steps_until(id, "a second implementer", |t, _| {
+        t.attempts_of("implement").count() == 2
+            && t.attempts_of("implement")
+                .last()
+                .is_some_and(|a| a.session.is_some())
+    });
+    let session = session_of(&env.ticket(id), "implement");
+    implementer_stops(env, id, &session);
+    env.steps_until(id, "the checks starting", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    exits(env, &format!("{id}/implement/2"), 0);
+    env.steps_until(id, "the second review", |t, _| {
+        t.attempts_of("review-code").count() == 2
+    });
+    review_converges(env, id, 1);
+}
+
+/// `inspect` follows the review, and the nearest agent before it is
+/// `implement`: its question lists the skip with its reason and says a
+/// rerun goes to `implement` with the review after it.
+#[test]
+fn the_gate_after_a_converged_review_lists_the_skips_and_where_a_rerun_goes() {
+    let mut env = Env::new();
+    let (id, points) = converged_with_a_skip(&mut env);
+    let d = inspect_asked(&mut env, &id);
+    let q = &d.question;
+    let (id2, text2) = (id_of(&points[1]), text_of(&points[1]));
+    assert!(
+        q.contains(&format!(
+            "\n\n{SKIPPED_HEADING}\n{id2}: {text2}\n  because: {SKIP_REASON}\n\n`rerun` with a note sends one back, to `implement`, and code review runs again after it."
+        )),
+        "{q}"
+    );
+    for n in [1, 3, 4, 5] {
+        assert!(!q.contains(id_of(&points[n - 1])), "{q}");
+    }
+    assert!(!q.contains(CARRIED_LINE), "{q}");
+    assert_eq!(d.options, vec!["proceed", "rerun", "park"]);
+}
+
+/// A tester, `try`, added between `review-code` and `inspect`.
+fn with_tester(env: &Env) {
+    live_edit(
+        env,
+        "[[stages]]\nname = \"inspect\"\n",
+        "[[stages]]\nname = \"try\"\noperator = \"implementer\"\ncontext = \"each\"\nwrites = [\"notes\"]\nprompt = \"Try {branch}.\"\n\n[[stages]]\nname = \"inspect\"\n",
+    );
+}
+
+/// The tester `with_tester` adds writes its notes and stops.
+fn tester_stops(env: &mut Env, id: &str) {
+    env.steps_until(id, "the tester", |t, _| {
+        t.attempts_of("try")
+            .last()
+            .is_some_and(|a| a.session.is_some())
+    });
+    let t = env.ticket(id);
+    env.finish(
+        &session_of(&t, "try"),
+        &artifact_of(&t, "try", "notes"),
+        "# tried\nit works",
+    );
+}
+
+/// A tester between the review and the gate: a rerun goes to it and no
+/// review follows, so the question says a point cannot be sent back.
+#[test]
+fn a_gate_after_a_tester_says_a_skipped_point_is_not_sent_back() {
+    let mut env = Env::new();
+    env.with_review_stage("ask");
+    with_tester(&env);
+    let (id, points) = converged_with_a_skip(&mut env);
+    tester_stops(&mut env, &id);
+    let d = inspect_asked(&mut env, &id);
+    let q = &d.question;
+    assert!(
+        q.contains(&format!("{SKIPPED_HEADING}\n{}: ", id_of(&points[1]))),
+        "{q}"
+    );
+    assert!(q.ends_with(NO_REVIEW_FOLLOWS), "{q}");
+    assert_eq!(d.options, vec!["proceed", "rerun", "park"]);
+}
+
+/// A gate after a review with no skips, and one with no review before
+/// it, say nothing of skips.
+#[test]
+fn a_gate_with_no_skips_says_nothing_of_them() {
+    let mut env = Env::new();
+    let id = at_review(&mut env);
+    review_converges(&mut env, &id, 1);
+    let reviewed = inspect_asked(&mut env, &id).question;
+    let mut env = Env::new();
+    let id = at_inspect(&mut env);
+    let plain = inspect_asked(&mut env, &id).question;
+    for q in [reviewed, plain] {
+        assert!(!q.contains("Skipped by the fixer"), "{q}");
+        assert!(!q.contains("ending one back"), "{q}");
+        assert!(!q.contains("sends one back"), "{q}");
+        // The last line is the notes', as before there was a listing.
+        assert!(
+            q.ends_with("changed two files") || q.ends_with("# done"),
+            "{q}"
+        );
+    }
+}
+
+/// A confirmation gate takes `rerun` only when it shares a hold with the
+/// agent it would go back to, and the hint never names an answer the
+/// question does not offer. A code review can only end a hold run, so
+/// the agent that shares one with a gate after it is a tester.
+#[test]
+fn a_confirmation_gates_hint_names_rerun_only_when_it_is_offered() {
+    for (tester, held) in [(false, false), (true, false), (true, true)] {
+        let mut env = Env::new();
+        env.with_review_stage("ask");
+        live_edit(
+            &env,
+            "decision = \"inspect\" }",
+            "decision = \"inspect\", confirm = true }",
+        );
+        if tester {
+            with_tester(&env);
+        }
+        if held {
+            live_edit(
+                &env,
+                "[[stages]]\nname = \"investigate\"\n",
+                "[[resources]]\nname = \"stack\"\n\n[[stages]]\nname = \"investigate\"\n",
+            );
+            for stage in ["try", "inspect"] {
+                let name = format!("[[stages]]\nname = \"{stage}\"\n");
+                live_edit(&env, &name, &format!("{name}needs = [\"stack\"]\n"));
+            }
+        }
+        let (id, points) = converged_with_a_skip(&mut env);
+        if tester {
+            tester_stops(&mut env, &id);
+        }
+        let d = inspect_asked(&mut env, &id);
+        let q = &d.question;
+        let (id2, text2) = (id_of(&points[1]), text_of(&points[1]));
+        assert!(
+            q.contains(&format!(
+                "{SKIPPED_HEADING}\n{id2}: {text2}\n  because: {SKIP_REASON}"
+            )),
+            "{q}"
+        );
+        if held {
+            assert_eq!(d.options, vec!["done", "rerun", "park"]);
+            assert!(q.ends_with(NO_REVIEW_FOLLOWS), "{q}");
+        } else {
+            assert_eq!(d.options, vec!["done", "park"]);
+            assert!(
+                q.ends_with("\n\nSending one back is not offered here."),
+                "{q}"
+            );
+            assert!(!q.contains("rerun"), "{q}");
+        }
+    }
+}
+
+/// After a rerun and a second converged review the first review's skip
+/// is listed under its qualified id, with the line that it may have been
+/// fixed since. A "start over" in the gate's note goes to the agent, not
+/// to the review, so it is listed then too.
+#[test]
+fn a_skip_carried_past_a_rerun_is_said_to_be_from_an_earlier_review() {
+    for note in ["also drop the bravo naming", "start over"] {
+        let mut env = Env::new();
+        let (id, points) = converged_with_a_skip(&mut env);
+        let first = inspect_asked(&mut env, &id).question;
+        assert!(!first.contains(CARRIED_LINE), "{first}");
+        sent_back_and_reviewed_again(&mut env, &id, note);
+        let q = inspect_asked(&mut env, &id).question;
+        let (id2, text2) = (id_of(&points[1]), text_of(&points[1]));
+        assert!(
+            q.contains(&format!(
+                "{SKIPPED_HEADING}\na1/{id2}: {text2}\n  because: {SKIP_REASON}\nA point whose id starts with `a<number>/` {CARRIED_LINE}\n\n`rerun` with a note"
+            )),
+            "{q}"
+        );
+        assert_eq!(q.matches(CARRIED_LINE).count(), 1, "{q}");
+    }
+}
+
+/// A review told to start over by the note of its own `rerun` carries
+/// nothing, so the gate lists none of the earlier attempt's skips.
+#[test]
+fn a_review_started_over_leaves_the_gate_no_earlier_skips() {
+    let mut env = Env::new();
+    let (id, points) = five_points_asked(&mut env);
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        &skip_response(&points, &[1, 3, 4, 5]),
+        1,
+    );
+    rerun_with(&mut env, &id, Some("start over"));
+    review_converges(&mut env, &id, 1);
+    let q = inspect_asked(&mut env, &id).question;
+    assert!(!q.contains("Skipped by the fixer"), "{q}");
+    assert!(!q.contains(CARRIED_LINE), "{q}");
+}
+
+/// Two lanes, each with a skip of its own: each lane's gate lists only
+/// its own, and a root gate over the per-lane review lists none.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn each_lanes_gate_lists_its_own_skips_and_a_root_gate_none() {
+    let mut env = Env::new();
+    let text = two_lane_pipeline(&env.worktrees)
+        .replace(
+            "[operators.implementer]\n",
+            "[operators.lint]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"lint\"]\n\n[operators.implementer]\n",
+        )
+        .replace(
+            "[[stages]]\nname = \"inspect\"\n",
+            "[[stages]]\nname = \"review-code\"\ncontext = \"each\"\nreviewers = [\"lint\"]\nimplementer = \"implementer\"\ncap = 2\ngate = { kind = \"command\", like = \"implement\" }\n\n[[stages]]\nname = \"inspect\"\n",
+        )
+        .replace(
+            "[policy]\n",
+            "[[stages]]\nname = \"signoff\"\ngate = { kind = \"human\", decision = \"signoff\" }\n\n[policy]\n",
+        )
+        .replace(
+            "decisions = { lanes = \"ask\" }",
+            "decisions = { lanes = \"ask\", review-code = \"ask\" }",
+        );
+    let id = two_lanes(&mut env, &text);
+    for (_, _, key) in two_lanes_checking(&mut env, &id) {
+        exits(&env, &key, 0);
+    }
+    let reviews = |env: &Env| -> Vec<Attempt> {
+        env.ticket(&id)
+            .attempts_of("review-code")
+            .cloned()
+            .collect()
+    };
+    let both = |t: &Ticket, ready: &dyn Fn(&Attempt) -> bool| {
+        t.attempts_of("review-code").filter(|a| ready(a)).count() == 2
+    };
+    let lint = |env: &Env, round: usize, code: i32, text: &dyn Fn(&Attempt) -> String| {
+        for a in reviews(env) {
+            std::fs::write(&a.rounds[round - 1].reviewers[0].feedback, text(&a)).unwrap();
+            let key = format!("{id}/review-code/{}/r{round}/lint", a.n);
+            exits(env, &key, code);
+        }
+    };
+    let launched = |a: &Attempt, round: usize| {
+        a.rounds
+            .get(round - 1)
+            .is_some_and(|r| r.reviewers.iter().all(|x| x.launched))
+    };
+    env.steps_until(&id, "both reviews", |t, _| both(t, &|a| launched(a, 1)));
+    lint(&env, 1, 1, &|a| {
+        format!(
+            "- src/a.rs:1: alpha {0}\n- src/a.rs:2: bravo {0}\n",
+            a.context
+        )
+    });
+    env.steps_until(&id, "both round questions", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .filter(|d| d.name == "review-code")
+            .count()
+            == 2
+    });
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    fix_noted(&mut env, &id, Some(UNNUMBERED));
+    env.steps_until(&id, "both fixers", |t, _| {
+        both(t, &|a| a.rounds[0].implementer.is_some())
+    });
+    for a in reviews(&env) {
+        let tree = env
+            .ticket(&id)
+            .lanes
+            .iter()
+            .find(|l| l.name == a.context)
+            .unwrap()
+            .worktree
+            .clone();
+        env.repo
+            .lock()
+            .unwrap()
+            .heads
+            .insert(tree, format!("fix{:05}", a.n));
+        exits(&env, &format!("{id}/review-code/{}/r1/checks", a.n), 0);
+        exits(&env, &format!("{id}/review-code/{}/r2/checks", a.n), 0);
+        let r = &a.rounds[0];
+        env.finish(
+            r.implementer.as_ref().unwrap(),
+            r.response.as_ref().unwrap(),
+            &format!(
+                "- r1/lint-1: fixed it\n- r1/lint-2: skipped {SKIP_REASON} ({})\n",
+                a.context
+            ),
+        );
+    }
+    env.steps_until(&id, "both second rounds", |t, _| {
+        both(t, &|a| launched(a, 2))
+    });
+    lint(&env, 2, 0, &|_| String::new());
+    env.steps_until(&id, "both lanes' gates", |t, _| {
+        t.pending_decisions()
+            .iter()
+            .filter(|d| d.name == "inspect")
+            .count()
+            == 2
+    });
+    for (lane, other) in [("repo", "docs"), ("docs", "repo")] {
+        let d = env
+            .pending(&id)
+            .into_iter()
+            .find(|d| d.question.starts_with(&format!("inspect ({lane}):")))
+            .unwrap();
+        let q = &d.question;
+        assert!(
+            q.contains(&format!(
+                "{SKIPPED_HEADING}\nr1/lint-2: src/a.rs:2: bravo {lane}\n  because: {SKIP_REASON} ({lane})\n\n`rerun`"
+            )),
+            "{q}"
+        );
+        assert!(!q.contains(&format!("bravo {other}")), "{q}");
+    }
+    env.inspect(&id, "proceed", None);
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "the root gate", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "signoff")
+    });
+    let q = pending_named(&env, &id, "signoff").unwrap().question;
+    assert!(!q.contains("Skipped by the fixer"), "{q}");
+}
+
 /// A skip, then failed checks: the `rerun` question names it with its
 /// reason and says it cannot send it back, also when asked again after
 /// a park; after `rerun` the new attempt's summary still lists it.
