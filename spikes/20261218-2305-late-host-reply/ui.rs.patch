@@ -1,0 +1,40 @@
+--- tests/ui.rs	2026-12-18 15:02:20
++++ a/tests/ui.rs	2026-12-18 15:07:25
+@@ -3973,11 +3973,36 @@
+     harness.state_mut().dispatch(AppAction::ShowSession(id));
+     // Long enough for what coming back animates to end, which asks for
+     // frames of its own.
+-    harness.run_steps(READ_LONG);
++    harness.run_steps(READ_LONG - 1);
++    if let Ok(ms) = std::env::var("SPIKE_PAUSE_MS") {
++        std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
++    }
++    harness.run_steps(1);
++    if std::env::var("SPIKE_CAUSES").is_ok() {
++        eprintln!("last-step delay {:?} causes {:?}", harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay, harness.ctx.repaint_causes());
++    }
++    if std::env::var("SPIKE_TRACE").is_ok() {
++        for i in 0..4 {
++            eprintln!("trace step {i}: delay {:?} causes {:?}", harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay, harness.ctx.repaint_causes());
++            harness.run_steps(1);
++        }
++    }
+     assert!(harness.state().conversations.is_reading(id));
+     let delay = |harness: &Harness<'static, SwitchboardApp>| {
+         harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+     };
++    if std::env::var("SPIKE_CAUSES").is_ok() {
++        for i in 0..3 {
++            eprintln!("after {i}: delay {:?} causes {:?}", delay(&harness), harness.ctx.repaint_causes());
++            harness.run_steps(1);
++        }
++    }
++    let quiet = Instant::now() + Duration::from_secs(10);
++    while delay(&harness) == Duration::ZERO {
++        assert!(Instant::now() < quiet, "never settled");
++        std::thread::yield_now();
++        harness.run_steps(1);
++    }
+     assert!(delay(&harness) > Duration::ZERO, "settled");
+     transcripts.release();
+     // The frames take the answer, as in the app: `poll_now` would also
