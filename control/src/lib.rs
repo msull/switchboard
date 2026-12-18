@@ -122,6 +122,27 @@ pub const NO_ANSWER: &str = "the app did not answer in time";
 /// call again while the read runs.
 pub const ARM_STILL_READING: &str = "no wait was armed yet, run the same command again";
 
+/// The Dispatch runner's proof of who it is, sent on `session.new` and
+/// `session.clone` when they name environment sets: its own record id
+/// and launch token. The app attaches sets only when `session` is the
+/// runner's record and `token` is the one its latest spawn was given.
+/// A credential: never logged, and its `Debug` leaves the token out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchProof {
+    /// The runner's record id, as text.
+    pub session: String,
+    /// The runner's launch token.
+    pub token: String,
+}
+
+impl std::fmt::Debug for LaunchProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchProof")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One request line. `body` is flattened beside `op`, so a line reads
 /// `{"op":"...","kind":"session.new",...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,6 +242,11 @@ pub enum Body {
         /// the key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch_role: Option<DispatchRole>,
+        /// The runner's proof, needed when `env_sets` is not empty: any
+        /// other request that names sets is refused whole. Not written
+        /// when `None`; an older app ignores the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<LaunchProof>,
     },
     /// A new Claude Code session whose conversation is a copy of
     /// `source`'s whole transcript, in the source's project and cwd,
@@ -243,6 +269,11 @@ pub enum Body {
         /// the key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch_role: Option<DispatchRole>,
+        /// The runner's proof, needed when `env_sets` is not empty: any
+        /// other request that names sets is refused whole. Not written
+        /// when `None`; an older app ignores the key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<LaunchProof>,
     },
     /// A standing agent: a session whose identity is the directory
     /// `<data dir>/standing/<name>/`, which holds its instructions and
@@ -519,6 +550,10 @@ pub enum Body {
     /// and the AWS method. Plain values are included; secret ones never.
     #[serde(rename = "env.sets")]
     EnvSets,
+    /// The names of the environment sets granted to the Dispatch
+    /// runner's record, for `dispatch check`. Names only.
+    #[serde(rename = "env.runner")]
+    EnvRunner,
     /// One call on a standing agent's items, from `switchboard-item` in
     /// its own pane: taken only with the session's launch token, and
     /// only for a standing agent's record. Answered `text` (an opened
@@ -632,6 +667,7 @@ impl Body {
             | Self::SessionScreen { .. }
             | Self::EnvResolve { .. }
             | Self::EnvSets
+            | Self::EnvRunner
             | Self::SessionItems { .. }
             | Self::SessionItemsRead { .. }
             | Self::StandingItems { .. } => Class::Query,
@@ -1316,6 +1352,12 @@ pub enum Reply {
     EnvSets {
         sets: Vec<EnvSetView>,
     },
+    /// The set names granted to the Dispatch runner's record, as
+    /// `env.runner` asked for them; `None` when there is no runner record.
+    EnvRunner {
+        #[serde(default)]
+        sets: Option<Vec<String>>,
+    },
     /// A command's or query's answer as text for a person or an agent
     /// to read: an opened item's key, or a list of items.
     Text {
@@ -1472,6 +1514,10 @@ mod tests {
                 env_sets: vec!["aws-dev".into()],
                 replaces: Some("s0".into()),
                 dispatch_role: Some(DispatchRole::Unattended),
+                proof: Some(LaunchProof {
+                    session: "r".into(),
+                    token: "t".into(),
+                }),
             },
             Body::SessionClone {
                 source: "s1".into(),
@@ -1480,6 +1526,7 @@ mod tests {
                 notes: "ticket".into(),
                 env_sets: vec!["aws-dev".into()],
                 dispatch_role: Some(DispatchRole::Unattended),
+                proof: None,
             },
             Body::SessionNew {
                 project: "p".into(),
@@ -1496,6 +1543,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
             Body::SpaceNew { name: "D".into() },
             Body::SetNew {
@@ -1648,6 +1696,7 @@ mod tests {
                 token: "t".into(),
             },
             Body::EnvSets,
+            Body::EnvRunner,
             Body::SessionItems {
                 session: "s".into(),
                 token: "t".into(),
@@ -1991,6 +2040,56 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_proofs_debug_leaves_the_token_out() {
+        let proof = LaunchProof {
+            session: "runner-id".into(),
+            token: "s3cret-token".into(),
+        };
+        let shown = format!("{proof:?}");
+        assert!(shown.contains("runner-id"), "{shown}");
+        assert!(!shown.contains("s3cret-token"), "{shown}");
+        let body = Body::SessionClone {
+            source: "s".into(),
+            name: "n".into(),
+            prompt: "p".into(),
+            notes: String::new(),
+            env_sets: vec!["dev".into()],
+            dispatch_role: None,
+            proof: Some(proof),
+        };
+        assert!(!format!("{body:?}").contains("s3cret-token"));
+        // No proof writes no key, so an older app reads the same line.
+        let line = Request::new(
+            "c",
+            Body::SessionClone {
+                source: "s".into(),
+                name: "n".into(),
+                prompt: "p".into(),
+                notes: String::new(),
+                env_sets: Vec::new(),
+                dispatch_role: None,
+                proof: None,
+            },
+        )
+        .to_line();
+        assert!(!line.contains("proof"), "{line}");
+    }
+
+    #[test]
+    fn an_env_runner_line_is_a_query() {
+        let req = Request::parse(r#"{"op":"q","kind":"env.runner"}"#).unwrap();
+        assert_eq!(req.body, Body::EnvRunner);
+        assert_eq!(req.body.class(), Class::Query);
+        let reply = Reply::parse(r#"{"reply":"env-runner","sets":["dev"]}"#).unwrap();
+        assert_eq!(
+            reply,
+            Reply::EnvRunner {
+                sets: Some(vec!["dev".into()])
+            }
+        );
+    }
+
+    #[test]
     fn a_host_restart_line_parses_and_is_never_replayed() {
         let req = Request::parse(r#"{"op":"h","kind":"host.restart"}"#).unwrap();
         assert_eq!(req.body, Body::HostRestart);
@@ -2093,6 +2192,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         )
         .to_line();
@@ -2233,6 +2333,10 @@ mod tests {
                     aws: Some(AwsMethod::Static),
                 }],
             },
+            Reply::EnvRunner {
+                sets: Some(vec!["dev".into()]),
+            },
+            Reply::EnvRunner { sets: None },
             Reply::Text { text: "D1".into() },
             Reply::StandingItems {
                 items: vec![ItemView {

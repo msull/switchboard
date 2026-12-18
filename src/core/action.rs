@@ -3604,6 +3604,15 @@ impl AppCore {
             })
             .collect()
     }
+
+    /// The set names granted to the Dispatch runner's record, for
+    /// `env.runner`; `None` when there is no runner record. Names only.
+    #[must_use]
+    pub fn runner_env_sets(&self) -> Option<Vec<String>> {
+        let id = self.settings.dispatch_runner?;
+        self.session(id).map(|r| r.env_sets.clone())
+    }
+
     /// The user-arranged views as loaded and changed since.
     #[must_use]
     pub fn views(&self) -> &Views {

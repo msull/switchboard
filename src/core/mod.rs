@@ -37,7 +37,7 @@ pub use action::{
     Notice, PAIRING_ATTEMPTS, PAIRING_FAILURES_MAX, PAIRING_SOURCES_MAX, PAIRING_WINDOW,
     PairingSource, PairingWindow, RULE_SCALE, RuleTally, View, clamp_scale,
 };
-pub use control::{ControlAction, ControlOutcome, GrantTarget, aws_view};
+pub use control::{ControlAction, ControlOutcome, GrantTarget, LaunchProof, aws_view};
 pub use controller::{MenuKind, RadialMenu, UiRequest};
 pub use dialog::{AUTO_MODE_DIALOG_TITLE, shows_auto_mode_dialog};
 pub use dispatch::{

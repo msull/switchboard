@@ -1,0 +1,2 @@
+Added: dispatch check warns, one line per set, when a stage names an environment set that is not granted to the Dispatch runner, and says when the runner's grants could not be read.
+Fixed: A session started over the control socket is given environment sets only by the Dispatch runner, and only sets granted to it; any other request that names sets is refused with the set and the grant command to run.

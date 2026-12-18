@@ -21,8 +21,8 @@ use switchboard::ports::control::OpLine;
 use switchboard::ports::host::{HostId, HostStatus, Liveness as HostLiveness};
 use switchboard::ports::store::Loaded;
 use switchboard_control::{
-    AwsMethod, Body, Client, EnvVarView, Launch, Liveness, OpStatus, RecordKind, Reply, Request,
-    SessionKind,
+    AwsMethod, Body, Client, EnvVarView, Launch, LaunchProof, Liveness, OpStatus, RecordKind,
+    Reply, Request, SessionKind,
 };
 
 struct Port {
@@ -142,6 +142,7 @@ fn session_new(project: &str, prompt: Option<&str>) -> Body {
         env_sets: Vec::new(),
         replaces: None,
         dispatch_role: None,
+        proof: None,
     }
 }
 
@@ -1216,8 +1217,31 @@ fn env_port() -> EnvPort {
 
 const SECRET: &str = "s3cr3t-v4lue-0042";
 
+/// The Dispatch runner started as the overview starts it; returns its
+/// record id and the token its pane was given.
+fn start_runner(env: &mut EnvPort) -> (String, String) {
+    let app = &mut env.port.app;
+    app.dispatch(AppAction::DispatchConfigured {
+        command: PathBuf::from("/usr/bin/true"),
+        data_dir: PathBuf::from("/tmp"),
+        switchboard_data_dir: PathBuf::from("/tmp"),
+    });
+    app.dispatch(AppAction::DispatchRunnerStart);
+    let runner = app
+        .core()
+        .settings()
+        .dispatch_runner
+        .expect("a runner record")
+        .0
+        .to_string();
+    (runner, last_token(&env.host))
+}
+
 /// A shell session launched through the port with the `dev` set granted
-/// to it; returns its id and the token its pane was given.
+/// to it; returns its id and the token its pane was given. Only the
+/// Dispatch runner may name sets on `session.new`, so the runner is
+/// started, granted `dev`, and its own id and token are the proof; the
+/// same request without the proof is refused whole.
 fn granted_session(env: &mut EnvPort) -> (String, String) {
     let port = &mut env.port;
     let space = made_id(
@@ -1241,6 +1265,8 @@ fn granted_session(env: &mut EnvPort) -> (String, String) {
         ),
         RecordKind::Project,
     );
+    let (runner, runner_token) = start_runner(env);
+    let port = &mut env.port;
     port.app.dispatch(AppAction::SetEnvSetup { open: true });
     for (op, body) in [
         (
@@ -1263,42 +1289,59 @@ fn granted_session(env: &mut EnvPort) -> (String, String) {
                 value: SECRET.into(),
             },
         ),
+        (
+            "gr",
+            Body::EnvGrant {
+                project: None,
+                session: None,
+                runner: true,
+                set: "dev".into(),
+                remove: false,
+            },
+        ),
     ] {
         let reply = call(port, Request::new(op, body));
         assert!(matches!(reply, Reply::Persisted { .. }), "{op}: {reply:?}");
     }
+    let new = |proof: Option<LaunchProof>| Body::SessionNew {
+        project: project.clone(),
+        name: "shell".into(),
+        session_kind: SessionKind::Shell,
+        cwd: PathBuf::from("/tmp"),
+        launch: Launch::Shell,
+        prompt: None,
+        notes: String::new(),
+        env: std::collections::BTreeMap::new(),
+        env_sets: vec!["dev".into()],
+        replaces: None,
+        dispatch_role: None,
+        proof,
+    };
+    let sessions = port.app.core().all_sessions_sorted().len();
+    let refused = call(port, Request::new("se0", new(None)));
+    let Reply::Failed { reason } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        reason.contains("environment set dev") && reason.contains("grant --session"),
+        "{reason}"
+    );
+    assert_eq!(port.app.core().all_sessions_sorted().len(), sessions);
     let reply = call(
         port,
         Request::new(
             "se",
-            Body::SessionNew {
-                project,
-                name: "shell".into(),
-                session_kind: SessionKind::Shell,
-                cwd: PathBuf::from("/tmp"),
-                launch: Launch::Shell,
-                prompt: None,
-                notes: String::new(),
-                env: std::collections::BTreeMap::new(),
-                env_sets: vec!["dev".into()],
-                replaces: None,
-                dispatch_role: None,
-            },
+            new(Some(LaunchProof {
+                session: runner,
+                token: runner_token.clone(),
+            })),
         ),
     );
     let session = made_id(&reply, RecordKind::Session);
-    let token = env
-        .host
-        .state()
-        .spawned
-        .last()
-        .and_then(|s| {
-            s.env
-                .iter()
-                .find(|(k, _)| k == "SWITCHBOARD_RECORD_TOKEN")
-                .map(|(_, v)| v.clone())
-        })
-        .expect("the pane's token");
+    let token = last_token(&env.host);
+    // Nothing the app logs holds the runner's token.
+    let log = std::fs::read_to_string(env.log_dir.path().join("operations.log")).unwrap();
+    assert!(!log.contains(&runner_token), "{log}");
     (session, token)
 }
 
@@ -1387,6 +1430,30 @@ fn env_resolve_answers_only_the_token_holder_and_nothing_keeps_a_value() {
         env.port.app.core().settings()
     );
     assert!(!kept.contains(SECRET) && !kept.contains(&token));
+}
+
+/// `env.runner` answers the runner record's granted set names, and
+/// nothing with no runner record: never a value or a variable name.
+#[test]
+fn env_runner_answers_the_runners_set_names_only() {
+    let mut env = env_port();
+    assert_eq!(
+        call(&mut env.port, Request::new("q0", Body::EnvRunner)),
+        Reply::EnvRunner { sets: None }
+    );
+    granted_session(&mut env);
+    let reply = call(&mut env.port, Request::new("q1", Body::EnvRunner));
+    assert_eq!(
+        reply,
+        Reply::EnvRunner {
+            sets: Some(vec!["dev".into()])
+        }
+    );
+    let text = format!("{reply:?}");
+    assert!(
+        !text.contains("REGION") && !text.contains("us-east-1") && !text.contains(SECRET),
+        "{text}"
+    );
 }
 
 #[test]

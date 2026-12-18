@@ -23,6 +23,28 @@ use super::{
 };
 use crate::ports::host::Liveness;
 
+/// The Dispatch runner's proof of who it is, as `session.new` and
+/// `session.clone` carry it (`wire::LaunchProof`): the record id as the
+/// wire gave it, unparsed, so a bad one is refused with the set named
+/// rather than as a malformed request. Its `Debug` leaves the token out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchProof {
+    /// The runner's record id as text, as the wire gave it. A second type
+    /// rather than `wire::LaunchProof` because the core does not depend on
+    /// the wire crate.
+    pub session: String,
+    /// The runner's launch token.
+    pub token: String,
+}
+
+impl std::fmt::Debug for LaunchProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchProof")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One command from the control port. Payloads are the core's own ids;
 /// the app parses the wire's strings into them.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +73,8 @@ pub enum ControlAction {
         replaces: Option<RecordId>,
         /// What Dispatch says the session is for (`SessionRecord::dispatch_role`).
         dispatch_role: Option<DispatchRole>,
+        /// The runner's proof; without it, `env_sets` must be empty.
+        proof: Option<LaunchProof>,
     },
     /// A Claude Code session cloned from `source`'s whole transcript,
     /// launched with `prompt`.
@@ -63,6 +87,8 @@ pub enum ControlAction {
         env_sets: Vec<String>,
         /// The clone's own mark, never the source's.
         dispatch_role: Option<DispatchRole>,
+        /// The runner's proof; without it, `env_sets` must be empty.
+        proof: Option<LaunchProof>,
     },
     SendInput {
         id: RecordId,
@@ -345,7 +371,12 @@ impl AppCore {
                 env_sets,
                 replaces,
                 dispatch_role,
+                proof,
             } => {
+                if let Some(text) = self.launch_sets_refused(&env_sets, proof.as_ref()) {
+                    self.error(text);
+                    return Vec::new();
+                }
                 if let Some(text) = self.host_unavailable("start", &name) {
                     self.error(text);
                     return Vec::new();
@@ -375,7 +406,12 @@ impl AppCore {
                 notes,
                 env_sets,
                 dispatch_role,
+                proof,
             } => {
+                if let Some(text) = self.launch_sets_refused(&env_sets, proof.as_ref()) {
+                    self.error(text);
+                    return Vec::new();
+                }
                 if let Some(text) = self.host_unavailable("start", &name) {
                     self.error(text);
                     return Vec::new();
@@ -690,6 +726,48 @@ impl AppCore {
             self.error(ENV_SETUP_LOCKED);
         }
         open
+    }
+
+    /// Why a `session.new` or `session.clone` naming `sets` is refused,
+    /// or `None` when it may go ahead: no sets at all, or the Dispatch
+    /// runner's record proven by its launch token and every set stored
+    /// and granted to that record. The setup window is not asked for,
+    /// since Dispatch launches unattended; the owner's approval is the
+    /// runner grant they already made. Checked before anything is made,
+    /// so a refusal leaves nothing half-applied.
+    fn launch_sets_refused(&self, sets: &[String], proof: Option<&LaunchProof>) -> Option<String> {
+        let first = sets.first()?;
+        let runner = self.settings.dispatch_runner;
+        let not_runner = |set: &str, why: Option<String>| {
+            let why = why.map_or_else(String::new, |w| format!(" ({w})"));
+            format!(
+                "environment set {set} was not attached: only the Dispatch runner may start a \
+                 session with environment sets{why}. Start the session without it, then, in the \
+                 setup window, run: switchboard-env grant --session <session id> {set}"
+            )
+        };
+        // The id stays text: a malformed one is refused with the set named,
+        // and comparing strings avoids parsing it first.
+        let Some((proof, runner)) = proof
+            .zip(runner)
+            .filter(|(p, r)| r.0.to_string() == p.session)
+        else {
+            return Some(not_runner(first, None));
+        };
+        if let Err(why) = self.check_token(runner, &proof.token) {
+            return Some(not_runner(first, Some(why)));
+        }
+        let granted = self.session(runner).map_or(&[][..], |r| &r.env_sets[..]);
+        sets.iter()
+            .find(|set| {
+                !self.settings.env_sets.iter().any(|s| s.name == **set) || !granted.contains(set)
+            })
+            .map(|set| {
+                format!(
+                    "environment set {set} was not attached: it is not granted to the Dispatch \
+                     runner. In the setup window, run: switchboard-env grant --runner {set}"
+                )
+            })
     }
 
     fn env_set_upsert(
@@ -1429,6 +1507,13 @@ fn parse_id(kind: &str, text: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(text).map_err(|_| format!("{kind} id {text:?} is not a uuid"))
 }
 
+fn launch_proof(p: wire::LaunchProof) -> LaunchProof {
+    LaunchProof {
+        session: p.session,
+        token: p.token,
+    }
+}
+
 fn dispatch_role(role: wire::DispatchRole) -> DispatchRole {
     match role {
         wire::DispatchRole::Unattended => DispatchRole::Unattended,
@@ -1547,6 +1632,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 env_sets,
                 replaces,
                 dispatch_role: role,
+                proof,
             } => Self::NewSession {
                 project: project(&p)?,
                 name,
@@ -1559,6 +1645,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 env_sets,
                 replaces: replaces.as_deref().map(session).transpose()?,
                 dispatch_role: role.map(dispatch_role),
+                proof: proof.map(launch_proof),
             },
             wire::Body::SessionClone {
                 source: s,
@@ -1567,6 +1654,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 notes,
                 env_sets,
                 dispatch_role: role,
+                proof,
             } => Self::CloneSession {
                 source: session(&s)?,
                 name,
@@ -1574,6 +1662,7 @@ impl TryFrom<wire::Body> for ControlAction {
                 notes,
                 env_sets,
                 dispatch_role: role.map(dispatch_role),
+                proof: proof.map(launch_proof),
             },
             wire::Body::SessionSend { session: s, text } => Self::SendInput {
                 id: session(&s)?,

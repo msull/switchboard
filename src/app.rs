@@ -5545,6 +5545,7 @@ impl SwitchboardApp {
             replaces: None,
             // A device cannot mark a session as Dispatch's.
             dispatch_role: None,
+            proof: None,
         };
         let reply = self.serve(&wire::Request::new(op, body));
         if let wire::Reply::Failed { reason } = &reply
@@ -6228,6 +6229,7 @@ impl SwitchboardApp {
             })
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per query
     fn answer(&self, body: &wire::Body) -> wire::Reply {
         let now = SystemTime::now();
         let core = &self.core;
@@ -6312,6 +6314,9 @@ impl SwitchboardApp {
             },
             wire::Body::EnvSets => wire::Reply::EnvSets {
                 sets: core.env_set_views(),
+            },
+            wire::Body::EnvRunner => wire::Reply::EnvRunner {
+                sets: core.runner_env_sets(),
             },
             wire::Body::SessionItems {
                 session,
@@ -7216,6 +7221,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
@@ -7470,6 +7476,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         });
         let svc = app.core.workspace(pid).unwrap().sessions[1].id;
@@ -7653,6 +7660,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         });
         let second = app
@@ -7732,6 +7740,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
@@ -7786,6 +7795,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;
@@ -7875,6 +7885,7 @@ mod tests {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         });
         let id = app.core.workspace(pid).unwrap().sessions[0].id;

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
-use crate::pipeline::{Pipeline, Report, Source};
+use crate::pipeline::{Pipeline, Report, Source, env_sets};
 use crate::store::DataDir;
 
 /// One file to check, and the project it is stored under when it was
@@ -97,6 +97,110 @@ pub fn check_file(target: &Target, text: &str) -> Report {
         }
         errors
     })
+}
+
+/// Each environment set the pipeline in `text` names, once, with the
+/// first stage that names it: a set on an operator a stage runs (its
+/// `operator`, `review`, `reviewers` and `implementer`, and the policy's
+/// `rebaser` and `fixer`), or on the stage itself, a command gate's
+/// included. These are the sets the runner asks Switchboard to attach,
+/// which it attaches only when they are granted to the runner. A file
+/// that does not parse names none; its report already says why.
+#[must_use]
+pub fn named_sets(text: &str) -> Vec<(String, String)> {
+    let Ok(p) = toml::from_str::<Pipeline>(text) else {
+        return Vec::new();
+    };
+    let mut named: Vec<(String, String)> = Vec::new();
+    for stage in &p.stages {
+        let operators = stage
+            .operator
+            .iter()
+            .chain(&stage.review)
+            .chain(&stage.reviewers)
+            .chain(&stage.implementer)
+            .chain(&p.policy.rebaser)
+            .chain(&p.policy.fixer);
+        let sets = operators
+            .flat_map(|o| env_sets(p.operators.get(o), Some(stage)))
+            .chain(env_sets(None, Some(stage)));
+        for set in sets {
+            if !named.iter().any(|(s, _)| *s == set) {
+                named.push((set, stage.name.clone()));
+            }
+        }
+    }
+    named
+}
+
+/// The warnings for `named` (from [`named_sets`]) against the runner's
+/// grants: one line per set not granted, or, when the grants could not
+/// be learned, one line saying the sets were not checked. Never a guess.
+/// `grants` is asked only when the file names a set.
+pub fn grant_warnings(
+    named: &[(String, String)],
+    grants: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Vec<String> {
+    if named.is_empty() {
+        return Vec::new();
+    }
+    match grants() {
+        Ok(granted) => named
+            .iter()
+            .filter(|(set, _)| !granted.contains(set))
+            .map(|(set, stage)| {
+                format!(
+                    "environment set {set} is named by stage {stage} but is not granted to the \
+                     Dispatch runner; in the setup window run: switchboard-env grant --runner {set}"
+                )
+            })
+            .collect(),
+        Err(why) => vec![format!(
+            "the runner's environment grants could not be read ({why}), so this \
+             pipeline's sets were not checked"
+        )],
+    }
+}
+
+/// The set names granted to the Dispatch runner, asked of Switchboard
+/// with `env.runner`; the error says why they could not be learned (no
+/// socket, no runner record, or an app too old to answer).
+pub fn runner_grants(port: &mut dyn crate::port::Port) -> Result<Vec<String>, String> {
+    let request = switchboard_control::Request::new(
+        switchboard_control::op_id("dispatch-check"),
+        switchboard_control::Body::EnvRunner,
+    );
+    match port.call(&request) {
+        Ok(switchboard_control::Reply::EnvRunner { sets: Some(sets) }) => Ok(sets),
+        Ok(switchboard_control::Reply::EnvRunner { sets: None }) => {
+            Err("Switchboard has no Dispatch runner record".into())
+        }
+        Ok(switchboard_control::Reply::Failed { reason }) => Err(format!("Switchboard: {reason}")),
+        Ok(other) => Err(format!("Switchboard answered {}", reply_kind(&other))),
+        Err(e) => Err(format!("the control socket: {e}")),
+    }
+}
+
+fn reply_kind(reply: &switchboard_control::Reply) -> String {
+    serde_json::to_value(reply)
+        .ok()
+        .and_then(|v| v.get("reply")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `check_path`'s report plus [`grant_warnings`] for the file's sets.
+#[must_use]
+pub fn check_path_with_grants(
+    target: &Target,
+    grants: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Report {
+    let mut report = check_path(target);
+    if let Ok(text) = std::fs::read_to_string(&target.path) {
+        report
+            .warnings
+            .extend(grant_warnings(&named_sets(&text), grants));
+    }
+    report
 }
 
 /// A source's `kind` as the file spells it.
@@ -308,6 +412,97 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 3, "only {checked} examples found");
+    }
+
+    /// `file` with an agent stage whose operator names `dev` and a
+    /// command gate stage that names `prod`.
+    fn with_sets() -> String {
+        format!(
+            "{}\n[operators.worker]\nkind = \"claude\"\nenv = [\"dev\"]\n\n\
+             [[stages]]\nname = \"build\"\noperator = \"worker\"\nprompt = \"go\"\n\n\
+             [[stages]]\nname = \"deploy\"\nenv = [\"prod\"]\n\
+             gate = {{ kind = \"command\", argv = [\"make\", \"deploy\"], in = \"root\" }}\n",
+            file("Orchard", GITHUB)
+        )
+    }
+
+    #[test]
+    fn a_set_the_runner_is_not_granted_is_one_warning_naming_the_grant() {
+        let named = named_sets(&with_sets());
+        assert_eq!(
+            named,
+            [
+                ("dev".to_owned(), "build".to_owned()),
+                ("prod".to_owned(), "deploy".to_owned())
+            ]
+        );
+        assert_eq!(
+            grant_warnings(&named, || Ok(vec!["dev".into()])),
+            [
+                "environment set prod is named by stage deploy but is not granted to the \
+                 Dispatch runner; in the setup window run: switchboard-env grant --runner prod"
+            ]
+        );
+        assert_eq!(
+            grant_warnings(&named, || Ok(vec!["prod".into(), "dev".into()])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            grant_warnings(&named, || Err("there is no Dispatch runner record".into())),
+            [
+                "the runner's environment grants could not be read (there is no Dispatch \
+                 runner record), so this pipeline's sets were not checked"
+            ]
+        );
+        // The file's own report has no error, so the exit code is untouched.
+        assert_eq!(
+            check_file(&at("Orchard.toml"), &with_sets()).errors,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Answers every request with the one reply it holds.
+    struct Answers(std::io::Result<switchboard_control::Reply>);
+    impl crate::port::Port for Answers {
+        fn call(
+            &mut self,
+            request: &switchboard_control::Request,
+        ) -> std::io::Result<switchboard_control::Reply> {
+            assert_eq!(request.body, switchboard_control::Body::EnvRunner);
+            match &self.0 {
+                Ok(reply) => Ok(reply.clone()),
+                Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            }
+        }
+    }
+
+    #[test]
+    fn the_runners_grants_are_read_or_the_reason_is_given() {
+        use switchboard_control::Reply;
+        let ask = |reply| runner_grants(&mut Answers(reply));
+        assert_eq!(
+            ask(Ok(Reply::EnvRunner {
+                sets: Some(vec!["dev".into()])
+            })),
+            Ok(vec!["dev".to_owned()])
+        );
+        assert_eq!(
+            ask(Ok(Reply::EnvRunner { sets: None })),
+            Err("Switchboard has no Dispatch runner record".to_owned())
+        );
+        // An older app does not know the query and says so.
+        let old = ask(Ok(Reply::failed("unknown variant `env.runner`")));
+        assert!(old.unwrap_err().contains("env.runner"));
+        let down = ask(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(down.unwrap_err().starts_with("the control socket"));
+    }
+
+    #[test]
+    fn a_pipeline_naming_no_sets_asks_nothing() {
+        let named = named_sets(&file("Orchard", GITHUB));
+        assert!(named.is_empty());
+        let warnings = grant_warnings(&named, || panic!("the grants were asked for"));
+        assert!(warnings.is_empty());
     }
 
     #[test]

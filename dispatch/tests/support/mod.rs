@@ -353,6 +353,7 @@ impl FakeSwitchboard {
                 notes,
                 env_sets: _,
                 dispatch_role,
+                proof: _,
             } => {
                 let Some(src) = self.sessions.iter().find(|s| &s.id == source).cloned() else {
                     return Reply::failed("no such session");

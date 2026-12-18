@@ -335,6 +335,7 @@ fn new_command(port: &mut Port, project: &str, name: &str) -> String {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ),
     );
@@ -557,6 +558,7 @@ fn seed(port: &mut Port, notes: &str) -> (String, String, String) {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ),
     );
@@ -584,6 +586,7 @@ fn add_session(port: &mut Port, project: &str, name: &str, kind: SessionKind) ->
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ),
     );
@@ -3108,6 +3111,7 @@ fn session_under_op(port: &mut Port, op: &str, project: &str, name: &str) -> Str
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ),
     );
@@ -3841,6 +3845,7 @@ fn an_overflowed_subscriber_is_told_to_resync_and_closed_while_another_keeps_up(
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             })
             .unwrap(),
         });
@@ -4017,6 +4022,7 @@ fn the_fingerprint_pass_over_three_hundred_sessions_is_measured() {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             })
             .unwrap(),
         });
@@ -4223,6 +4229,7 @@ fn the_watch_set_is_capped_and_a_read_of_an_evicted_key_puts_it_back() {
                     env_sets: Vec::new(),
                     replaces: None,
                     dispatch_role: None,
+                    proof: None,
                 },
             ),
         );
@@ -4749,6 +4756,7 @@ fn a_conversation_pages_by_turn_and_its_last_response_shares_the_revision() {
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ),
     );
@@ -6219,6 +6227,7 @@ fn port_with_ticket_texts(checks: String, probe: String, body: String) -> (Port,
                 env_sets: Vec::new(),
                 replaces: None,
                 dispatch_role: None,
+                proof: None,
             },
         ),
     );

@@ -1168,6 +1168,17 @@ nothing. A take's refusal of a worktree root a shell would split
 depends on the host and is left to the take. A supervisor may check
 its own project by name, never a path.
 
+When a file names environment sets (on an operator a stage runs, the
+policy's rebaser and fixer included, or on a stage, a command gate's
+included), `dispatch check` asks Switchboard which are granted to the
+runner (`env.runner`) and warns, once per set, of each that is not,
+with the `switchboard-env grant --runner <set>` to run in the setup
+window: Switchboard refuses a launch naming a set the runner lacks.
+When the grants cannot be read (no socket, no runner record, or an
+older app), one warning says the sets were not checked. These are
+warnings, so the exit code is unchanged; a file naming no sets asks
+nothing.
+
 ```toml
 version = 1
 
@@ -1368,7 +1379,11 @@ one sentence to the prompt: commands that need credentials run through
 `<path>/switchboard-env exec -- <command>`, the `switchboard-env` beside
 the `dispatch` executable (in the app bundle, `Contents/MacOS`). With
 none there, the attempt fails with "switchboard-env not found beside
-dispatch". Validation refuses `env` on an operator that is not
+dispatch". Switchboard attaches a launch's sets only when they are
+granted to the runner itself (`switchboard-env grant --runner <set>`)
+and the request carries the runner's proof (see the wire list); any
+other launch naming sets is refused, and `dispatch check` warns of a
+set the runner lacks. Validation refuses `env` on an operator that is not
 `claude` (Codex's sandbox may not reach Switchboard's socket), on an
 agent stage whose operator is not `claude`, on a workflow stage, and on
 a gate-only stage without a command gate. A set that does not exist is
@@ -3392,13 +3407,14 @@ Commands:
   `project.rename {project, name}`; `project.root {project, root}` (the
   tree moved)
 - `session.new {project, kind, cwd, launch, prompt?, notes,
-  dispatch_role?}` →
+  env_sets?, dispatch_role?, proof?}` →
   `session`; `session.send {session, text}`; `session.kill`;
   `session.remove`; `session.notes {session, text}`;
   `session.waiting {session, on: bool, reason}`;
   `session.trust {session}` (Claude Code's folder trust question,
   reported on the session view as `trust_question`, answered yes);
-  `session.clone {source, name, prompt, notes, dispatch_role?}` →
+  `session.clone {source, name, prompt, notes, env_sets?,
+  dispatch_role?, proof?}` →
   `session`: a Claude
   Code session whose conversation is a copy of `source`'s whole
   transcript, in its project and cwd, launched with `prompt`; the
@@ -3407,6 +3423,14 @@ Commands:
   conversation resumed from its handle with no terminal opened, a
   running pane left alone, and a session with no handle or one marked
   not resumable refused rather than launched fresh
+- `proof {session, token}` on `session.new` and `session.clone` is the
+  runner's own record id and launch token, which `Runner::call` adds
+  to a request that names `env_sets` as it goes out, so no ledger entry
+  holds it. Switchboard attaches sets only with a proof for its
+  `Dispatch runner` record and only sets granted to that record; any
+  other request naming sets is refused whole, naming the set and the
+  `switchboard-env grant` to run. A runner with no record sends no
+  proof, and its launches with sets are refused.
 - `dispatch_role` (`unattended` or `attended`) on those three marks the
   session made, or the run's planner, for Switchboard's Recent sessions
   filters (design.md, "Rule sets"); a clone takes the request's mark,
@@ -3494,6 +3518,9 @@ Queries:
   `dispatch tail` reads as "update the app"
 - `file.stat {path}` (the round-file probe, for a path under
   Dispatch's own directory)
+- `env.runner` → `env-runner {sets}`: the names of the environment sets
+  granted to the `Dispatch runner` record, `null` with no runner record;
+  names only, for `dispatch check`
 
 Every command from the port is quiet: it takes an explicit `space` or
 `project`, never changes what the window shows (the core's "select the
@@ -4174,6 +4201,9 @@ can carry its own question:
 | Two independent mistakes | Both reported; `parse` still reports the first (`check_reports_independent_mistakes_that_parse_stops_at_the_first_of`) |
 | A stage that fails, or a stage name repeated | Reported once; the stages after it are not blamed for what it writes (`a_failed_or_repeated_stage_is_reported_once_and_not_again_by_later_stages`) |
 | Every file in `pipelines/examples/` | No error and no warning (`every_example_in_pipelines_examples_checks_clean`) |
+| A pipeline naming `dev` on an agent stage and `prod` on a command gate, the runner granted `dev` | One warning for `prod` with `switchboard-env grant --runner prod`, none for `dev`, no error (`a_set_the_runner_is_not_granted_is_one_warning_naming_the_grant`) |
+| The runner's grants cannot be read | One warning saying the sets were not checked (same test, `the_runners_grants_are_read_or_the_reason_is_given`) |
+| A pipeline naming no sets | Nothing asked, nothing added (`a_pipeline_naming_no_sets_asks_nothing`) |
 
 A ticket typed in (`dispatch take <project> --title ...` on a manual
 pipeline, see "Tickets typed in"):

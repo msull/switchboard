@@ -267,8 +267,16 @@ never run anything on its own.
   port's key and tokens never reach a record or a log.
   The writes (`env.set.upsert`, `env.secret.store`, `env.grant`) are
   accepted only inside a five-minute setup window the owner opens from
-  the app's Settings window. How a new session is given sets is tracked
-  separately. What a
+  the app's Settings window. A session is given sets over the control
+  socket only by the Dispatch runner, which proves itself on
+  `session.new` and `session.clone` with its record id and launch
+  token, and only sets already granted to the runner; any other
+  request naming sets is refused whole, with the set and the grant
+  command in the error. The proof stops a socket client that holds no
+  runner credentials; it does not stop a same-user process that obtains
+  the runner's environment and presents its token with the runner's
+  record id (spike `20261217-2336-token-scrub`: a non-platform
+  process's environment is visible to the same user). What a
   child prints reaches the agent's tool result and the provider's
   transcript: the owner accepts that by granting a set. Scrollback can
   contain secrets that a process printed; it is stored privately, capped,
@@ -3071,6 +3079,19 @@ both give an AWS method are an error naming both. Schema v12.
   The port's clone takes the sets Dispatch names, the planner clone gets
   none, and the user's own clone keeps the source's (it continues the
   same conversation, as it keeps `env`); all three start with no hash.
+- **Port launches with sets.** `session.new` and `session.clone` attach
+  `env_sets` only with a `proof` (`LaunchProof { session, token }`)
+  naming `Settings::dispatch_runner` and the token its latest spawn was
+  given, and only sets stored and granted to that record. The setup
+  window is not asked for, since Dispatch launches unattended; the
+  owner's approval is the `switchboard-env grant --runner` already
+  made. A request without the proof, or with a set the runner lacks, is
+  refused before any record is made, naming the set and the grant to
+  run (`--session` afterwards for a session started without it,
+  `--runner` for a set the runner lacks). Dispatch adds the proof in
+  `Runner::call` on the way out, so no ledger entry holds the token; a
+  request naming no sets needs none. `env.runner` answers the runner
+  record's granted set names, for `dispatch check`.
 - **Setup** is `switchboard-env set create|var|secret|aws`, `grant` and
   `revoke`, accepted only within `ENV_SETUP_WINDOW` of the settings
   menu's Unlock environment setup (transient, closed by `Tick` and by a
@@ -3107,10 +3128,15 @@ Known gaps:
   `control.sock`.
 - `env.resolve` writes no audit line.
 - A pane launched before tokens cannot resolve until it is relaunched.
-- A runner started outside Switchboard fails every `env` gate.
+- A runner started outside Switchboard fails every `env` gate, and its
+  launches with sets are refused.
+- The runner's proof stops a socket client without runner credentials,
+  not a same-user process that obtains the runner's environment and
+  presents its token with the runner's record id.
 - The runner's grants serve every `env` gate it runs; a stage's `env`
   names on a gate are not consulted.
-- An older app drops `env_sets` from `session.new` silently.
+- An older app drops `env_sets` from `session.new` silently, and
+  ignores the `proof`.
 - An aws-vault prompt cannot be answered from an agent's Bash tool.
 - Scrollback holds whatever a child prints.
 
