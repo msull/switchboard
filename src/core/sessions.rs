@@ -1020,6 +1020,7 @@ impl AppCore {
                     cwd: record.cwd.clone(),
                     command: Some(launch.argv),
                     env: env_with_record_id(launch.env, id),
+                    hidden: Vec::new(),
                     scrollback: None,
                 };
                 out.push(Effect::Spawn { id, spec });

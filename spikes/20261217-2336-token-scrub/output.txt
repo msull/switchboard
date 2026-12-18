@@ -1,0 +1,91 @@
+$ python3 -I run.py /opt/homebrew/bin/tmux   # then the 3.2 build
+######
+version: tmux 3.8
+legend: T token, S secret, P plain variable, - none
+
+== 1. same stdin script: what is where
+spawn rc/out: (0, '')
+pane process: TSP  its child: TSP
+show-environment -t s: P
+show-environment -h -t s: -
+show-environment -g: -
+pane_start_command: -
+format #{VAR}: P
+show-messages: TSP
+removed entries listed as: ['-A_SECRET', '-SSH_AGENT_PID', '-SSH_ASKPASS', '-SSH_AUTH_SOCK', '-SSH_CONNECTION', '-SWITCHBOARD_RECORD_TOKEN']
+window opened by hand afterwards: P
+
+== 2. race: 8 threads poll while 100 sessions are created
+same script: polls 4957, saw session 2955, saw a value 0
+separate commands: polls 6525, saw session 4420, saw a value 1606
+
+== 3. plain shell session (no command)
+login shell sees: TSP | show-environment: P
+
+== 4. a session already running is cleaned afterwards
+before: TSP
+after: P
+child started after the removal sees: TSP
+show-messages still has: TSP
+after set -s message-limit 0: -
+
+== 5. the server message log
+limit 0 set first in the same script: show-messages - | pane: TSP
+default limit: show-messages TSP
+new-session -d -e SWITCHBOARD_RECORD_TOKEN=tok-MARK-1111 -e A_SECRET=sec-MARK-2222 -e A_PLAIN=plain-MARK-3333 -s s "sh -c 'env | grep MARK > /private/
+read by a process in another pane: TSP
+
+-- race on the log: 4 threads attach and read while 50 sessions are created with limit 0 in the script
+reads 235, saw a value 0
+
+== 6. -u instead of -r when the server's global environment has the name
+-u: new window sees TP; show-environment -g T
+-r: new window sees P; show-environment -g T
+
+== 7. a hook set beforehand by any client of the socket
+hook read: TSP
+######
+version: tmux 3.2
+legend: T token, S secret, P plain variable, - none
+
+== 1. same stdin script: what is where
+spawn rc/out: (0, '')
+pane process: TSP  its child: TSP
+show-environment -t s: P
+show-environment -h -t s: -
+show-environment -g: -
+pane_start_command: -
+format #{VAR}: P
+show-messages: TSP
+removed entries listed as: ['-A_SECRET', '-SSH_AGENT_PID', '-SSH_ASKPASS', '-SSH_AUTH_SOCK', '-SSH_CONNECTION', '-SWITCHBOARD_RECORD_TOKEN']
+window opened by hand afterwards: P
+
+== 2. race: 8 threads poll while 100 sessions are created
+same script: polls 4878, saw session 2821, saw a value 0
+separate commands: polls 6380, saw session 4199, saw a value 1415
+
+== 3. plain shell session (no command)
+login shell sees: TSP | show-environment: P
+
+== 4. a session already running is cleaned afterwards
+before: TSP
+after: P
+child started after the removal sees: TSP
+show-messages still has: TSP
+after set -s message-limit 0: -
+
+== 5. the server message log
+limit 0 set first in the same script: show-messages - | pane: TSP
+default limit: show-messages TSP
+new-session -d -e SWITCHBOARD_RECORD_TOKEN=tok-MARK-1111 -e A_SECRET=sec-MARK-2222 -e A_PLAIN=plain-MARK-3333 -s s "sh -c 'env | grep MARK > /private/
+read by a process in another pane: TSP
+
+-- race on the log: 4 threads attach and read while 50 sessions are created with limit 0 in the script
+reads 225, saw a value 0
+
+== 6. -u instead of -r when the server's global environment has the name
+-u: new window sees TP; show-environment -g T
+-r: new window sees P; show-environment -g T
+
+== 7. a hook set beforehand by any client of the socket
+hook read: TSP

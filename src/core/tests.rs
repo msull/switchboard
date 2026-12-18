@@ -1596,6 +1596,63 @@ fn only_the_first_host_poll_reconciles() {
     assert!(spawns(&again).is_empty());
 }
 
+/// Sessions an older build spawned are cleaned once, at the first host
+/// list: the listed ones, dead panes too, ahead of any autostart spawn.
+#[test]
+fn the_first_host_poll_hides_the_env_of_listed_sessions() {
+    let p = project("p");
+    let pid = p.id;
+    let mut w = Workspace::new(p);
+    let live = record(pid, SessionKind::Shell, 0);
+    let dead = record(pid, SessionKind::Shell, 1);
+    let unlisted = record(pid, SessionKind::Shell, 2);
+    let mut svc = record(pid, SessionKind::Service, 3);
+    svc.autostart = true;
+    let (live_id, dead_id, unlisted_id) = (live.id, dead.id, unlisted.id);
+    w.sessions.extend([live, dead, unlisted, svc]);
+    let (mut core, first) = loaded(vec![w], vec![running(live_id), exited(dead_id, Some(0))]);
+    let hides: Vec<(usize, &Vec<RecordId>)> = first
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            Effect::HideHostEnv { ids } => Some((i, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hides.len(), 1, "{first:?}");
+    let (at, ids) = hides[0];
+    assert_eq!(ids, &vec![live_id, dead_id]);
+    assert!(!ids.contains(&unlisted_id));
+    let spawn_at = first
+        .iter()
+        .position(|e| matches!(e, Effect::Spawn { .. }))
+        .expect("the autostart spawn");
+    assert!(at < spawn_at, "{first:?}");
+
+    let again = core.dispatch(AppAction::HostListed(vec![running(live_id)]), Clock::at(3));
+    assert!(
+        !again
+            .iter()
+            .any(|e| matches!(e, Effect::HideHostEnv { .. })),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn nothing_listed_means_nothing_to_hide() {
+    let p = project("p");
+    let pid = p.id;
+    let mut w = Workspace::new(p);
+    w.sessions.push(record(pid, SessionKind::Shell, 0));
+    let (_, effects) = loaded(vec![w], vec![]);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::HideHostEnv { .. })),
+        "{effects:?}"
+    );
+}
+
 #[test]
 fn host_poll_records_exit_code_once() {
     let (mut core, _, ids) = with_records(&[SessionKind::Shell], |s| Some(running(s.id)));
