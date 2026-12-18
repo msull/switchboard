@@ -62,6 +62,18 @@ use crate::core::{
 pub use dialogs::{AddProjectDraft, NewSessionDraft};
 pub use session::EmbeddedTerminal;
 
+/// Names one window: its surface and, for a session's own window, that
+/// session. A terminal claim carries it because egui can run a window's
+/// callback again within a frame, and that second pass must draw the
+/// terminal too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowId {
+    /// The window's surface.
+    pub surface: Surface,
+    /// The session the window belongs to, `None` for the main window.
+    pub popout: Option<RecordId>,
+}
+
 /// The window a frame is drawing into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Surface {
@@ -335,9 +347,10 @@ pub struct UiState {
     /// Embedded terminals, only for the panes drawn last frame: a
     /// session's own, or the agent at work on a review page.
     pub terminals: HashMap<RecordId, EmbeddedTerminal>,
-    /// The terminals drawn this frame; the rest are dropped at the next
-    /// frame's start, which detaches their tmux client.
-    pub terminals_drawn: HashSet<RecordId>,
+    /// The terminals drawn this frame, each with the window that drew it
+    /// (see [`UiState::claim_terminal`]); the rest are dropped at the
+    /// next frame's start, which detaches their tmux client.
+    pub terminals_drawn: HashMap<RecordId, WindowId>,
     /// Session windows the core asked to raise; `logic` brings them to
     /// the front, even while the main window is hidden.
     pub focus_windows: Vec<RecordId>,
@@ -406,6 +419,18 @@ pub struct UiState {
 impl UiState {
     pub(crate) fn open_schedules(&mut self) {
         self.schedules = Some(schedules::Board::default());
+    }
+
+    /// Take `record`'s terminal for the window being drawn; `false` when
+    /// another window drew it first this frame. There is one terminal per
+    /// record and every draw resizes it, so two windows would fight over
+    /// its size.
+    fn claim_terminal(&mut self, record: RecordId) -> bool {
+        let window = WindowId {
+            surface: self.surface,
+            popout: self.in_popout,
+        };
+        *self.terminals_drawn.entry(record).or_insert(window) == window
     }
 }
 
@@ -516,7 +541,7 @@ impl Default for UiState {
             preferences: None,
             voice_draft: None,
             next_terminal_id: 0,
-            terminals_drawn: HashSet::new(),
+            terminals_drawn: HashMap::new(),
             focus_windows: Vec::new(),
             in_popout: None,
             conversation_was: HashMap::new(),
@@ -633,7 +658,7 @@ fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     // Keyed on what was drawn rather than on the view, because a review
     // page and a command page draw panes of their own.
     let drawn = std::mem::take(&mut cx.state.terminals_drawn);
-    cx.state.terminals.retain(|id, _| drawn.contains(id));
+    cx.state.terminals.retain(|id, _| drawn.contains_key(id));
 
     // The rail's surface fill is the only edge between the columns.
     let palette = theme::palette(ui);
@@ -1391,7 +1416,29 @@ pub const PAD: f32 = 14.0;
 
 #[cfg(test)]
 mod tests {
-    use super::{CarouselKey, chord_label};
+    use super::{CarouselKey, Surface, UiState, chord_label};
+    use crate::core::RecordId;
+
+    /// The headless harness embeds a session window in the main one, so
+    /// it never runs the window's callback twice as a real one can.
+    #[test]
+    fn one_window_draws_a_terminal_and_may_draw_it_again() {
+        let (shell, popout) = (RecordId::new(), RecordId::new());
+        let mut state = UiState {
+            in_popout: Some(popout),
+            ..UiState::default()
+        };
+        assert!(state.claim_terminal(shell));
+        assert!(state.claim_terminal(shell), "a second pass of one window");
+        state.in_popout = None;
+        assert!(!state.claim_terminal(shell), "the main window");
+        state.surface = Surface::DispatchWindow;
+        assert!(!state.claim_terminal(shell), "the Dispatch window");
+        assert!(state.claim_terminal(RecordId::new()), "another terminal");
+        // A new frame starts with no claims, so any window may take it.
+        state.terminals_drawn.clear();
+        assert!(state.claim_terminal(shell));
+    }
 
     #[test]
     fn a_chord_label_follows_the_carousel_table() {

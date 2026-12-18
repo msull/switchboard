@@ -608,8 +608,8 @@ carousel:
   right pane (also the two toggles at the ends of the header's first
   row; no other carousel key); in the message box Enter or Cmd+Enter
   sends and Shift+Enter is a new line.
-- Session window: Cmd+W closes it, Cmd+., Cmd+T and Cmd+B, Cmd+R,
-  Cmd+N as in the main window.
+- Session window: Cmd+W closes it, Cmd+., Cmd+T, Cmd+Shift+H,
+  Cmd+Shift+L and Cmd+B, Cmd+R, Cmd+N as in the main window.
 - Working set grid, with nothing focused: H, J, K, L or the arrows move
   the selection, I or Enter the card's "Send a line" field, O opens the
   card, V listens into it.
@@ -863,7 +863,7 @@ src/ui/
   document.rs            read-only preview: Markdown, text, images, a PDF's first page; full view and the side pane's body
   markdown.rs            Markdown: prose through egui_commonmark, tables laid out here with content-sized columns
   palette.rs             quick-switcher (Cmd+K) over projects and sessions
-  popout.rs              a session in a window of its own: the page and side panel in a viewport, frame saved on settle; the Dispatch window the same way
+  popout.rs              a session in a window of its own: the page, its two side panes and the side panel in a viewport, frame saved on settle; the Dispatch window the same way
   zoom.rs                Cmd+= and Cmd+- per window, remembered per display; a pop-out's pass runs at its display's zoom
   env.rs                 Environment dialog: variables, secrets, .env opt-in, masked preview
   remote.rs              Remote devices dialog: the host's name, id, key and address, the pairing window with its QR code (the invite URL; a Mac-only port says so), what a browser's pairing trusts, the paired devices with scope and Revoke

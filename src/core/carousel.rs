@@ -296,6 +296,11 @@ impl AppCore {
                     self.pane_widths.insert(PaneHolder::Session(record), total);
                 }
             }
+            AppAction::PopoutPanesWidth { record, width } => {
+                if self.popped_out(record) {
+                    self.pane_widths.insert(PaneHolder::Session(record), width);
+                }
+            }
             AppAction::NextWaitingCard => self.next_waiting_card(out),
             AppAction::ReadEditedDiff {
                 record,

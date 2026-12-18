@@ -252,13 +252,20 @@ fn showing(harness: &mut Harness<'static, SwitchboardApp>, view: View) {
 }
 
 /// Every action a test's clicks dispatched, without the per-frame ticks
-/// and a session view's width measurements.
+/// and the width measurements of session views and session windows.
 fn actions(harness: &Harness<'static, SwitchboardApp>) -> Vec<AppAction> {
     harness
         .state()
         .dispatched
         .iter()
-        .filter(|a| **a != AppAction::Tick && !matches!(a, AppAction::SessionPanesWidth(_)))
+        .filter(|a| {
+            !matches!(
+                a,
+                AppAction::Tick
+                    | AppAction::SessionPanesWidth(_)
+                    | AppAction::PopoutPanesWidth { .. }
+            )
+        })
         .cloned()
         .collect()
 }
@@ -12775,6 +12782,222 @@ fn with_the_files_side_open_a_narrow_session_view_folds_a_pane_and_keeps_the_sid
         harness.get_by_label("Resize left pane");
         harness.get_by_label("Find");
     }
+}
+
+// --- the side panes in a session's own window
+
+/// Puts the claude agent in a window of its own, which headless egui
+/// embeds in the main one, with the Files side closed and the main
+/// window on the beta board, which takes no pane chord.
+///
+/// Returns the claude agent's id and the codex agent's, which is of the
+/// same project.
+fn popout_with_panes(
+    harness: &mut Harness<'static, SwitchboardApp>,
+    ids: &Seeded,
+    cwd: Option<PathBuf>,
+) -> (RecordId, RecordId) {
+    plain_message_box(harness);
+    let claude = seed_claude_at(harness, ids, cwd);
+    harness.set_size(egui::vec2(1600.0, 1000.0));
+    harness.state_mut().dispatch(AppAction::SetFilesOpen(false));
+    harness.state_mut().dispatch(AppAction::PopOut(claude));
+    showing(harness, View::Board(ids.beta));
+    harness.state_mut().dispatched.clear();
+    (claude, ids.agent)
+}
+
+/// Whether `record`'s left and right panes are open.
+fn panes_open(harness: &Harness<'static, SwitchboardApp>, record: RecordId) -> (bool, bool) {
+    harness
+        .state()
+        .core()
+        .views()
+        .session_panes_of(record)
+        .map_or((false, false), |p| (p.left.open, p.right.open))
+}
+
+#[test]
+fn a_session_windows_toggles_and_chords_open_and_close_its_own_panes() {
+    use switchboard::core::{PaneHolder, PaneSlot};
+    const CHOOSER: &str = "Choose what this pane shows, or click a file path on the card.";
+    let (mut harness, ids) = harness();
+    let (claude, _) = popout_with_panes(&mut harness, &ids, None);
+    let width = harness
+        .state()
+        .core()
+        .pane_width(PaneHolder::Session(claude));
+    assert!(width > 0.0 && width < 1600.0, "the window's own: {width}");
+    for (name, key, slot, open) in [
+        ("Left pane", egui::Key::H, PaneSlot::Left, (true, false)),
+        ("Right pane", egui::Key::L, PaneSlot::Right, (false, true)),
+    ] {
+        let toggle = AppAction::ToggleSessionPane {
+            record: claude,
+            slot,
+        };
+        for by_chord in [false, true] {
+            for want in [open, (false, false)] {
+                harness.state_mut().dispatched.clear();
+                if by_chord {
+                    harness.key_press_modifiers(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        key,
+                    );
+                } else {
+                    harness.get_by_role_and_label(Role::Button, name).click();
+                }
+                harness.run_steps(2);
+                assert_eq!(actions(&harness), vec![toggle.clone()], "{name}");
+                assert_eq!(panes_open(&harness, claude), want, "{name}");
+                assert_eq!(harness.query_by_label(CHOOSER).is_some(), want == open);
+            }
+        }
+    }
+    assert_eq!(harness.state().core().view(), View::Board(ids.beta));
+}
+
+#[test]
+fn a_session_windows_bar_saves_its_place_once_on_release() {
+    use switchboard::core::PaneSlot;
+    let (mut harness, ids) = harness();
+    let (claude, _) = popout_with_panes(&mut harness, &ids, None);
+    for slot in [PaneSlot::Left, PaneSlot::Right] {
+        harness.state_mut().dispatch(AppAction::ToggleSessionPane {
+            record: claude,
+            slot,
+        });
+    }
+    harness.run_steps(3);
+    harness.state_mut().dispatched.clear();
+    let left_permille =
+        |h: &Harness<'static, SwitchboardApp>| h.state().core().views().session_left_permille;
+    let before = left_permille(&harness);
+    harness.get_by_role_and_label(Role::Splitter, "Resize right pane");
+    let from = harness
+        .get_by_role_and_label(Role::Splitter, "Resize left pane")
+        .rect()
+        .center();
+    drag(&mut harness, from, egui::pos2(from.x + 60.0, from.y));
+    let saved: Vec<AppAction> = actions(&harness)
+        .into_iter()
+        .filter(|a| matches!(a, AppAction::SetSessionBar { .. }))
+        .collect();
+    assert_eq!(
+        saved,
+        vec![AppAction::SetSessionBar {
+            slot: PaneSlot::Left,
+            permille: left_permille(&harness),
+        }]
+    );
+    assert!(left_permille(&harness) > before);
+}
+
+#[test]
+fn a_file_link_in_a_session_window_opens_in_its_panes_and_the_main_window_stays() {
+    let (mut harness, ids) = harness();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.md"), "# Notes\n").unwrap();
+    let (claude, _) = popout_with_panes(&mut harness, &ids, Some(dir.path().to_path_buf()));
+    let mut conversation = two_turns();
+    conversation.turns[1].final_text = "See `notes.md` for it.".into();
+    harness.state_mut().conversations.seed(claude, conversation);
+    harness.run_steps(3);
+    click_link(&mut harness, "notes.md");
+    let did = actions(&harness);
+    assert!(
+        did.contains(&AppAction::OpenSessionFileLink {
+            holder: claude,
+            from: claude,
+            path: dir.path().join("notes.md"),
+            line: None,
+        }),
+        "{did:?}"
+    );
+    assert!(
+        !did.iter()
+            .any(|a| matches!(a, AppAction::ShowFileRef { .. })),
+        "{did:?}"
+    );
+    assert_eq!(panes_open(&harness, claude), (false, true));
+    harness.get_by_label("DOCUMENT · BETA");
+    assert_eq!(harness.state().core().view(), View::Board(ids.beta));
+}
+
+#[test]
+fn a_session_in_a_session_windows_pane_draws_whole_with_pop_out_and_no_back() {
+    let (mut harness, ids) = harness();
+    let (claude, codex) = popout_with_panes(&mut harness, &ids, None);
+    session_pane_with(
+        &mut harness,
+        claude,
+        switchboard::core::PaneSlot::Left,
+        switchboard::core::PaneContent::Session(codex),
+    );
+    harness.get_by_label("SESSION");
+    assert_eq!(message_fields(&harness).len(), 2);
+    let buttons = |h: &Harness<'static, SwitchboardApp>| {
+        ["Pop out", "Close window", "Back"]
+            .map(|b| h.query_all_by_role_and_label(Role::Button, b).count())
+    };
+    // The window's own header, then the pane's as well: so narrow a
+    // header keeps its actions under More.
+    assert_eq!(buttons(&harness), [0, 1, 0]);
+    harness
+        .query_all_by_label("More")
+        .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .expect("the pane's More")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label_contains("Actions").click();
+    harness.run_steps(2);
+    assert_eq!(buttons(&harness), [1, 1, 0]);
+    click(&mut harness, "Pop out");
+    assert_eq!(actions(&harness), vec![AppAction::PopOut(codex)]);
+}
+
+#[test]
+fn the_session_in_a_session_windows_pane_is_read_whatever_the_main_window_shows() {
+    let transcripts = FakeTranscripts::with(long_conversation(3));
+    let (mut harness, ids, claude) = long_session(&transcripts);
+    // The codex agent has the window, and claude is in its pane.
+    harness.state_mut().dispatch(AppAction::PopOut(ids.agent));
+    session_pane_with(
+        &mut harness,
+        ids.agent,
+        switchboard::core::PaneSlot::Left,
+        switchboard::core::PaneContent::Session(claude),
+    );
+    let app = harness.state_mut();
+    app.conversations.clear();
+    app.core_mut_for_seeding().seed_view(View::Dispatch);
+    app.poll_now();
+    assert!(app.conversations.contains(claude));
+}
+
+#[test]
+fn a_shell_shown_in_two_windows_draws_its_terminal_in_one() {
+    const NOTE: &str = "This terminal is shown in another window.";
+    let (mut harness, ids) = harness();
+    harness.set_size(egui::vec2(1600.0, 1000.0));
+    harness.state_mut().dispatch(AppAction::SetFilesOpen(false));
+    // A command that is not running draws no terminal of its own.
+    harness.state_mut().dispatch(AppAction::PopOut(ids.build));
+    session_pane_with(
+        &mut harness,
+        ids.build,
+        switchboard::core::PaneSlot::Left,
+        switchboard::core::PaneContent::Session(ids.server),
+    );
+    let count =
+        |h: &Harness<'static, SwitchboardApp>, label: &str| h.query_all_by_label(label).count();
+    showing(&mut harness, View::Session(ids.server));
+    assert_eq!(count(&harness, "Embedded terminal disabled."), 1);
+    assert_eq!(count(&harness, NOTE), 1);
+    // Once the main window shows something else, the pane has it.
+    showing(&mut harness, View::Board(ids.beta));
+    assert_eq!(count(&harness, "Embedded terminal disabled."), 1);
+    assert_eq!(count(&harness, NOTE), 0);
 }
 
 // ---- quoted names and the card, pane and notice script lines -------------

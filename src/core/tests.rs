@@ -25208,6 +25208,32 @@ mod session_panes {
     }
 
     #[test]
+    fn a_session_windows_width_is_kept_only_while_it_has_a_window() {
+        let (mut core, ids) = two_projects();
+        let width = |core: &AppCore, id| core.pane_width(PaneHolder::Session(id));
+        let same = |a: f32, b: f32| (a - b).abs() < f32::EPSILON;
+        let measured = |record, width| AppAction::PopoutPanesWidth { record, width };
+        core.dispatch(AppAction::ShowSession(ids[1]), Clock::at(10));
+        core.dispatch(AppAction::SessionPanesWidth(1_300.0), Clock::at(11));
+        // No window yet: nothing is kept.
+        let before = width(&core, ids[0]);
+        core.dispatch(measured(ids[0], 700.0), Clock::at(12));
+        assert!(same(width(&core, ids[0]), before));
+        // With one, its width is kept while the main window shows another
+        // session, whose own width stays.
+        core.dispatch(AppAction::PopOut(ids[0]), Clock::at(13));
+        assert_eq!(core.view(), View::Session(ids[1]));
+        let e = core.dispatch(measured(ids[0], 700.0), Clock::at(14));
+        assert_eq!(saves(&e), 0, "a measurement is never saved");
+        assert!(same(width(&core, ids[0]), 700.0));
+        assert!(same(width(&core, ids[1]), 1_300.0));
+        // The frame that closes the window leaves no stray write.
+        core.dispatch(AppAction::ClosePopout(ids[0]), Clock::at(15));
+        core.dispatch(measured(ids[0], 500.0), Clock::at(16));
+        assert!(same(width(&core, ids[0]), 700.0));
+    }
+
+    #[test]
     fn with_no_pane_free_a_link_opens_the_document_view_and_dotenv_does_nothing() {
         let (mut core, ids) = two_projects();
         for (slot, content) in [

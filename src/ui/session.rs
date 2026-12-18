@@ -684,15 +684,19 @@ fn header_actions(
     if agent && cx.core.settings().prompt_box {
         order.insert(1, "Stop agent");
     }
-    // In its own window Back means nothing; Close window puts the page
-    // back in the main window. Elsewhere, Pop out gives it a window.
-    let in_popout = cx.state.in_popout == Some(record.id);
-    if in_popout {
-        order.retain(|b| *b != "Back");
+    // In a session window Back means nothing: it would move the main
+    // window. Close window puts the window's own page back there; any
+    // other session, one in a side pane included, gets Pop out.
+    if cx.state.in_popout == Some(record.id) {
         order.push("Close window");
     } else {
         let at = order.len() - 1;
         order.insert(at, "Pop out");
+    }
+    // Any window's page, not only the session's own, has no board under
+    // it to go back to: a pane session there would move the main window.
+    if cx.state.in_popout.is_some() {
+        order.retain(|b| *b != "Back");
     }
     if reversed {
         order.reverse();
@@ -2011,9 +2015,16 @@ pub(super) fn terminal_body(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionR
     live_pane(cx, ui, record);
 }
 
-/// The embedded terminal attached to the record's running pane.
+/// The embedded terminal attached to the record's running pane, or a
+/// note when another window already draws it.
 pub(super) fn live_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecord) {
-    cx.state.terminals_drawn.insert(record.id);
+    if !cx.state.claim_terminal(record.id) {
+        ui.label(theme::meta_text(
+            ui,
+            "This terminal is shown in another window.",
+        ));
+        return;
+    }
     if !cx.state.embed_terminals {
         ui.label(RichText::new("Embedded terminal disabled.").weak());
         return;

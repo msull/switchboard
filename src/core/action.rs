@@ -536,6 +536,13 @@ pub enum AppAction {
     /// itself, so a file link skips a pane too narrow to show. A
     /// measurement, never saved.
     SessionPanesWidth(f32),
+    /// The same measurement from `record`'s own window, which is on
+    /// screen whatever the main window shows. Dropped once the session
+    /// has no window.
+    PopoutPanesWidth {
+        record: RecordId,
+        width: f32,
+    },
     /// A file path link clicked in the session view of `holder`; `from`
     /// is the session the text was in (the holder, or one shown in its
     /// pane). It goes into a side pane of the view at `line` when one
@@ -1954,6 +1961,7 @@ impl AppCore {
             | AppAction::SetSessionPaneContent { .. }
             | AppAction::SetSessionBar { .. }
             | AppAction::SessionPanesWidth(_)
+            | AppAction::PopoutPanesWidth { .. }
             | AppAction::ReadEditedDiff { .. }
             | AppAction::EditedDiffRead { .. } => self.carousel_action(action, &mut out),
             AppAction::ViewColumns(columns) => self.view_columns = Some(columns),
