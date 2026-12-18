@@ -249,11 +249,17 @@ pub struct SwitchboardApp {
     /// dispatch since then makes another pass worth taking.
     fingerprints: Option<Fingerprints>,
     dirty: bool,
-    /// A device's decide or resume on a ticket, answered when Dispatch
-    /// answers the call it became (the port's thread brings the reply
-    /// on a later frame); one too old is dropped, the connection
+    /// A device's read of a ticket or owner-channel call, answered when
+    /// Dispatch answers the call it became (the port's thread brings the
+    /// reply on a later frame); one too old is dropped, the connection
     /// having given up by then.
     ticket_replies: Vec<TicketReply>,
+    /// The ticket commands sent to Dispatch and not yet answered, oldest
+    /// first, the Mac's own included.
+    ticket_calls: Vec<TicketCall>,
+    /// The device whose ticket command is being dispatched, taken by the
+    /// effect that sends the call.
+    ticket_claim: Option<(uuid::Uuid, mpsc::SyncSender<RemoteReply>)>,
     /// Each session's draft as last broadcast, so a device holding a
     /// draft hears when the editor under it moves.
     draft_marks: HashMap<RecordId, u64>,
@@ -354,8 +360,57 @@ enum Served {
     Deferred,
 }
 
-/// A ticket command a device sent, waiting on Dispatch's answer: the
-/// call it became, and where the answer goes.
+/// Who started a ticket command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallOrigin {
+    Mac,
+    Device(uuid::Uuid),
+}
+
+/// How many answer timeouts a call stays on the books for a reply that
+/// never comes, so a stuck port cannot grow the list without end.
+const TICKET_CALL_KEEP: u32 = 20;
+
+/// A decide, resume, close or park sent to Dispatch and not yet
+/// answered. It is recorded before the call is sent and leaves with the
+/// call's own reply, a transport error included. After `ANSWER_TIMEOUT`
+/// it stops refusing or taking other commands but stays, so its late
+/// reply cannot be taken for a newer call's.
+struct TicketCall {
+    call: Body,
+    origin: CallOrigin,
+    /// The requests this call answers: the first one's and each repeat
+    /// of it. Empty for a command started on the Mac.
+    waiters: Vec<mpsc::SyncSender<RemoteReply>>,
+    started: Instant,
+}
+
+impl TicketCall {
+    /// Whether the call still takes repeats and refuses any other on its
+    /// key. Once it does not, its reply is still its own, though nobody
+    /// waits for it.
+    fn in_flight(&self) -> bool {
+        self.started.elapsed() < remote::ANSWER_TIMEOUT
+    }
+}
+
+/// What a ticket command acts on, so two on one key conflict: a decide's
+/// ticket and decision, or the ticket alone for a resume, close or park.
+/// `None` for any other call.
+fn ticket_call_key(call: &Body) -> Option<(&str, Option<&str>)> {
+    match call {
+        Body::Decide {
+            ticket, decision, ..
+        } => Some((ticket, Some(decision))),
+        Body::Resume { ticket } | Body::Close { ticket, .. } | Body::Park { ticket, .. } => {
+            Some((ticket, None))
+        }
+        _ => None,
+    }
+}
+
+/// A read or an owner-channel call a device sent, waiting on Dispatch's
+/// answer: the call it became, and where the answer goes.
 struct TicketReply {
     call: Body,
     reply: mpsc::SyncSender<RemoteReply>,
@@ -511,6 +566,8 @@ impl SwitchboardApp {
             fingerprints: None,
             dirty: false,
             ticket_replies: Vec::new(),
+            ticket_calls: Vec::new(),
+            ticket_claim: None,
             draft_marks: HashMap::new(),
             last_draft_pass: None,
             subscribers: Vec::new(),
@@ -707,7 +764,9 @@ impl SwitchboardApp {
         }
         let handles_before = self.resume_handles(&action);
         let replied = match &action {
-            AppAction::DispatchReplied { body, result } if !self.ticket_replies.is_empty() => {
+            AppAction::DispatchReplied { body, result }
+                if !self.ticket_replies.is_empty() || !self.ticket_calls.is_empty() =>
+            {
                 Some((body.clone(), result.clone()))
             }
             _ => None,
@@ -715,6 +774,7 @@ impl SwitchboardApp {
         let effects = self.core.dispatch(action, now);
         if let Some((body, result)) = &replied {
             self.answer_ticket_reply(body, result);
+            self.answer_ticket_call(body, result);
         }
         for (id, before) in handles_before {
             if self.core.session(id).map(|s| s.resume.clone()) != Some(before) {
@@ -1024,6 +1084,9 @@ impl SwitchboardApp {
                 format!("open {}", path.display())
             }),
             Effect::DispatchCall(body) => {
+                // Before the call: a port that does not block answers
+                // inside it.
+                self.record_ticket_call(&body);
                 self.dispatch_port
                     .call(body)
                     .map(|(body, result)| AppAction::DispatchReplied {
@@ -2518,6 +2581,17 @@ impl SwitchboardApp {
         self.sweep_watches();
         self.ticket_replies
             .retain(|r| r.asked.elapsed() < remote::ANSWER_TIMEOUT);
+        // A timed-out call stays, without its waiters, until its reply
+        // comes: the port answers in order, so a reply is only ever the
+        // oldest equal call's, and dropping the entry would hand it to
+        // a newer one.
+        for c in &mut self.ticket_calls {
+            if !c.in_flight() {
+                c.waiters.clear();
+            }
+        }
+        self.ticket_calls
+            .retain(|c| c.started.elapsed() < remote::ANSWER_TIMEOUT * TICKET_CALL_KEEP);
     }
 
     // --- content: the worker, the versions, the watch set
@@ -3345,9 +3419,10 @@ impl SwitchboardApp {
     /// against the last status here (the decision pending, the answer
     /// among its options, a note where one is needed) and then the
     /// Mac's own action; Dispatch's answer reaches the device through
-    /// `answer_ticket_reply`. A decision already answered as asked is
-    /// answered again from the record, so a repeat after a lost reply
-    /// costs nothing.
+    /// `answer_ticket_call`. A decision already answered as asked is
+    /// answered again from the record. While a command is under way, the
+    /// same device's repeat of it waits for the same answer and sends
+    /// nothing; anything else on its key is `in_flight`.
     fn remote_ticket_command(
         &mut self,
         request: &RemoteRequest,
@@ -3377,54 +3452,41 @@ impl SwitchboardApp {
                 true,
             ));
         }
-        let call = if verb == "decide" {
-            match self.ticket_decide_call(request, &t, reply) {
+        let mut call = match verb {
+            "decide" => match self.ticket_decide_call(request, &t, reply) {
                 Ok(call) => call,
                 Err(served) => return served,
-            }
-        } else if verb == "close" {
-            if !t.closable {
-                return Served::Now(self.refuse(
-                    request,
-                    409,
-                    "not_closable",
-                    &format!("the ticket is {}; it cannot be closed now", t.state),
-                    true,
-                ));
-            }
-            Body::Close {
+            },
+            "close" => Body::Close {
                 ticket: t.id.clone(),
                 reason: None,
                 by: None,
-            }
-        } else if verb == "park" {
-            match self.ticket_park_call(request, &t) {
+            },
+            "park" => match self.ticket_park_call(request, &t) {
                 Ok(call) => call,
                 Err(served) => return served,
-            }
-        } else if t.state == "parked" {
-            Body::Resume {
+            },
+            _ => Body::Resume {
                 ticket: t.id.clone(),
-            }
-        } else {
-            return Served::Now(self.refuse(
-                request,
-                409,
-                "not_parked",
-                &format!("the ticket is {}, not parked", t.state),
-                true,
-            ));
+            },
         };
         // An agent's decision, close or park carries its name, which
         // Dispatch stamps and holds to the supervisor's table; the name
         // is the device's as paired, never one the body gave.
-        let mut call = call;
         let agent_by = device.agent.then(|| agent_name(device));
         match &mut call {
             Body::Decide { by, .. } | Body::Close { by, .. } | Body::Park { by, .. } => {
                 by.clone_from(&agent_by);
             }
             _ => {}
+        }
+        // Before the status is asked: a repeat of a command whose first
+        // try already moved the ticket is still that command.
+        if let Some(served) = self.join_ticket_call(request, device, &call, reply) {
+            return served;
+        }
+        if let Some(refusal) = self.ticket_state_refusal(request, &t, &call) {
+            return Served::Now(refusal);
         }
         let action = match &call {
             Body::Decide { .. } | Body::Close { .. } if agent_by.is_some() => {
@@ -3446,14 +3508,139 @@ impl SwitchboardApp {
             Body::Close { .. } => AppAction::DispatchClose(t.id.clone()),
             _ => AppAction::DispatchResume(t.id.clone()),
         };
-        self.ticket_replies.push(TicketReply {
-            call,
-            reply: reply.clone(),
-            asked: Instant::now(),
-            op: None,
-        });
+        // `record_ticket_call` takes this when the core's call is run.
+        self.ticket_claim = Some((device.id, reply.clone()));
         self.dispatch_inner(action);
+        // Still here when the core sent no call, so no answer will come.
+        if self.ticket_claim.take().is_some() {
+            return Served::Now(self.refuse(
+                request,
+                503,
+                "dispatch_off",
+                "Dispatch is not running on the host",
+                true,
+            ));
+        }
         Served::Deferred
+    }
+
+    /// `call` against the commands under way: the same device's repeat of
+    /// one joins those waiting on it, any other on its key is refused,
+    /// and `None` means nothing is under way there.
+    fn join_ticket_call(
+        &mut self,
+        request: &RemoteRequest,
+        device: &PairedDevice,
+        call: &Body,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Option<Served> {
+        let key = ticket_call_key(call);
+        let under_way = self
+            .ticket_calls
+            .iter_mut()
+            .find(|c| c.in_flight() && ticket_call_key(&c.call) == key)?;
+        if under_way.origin == CallOrigin::Device(device.id) && under_way.call == *call {
+            under_way.waiters.push(reply.clone());
+            return Some(Served::Deferred);
+        }
+        let message = if matches!(call, Body::Decide { .. }) {
+            "another answer to this decision is under way; read the ticket again"
+        } else {
+            "another command on this ticket is under way; read the ticket again"
+        };
+        Some(Served::Now(self.refuse(
+            request,
+            409,
+            "in_flight",
+            message,
+            true,
+        )))
+    }
+
+    /// The refusal of a close, park or resume the ticket's last status
+    /// does not allow. A decide is checked as its call is built.
+    fn ticket_state_refusal(
+        &self,
+        request: &RemoteRequest,
+        t: &crate::ports::dispatch::TicketView,
+        call: &Body,
+    ) -> Option<RemoteReply> {
+        let (code, message) = match call {
+            Body::Close { .. } if !t.closable => (
+                "not_closable",
+                format!("the ticket is {}; it cannot be closed now", t.state),
+            ),
+            Body::Park { .. } if t.state != "active" => (
+                "not_active",
+                format!("the ticket is {}; only an active ticket is parked", t.state),
+            ),
+            Body::Resume { .. } if t.state != "parked" => (
+                "not_parked",
+                format!("the ticket is {}, not parked", t.state),
+            ),
+            _ => return None,
+        };
+        Some(self.refuse(request, 409, code, &message, true))
+    }
+
+    /// Note a ticket command about to be sent, as the claiming device's
+    /// or else the Mac's own. Any other call is not noted.
+    fn record_ticket_call(&mut self, call: &Body) {
+        if ticket_call_key(call).is_none() {
+            return;
+        }
+        let (origin, waiters) = match self.ticket_claim.take() {
+            Some((device, reply)) => (CallOrigin::Device(device), vec![reply]),
+            None => (CallOrigin::Mac, Vec::new()),
+        };
+        self.ticket_calls.push(TicketCall {
+            call: call.clone(),
+            origin,
+            waiters,
+            started: Instant::now(),
+        });
+    }
+
+    /// Dispatch's answer to a ticket command, sent to every request
+    /// waiting on it. The port answers in the order it was called, so the
+    /// oldest equal call is the one answered, whoever started it.
+    fn answer_ticket_call(&mut self, body: &Body, result: &Result<Reply, String>) {
+        let Some(at) = self.ticket_calls.iter().position(|c| c.call == *body) else {
+            return;
+        };
+        let pending = self
+            .ticket_calls
+            .remove(at)
+            .waiters
+            .into_iter()
+            .map(|reply| (reply, None))
+            .collect();
+        self.answer_waiting(body, result, pending);
+    }
+
+    // Test-only hooks, not part of the app's surface.
+
+    /// How many device requests wait on a ticket command under way. For
+    /// tests, which cannot otherwise see that a repeat was taken.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ticket_calls_waiting(&self) -> usize {
+        self.ticket_calls.iter().map(|c| c.waiters.len()).sum()
+    }
+
+    /// Make every ticket command under way as old as the answer timeout.
+    /// For tests, which would otherwise wait it out.
+    ///
+    /// # Panics
+    /// When the machine's clock has not run for that long yet.
+    #[doc(hidden)]
+    pub fn age_ticket_calls(&mut self) {
+        for c in &mut self.ticket_calls {
+            c.started = c
+                .started
+                .checked_sub(remote::ANSWER_TIMEOUT)
+                .expect("the clock ran past the timeout");
+        }
     }
 
     /// The refusal of a command to a device without `control` scope.
@@ -4099,22 +4286,13 @@ impl SwitchboardApp {
         self.remote_reply(request, &reply, STRING_CAP)
     }
 
-    /// The `park` call a request asks for, or the refusal: an active
-    /// ticket, with the body's `reason` if it gave one.
+    /// The `park` call a request asks for, with the body's `reason` if it
+    /// gave one, or the refusal of a reason too long.
     fn ticket_park_call(
         &self,
         request: &RemoteRequest,
         t: &crate::ports::dispatch::TicketView,
     ) -> Result<Body, Served> {
-        if t.state != "active" {
-            return Err(Served::Now(self.refuse(
-                request,
-                409,
-                "not_active",
-                &format!("the ticket is {}; only an active ticket is parked", t.state),
-                true,
-            )));
-        }
         let reason = serde_json::from_slice::<serde_json::Value>(&request.body)
             .ok()
             .and_then(|b| b.get("reason")?.as_str().map(str::trim).map(str::to_owned))
@@ -4218,7 +4396,8 @@ impl SwitchboardApp {
         })
     }
 
-    /// Dispatch's answer to a call a device asked for, sent on to it.
+    /// Dispatch's answer to a read or an owner-channel call a device
+    /// asked for, sent on to it.
     fn answer_ticket_reply(&mut self, body: &Body, result: &Result<Reply, String>) {
         let same = |a: &Body| same_call(a, body);
         // Every device that asked for the same thing gets the one answer.
@@ -4227,6 +4406,18 @@ impl SwitchboardApp {
                 .into_iter()
                 .partition(|r| same(&r.call));
         self.ticket_replies = kept;
+        let pending = pending.into_iter().map(|r| (r.reply, r.op)).collect();
+        self.answer_waiting(body, result, pending);
+    }
+
+    /// Answer each of `pending`, a request's sender and its owner-channel
+    /// op if it has one, with Dispatch's `result` for `body`.
+    fn answer_waiting(
+        &mut self,
+        body: &Body,
+        result: &Result<Reply, String>,
+        pending: Vec<(mpsc::SyncSender<RemoteReply>, Option<String>)>,
+    ) {
         if pending.is_empty() {
             return;
         }
@@ -4237,30 +4428,24 @@ impl SwitchboardApp {
         if let (Body::SupervisorAskStatus { project, .. }, Ok(Reply::Ask(a))) = (body, result)
             && a.state == "delivered"
         {
-            for r in pending {
-                self.answer_delivered_ask(project, a, &r.reply);
+            for (reply, _) in pending {
+                self.answer_delivered_ask(project, a, &reply);
             }
             return;
         }
         if let (Body::SupervisorAsk { .. }, Ok(Reply::Ask(a))) = (body, result) {
-            for r in &pending {
-                if let Some(op) = &r.op {
-                    self.remember_ask(op.clone(), a.clone());
-                }
+            for op in pending.iter().filter_map(|(_, op)| op.as_ref()) {
+                self.remember_ask(op.clone(), a.clone());
             }
         }
         // Ticket text goes to the worker to be masked, which answers
         // each device; anything else is answered here.
         let text = self.ticket_text_of(body, result);
         if let Some((ticket, part, value)) = text {
-            for r in pending {
-                if !self.submit_ticket_text(
-                    ticket.as_deref(),
-                    part.clone(),
-                    value.clone(),
-                    &r.reply,
-                ) {
-                    let _ = r.reply.try_send(RemoteReply::new(
+            for (reply, _) in pending {
+                if !self.submit_ticket_text(ticket.as_deref(), part.clone(), value.clone(), &reply)
+                {
+                    let _ = reply.try_send(RemoteReply::new(
                         503,
                         self.error_json("busy", "the content worker is behind; try again"),
                         true,
@@ -4316,8 +4501,8 @@ impl SwitchboardApp {
                 true,
             ),
         };
-        for r in pending {
-            let _ = r.reply.try_send(answer.clone());
+        for (reply, _) in pending {
+            let _ = reply.try_send(answer.clone());
         }
     }
 
@@ -6916,23 +7101,11 @@ fn remote_cookie_name(server_id: uuid::Uuid) -> String {
 }
 
 /// Whether a device's call `a` is answered by Dispatch's reply to
-/// `body`: the same thing asked of the same ticket or project.
+/// `body`: the same thing asked of the same ticket or project. Ticket
+/// commands are matched in `answer_ticket_call` instead.
 fn same_call(a: &Body, body: &Body) -> bool {
     match (a, body) {
-        (
-            Body::Decide {
-                ticket, decision, ..
-            },
-            Body::Decide {
-                ticket: t,
-                decision: d,
-                ..
-            },
-        ) => ticket == t && decision == d,
-        (Body::Resume { ticket }, Body::Resume { ticket: t })
-        | (Body::Close { ticket, .. }, Body::Close { ticket: t, .. })
-        | (Body::Park { ticket, .. }, Body::Park { ticket: t, .. })
-        | (Body::Report { ticket }, Body::Report { ticket: t })
+        (Body::Report { ticket }, Body::Report { ticket: t })
         | (Body::Events { ticket, .. }, Body::Events { ticket: t, .. }) => ticket == t,
         (Body::Artifact { path, .. }, Body::Artifact { path: p, .. }) => path == p,
         (Body::Brief { project }, Body::Brief { project: p }) => project == p,

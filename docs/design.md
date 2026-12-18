@@ -8233,6 +8233,42 @@ Known gaps:
   not bind: a notice says so, the dialog's line is gone, and the next
   start reports the Keychain error again.
 
+## Repeated ticket commands on the remote port (2026-12-18)
+
+A ticket command is checked against the last status, which does not move
+until Dispatch answers, so one sent again in that gap reached the runner
+twice. The runner applied it once, but replies were matched on ticket
+and decision alone: two different answers under way both read as the
+first one's success, and a reply to the Mac's own command could answer a
+device (`spikes/20261218-2211-repeat-decide/`).
+
+`SwitchboardApp::ticket_calls` is now a ledger of every decide, resume,
+close and park sent and not yet answered, with who started it (the Mac
+or a device) and the requests waiting on it. It is in memory only. An
+entry is recorded in the `Effect::DispatchCall` arm before the call goes
+out, and leaves with the call's own reply, a transport error included.
+From `ANSWER_TIMEOUT` on, whoever started it, it refuses and takes no
+other command, so none can hold up every later one, and its waiters are
+gone. It stays on the books until its own reply comes, or for
+`TICKET_CALL_KEEP` timeouts when none does: the port answers in the order
+it is called, so a reply belongs to the oldest entry with an equal body,
+and an entry dropped at the timeout would leave its late reply to a newer
+equal one.
+
+A decide is keyed by ticket and decision, the other three by ticket. A
+request on a key under way that equals the call and comes from the device
+that sent it waits for the same reply; any other is refused with 409
+`in_flight`. The refusal is the app's own and not the runner's answer to
+a second call, because the runner's would read `has no pending decision`,
+a failure of a request that was never wrong. The ledger is asked before
+the ticket's state, so a repeat of a close still joins it once the status
+reads `closing`. Nothing is asked of a client and no `op` is added.
+
+Known gaps:
+
+- A close repeated after the first was answered reads `not_closable`,
+  not the first's success; only a decide is answered from the record.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no
