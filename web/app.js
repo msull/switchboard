@@ -1664,6 +1664,10 @@ if (typeof document !== 'undefined') {
     me: null,
     listMark: null,
     open: null,
+    // Which opening of a session this is, moved on by each open and each
+    // close, so a read for one that ended is told apart from a read for
+    // the same session opened again.
+    opening: 0,
     sessions: {},
     // The last list loaded, which the list's controls arrange without
     // asking the host again.
@@ -2149,6 +2153,7 @@ if (typeof document !== 'undefined') {
 
   function openSession(id) {
     if (state.open !== id) {
+      state.opening += 1;
       $('reply-text').value = '';
       $('reply-status').textContent = '';
       $('session-text').textContent = '';
@@ -2160,6 +2165,8 @@ if (typeof document !== 'undefined') {
       $('turn-list').replaceChildren();
       $('turns').hidden = true;
       $('earlier').hidden = true;
+      // A read of the opening before may still hold it disabled.
+      $('earlier').disabled = false;
       $('earlier-error').textContent = '';
       state.scrollToEnd = true;
       state.run = null;
@@ -2183,6 +2190,7 @@ if (typeof document !== 'undefined') {
 
   function closeSession() {
     state.open = null;
+    state.opening += 1;
     $('runs').hidden = true;
     clearConfirm();
     showCurrent();
@@ -2386,13 +2394,16 @@ if (typeof document !== 'undefined') {
    * A conversation page, the last turns or those before turn `before`,
    * merged into the turns held; true when it was drawn. A session that
    * has not started its conversation answers `no_conversation`, which is
-   * said in the block and is not an error.
+   * said in the block and is not an error. An answer that comes after
+   * its opening ended changes nothing.
    */
   async function loadConversation(id, before) {
     const key = `${API.conversation} ${id}`;
+    const opening = state.opening;
+    const stale = () => state.open !== id || state.opening !== opening;
     try {
       const reply = await call(API.conversation, id, undefined, conversationQuery(before));
-      if (state.open !== id || !isCurrent(state.held[key], reply)) return false;
+      if (stale() || !isCurrent(state.held[key], reply)) return false;
       state.held[key] = { epoch: reply.epoch, revision: reply.revision };
       // Another transcript (a new conversation under the same session)
       // shares no turn numbers with the one held.
@@ -2411,6 +2422,7 @@ if (typeof document !== 'undefined') {
       if (held) window.scrollBy(0, held.getBoundingClientRect().top - top);
       return true;
     } catch (error) {
+      if (stale()) return false;
       // A failed request for older turns must not hide the turns held.
       if (before && error instanceof HttpError && error.status !== 401) {
         if (state.open === id) $('earlier-error').textContent = error.message;
@@ -2424,20 +2436,22 @@ if (typeof document !== 'undefined') {
   async function loadEarlier() {
     const id = state.open;
     if (!id || state.turns.length === 0) return null;
+    const opening = state.opening;
     $('earlier').disabled = true;
     $('earlier-error').textContent = '';
     try {
       // The lowest turn is read when this request's turn in the queue
       // comes: a refresh queued before it may have replaced the turns.
       await serial(async () => {
-        if (state.open !== id || state.codexTerminal) return null;
+        if (state.open !== id || state.opening !== opening || state.codexTerminal) return null;
         const lowest = earlierBefore(state.turns);
         if (lowest == null) return null;
         await loadConversation(id, lowest);
         return null; // serial's callers all resolve to null
       });
     } finally {
-      $('earlier').disabled = false;
+      // Another opening's button is its own read's to enable.
+      if (state.opening === opening) $('earlier').disabled = false;
     }
     return null;
   }

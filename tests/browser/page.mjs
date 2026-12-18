@@ -327,6 +327,68 @@ try {
       assert.ok(Math.abs((await top()) - before) < 2, `the reader at the ${where} stays put: ${before} then ${await top()}`);
       await page.unroute(older);
     }
+
+    // A read of earlier turns belongs to the opening it was asked for.
+    // Each case opens the session afresh, holds that read and leaves by
+    // the bottom Back.
+    const leaveWhileHeld = async () => {
+      await page.locator('#sessions .row', { hasText: 'investigator' }).click();
+      await page.locator('#turn-list', { hasText: 'prompt 70' }).waitFor({ timeout: 15000 });
+      const held = gate();
+      let asked;
+      const requested = new Promise((resolve) => { asked = resolve; });
+      await page.route(older, async (route) => {
+        asked();
+        await held.held;
+        await route.continue();
+      });
+      await page.click('#earlier');
+      await requested;
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.click('#back-bottom');
+      return async () => {
+        const answered = page.waitForResponse((r) => older(new URL(r.url())));
+        held.release();
+        await (await answered).finished();
+      };
+    };
+    // Return to the list: case 1 starts there, and case 2 relies on case 1 ending there.
+    await page.click('#back');
+
+    // Back to the list: the late turns do not move it. The low window
+    // makes the list tall enough to scroll.
+    {
+      await page.setViewportSize({ width: 390, height: 200 });
+      const release = await leaveWhileHeld();
+      await release();
+      await page.waitForTimeout(200);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight), 'the list is taller than the viewport');
+      assert.equal(await page.evaluate(() => window.scrollY), 0, 'the list stays at its top');
+      assert.ok(await page.isVisible('#sessions'), 'the list shows');
+      assert.ok(await page.isHidden('#turns'), 'the turns stay hidden');
+      await page.unroute(older);
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
+
+    // Back and the same session opened again: the late turns are not
+    // merged into it, it shows its newest turn, and its own earlier
+    // turns can be asked for.
+    {
+      const release = await leaveWhileHeld();
+      await page.locator('#sessions .row', { hasText: 'investigator' }).click();
+      await release();
+      await page.locator('#turn-list', { hasText: 'prompt 70' }).waitFor({ timeout: 15000 });
+      await page.waitForTimeout(200);
+      assert.deepEqual(await turnNumbers(page), Array.from({ length: 20 }, (_, i) => 51 + i), 'a fresh open, without the late turns');
+      const last = await page.evaluate(() => ({
+        top: document.querySelector('#turn-list').lastElementChild.getBoundingClientRect().top,
+        height: window.innerHeight,
+      }));
+      assert.ok(last.top >= 0 && last.top < last.height, `the newest turn is in view: ${last.top} of ${last.height}`);
+      assert.ok(await page.isVisible('#earlier'), 'the Earlier button shows');
+      assert.ok(await page.isEnabled('#earlier'), 'the Earlier button is enabled');
+      await page.unroute(older);
+    }
   }
 
   // 4c. The open conversation is read again only when its own entry
