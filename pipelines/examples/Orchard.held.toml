@@ -59,21 +59,27 @@ count = 1
 
 [operators.investigator]
 kind = "claude"
+args = ["--model", "opus"]
 
 [operators.builder]
 kind = "claude"
+args = ["--model", "opus"]
 
 [operators.correctness]
 kind = "claude"
+args = ["--model", "opus"]
 
 [operators.style]
 kind = "claude"
+args = ["--model", "opus"]
 
 [operators.fixer]
 kind = "claude"
+args = ["--model", "opus"]
 
 [operators.implementer]
 kind = "claude"
+args = ["--model", "opus"]
 
 [[stages]]
 name = "investigate"
