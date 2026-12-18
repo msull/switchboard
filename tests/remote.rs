@@ -27,10 +27,10 @@ use switchboard::adapters::remote::{
 };
 use switchboard::app::Services;
 use switchboard::content::ContentKey;
-use switchboard::core::{AppAction, Ask, RecordId, SpaceId};
+use switchboard::core::{AppAction, Ask, RecordId, RemoteKeyProblem, SpaceId};
 use switchboard::ports::events::{EventKind, SessionEvent};
 use switchboard::ports::host::{HostId, HostStatus, Liveness as HostLiveness};
-use switchboard::ports::remote::{Listen, Scope};
+use switchboard::ports::remote::{Identity, Listen, PairedDevice, Scope};
 use switchboard::ports::transcript::{Conversation, Turn};
 use switchboard_control::{
     Body, Client, Launch, Made, Pin, PinTarget, RecordKind, Rect, Reply, Request, SessionKind,
@@ -2305,6 +2305,7 @@ fn a_missing_key_at_start_remakes_the_identity_and_clears_the_devices() {
     assert!(store.state().devices.is_empty());
     assert!(port.app.core().identity_rotated());
     assert!(port.app.core().devices().is_empty());
+    assert_eq!(port.app.core().remote_key_problem(), None);
     assert!(
         secrets.state().contains_key(&fresh.key_account()),
         "the new key is stored"
@@ -2377,6 +2378,293 @@ fn an_identity_made_by_an_older_build_loads_with_its_hash_and_devices() {
         "c33523d520304af6536a100367cc413ebb7aea082b130895ff32a7bd2384406e"
     );
     assert_eq!(get(&mut port, "/api/v1/projects", Some(token)).0, 200);
+}
+
+/// A host paired with one device, and the stores its app starts on.
+struct KeyFixture {
+    identity: Identity,
+    /// The key the identity's certificate was made over.
+    key: String,
+    device: PairedDevice,
+    store: FakeRemoteStore,
+    secrets: FakeSecrets,
+}
+
+impl KeyFixture {
+    /// The good identity with `stored` in the secret store as its key.
+    fn with_key(stored: &str) -> Self {
+        let fixture = Self::good();
+        fixture.store_key(stored);
+        fixture
+    }
+
+    fn good() -> Self {
+        let (identity, key) = remote::make_identity(None, "Desk", Listen::default()).unwrap();
+        let device = PairedDevice {
+            id: uuid::Uuid::new_v4(),
+            name: "Pad".into(),
+            scope: Scope::Read,
+            token_sha256: "ab".repeat(32),
+            created: SystemTime::UNIX_EPOCH,
+            last_seen: None,
+            agent: false,
+        };
+        let store = FakeRemoteStore::default();
+        store.state().identity = Some(identity.clone());
+        store.state().devices.push(device.clone());
+        let fixture = Self {
+            identity,
+            key,
+            device,
+            store,
+            secrets: FakeSecrets::default(),
+        };
+        fixture.store_key(&fixture.key);
+        fixture
+    }
+
+    fn store_key(&self, key: &str) {
+        self.secrets
+            .state()
+            .insert(self.identity.key_account(), key.to_owned());
+    }
+
+    fn stored_key(&self) -> String {
+        self.secrets.state()[&self.identity.key_account()].clone()
+    }
+
+    /// The app started on these stores, not yet asked to listen: in the
+    /// states under test the port must refuse.
+    fn start(&self) -> SwitchboardApp {
+        let mut app = SwitchboardApp::with_services(Services {
+            secrets: Arc::new(self.secrets.clone()),
+            remote: Box::new(self.store.clone()),
+            ..fakes::services()
+        });
+        app.ui_state.prompt_boxes.native = false;
+        app.start();
+        app.set_remote_port_override(Some(0));
+        app
+    }
+
+    /// Nothing was thrown away, in the files or in the core.
+    fn assert_pairings_kept(&self, app: &SwitchboardApp) {
+        assert_eq!(self.store.state().identity.as_ref(), Some(&self.identity));
+        assert_eq!(self.store.state().devices, vec![self.device.clone()]);
+        assert_eq!(app.core().identity(), Some(&self.identity));
+        assert_eq!(app.core().devices(), std::slice::from_ref(&self.device));
+        assert!(!app.core().identity_rotated());
+    }
+
+    /// The port is silent and a listen is refused for `problem`.
+    fn assert_refused(app: &mut SwitchboardApp, problem: &RemoteKeyProblem) {
+        assert_eq!(app.core().remote_key_problem(), Some(problem));
+        let refused = app.listen_remote(|| {}).expect_err("the port must refuse");
+        assert_eq!(refused.to_string(), problem.why());
+        assert!(app.remote_addr().is_none());
+    }
+
+    /// A start kept everything and said why once. Hands back the app
+    /// and the problem.
+    fn start_refused(&self) -> (SwitchboardApp, RemoteKeyProblem) {
+        let before = self.secrets.state().clone();
+        let mut app = self.start();
+        self.assert_pairings_kept(&app);
+        assert_eq!(*self.secrets.state(), before, "the secrets are untouched");
+        let problem = app.core().remote_key_problem().expect("a problem").clone();
+        assert_eq!(errors(&app), [problem.why()]);
+        Self::assert_refused(&mut app, &problem);
+        (app, problem)
+    }
+
+    /// The owner's button worked: a new key under the same server id, no
+    /// device, and a port that listens.
+    fn assert_remade(&self, app: &SwitchboardApp) {
+        let fresh = self.store.state().identity.clone().unwrap();
+        assert_eq!(fresh.server_id, self.identity.server_id);
+        assert_eq!(fresh.server_name, self.identity.server_name);
+        assert_eq!(fresh.listen, self.identity.listen);
+        assert_ne!(fresh.spki_sha256, self.identity.spki_sha256);
+        assert_eq!(
+            remote::spki_sha256_of_key(&self.stored_key()).unwrap(),
+            fresh.spki_sha256,
+            "the stored key is the new identity's"
+        );
+        assert_eq!(app.core().identity(), Some(&fresh));
+        assert!(self.store.state().devices.is_empty());
+        assert!(app.core().devices().is_empty());
+        assert!(app.core().identity_rotated());
+        assert_eq!(app.core().remote_key_problem(), None);
+        assert!(app.remote_addr().is_some(), "the port listens");
+    }
+}
+
+fn errors(app: &SwitchboardApp) -> Vec<String> {
+    app.core()
+        .notices()
+        .iter()
+        .filter(|n| n.is_error)
+        .map(|n| n.text.clone())
+        .collect()
+}
+
+/// Another key for the same installation, as a build that rotated it
+/// would have stored.
+fn another_key(identity: &Identity) -> (Identity, String) {
+    remote::make_identity(
+        Some(identity.server_id),
+        &identity.server_name,
+        identity.listen.clone(),
+    )
+    .unwrap()
+}
+
+/// A key this build cannot parse is there, not missing: nothing is
+/// remade or cleared, the port refuses, and neither the notice nor the
+/// refusal quotes the key.
+#[test]
+fn a_key_that_does_not_parse_keeps_the_pairings_and_refuses_to_listen() {
+    let half = &OLD_BUILD_KEY[..OLD_BUILD_KEY.len() / 2];
+    // A blank line inside the block: the PEM reader quotes the line
+    // before it in its own error.
+    let split = OLD_BUILD_KEY.replacen("ZIm4\n", "ZIm4\n\n", 1);
+    for key in ["not a pem", half, &split] {
+        let fixture = KeyFixture::with_key(key);
+        let (app, problem) = fixture.start_refused();
+        assert!(
+            matches!(problem, RemoteKeyProblem::Unparseable(_)),
+            "{problem:?}"
+        );
+        let notice = errors(&app).remove(0);
+        for line in key.lines().filter(|l| !l.is_empty()) {
+            assert!(!notice.contains(line), "the key is quoted: {notice}");
+        }
+    }
+}
+
+/// A key that parses and is not the identity's is kept too, also when
+/// it is the certificate's and only the stored hash differs, which the
+/// TLS setup alone would accept.
+#[test]
+fn a_key_that_does_not_match_keeps_the_pairings_and_refuses_to_listen() {
+    let mut fixture = KeyFixture::good();
+    let (_, other) = another_key(&fixture.identity);
+    fixture.store_key(&other);
+    let (_, problem) = fixture.start_refused();
+    assert_eq!(problem, RemoteKeyProblem::Mismatch);
+
+    fixture.store_key(&fixture.key);
+    fixture.identity.spki_sha256 = "cd".repeat(32);
+    fixture.store.state().identity = Some(fixture.identity.clone());
+    assert!(remote::tls_config(&fixture.identity, &fixture.key).is_ok());
+    let (_, problem) = fixture.start_refused();
+    assert_eq!(problem, RemoteKeyProblem::Mismatch);
+}
+
+#[test]
+fn a_key_the_store_will_not_give_keeps_the_pairings_and_refuses_to_listen() {
+    let fixture = KeyFixture::good();
+    fixture.secrets.set_failing(true);
+    let (_, problem) = fixture.start_refused();
+    assert!(
+        matches!(problem, RemoteKeyProblem::Unreadable(_)),
+        "{problem:?}"
+    );
+}
+
+/// The owner's button, from each state: a new identity under the same
+/// id, the devices cleared, and the port up without a restart. With a
+/// good key the same action changes nothing.
+#[test]
+fn the_owner_can_make_a_new_identity_from_every_unusable_key() {
+    let unparseable = KeyFixture::with_key("not a pem");
+    let mismatch = KeyFixture::good();
+    mismatch.store_key(&another_key(&mismatch.identity).1);
+    let unreadable = KeyFixture::good();
+    unreadable.secrets.set_failing(true);
+    for fixture in [unparseable, mismatch, unreadable] {
+        let (mut app, _) = fixture.start_refused();
+        // The store answers again by the time the owner clicks.
+        fixture.secrets.set_failing(false);
+        app.dispatch(AppAction::RemakeRemoteIdentity);
+        fixture.assert_remade(&app);
+        app.listen_remote(|| {}).expect("a later listen works too");
+    }
+
+    let good = KeyFixture::good();
+    let mut app = good.start();
+    app.dispatch(AppAction::RemakeRemoteIdentity);
+    good.assert_pairings_kept(&app);
+    assert_eq!(good.stored_key(), good.key);
+    assert!(errors(&app).is_empty());
+}
+
+/// A store that refuses the new key, or the new `identity.json`, costs
+/// no pairing: the owner is told which failed, the port stays refused,
+/// and the button works once the store does.
+#[test]
+fn a_new_identity_that_cannot_be_saved_clears_no_device() {
+    type Break = fn(&KeyFixture, bool);
+    let cases: [(Break, &str); 2] = [
+        (|f, on| f.secrets.set_failing_writes(on), "store the key: "),
+        (
+            |f, on| {
+                f.store.state().fail_save_identity = on.then(|| "disk full".to_owned());
+            },
+            "write identity.json: ",
+        ),
+    ];
+    for (set_broken, what) in cases {
+        let fixture = KeyFixture::with_key("not a pem");
+        let (mut app, problem) = fixture.start_refused();
+        set_broken(&fixture, true);
+        for attempt in 1..=2 {
+            app.dispatch(AppAction::RemakeRemoteIdentity);
+            fixture.assert_pairings_kept(&app);
+            let errors = errors(&app);
+            assert_eq!(errors.len(), 1 + attempt, "{errors:?}");
+            assert!(errors[attempt].contains(what), "{errors:?}");
+            KeyFixture::assert_refused(&mut app, &problem);
+        }
+        set_broken(&fixture, false);
+        app.dispatch(AppAction::RemakeRemoteIdentity);
+        fixture.assert_remade(&app);
+    }
+}
+
+/// A device file that cannot be cleared after the new identity is saved
+/// leaves the list as the file has it, and says so.
+#[test]
+fn a_device_file_that_cannot_be_cleared_keeps_the_list_in_step() {
+    let fixture = KeyFixture::with_key("not a pem");
+    let (mut app, _) = fixture.start_refused();
+    fixture.store.state().fail_save_devices = Some("disk full".into());
+    app.dispatch(AppAction::RemakeRemoteIdentity);
+    assert_eq!(app.core().devices(), std::slice::from_ref(&fixture.device));
+    assert_eq!(fixture.store.state().devices, vec![fixture.device.clone()]);
+    let errors = errors(&app);
+    assert!(errors.last().unwrap().contains("revoke"), "{errors:?}");
+    assert_eq!(app.core().remote_key_problem(), None);
+}
+
+/// The app stopped after the new key was stored and before
+/// `identity.json` was: the next start sees another key's identity,
+/// keeps the pairings, and the button finishes the job.
+#[test]
+fn a_stop_between_the_new_key_and_its_identity_is_recovered_by_the_button() {
+    let fixture = KeyFixture::with_key("not a pem");
+    {
+        let (mut app, _) = fixture.start_refused();
+        // The same files as a stop there leaves: the key, and no more.
+        fixture.store.state().fail_save_identity = Some("stopped".into());
+        app.dispatch(AppAction::RemakeRemoteIdentity);
+        fixture.store.state().fail_save_identity = None;
+    }
+    assert!(remote::spki_sha256_of_key(&fixture.stored_key()).is_ok());
+    let (mut app, problem) = fixture.start_refused();
+    assert_eq!(problem, RemoteKeyProblem::Mismatch);
+    app.dispatch(AppAction::RemakeRemoteIdentity);
+    fixture.assert_remade(&app);
 }
 
 #[test]

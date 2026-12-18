@@ -956,6 +956,10 @@ pub struct FakeRemoteState {
     pub devices: Vec<PairedDevice>,
     /// Every load and save fails with this message.
     pub fail: Option<String>,
+    /// Saving the identity alone fails with this message.
+    pub fail_save_identity: Option<String>,
+    /// Saving the devices alone fails with this message.
+    pub fail_save_devices: Option<String>,
 }
 
 impl FakeRemoteStore {
@@ -971,7 +975,7 @@ impl RemoteStore for FakeRemoteStore {
     }
     fn save_identity(&self, identity: &Identity) -> Result<(), String> {
         let mut state = self.state();
-        if let Some(e) = &state.fail {
+        if let Some(e) = state.fail.as_ref().or(state.fail_save_identity.as_ref()) {
             return Err(e.clone());
         }
         state.identity = Some(identity.clone());
@@ -983,7 +987,7 @@ impl RemoteStore for FakeRemoteStore {
     }
     fn save_devices(&self, devices: &[PairedDevice]) -> Result<(), String> {
         let mut state = self.state();
-        if let Some(e) = &state.fail {
+        if let Some(e) = state.fail.as_ref().or(state.fail_save_devices.as_ref()) {
             return Err(e.clone());
         }
         state.devices = devices.to_vec();
@@ -997,6 +1001,8 @@ pub struct FakeSecrets {
     values: Arc<Mutex<HashMap<String, String>>>,
     /// Every read fails while set, as a locked Keychain would.
     pub failing: Arc<std::sync::atomic::AtomicBool>,
+    /// Every write fails while set, and reads go on.
+    pub failing_writes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeSecrets {
@@ -1006,6 +1012,12 @@ impl FakeSecrets {
 
     pub fn set_failing(&self, failing: bool) {
         self.failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make writes fail while reads go on.
+    pub fn set_failing_writes(&self, failing: bool) {
+        self.failing_writes
             .store(failing, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -1018,6 +1030,12 @@ impl crate::ports::secrets::SecretStore for FakeSecrets {
         Ok(self.state().get(account).cloned())
     }
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        if self
+            .failing_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("the store refused the write".into());
+        }
         self.state().insert(account.into(), value.into());
         Ok(())
     }

@@ -143,14 +143,23 @@ pub fn certificate_der(identity: &Identity) -> Result<Vec<u8>, String> {
 /// The SPKI hash of a PEM key, to check that the key in the Keychain
 /// is the one the identity's certificate was made over.
 pub fn spki_sha256_of_key(pem: &str) -> Result<String, String> {
-    let key = rcgen::KeyPair::from_pem(pem).map_err(|e| format!("key: {e}"))?;
-    Ok(sha256_hex(&key.subject_public_key_info()))
+    Ok(sha256_hex(&parse_key(pem)?.subject_public_key_info()))
+}
+
+/// The key behind a PEM. The PEM reader's own message is dropped: for a
+/// damaged block it quotes the text it stumbled on, which can be a line
+/// of the key, and this error reaches the log and a notice.
+fn parse_key(pem: &str) -> Result<rcgen::KeyPair, String> {
+    rcgen::KeyPair::from_pem(pem).map_err(|e| match e {
+        rcgen::Error::PemError(_) => "key: not a readable PEM block".to_owned(),
+        e => format!("key: {e}"),
+    })
 }
 
 /// The server side of TLS: the identity's certificate over the key.
 pub fn tls_config(identity: &Identity, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
     let cert = CertificateDer::from(certificate_der(identity)?);
-    let key = rcgen::KeyPair::from_pem(key_pem).map_err(|e| format!("key: {e}"))?;
+    let key = parse_key(key_pem)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -1742,6 +1751,24 @@ mod tests {
         assert_eq!(rotated.server_id, identity.server_id);
         assert_ne!(rotated.spki_sha256, identity.spki_sha256);
         assert!(tls_config(&identity, &key).is_ok());
+    }
+
+    /// The PEM reader quotes a damaged block's lines in its errors; ours
+    /// must not, because they reach the log and a notice.
+    #[test]
+    fn a_damaged_key_is_refused_without_quoting_it() {
+        let (identity, key) = make_identity(None, "Desk", Listen::default()).unwrap();
+        let lines: Vec<&str> = key.lines().collect();
+        // A blank line after the first one of the body makes it a header.
+        let damaged = key.replacen(lines[1], &format!("{}\n", lines[1]), 1);
+        let quoted = rcgen::KeyPair::from_pem(&damaged).unwrap_err().to_string();
+        assert!(quoted.contains(lines[1]), "the hazard is gone: {quoted}");
+        for error in [
+            spki_sha256_of_key(&damaged).unwrap_err(),
+            tls_config(&identity, &damaged).unwrap_err(),
+        ] {
+            assert!(lines[1..].iter().all(|l| !error.contains(l)), "{error}");
+        }
     }
 
     #[test]

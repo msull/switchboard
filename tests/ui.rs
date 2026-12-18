@@ -9524,6 +9524,97 @@ fn remote_devices_dialog_opens_pairing_and_revokes_a_device() {
     assert!(harness.state().ui_state.remote_dialog.is_none());
 }
 
+/// The Remote devices dialog while the host's key is `problem`.
+fn remote_dialog_with_key(
+    problem: Option<switchboard::core::RemoteKeyProblem>,
+) -> Harness<'static, SwitchboardApp> {
+    use switchboard::ports::remote::{Identity, Listen};
+    let (mut harness, _) = harness();
+    harness.state_mut().dispatch(AppAction::IdentityLoaded {
+        identity: Identity {
+            schema_version: 1,
+            server_id: uuid::Uuid::new_v4(),
+            server_name: "Studio".into(),
+            certificate: "MIIB".into(),
+            spki_sha256: "cd".repeat(32),
+            created: at(0),
+            listen: Listen::default(),
+        },
+        devices: Vec::new(),
+        rotated: false,
+    });
+    if let Some(problem) = problem {
+        harness
+            .state_mut()
+            .dispatch(AppAction::RemoteKeyUnusable(problem));
+    }
+    click(&mut harness, "Settings");
+    click(&mut harness, "Connections");
+    click(&mut harness, "Remote devices…");
+    harness.run_steps(2);
+    harness.state_mut().dispatched.clear();
+    harness
+}
+
+const NEW_IDENTITY_COST: &str = "Every paired device will have to pair again";
+const UNLOCK_FIRST: &str = "A locked Keychain may only need unlocking and a restart";
+
+/// An unusable key says why the port is not listening for as long as it
+/// is so, and its one way out asks before it ends every pairing.
+#[test]
+fn an_unusable_key_offers_a_new_identity_behind_a_confirmation() {
+    use switchboard::core::RemoteKeyProblem;
+    let problem = RemoteKeyProblem::Unparseable("key: odd".into());
+    let line = "The remote port's key is in the Keychain but this build cannot read it (key: odd); the port is not listening, and no pairing was changed";
+    let mut harness = remote_dialog_with_key(Some(problem));
+    harness.get_by_label(line);
+    assert!(harness.query_by_label_contains(NEW_IDENTITY_COST).is_none());
+
+    click(&mut harness, "New identity…");
+    harness.run_steps(2);
+    harness.get_by_label_contains(NEW_IDENTITY_COST);
+    assert!(harness.query_by_label_contains(UNLOCK_FIRST).is_none());
+    assert!(!actions(&harness).contains(&AppAction::RemakeRemoteIdentity));
+
+    click(&mut harness, "Cancel");
+    harness.run_steps(2);
+    assert!(harness.query_by_label_contains(NEW_IDENTITY_COST).is_none());
+    harness.get_by_label(line);
+    assert!(!actions(&harness).contains(&AppAction::RemakeRemoteIdentity));
+
+    click(&mut harness, "New identity…");
+    harness.run_steps(2);
+    click(&mut harness, "Make a new identity");
+    let remakes = actions(&harness)
+        .into_iter()
+        .filter(|a| *a == AppAction::RemakeRemoteIdentity)
+        .count();
+    assert_eq!(remakes, 1);
+}
+
+#[test]
+fn a_key_the_keychain_would_not_give_suggests_unlocking_it_first() {
+    use switchboard::core::RemoteKeyProblem;
+    let mut harness =
+        remote_dialog_with_key(Some(RemoteKeyProblem::Unreadable("it is locked".into())));
+    click(&mut harness, "New identity…");
+    harness.run_steps(2);
+    harness.get_by_label_contains(UNLOCK_FIRST);
+    harness.get_by_label_contains(NEW_IDENTITY_COST);
+}
+
+#[test]
+fn a_good_key_offers_no_new_identity() {
+    let harness = remote_dialog_with_key(None);
+    harness.get_by_label("Remote devices");
+    assert!(harness.query_by_label("New identity…").is_none());
+    assert!(
+        harness
+            .query_by_label_contains("the port is not listening")
+            .is_none()
+    );
+}
+
 /// The Paired hosts dialog: opened from the settings menu, it looks a
 /// host up, shows its key to compare, pairs with the code, and removes a
 /// pairing after asking once; a host that granted `control` says this

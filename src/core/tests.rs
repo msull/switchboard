@@ -14366,6 +14366,7 @@ mod remote {
     use super::*;
     use crate::core::{
         PAIRING_ATTEMPTS, PAIRING_FAILURES_MAX, PAIRING_SOURCES_MAX, PAIRING_WINDOW,
+        RemoteKeyProblem,
     };
     use crate::ports::remote::{Identity, Listen, PairedDevice, Scope};
     use crate::ports::store::Loaded;
@@ -14474,6 +14475,64 @@ mod remote {
         assert!(e.is_empty(), "read-only: {e:?}");
         let e = core.dispatch(AppAction::Paired(device("Pad", "h2")), Clock::at(2));
         assert_eq!(core.devices().len(), 1);
+        assert!(e.is_empty(), "read-only: {e:?}");
+    }
+
+    #[test]
+    fn an_unusable_key_is_told_once_and_held_until_an_identity_loads() {
+        for problem in [
+            RemoteKeyProblem::Unreadable("locked".into()),
+            RemoteKeyProblem::Unparseable("key: odd".into()),
+            RemoteKeyProblem::Mismatch,
+        ] {
+            let mut core = loaded_core();
+            let before = core.notices().len();
+            let e = core.dispatch(AppAction::RemoteKeyUnusable(problem.clone()), Clock::at(1));
+            assert!(e.is_empty(), "{e:?}");
+            assert_eq!(core.remote_key_problem(), Some(&problem));
+            assert_eq!(core.devices().len(), 1, "no pairing is touched");
+            let notices = &core.notices()[before..];
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].is_error);
+            assert_eq!(notices[0].text, problem.why());
+            assert!(problem.why().contains("the port is not listening"));
+
+            core.dispatch(
+                AppAction::IdentityLoaded {
+                    identity: identity(),
+                    devices: Vec::new(),
+                    rotated: true,
+                },
+                Clock::at(2),
+            );
+            assert_eq!(core.remote_key_problem(), None);
+        }
+    }
+
+    #[test]
+    fn a_new_identity_is_made_only_for_an_unusable_key_and_never_read_only() {
+        let mut core = loaded_core();
+        let e = core.dispatch(AppAction::RemakeRemoteIdentity, Clock::at(1));
+        assert!(e.is_empty(), "a good key is kept: {e:?}");
+        core.dispatch(
+            AppAction::RemoteKeyUnusable(RemoteKeyProblem::Mismatch),
+            Clock::at(2),
+        );
+        let e = core.dispatch(AppAction::RemakeRemoteIdentity, Clock::at(3));
+        assert_eq!(e, vec![Effect::RemakeRemoteIdentity]);
+        assert_eq!(core.devices().len(), 1, "cleared only once it is saved");
+        assert!(core.remote_key_problem().is_some());
+
+        let mut core = AppCore::new();
+        core.dispatch(
+            AppAction::StoreLoaded(Err(crate::ports::store::StoreError::Locked)),
+            Clock::at(0),
+        );
+        core.dispatch(
+            AppAction::RemoteKeyUnusable(RemoteKeyProblem::Mismatch),
+            Clock::at(1),
+        );
+        let e = core.dispatch(AppAction::RemakeRemoteIdentity, Clock::at(2));
         assert!(e.is_empty(), "read-only: {e:?}");
     }
 

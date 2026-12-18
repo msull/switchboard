@@ -716,7 +716,9 @@ the restart's confirmation. Nothing is written into a project directory except w
 editor saves on your click. Secret values live in the login Keychain,
 never in these files, under the accounts `global/<VAR>`,
 `project/<id>/<VAR>` and `set/<name>/<VAR>` (an environment set's), and
-`remote-key:<server id>` (the remote port's private key, as PEM).
+`remote-key:<server id>` (the remote port's private key, as PEM; one
+that is there but cannot be used is kept, with every pairing, until you
+make a new identity in the Remote devices dialog).
 
 ### Claude Code's auto mode setup offer
 
@@ -792,7 +794,7 @@ src/core/
   events.rs              hook events -> record activity (matched by record id, ordered by time; a replaced conversation's late events ignored)
   workflow.rs            plan review runs: reviewer and planner rounds as a state machine over records
   control.rs             the control port's commands run quietly under an operation id; read models in the wire's shapes; `ready_for_prompt`, the one verdict `session.prompt` and a view's `prompt_refusal` share
-  remote.rs              the remote port's state: the host's identity and paired devices as loaded, the pairing window with its code, scope, agent mark and failure counts per source address (three lock an address out until the window is reopened), a device's scope and revocation; `invite_url`, the page's URL with the code, key and id in its fragment that the QR carries
+  remote.rs              the remote port's state: the host's identity and paired devices as loaded, the pairing window with its code, scope, agent mark and failure counts per source address (three lock an address out until the window is reopened), a device's scope and revocation, and why the host's key cannot be used (`RemoteKeyProblem`) while it holds; `invite_url`, the page's URL with the code, key and id in its fragment that the QR carries
   paired_hosts.rs        the hosts this Mac paired with: the Paired hosts dialog's lookup and pairing, Remove and a broken pairing ending their waits, which host a wait names (`--host`, case ignored) and the read an arm needs (`READ_FRESH`, refused with a rerun until it lands), the follows kept to the armed waits, the card's chips, each pairing's standing as Settings says it and the 10-minute notice (`HOST_SILENCE`)
   lan.rs                 whether programs under the tmux server may have lost local network access: a server that outlived its app, a refused connect `switchboard-mcp` reported (proven when `/usr/bin/nc` got through), the dialog's words with what a server restart would end and whether it offers one, and the update's warning; transient, never on a record
   updates.rs             the app's version and its update: the scheduled check, daily, with jitter (off when the setting says so), a newer release offered, downloaded on a click and installed on another; semantic versions, pre-releases never offered
@@ -866,7 +868,7 @@ src/ui/
   popout.rs              a session in a window of its own: the page, its two side panes and the side panel in a viewport, frame saved on settle; the Dispatch window the same way
   zoom.rs                Cmd+= and Cmd+- per window, remembered per display; a pop-out's pass runs at its display's zoom
   env.rs                 Environment dialog: variables, secrets, .env opt-in, masked preview
-  remote.rs              Remote devices dialog: the host's name, id, key and address, the pairing window with its QR code (the invite URL; a Mac-only port says so), what a browser's pairing trusts, the paired devices with scope and Revoke
+  remote.rs              Remote devices dialog: the host's name, id, key and address, the pairing window with its QR code (the invite URL; a Mac-only port says so), what a browser's pairing trusts, the paired devices with scope and Revoke; while the host's key cannot be used, why the port is not listening and "New identity…" behind a confirmation
   hosts.rs               Paired hosts dialog: each pairing with its state and Remove (asked once, it ends the waits), and the form to look a host up by address, compare its key, and pair with its code
   config.rs              project config editor: .switchboard/project.json as text, options listed, parse shown
   workflow.rs            plan review: the Review plan dialog, the run's page (rounds, plan with diff, feedback beside response, controls), the feedback block pinned under the header

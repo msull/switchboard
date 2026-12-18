@@ -34,9 +34,9 @@ use crate::core::revision::Fingerprints;
 use crate::core::schedules::Outcome as ScheduleOutcome;
 use crate::core::{
     Activity, AgentKind, AppAction, AppCore, Clock, Composer, ControlAction, ControlOutcome,
-    DISPATCH_POLL, Effect, ProjectId, RECORD_ID_ENV, RECORD_TOKEN_ENV, RecordId, Resolved,
-    ResumeHandle, SessionKind, SessionRecord, SetsResolved, SpaceId, View, WorkflowId, aws_view,
-    file_refs, resolve_sets, shows_auto_mode_dialog, token_hash,
+    DISPATCH_POLL, Effect, ProjectId, RECORD_ID_ENV, RECORD_TOKEN_ENV, RecordId, RemoteKeyProblem,
+    Resolved, ResumeHandle, SessionKind, SessionRecord, SetsResolved, SpaceId, View, WorkflowId,
+    aws_view, file_refs, resolve_sets, shows_auto_mode_dialog, token_hash,
 };
 use crate::hostwork::{Capture, DIALOG_LINES, Done, HostWork, PaneWrite, Purpose, WriteKind};
 use crate::ports::agent::AgentLauncher;
@@ -874,7 +874,9 @@ impl SwitchboardApp {
                 self.watch_dirty = true;
                 self.run_store_effect(effect)
             }
-            Effect::SaveIdentity(_) | Effect::SaveDevices(_) => self.run_remote_effect(effect),
+            Effect::SaveIdentity(_) | Effect::SaveDevices(_) | Effect::RemakeRemoteIdentity => {
+                self.run_remote_effect(effect)
+            }
             Effect::LoadPairedHosts
             | Effect::SavePairedHosts { .. }
             | Effect::LookUpHost(_)
@@ -4876,9 +4878,11 @@ impl SwitchboardApp {
     /// from the secret store, or made now. A certificate whose key is
     /// gone (a Keychain reset, an unsigned build) is remade over a new
     /// key, which invalidates every pairing, so `devices.json` is
-    /// cleared and the owner is told. A secret store that errors is
-    /// not a missing key: the identity is kept and the port refuses to
-    /// listen rather than throw the pairings away.
+    /// cleared and the owner is told. A key that is there but does not
+    /// parse or match, and a secret store that errors, are not a missing
+    /// key: everything is kept as it is and the port refuses to listen
+    /// rather than throw the pairings away. The way out is the owner's
+    /// (`remake_remote_identity`).
     fn load_identity(&mut self) {
         let loaded = match self.services.remote.load_identity() {
             Ok(loaded) => loaded,
@@ -4905,16 +4909,19 @@ impl SwitchboardApp {
                 identity.key_account()
             );
         }
+        let mut problem = None;
         let (identity, rotated) = match loaded {
             Some(identity) => match self.services.secrets.get(&identity.key_account()) {
-                Ok(Some(key))
-                    if remote::spki_sha256_of_key(&key).ok().as_deref()
-                        == Some(identity.spki_sha256.as_str()) =>
-                {
+                Ok(_) if self.core.read_only() => (identity, false),
+                Ok(Some(key)) => {
+                    problem = match remote::spki_sha256_of_key(&key) {
+                        Ok(hash) if hash == identity.spki_sha256 => None,
+                        Ok(_) => Some(RemoteKeyProblem::Mismatch),
+                        Err(e) => Some(RemoteKeyProblem::Unparseable(e)),
+                    };
                     (identity, false)
                 }
-                Ok(_) if self.core.read_only() => (identity, false),
-                Ok(_) => {
+                Ok(None) => {
                     log::warn!("the remote key is missing; making a new identity");
                     match self.make_identity(
                         Some(identity.server_id),
@@ -4932,10 +4939,7 @@ impl SwitchboardApp {
                     }
                 }
                 Err(e) => {
-                    log::error!("the remote key could not be read: {e}");
-                    self.dispatch_inner(AppAction::Failed(format!(
-                        "read the remote port's key: {e}; the port is not listening"
-                    )));
+                    problem = Some(RemoteKeyProblem::Unreadable(e));
                     (identity, false)
                 }
             },
@@ -4961,6 +4965,55 @@ impl SwitchboardApp {
             devices,
             rotated,
         });
+        // After `IdentityLoaded`, which clears it.
+        if let Some(problem) = problem {
+            log::error!("{}", problem.why());
+            self.dispatch_inner(AppAction::RemoteKeyUnusable(problem));
+        }
+    }
+
+    /// A new key and certificate in place of an unusable key, on the
+    /// owner's click: the same server id, name and address. The devices
+    /// are cleared only once the new identity is saved, so a refusal by
+    /// either store leaves every pairing, and the button, as they were.
+    fn remake_remote_identity(&mut self) -> Option<AppAction> {
+        let old = self.core.identity()?.clone();
+        let identity = self.make_identity(Some(old.server_id), &old.server_name, old.listen)?;
+        // Cleared because every pairing pinned the old key. When the file
+        // cannot be written the list stays as the file has it, so what the
+        // owner sees is what a restart will load, and they can revoke.
+        let cleared = self.services.remote.save_devices(&[]);
+        let devices = if cleared.is_ok() {
+            Vec::new()
+        } else {
+            self.core.devices().to_vec()
+        };
+        self.dispatch_inner(AppAction::IdentityLoaded {
+            identity,
+            devices,
+            rotated: true,
+        });
+        if let Some(action) = failed(
+            cleared,
+            || "clear the paired devices (the old ones stay listed, so revoke them)",
+        ) {
+            self.dispatch_inner(action);
+        }
+        // Only an app with a remote port to wake binds one.
+        if self.remote_wake.is_some() {
+            return match self.bind_remote() {
+                Ok(addr) => {
+                    log::info!("remote port at {addr}");
+                    None
+                }
+                Err(e) => {
+                    let text = format!("bind the remote port failed: {e}");
+                    log::warn!("{text}");
+                    Some(AppAction::Failed(text))
+                }
+            };
+        }
+        None
     }
 
     /// A new certificate and key, the key stored first so a crash
@@ -5024,6 +5077,7 @@ impl SwitchboardApp {
                     || "save the paired devices",
                 )
             }
+            Effect::RemakeRemoteIdentity => self.remake_remote_identity(),
             _ => None,
         }
     }
@@ -5060,6 +5114,14 @@ impl SwitchboardApp {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "another instance holds the data directory; not listening",
+            ));
+        }
+        // Not left to rustls, which compares the key with the
+        // certificate and never with the hash the devices pinned.
+        if let Some(problem) = self.core.remote_key_problem() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                problem.why(),
             ));
         }
         let identity = self

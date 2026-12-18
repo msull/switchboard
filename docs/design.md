@@ -3736,8 +3736,11 @@ Built so far:
   local network, port 43187 or `SWITCHBOARD_REMOTE_PORT`); the private
   key is a Keychain item under `remote-key:<server id>`. A certificate whose key is gone
   is remade over a new key under the same id, `devices.json` is cleared
-  and the dialog says so; a Keychain error keeps the identity and the
-  port does not listen. The item's service and account are logged
+  and the dialog says so; a Keychain error, a key this build cannot
+  parse and a key that is not the identity's keep the identity and the
+  pairings, the port does not listen, and the dialog says why and offers
+  the owner a new identity (see "A host key this build cannot use"). The
+  item's service and account are logged
   before the startup read, because that read can block on a password
   prompt before the first frame; there is no switch to keep a dev
   instance's key out of the Keychain. `adapters/remote.rs` is the TLS
@@ -8167,6 +8170,47 @@ is checked too. A conversation that a window stops drawing is forgotten
 after one pass, and opens at its end when it returns. A message sent
 drops its own session's pairs only. All of it is `UiState`; nothing is
 stored.
+
+## A host key this build cannot use (2026-12-18)
+
+Only a key that is absent from the Keychain is remade at start, with
+`devices.json` cleared. A key that is there is never replaced by the
+app itself, because a build that reads it may be installed again:
+
+- It does not parse, it is not the key the stored hash names, or the
+  Keychain gives an error: `identity.json`, `devices.json` and the
+  Keychain item stay as they are. One notice says which
+  (`RemoteKeyProblem::why`), and the Remote devices dialog says it for
+  as long as it holds. The state is found again at each start and is in
+  no record.
+- `bind_remote` refuses while the problem stands. TLS setup alone would
+  not do: it compares the key with the certificate, and an edited
+  `identity.json` can hold another hash than its certificate's.
+- The way out is "New identity…" in the dialog, behind a confirmation
+  that every device must pair again (for a Keychain error, also that
+  unlocking and a restart may be enough). It keeps the server id, name
+  and address. No script line, control verb or remote route does it, and
+  the core ignores the action while the key is good.
+- The order is: the new key to the Keychain, then `identity.json`, then
+  the devices. If either of the first two fails, no device is cleared,
+  the notice says what failed, the port stays refused and the button
+  stays. A stop between them leaves a key that does not match, which the
+  next start reports with the pairings kept; the button recovers it. If
+  `devices.json` cannot be cleared after the new identity is saved, the
+  old devices stay listed, the port does listen, and a notice says to
+  revoke them.
+- The PEM reader's error text is not passed on: for a damaged block it
+  quotes the block's lines.
+
+Known gaps:
+
+- After a failed write of `identity.json` the dialog goes on giving the
+  reason found at start, although the key in the Keychain is by then the
+  new one; a restart says it does not match.
+- If the Keychain takes the new key and then will not give it back, the
+  new identity is saved and the devices are cleared, but the port does
+  not bind: a notice says so, the dialog's line is gone, and the next
+  start reports the Keychain error again.
 
 ## Open questions
 

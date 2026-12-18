@@ -49,5 +49,6 @@ pub use model::*;
 pub use reconcile::{
     DispatchCost, LiveCounts, RECORD_ID_ENV, RECORD_TOKEN_ENV, RestartCost, RunnerAfterRestart,
 };
+pub use remote::RemoteKeyProblem;
 pub use sessions::can_fork;
 pub use workflow::{round_paths, round_status, snapshot_dir};

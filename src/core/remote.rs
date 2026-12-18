@@ -20,7 +20,42 @@ use crate::ports::remote::{Identity, PairedDevice, Scope};
 /// request.
 const LAST_SEEN_SAVE_INTERVAL_SECS: u64 = 300;
 
+/// Why the host's key cannot be used although `identity.json` names
+/// one. A key that is absent is not a problem of this kind: it is gone,
+/// so the identity is remade at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteKeyProblem {
+    /// The secret store failed to read it, as a locked Keychain does.
+    Unreadable(String),
+    /// It is there and this build cannot parse it. Holds the parser's
+    /// reason, never the key's text.
+    Unparseable(String),
+    /// It parses, and is not the key the certificate was made over.
+    Mismatch,
+}
+
+impl RemoteKeyProblem {
+    /// What the notice and the Remote devices dialog both say.
+    #[must_use]
+    pub fn why(&self) -> String {
+        let head = match self {
+            Self::Unreadable(e) => format!("the remote port's key could not be read: {e}"),
+            Self::Unparseable(e) => {
+                format!(
+                    "the remote port's key is in the Keychain but this build cannot read it ({e})"
+                )
+            }
+            Self::Mismatch => {
+                "the remote port's key in the Keychain is not the one its certificate was made over"
+                    .to_owned()
+            }
+        };
+        format!("{head}; the port is not listening, and no pairing was changed")
+    }
+}
+
 impl AppCore {
+    #[allow(clippy::too_many_lines)]
     pub(super) fn remote_action(&mut self, action: AppAction, now: Clock, out: &mut Out) {
         match action {
             AppAction::IdentityLoaded {
@@ -31,6 +66,18 @@ impl AppCore {
                 self.identity = Some(identity);
                 self.devices = devices;
                 self.identity_rotated_at = rotated.then_some(now.mono);
+                self.remote_key_problem = None;
+            }
+            AppAction::RemoteKeyUnusable(problem) => {
+                self.error(problem.why());
+                self.remote_key_problem = Some(problem);
+            }
+            AppAction::RemakeRemoteIdentity => {
+                // With a good key this would throw the pairings away
+                // for nothing.
+                if self.remote_key_problem.is_some() && !self.read_only {
+                    out.push(Effect::RemakeRemoteIdentity);
+                }
             }
             AppAction::SetServerName(name) => {
                 let name = name.trim().to_owned();
@@ -72,9 +119,9 @@ impl AppCore {
                     return;
                 }
                 p.failures += 1;
-                // Rotating source addresses gets three guesses per
-                // address, so the window closes once the total reaches
-                // what a full source list of lockouts would hold.
+                // Rotating source addresses gets three guesses per address, so
+                // the window closes once the total reaches what a full source
+                // list of lockouts would hold.
                 if p.failures >= PAIRING_FAILURES_MAX {
                     self.pairing = None;
                     self.error("Pairing closed after too many failed attempts.".to_owned());
@@ -154,6 +201,13 @@ impl AppCore {
     #[must_use]
     pub fn identity_rotated(&self) -> bool {
         self.identity_rotated_at.is_some()
+    }
+
+    /// Why the host's key cannot be used; the port does not listen
+    /// while this is set.
+    #[must_use]
+    pub fn remote_key_problem(&self) -> Option<&RemoteKeyProblem> {
+        self.remote_key_problem.as_ref()
     }
 
     /// The devices paired with this host.
