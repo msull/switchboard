@@ -171,6 +171,12 @@ pub(super) fn measure(cx: &mut DrawCtx<'_>, ui: &Ui, holder: PaneHolder) -> Opti
     if (cx.core.pane_width(holder) - total).abs() >= 1.0 {
         cx.dispatch(match holder {
             PaneHolder::Set(_) => AppAction::CarouselWidth(total),
+            PaneHolder::Session(record) if cx.state.in_popout == Some(record) => {
+                AppAction::PopoutPanesWidth {
+                    record,
+                    width: total,
+                }
+            }
             PaneHolder::Session(_) => AppAction::SessionPanesWidth(total),
         });
     }
@@ -268,8 +274,9 @@ pub(super) fn draw(
 }
 
 /// A session view's columns: its two panes either side of `card`, which
-/// draws the session. While they are drawn, a file link in the session
-/// goes to its panes, and the session's header draws the two toggles.
+/// draws the session, in the main window or in the session's own. While
+/// they are drawn, a file link in the session goes to its panes, and the
+/// session's header draws the two toggles.
 pub(super) fn columns(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,

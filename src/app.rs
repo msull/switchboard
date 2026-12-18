@@ -1807,14 +1807,17 @@ impl SwitchboardApp {
         if let View::Session(id) = view {
             self.refresh_conversation(id);
         }
-        // A session in its own window is on screen whatever the main
-        // window shows, and its page says it is loading until this reads.
+        // A session in its own window, and those in that window's panes,
+        // are on screen whatever the main window shows, and their pages
+        // say they are loading until this reads.
         let popped: Vec<RecordId> = self
             .core
             .settings()
             .popouts
             .iter()
-            .map(|p| p.session)
+            .flat_map(|p| {
+                std::iter::once(p.session).chain(self.core.session_pane_sessions(p.session))
+            })
             .collect();
         for id in popped {
             self.refresh_conversation(id);

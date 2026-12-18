@@ -1,8 +1,9 @@
 //! A session in a window of its own: the same page the main window
-//! draws, with the side panel, in a native window (an egui viewport)
-//! that the main window's frame renders. The page of a session is in
-//! one place only, so while a session has a window the main window's
-//! page for it is a note and a button that raises the window.
+//! draws, with its side panes and the side panel, in a native window (an
+//! egui viewport) that the main window's frame renders. The page of the
+//! window's own session is in one place only, so while a session has a
+//! window the main window's page for it is a note and a button that
+//! raises the window.
 
 use std::time::{Duration, Instant};
 
@@ -13,9 +14,11 @@ use egui::{Context, Key, Modifiers, Ui, ViewportBuilder, ViewportCommand, Viewpo
 /// that screen, some time after the window exists.
 const HOLD_AT_LAUNCH: Duration = Duration::from_millis(1500);
 
-use super::{DrawCtx, session, side_panel, theme, zoom};
+use super::{DrawCtx, panes, session, side_panel, theme, zoom};
 use crate::core::window_fit::{Display, fit, sized};
-use crate::core::{AppAction, AppCore, Popout, RecordId, SessionKind, View, WindowFrame};
+use crate::core::{
+    AppAction, AppCore, PaneHolder, Popout, RecordId, SessionKind, View, WindowFrame,
+};
 
 /// Size of a new window before it is moved or resized.
 const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1100.0, 780.0);
@@ -237,8 +240,8 @@ pub(super) fn rect_of(f: &WindowFrame) -> egui::Rect {
     )
 }
 
-/// The session page with the side panel beside it, as the main window
-/// lays them out.
+/// The session page between its two side panes, with the side panel
+/// beside them, as the main window lays them out.
 fn body(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &crate::core::SessionRecord) {
     if cx.core.settings().files_open {
         let message = matches!(record.kind, SessionKind::Agent(_)).then_some(record.id);
@@ -258,7 +261,11 @@ fn body(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &crate::core::SessionRecord) 
                 .fill(theme::palette(ui).bg)
                 .inner_margin(super::page_margin(&View::Session(record.id))),
         )
-        .show(ui, |ui| session::show(cx, ui, record.id));
+        .show(ui, |ui| {
+            panes::columns(cx, ui, PaneHolder::Session(record.id), |cx, ui| {
+                session::show(cx, ui, record.id);
+            });
+        });
 }
 
 /// A frame from a window's inner and outer rects in native points: the
@@ -420,7 +427,8 @@ fn whole(v: f32) -> i32 {
 }
 
 /// The session shortcuts that make sense with the window focused:
-/// Cmd+. interrupts, Cmd+T shows the raw pane, Cmd+B, Cmd+R, and
+/// Cmd+. interrupts, Cmd+T shows the raw pane, Cmd+Shift+H and
+/// Cmd+Shift+L open or close the side panes, and Cmd+B, Cmd+R, and
 /// Cmd+N pick a side tab as in the main window.
 fn shortcuts(cx: &mut DrawCtx<'_>, ctx: &Context, id: &RecordId, kind: SessionKind) {
     if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Period)) {
@@ -431,6 +439,7 @@ fn shortcuts(cx: &mut DrawCtx<'_>, ctx: &Context, id: &RecordId, kind: SessionKi
     {
         cx.state.terminal_open = !cx.state.terminal_open;
     }
+    super::pane_chords(cx, ctx, PaneHolder::Session(*id));
     super::side_tab_keys(cx, ctx, true);
 }
 

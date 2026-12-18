@@ -1373,6 +1373,9 @@ main window's page for it is a note and a button that raises the
 window, and showing the session from the rail or switcher raises it
 too (`Effect::FocusWindow`). Popping out a session that is the main
 window's page steps the main window back to what it showed before.
+That holds for a window's own session. A session in one of its side
+panes can be on another page too, and there the one-place rule covers
+the terminal alone: see "Side panes in a session's own window".
 
 Entry points: Pop out in the session header (Cmd+Shift+P), Open in
 window on a card's right-click menu, and the `pop-out` script line.
@@ -6704,15 +6707,65 @@ are in the core and the UI.
 
 Known gaps:
 
-- A session's own window (`popout.rs`) has no panes in this cut. The
-  width is kept per holder, so a later cut can add a holder for it
-  without colliding.
+- A session's own window had no panes in this cut; it has them since
+  "Side panes in a session's own window", below.
 - The line a pane scrolls to is drawn only for a text file: Markdown,
   PDF and other bodies ignore it.
 - The remote port and the headset do not show the panes in this cut:
   the panes are a Mac session-view feature only.
 - The edited-files pane needs a git checkout to show a diff, in the
   session view as in the carousel.
+
+## Side panes in a session's own window (2026-12-18)
+
+Built (#545): a session's own window (`popout.rs`) has the session
+view's two side panes, for every kind of session, with the toggles,
+bars, chooser, fold note, Items button, Cmd+Shift+H and Cmd+Shift+L.
+It draws the same `panes::columns` around the same page. Spike:
+`spikes/20261212-1615-popout-harness`.
+
+- **Same record, same holder.** The panes are `PaneHolder::Session`'s,
+  kept in `views.json` as before, so a session has the same panes in
+  its window and, once that closes, in the main one, and the bars are
+  the one pair every session view shares. No second holder is needed:
+  while a session has a window the main window draws only the note for
+  it, with no columns, so one window draws a holder's columns at a time.
+- **Width.** `SessionPanesWidth` is kept only while the main view is
+  that session, so the window sends `PopoutPanesWidth` with its record,
+  kept only while the session has a window.
+- **Links.** A file path clicked in the window goes to the window's own
+  panes by the order of "Side panes on the session view". When no pane
+  can take it, the document view opens in the main window, by the same
+  rule as there.
+- **One window per terminal.** A session in a window's pane can also be
+  the main window's page, pane or carousel card, or be in another
+  window's pane. There is one `EmbeddedTerminal` per record and every
+  draw resizes it, so the first window to draw it in a frame claims it
+  (`UiState::claim_terminal`) and the others show a note. The order is
+  the main window, the session windows as `Settings.popouts` lists them,
+  then the Dispatch window. The claim names the window, since egui can
+  run a window's callback twice in a frame.
+- **Header.** No session in a session window offers Back, which would
+  move the main window. Close window is on the window's own session
+  only; a session in a pane has Pop out.
+- **Kept fresh.** The conversations of the sessions in a window's open
+  panes are read with the window's own.
+
+Known gaps:
+
+- Not seen in a live window. The test harness draws a session window
+  embedded in the main one, so two real windows staying apart (input,
+  ids, zoom, repaint) is not tested.
+- Only the Mac app's session window has the panes: the headset, the
+  remote port, the Dispatch window and board or working-set pop-outs
+  have none.
+- In a session window the Files side, a document pane's own open
+  controls and a line number in the edited-files diff still navigate
+  the main window, as does a link no pane can take.
+- A session's conversation and message box can show in two windows at
+  once, sharing one draft.
+- A minimized main window still claims a terminal it shows, so a
+  session window's pane shows the note for it.
 
 ## The script sets the window's size (2026-12-11)
 
