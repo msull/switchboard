@@ -5063,6 +5063,17 @@ thread, a virtualised turn list is the follow-up.
 
 ## Standing agents (2026-11-09)
 
+The desktop Schedules board stores owner-written messages on the standing
+record (workspace schema 24). A successful host listing checks due local
+times, oldest first per agent. Claude Code uses turn readiness. Codex uses
+idle status and a check for its composer in the pane. A waiting agent is
+never launched or resumed. The writer sends the ordinary message only
+after the workspace records the attempt. A successful write advances to
+the next future occurrence on the original local calendar, collapsing
+missed repeats. A blocked write waits, a failure needs a manual retry,
+and an interrupted attempt remains unconfirmed across restart.
+
+
 A standing agent is a session record whose identity is its directory,
 `<data dir>/standing/<name>/`, of either agent kind. The directory holds
 its instructions, in the kind's file (`AgentKind::instructions_file`:

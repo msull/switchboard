@@ -31,6 +31,7 @@ use crate::content::{
     WATCH_IDLE, Watch, redact,
 };
 use crate::core::revision::Fingerprints;
+use crate::core::schedules::Outcome as ScheduleOutcome;
 use crate::core::{
     Activity, AgentKind, AppAction, AppCore, Clock, Composer, ControlAction, ControlOutcome,
     DISPATCH_POLL, Effect, ProjectId, RECORD_TOKEN_ENV, RecordId, Resolved, ResumeHandle,
@@ -908,7 +909,8 @@ impl SwitchboardApp {
                     result: self.attach(&host, &title, &cwd),
                 })
             }
-            Effect::SendInput { .. }
+            Effect::SendScheduled { .. }
+            | Effect::SendInput { .. }
             | Effect::SendMessage { .. }
             | Effect::SendAnswer { .. }
             | Effect::SendTyped { .. }
@@ -1037,6 +1039,23 @@ impl SwitchboardApp {
                 kind: WriteKind::Line(text),
                 guard: false,
             },
+            Effect::SendScheduled {
+                id,
+                key,
+                host,
+                text,
+                agent,
+            } => PaneWrite {
+                what: format!("send a scheduled message to {}", host.0),
+                host,
+                kind: WriteKind::Scheduled {
+                    id,
+                    key,
+                    text,
+                    agent,
+                },
+                guard: false,
+            },
             Effect::SendMessage {
                 id,
                 host,
@@ -1085,6 +1104,13 @@ impl SwitchboardApp {
             Ok(()) => None,
             // The lane is gone, so no `Done` will ever settle it.
             Err(write) => {
+                if let WriteKind::Scheduled { id, key, .. } = write.kind {
+                    self.dispatch_inner(AppAction::ScheduleResult(
+                        id,
+                        key,
+                        ScheduleOutcome::Failed,
+                    ));
+                }
                 if let WriteKind::Message { id, text, from } = write.kind {
                     self.settle_message(id, text, from, false);
                 }
@@ -1212,6 +1238,9 @@ impl SwitchboardApp {
     fn host_listed(&mut self, list: Vec<HostStatus>) {
         log::debug!("host lists {} pane(s)", list.len());
         self.dispatch(AppAction::HostListed(list));
+        self.dispatch_inner(AppAction::CheckSchedules(
+            chrono::Local::now().naive_local(),
+        ));
     }
 
     /// What the host workers answered since the last pass, each result
@@ -1280,6 +1309,14 @@ impl SwitchboardApp {
     /// Settle a finished pane write: its message's draft, then a notice if
     /// it failed.
     fn drain_wrote(&mut self, write: PaneWrite, result: Result<(), String>) {
+        if let WriteKind::Scheduled { id, key, .. } = write.kind {
+            let outcome = if result.is_ok() {
+                ScheduleOutcome::Sent
+            } else {
+                ScheduleOutcome::Failed
+            };
+            self.dispatch_inner(AppAction::ScheduleResult(id, key, outcome));
+        }
         if let WriteKind::Message { id, text, from } = write.kind {
             self.settle_message(id, text, from, result.is_ok());
         }
@@ -1296,6 +1333,10 @@ impl SwitchboardApp {
             WriteKind::Message { id, text, from } => {
                 self.settle_message(id, text.clone(), from, false);
                 (text, false)
+            }
+            WriteKind::Scheduled { id, key, .. } => {
+                self.dispatch_inner(AppAction::ScheduleResult(id, key, ScheduleOutcome::Blocked));
+                return;
             }
             WriteKind::Line(text) => (text, false),
             WriteKind::Answer(text) | WriteKind::Typed(text) => (text, true),

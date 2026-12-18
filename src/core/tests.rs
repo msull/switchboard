@@ -25020,3 +25020,123 @@ mod session_panes {
         assert!(core.views().session_panes.is_empty());
     }
 }
+
+mod schedules {
+    use super::*;
+    use crate::core::schedules::{Change, Outcome, Repeat, State};
+    use chrono::NaiveDateTime;
+
+    fn local(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    fn scheduled(repeat: Repeat) -> (AppCore, RecordId, Uuid) {
+        let mut w = Workspace::new(project("Standing agents"));
+        let mut s = record(w.project.id, agent(), 0);
+        let id = s.id;
+        s.standing = Some(crate::core::Standing::default());
+        s.activity = Activity::Idle;
+        w.sessions.push(s);
+        let (mut core, _) = loaded(vec![w], vec![running(id)]);
+        let effects = core.dispatch(
+            AppAction::Schedule(
+                id,
+                Change::Save {
+                    key: None,
+                    message: "Check open decisions.\nReport blockers.".into(),
+                    due: local("2026-03-06 09:00"),
+                    repeat,
+                },
+            ),
+            Clock::at(1),
+        );
+        assert_eq!(saves(&effects), 1);
+        let key = task(&core, id).key;
+        (core, id, key)
+    }
+
+    fn task(core: &AppCore, id: RecordId) -> &crate::core::schedules::Schedule {
+        &core
+            .session(id)
+            .unwrap()
+            .standing
+            .as_ref()
+            .unwrap()
+            .schedules[0]
+    }
+
+    #[test]
+    fn schedule_saves_before_delivery_and_survives_restart_without_duplicates() {
+        let (mut core, id, key) = scheduled(Repeat::Once);
+        let pid = core.session(id).unwrap().project;
+        let now = Clock::at(10);
+        let check = AppAction::CheckSchedules(local("2026-03-06 09:00"));
+        assert!(
+            core.dispatch(AppAction::CheckSchedules(local("2026-03-06 08:59")), now)
+                .is_empty()
+        );
+        let effects = core.dispatch(check.clone(), now);
+        assert!(matches!(&effects[..], [Effect::Save(_)]));
+        let saved = serde_json::to_value(&core.workspaces()[0]).unwrap();
+        let w = crate::adapters::store::migrate(saved).unwrap();
+        let (mut restarted, _) = loaded(vec![w], vec![running(id)]);
+        assert!(restarted.dispatch(check.clone(), now).is_empty());
+        assert!(!restarted.schedule_in_flight(key));
+        let effects = core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        assert!(
+            matches!(&effects[..],[Effect::SendScheduled{id:r,text,..}] if *r == id && text == "Check open decisions.\nReport blockers.")
+        );
+        assert!(core.dispatch(check.clone(), now).is_empty());
+        let done = core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
+        assert_eq!(saves(&done), 1);
+        assert_eq!(task(&core, id).state, State::Sent);
+        assert!(core.dispatch(check, Clock::at(90_000)).is_empty());
+    }
+
+    #[test]
+    fn schedule_waits_for_idle_and_handles_failure_and_pause() {
+        let (mut core, id, key) = scheduled(Repeat::Daily);
+        let pid = core.session(id).unwrap().project;
+        let now = Clock::at(10);
+        let check = AppAction::CheckSchedules(local("2026-03-09 10:15"));
+        core.session_mut(id).unwrap().activity = Activity::Working;
+        assert!(core.dispatch(check.clone(), now).is_empty());
+        core.session_mut(id).unwrap().activity = Activity::Idle;
+        core.dispatch(AppAction::Schedule(id, Change::Pause(key)), now);
+        assert!(core.dispatch(check.clone(), now).is_empty());
+        core.dispatch(AppAction::Schedule(id, Change::Resume(key)), now);
+        assert_eq!(saves(&core.dispatch(check.clone(), now)), 1);
+        let effects = core.dispatch(
+            AppAction::SaveFinished(pid, Err(StoreError::Io("disk full".into()))),
+            now,
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendScheduled { .. }))
+        );
+        assert_eq!(task(&core, id).state, State::Failed);
+        core.dispatch(AppAction::Schedule(id, Change::Resume(key)), now);
+        core.dispatch(check, now);
+        core.dispatch(AppAction::SaveFinished(pid, Ok(())), now);
+        core.dispatch(AppAction::ScheduleResult(id, key, Outcome::Sent), now);
+        assert_eq!(task(&core, id).due, local("2026-03-10 09:00"));
+    }
+
+    #[test]
+    fn schedule_skips_missed_occurrences_without_drifting() {
+        let fri = local("2026-03-06 09:00");
+        let sun = local("2026-03-08 11:35");
+        for (repeat, next) in [
+            (Repeat::Hourly, "2026-03-08 12:00"),
+            (Repeat::Weekdays, "2026-03-09 09:00"),
+            (Repeat::Weekly, "2026-03-13 09:00"),
+        ] {
+            assert_eq!(repeat.after(fri, sun), Some(local(next)));
+        }
+        assert_eq!(
+            Repeat::Weekdays.after(fri, fri),
+            Some(local("2026-03-09 09:00"))
+        );
+    }
+}

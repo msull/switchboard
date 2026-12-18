@@ -62,6 +62,11 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View) {
                 bottom(cx, ui, view, compact);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     head(cx, ui, view, compact);
+                    // Leave room to follow the selected project on short windows.
+                    let pin_schedules = ui.available_height() >= 200.0;
+                    if pin_schedules {
+                        schedules_row(cx, ui, compact);
+                    }
                     // The scroll area bounds the list to the space left
                     // above the bottom items, so a long one cannot paint
                     // over them. Its rows inherit the bottom's 4 px
@@ -71,6 +76,9 @@ pub fn show(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View) {
                         .auto_shrink(false)
                         .show(ui, |ui| {
                             middle(cx, ui, view, compact, follow);
+                            if !pin_schedules {
+                                schedules_row(cx, ui, compact);
+                            }
                             // Keeps the last row off Go to at the end.
                             ui.add_space(12.0);
                         });
@@ -149,6 +157,26 @@ fn head(cx: &mut DrawCtx<'_>, ui: &mut Ui, view: &View, compact: bool) {
         cx.dispatch(AppAction::ShowSwitchboard);
     }
     dispatch_row(cx, ui, view, compact);
+}
+
+fn schedules_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, compact: bool) {
+    if row(
+        ui,
+        &RowSpec {
+            text: "Schedules",
+            dot: None,
+            selected: cx.state.schedules.is_some(),
+            muted: false,
+            count: 0,
+            compact,
+            initial: "S",
+        },
+    )
+    .on_hover_text("Scheduled messages for standing agents")
+    .clicked()
+    {
+        cx.state.open_schedules();
+    }
 }
 
 /// The scrolling middle: the working sets, then the view's list. With

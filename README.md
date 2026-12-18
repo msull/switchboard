@@ -96,6 +96,18 @@ options on your board.
 
 ## Desktop workflow
 
+- Open **Schedules** in the sidebar and choose **New schedule**. Pick a
+  standing agent, write the message, and set the first local date and time.
+  Send once, hourly, daily, on weekdays, or weekly. For example, on Friday
+  at 15:00 ask “What shipped this week and which decisions still need me?”
+  The board shows the next send and the last delivery. You can pause,
+  resume, edit, or delete a schedule. Resuming an overdue task makes it
+  eligible immediately.
+- Switchboard waits for the existing session to be ready. It never launches
+  an agent for a schedule. After downtime it sends one missed occurrence
+  and keeps the original cadence. Sent means the message reached the pane.
+  Check the chat before retrying a failed or unconfirmed delivery.
+
 - In a standing agent's session or carousel, click **Items** to open its
   board beside the conversation. The count tells you how many items need
   you. If both panes have content, choose which one to replace.
@@ -540,6 +552,7 @@ between the running version and that one appear after the update.
   `prompt-toast <session>` (the session's Prompt Box runs Copy, which
   raises a toast: "Nothing to copy" on an empty prompt, else "Copied"
   with the prompt on the clipboard), `theme`, `sleep`,
+  `standing-schedules` (open the scheduled messages board),
   `standing-new <name> [claude|codex] [remote-control]`,
   `standing-restart <name>`, `standing-remote-control <name> on|off`
   (the agent asks for Remote Control from its next launch),
@@ -758,6 +771,7 @@ src/core/
   reconcile.rs           StoreLoaded / HostListed: card states, autostart services, spawn specs; the tmux server restart, what it ends (`restart_cost`, which the local network dialog's counts read too) and its refusal
   sessions.rs            launch, idempotent return, resume preflight, Codex serialization
   standing.rs            standing agents: a record per `<data dir>/standing/<name>/`, Restart as a fresh launch there after the base text is brought up to date, the launch prompt owed to each new session and released by its `SessionStart` or the trust answer (Codex's on its command line), the stale marker, the Remote Control request (`--remote-control=<name>` at each launch of a Claude Code agent) and its chip (`standing_remote_control`), `standing.*` on the control port; a Claude Code agent's turn state, so a wake answered `NO_UPDATE` is silent, its run, and the held list time (`listed_at`); the base text names a ticket event's line as such a wake
+  schedules.rs           standing agent schedules, recurrence and delivery after the workspace save
   items.rs               a standing agent's items: the record (`ItemStore`, `ITEMS_SCHEMA_VERSION`), one pure rule per `switchboard-item` call (keys that only go up, a child needs an open parent, no close over an open child, one answer, a wait needs a time, an event or a ticket), a Send of several answers, answers in the owner's own words (`tap_own`, `typed_own`) and a message, recorded in one save before it is typed, held until the agent is between turns and joined with a later Send (`HeldSend`), and refused whole when one part cannot go (`item_send`, `item_send_blocked`, `item_tap_gate`, `item_agent_gate`, `typed_batch`, `SEND_MAX`), the board's groups and "other" choice (`item_board`), the closed list (`closed_items`), the card's history lines (`card_history`), the amended mark and its seen count (`amended_since_seen`, `ItemSeen`), `amend` with its history line, the detail cut (`DETAIL_MAX`), the helper's reads rendered from masked views (`list_text`, `show_text`, `export_text`, `export_json`), the remote read fitted under the body cap (`fit_items_reply`, `ITEMS_BODY_BUDGET`: the oldest closed items left out and counted, then open ones shortened and marked), the `op` on `ItemsThen::Send`, through which a failed save answers the remote port's `standing.answer` (the action itself is in `core/control.rs`), the wire view
   grid.rs                Working Set placement: default card sizes, first free spot, overlap, minimum size, the card a step away, a rule set's card size at its scale and flowed layout
   controller.rs          the hand controller's meaning: the selected card per working set (on a carousel the shown card, saved on the set; steps along the strip), Z's radial menu, the session C holds open
@@ -852,6 +866,7 @@ src/ui/
   cards.rs               the one card for every entry kind, the card grid, pinned document cards
   session.rs             session view: header (the pane toggles at the ends of its first row, title, actions with Stop agent, toggles, More with the directory, id and commands; one row when what it shows fits), embedded terminal or conversation + message box
   switchboard.rs         every session across projects, waiting first
+  schedules.rs           desktop board for scheduled messages and their delivery status
   items.rs               a standing agent's board in a card or side pane, filtered to Needs you or showing all items: Needs you, Answered (a fired ticket wait's line with whether it was typed), Waiting (due ones marked, a ticket wait with a chip while the runner does not answer, an event as a note that never fires), each open item in them a bordered card of its own, then Done today in plain rows, every row folding open to its markdown detail and history (an amended row marked until opened, which marks it seen), closed items newest first 50 at a time, options chosen (a to-do's `done` the same way), an "other" with a one-line answer in the owner's words, and a message box, sent together by `Send N answers` (`+ message`, or `Send message` alone), a choice kept while its option is disabled and Send disabled, with the reason, for whatever the core would refuse, and a note while a send is held for the agent to be between turns
   working_set.rs         a working set: the user's grid of session, file and active document cards from any project, or a rule set's cards with its hours field, filter pills and dismiss controls, a card's action row wrapping on a narrow card; the Grid | Carousel switch
   carousel.rs            a working set as a carousel: one top row (a toggle for each pane at its ends, name, Grid | Carousel, count, the strip of cards with the shown one lit and a waiting session or items card marked, Next waiting, the set's More), the shown card at full size (a session's page) between the shared panes

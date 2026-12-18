@@ -843,6 +843,12 @@ pub enum AppAction {
         agent: String,
         key: String,
     },
+    /// An edit from the desktop schedules board.
+    Schedule(RecordId, super::schedules::Change),
+    /// Local calendar time after a successful host poll.
+    CheckSchedules(chrono::NaiveDateTime),
+    /// The writer has finished the claimed occurrence.
+    ScheduleResult(RecordId, uuid::Uuid, super::schedules::Outcome),
     Tick,
     /// One command from the control port, run quietly under its
     /// operation id; the outcome is taken with `take_control_outcome`.
@@ -1039,6 +1045,13 @@ pub enum Effect {
     /// Bring the session's own window to the front.
     FocusWindow(RecordId),
     Save(Workspace),
+    SendScheduled {
+        id: RecordId,
+        host: HostId,
+        key: uuid::Uuid,
+        text: String,
+        agent: AgentKind,
+    },
     Delete(ProjectId),
     SaveSettings(Settings),
     SaveViews(Views),
@@ -1689,6 +1702,8 @@ pub struct AppCore {
     /// How many times each agent's items were installed: the version
     /// the remote port serves them at. Transient.
     pub(super) items_revs: std::collections::BTreeMap<String, u64>,
+    /// Messages awaiting a workspace save or pane write acknowledgement.
+    pub(super) scheduled_writes: Vec<super::schedules::Delivery>,
     /// The owner's item answers and messages per agent record, the
     /// answers recorded, waiting for the pane to be between turns.
     /// Transient: a restart drops it, with any message in it, and the
@@ -1751,8 +1766,17 @@ impl AppCore {
         let mut out = Out::default();
         match action {
             AppAction::StoreLoaded(result) => self.store_loaded(result, &mut out),
-            AppAction::SaveFinished(_, Err(e)) => self.error(format!("save failed: {e}")),
-            AppAction::SaveFinished(_, Ok(())) => {}
+            AppAction::SaveFinished(project, result) => {
+                self.release_schedules(project, result.is_ok(), now, &mut out);
+                if let Err(e) = result {
+                    self.error(format!("save failed: {e}"));
+                }
+            }
+            AppAction::Schedule(id, change) => self.change_schedule(id, change, &mut out),
+            AppAction::CheckSchedules(local) => self.check_schedules(local, now, &mut out),
+            AppAction::ScheduleResult(id, key, result) => {
+                self.schedule_result(id, key, result, &mut out);
+            }
             AppAction::Failed(text) => self.error(text),
             AppAction::HostUnavailable(reason) => self.host_error = reason,
             // While the server restarts the old panes stay in the
