@@ -4,7 +4,7 @@
 //! the bottom. Agents run in Ghostty; the raw screen snapshot is
 //! shown in a panel under the message box.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
@@ -956,8 +956,7 @@ fn conversation_or_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
         .is_some_and(|since| ui.input(|i| i.time) - since >= UPDATING_AFTER);
     // Just opened in this window, or a message just sent (which forgets
     // the session was drawn): the end is what the user came for.
-    let opened = conversation_was.get(&window) != Some(&record.id);
-    conversation_now.insert(window, record.id);
+    let opened = just_opened(conversation_was, conversation_now, (window, record.id));
     conversation_view(
         ui,
         &record.name,
@@ -1259,6 +1258,22 @@ pub fn jump_message(cx: &mut DrawCtx<'_>, id: RecordId, back: bool) {
 /// carry its offset and its stuck flag from one conversation to the next.
 fn conversation_salt(record: RecordId) -> (&'static str, RecordId) {
     ("conversation", record)
+}
+
+/// Note that this pass draws the conversation `shown`, a (window, record)
+/// pair, and say whether that makes it just opened: the window drew it
+/// neither on the previous pass nor earlier on this one. The second half
+/// is for a session's own window, which repeats a discarded drawing by
+/// itself, without the main window's frame running again to turn `now`
+/// into `was`.
+fn just_opened(
+    was: &HashSet<(Option<RecordId>, RecordId)>,
+    now: &mut HashSet<(Option<RecordId>, RecordId)>,
+    shown: (Option<RecordId>, RecordId),
+) -> bool {
+    // `insert` always runs, so the pair lands in `now` for the next pass;
+    // its result is true only the first time the pair is drawn in this pass.
+    now.insert(shown) && !was.contains(&shown)
 }
 
 /// Send the session's conversation area to its end, from before it is
@@ -2094,8 +2109,31 @@ pub(super) fn live_pane(cx: &mut DrawCtx<'_>, ui: &mut Ui, record: &SessionRecor
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedTerminal, append_path};
+    use super::{EmbeddedTerminal, append_path, just_opened};
+    use crate::core::RecordId;
+    use std::collections::HashSet;
     use std::path::Path;
+
+    #[test]
+    fn a_conversation_is_just_opened_once_until_it_leaves_the_window() {
+        let (a, b) = (RecordId::new(), RecordId::new());
+        let own = Some(a);
+        let (mut was, mut now) = (HashSet::new(), HashSet::new());
+        assert!(just_opened(&was, &mut now, (own, a)));
+        assert!(just_opened(&was, &mut now, (own, b)), "each on its own");
+        // The window's drawing repeated within the frame: `was` is as it
+        // was, and only `now` knows.
+        assert!(!just_opened(&was, &mut now, (own, a)));
+        assert!(!just_opened(&was, &mut now, (own, b)));
+        assert!(just_opened(&was, &mut now, (None, b)), "another window");
+        // The next pass, with `b` gone from the session's window.
+        was = std::mem::take(&mut now);
+        assert!(!just_opened(&was, &mut now, (own, a)));
+        assert!(now.contains(&(own, a)), "noted though it was there");
+        was = std::mem::take(&mut now);
+        assert!(just_opened(&was, &mut now, (own, b)), "back again");
+        assert!(!just_opened(&was, &mut now, (own, a)), "still there");
+    }
 
     /// Open descriptors of this process, as the kernel lists them.
     fn open_fds() -> usize {

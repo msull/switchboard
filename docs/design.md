@@ -1504,8 +1504,9 @@ cold pane's scrollback is forgotten, its own window and its place in
 the Codex queue go). Quitting inside the window is the safe direction:
 the record was never removed from disk, so it is back on the next
 launch. Session views open scrolled to the end: each window remembers
-which conversation it drew last frame, and a conversation shown afresh
-starts at its end instead of at the scroll of the one shown before.
+each conversation it drew on the previous pass, and a conversation shown
+afresh starts at its end instead of at the scroll of the one shown
+before.
 
 ## The preview panel, kept where it was put (2026-09-28)
 
@@ -5070,8 +5071,9 @@ always opens at its end, and goes up only when the owner scrolls up.
 Nothing is saved or restored, so this needs no record field and no saved
 place.
 
-The rule in "Following /clear" above, "each window remembers which
-conversation it drew last frame", now counts only a frame that drew a conversation. A frame with
+The rule in "Following /clear" above, that a window remembers each
+conversation it drew on the previous pass ("Two conversations in one
+window" below), now counts only a frame that drew a conversation. A frame with
 only the loading line leaves the record out, so the jump to the end
 waits for the first frame that has one, however long the read takes.
 
@@ -5100,9 +5102,10 @@ measures is wrong. A fresh state is stuck to the end and lands there
 exactly, so the view then follows new content until the user scrolls.
 
 A message sent by any route (the message box, a working-set card, the
-editor's outbox) makes every window forget it drew that session, so each
-one jumps on the next frame that draws the conversation, even from
-scrolled up; the reply is followed until
+editor's outbox) makes every window forget it drew that session, and no
+other, so each one jumps on the next frame that draws the conversation,
+even from scrolled up, and a conversation beside it stays where it is;
+the reply is followed until
 the user scrolls up, after which new content does not pull them back.
 
 Known gap: laying out every turn of a very long conversation on every
@@ -8135,6 +8138,27 @@ Known gaps:
   to a server it starts.
 - A window or split opened by hand gets neither the token nor the
   secrets.
+
+## Two conversations in one window (2026-12-18)
+
+A window can draw several conversations: a session and the sessions in
+its side panes, in the main window, in a session's own window, and
+beside a carousel's card. Each window remembered only one, the last it
+drew, so with two on screen the first drawn counted as just opened on
+every pass. Its scroll state was removed each time, and in the test
+harness it sat near its start and ignored the wheel
+(`spikes/20261218-2055-two-conversations/`).
+
+The memory is now a set of (window, record) pairs, `conversation_was`
+for the previous pass and `conversation_now` for this one. A
+conversation counts as opened when its pair is in neither. The pass that
+repeats a discarded one finds every pair the discarded one drew, so it
+opens none again. A session's own window repeats its drawing without
+`draw_frame` running again to move `now` into `was`, which is why `now`
+is checked too. A conversation that a window stops drawing is forgotten
+after one pass, and opens at its end when it returns. A message sent
+drops its own session's pairs only. All of it is `UiState`; nothing is
+stored.
 
 ## Open questions
 

@@ -645,7 +645,7 @@ impl SwitchboardApp {
         if let AppAction::SendMessage { id, .. } = &action {
             self.ui_state
                 .conversation_now
-                .retain(|_, shown| shown != id);
+                .retain(|(_, shown)| shown != id);
         }
         let view_before = self.core.view();
         self.dispatch_inner(action);
