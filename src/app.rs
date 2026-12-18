@@ -4764,8 +4764,9 @@ impl SwitchboardApp {
         value.to_string()
     }
 
-    /// The worker records as they stand, for the frames that stay
-    /// with `scope=all` subscribers.
+    /// The worker records as they stand: the one lookup of worker ids,
+    /// for the frames that stay with `scope=all` subscribers and for
+    /// the pins the sets routes drop.
     fn worker_records(&self) -> WorkerRecords {
         let mut out = WorkerRecords::default();
         for p in self.core.project_views(None) {
@@ -4798,6 +4799,23 @@ impl SwitchboardApp {
                 sessions.retain(|s| shown(&s.op));
             }
             _ => {}
+        }
+    }
+
+    /// Drops the pins of Dispatch's worker records from a sets reply,
+    /// for a request without `scope=all`. A pin names only an id, so it
+    /// is looked up among the worker records. The set itself always
+    /// stays, also when no pin is left.
+    fn hide_worker_pins(&self, reply: &mut wire::Reply) {
+        let wire::Reply::Sets { sets } = reply else {
+            return;
+        };
+        let workers = self.worker_records();
+        for set in sets {
+            set.items.retain(|pin| match &pin.target {
+                wire::PinTarget::Session { session } => !workers.sessions.contains(session),
+                wire::PinTarget::File { project, .. } => !workers.projects.contains(project),
+            });
         }
     }
 
@@ -5388,6 +5406,7 @@ impl SwitchboardApp {
         let mut reply = self.answer(&body);
         if request.param("scope") != Some("all") {
             Self::hide_workers(&mut reply);
+            self.hide_worker_pins(&mut reply);
         }
         Served::Now(self.remote_reply(request, &reply, notes_cap))
     }
@@ -6058,7 +6077,8 @@ impl SwitchboardApp {
         self.envelope(200, &body, true)
     }
 
-    /// One working set with its pins, found across every space.
+    /// One working set with its pins, found across every space; the
+    /// worker pins only with `scope=all`, as in the listing.
     fn remote_set(&self, request: &RemoteRequest, set: &str) -> RemoteReply {
         let found = parse_uuid("set", set).ok().and_then(|id| {
             self.core
@@ -6070,7 +6090,11 @@ impl SwitchboardApp {
         });
         match found {
             Some(set) => {
-                self.remote_reply(request, &wire::Reply::Sets { sets: vec![set] }, STRING_CAP)
+                let mut reply = wire::Reply::Sets { sets: vec![set] };
+                if request.param("scope") != Some("all") {
+                    self.hide_worker_pins(&mut reply);
+                }
+                self.remote_reply(request, &reply, STRING_CAP)
             }
             None => self.refuse(request, 404, "not_found", "no such set", true),
         }

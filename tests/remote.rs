@@ -1498,6 +1498,13 @@ fn pin_set(
         ),
     );
     let set = made_id(&reply, RecordKind::Set);
+    sync_pins(port, &format!("{op}-sync"), &set, targets);
+    set
+}
+
+/// `set` made to hold `targets` in one column, each at its `y`, under
+/// `op`.
+fn sync_pins(port: &mut Port, op: &str, set: &str, targets: Vec<(PinTarget, u32)>) {
     let items = targets
         .into_iter()
         .map(|(target, y)| Pin {
@@ -1513,9 +1520,9 @@ fn pin_set(
     let reply = control(
         port,
         Request::new(
-            format!("{op}-sync"),
+            op,
             Body::SetSync {
-                set: set.clone(),
+                set: set.to_owned(),
                 items,
             },
         ),
@@ -1524,7 +1531,6 @@ fn pin_set(
         !matches!(reply, Reply::Failed { .. }),
         "set.sync: {reply:?}"
     );
-    set
 }
 
 /// `file.read` (§4.3): a file some working set pins is read whole,
@@ -3994,6 +4000,148 @@ fn dispatchs_worker_records_are_listed_and_announced_only_for_scope_all() {
         all_ids.contains(&reviewer) && all_ids.contains(&planner),
         "{all_ids:?}"
     );
+}
+
+/// The pins of `set` as both sets routes send it, with `query` after
+/// each path: a session pin as its id, a file pin as `project/path`.
+/// The set must be on both, under the same pins.
+fn pins_sent(port: &mut Port, token: &str, space: &str, set: &str, query: &str) -> Vec<String> {
+    let [listed, alone] = [
+        format!("/api/v1/spaces/{space}/sets{query}"),
+        format!("/api/v1/sets/{set}{query}"),
+    ]
+    .map(|path| {
+        let (status, reply) = get(port, &path, Some(token));
+        assert_eq!(status, 200, "{path}: {reply}");
+        let view = reply["body"]["sets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == set)
+            .unwrap_or_else(|| panic!("{path} leaves the set out: {reply}"));
+        let view: switchboard_control::SetView = serde_json::from_value(view.clone()).unwrap();
+        view.items
+            .into_iter()
+            .map(|pin| match pin.target {
+                PinTarget::Session { session } => session,
+                PinTarget::File { project, path } => format!("{project}/{}", path.display()),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(listed, alone, "the two routes agree");
+    listed
+}
+
+/// A working set's pins of worker records are left off both sets
+/// routes unless asked with `scope=all`, in a Recent set too; the set
+/// stays, whatever is left in it and whoever made it, and a
+/// supervisor's session is the owner's to see.
+#[test]
+fn dispatchs_worker_pins_are_left_off_the_sets_routes_without_scope_all() {
+    let mut port = port();
+    let (space, project, session) = seed(&mut port, "");
+    let ticket = project_under_op(&mut port, "2fac53cf-1a0b9b3f", &space, "#7");
+    let planner = session_under_op(&mut port, "2fac53cf-cfb35312", &ticket, "planner");
+    let supervisor = session_under_op(&mut port, "sup-Switchboard-62f47554", &project, "Sup");
+    let reviewer = session_under_op(&mut port, "2fac53cf-c6c61153", &project, "reviewer");
+    let file = |project: &str| PinTarget::File {
+        project: project.to_owned(),
+        path: PathBuf::from("notes.md"),
+    };
+    let card = |session: &str| PinTarget::Session {
+        session: session.to_owned(),
+    };
+    let mixed = pin_set(
+        &mut port,
+        "mixed",
+        &space,
+        "Mixed",
+        vec![
+            (file(&project), 0),
+            (file(&ticket), 2),
+            (card(&session), 4),
+            (card(&planner), 6),
+            (card(&supervisor), 8),
+            (card(&reviewer), 10),
+        ],
+    );
+    let workers = pin_set(
+        &mut port,
+        "workers",
+        &space,
+        "Workers only",
+        vec![
+            (file(&ticket), 0),
+            (card(&planner), 2),
+            (card(&reviewer), 4),
+        ],
+    );
+    // Its own op: a repeated one is answered from the log and makes
+    // nothing. `pin_set` would suffix it out of the worker form.
+    let worker_op = "2fac53cf-5e7a11c0";
+    let reply = control(
+        &mut port,
+        Request::new(
+            worker_op,
+            Body::SetNew {
+                space: space.clone(),
+                name: "Made by a worker".into(),
+            },
+        ),
+    );
+    let made = made_id(&reply, RecordKind::Set);
+    let pins = vec![(card(&session), 0), (card(&reviewer), 2)];
+    sync_pins(&mut port, "made-sync", &made, pins);
+    let space_id = SpaceId(uuid::Uuid::parse_str(&space).unwrap());
+    let view = |port: &Port, set: &str| {
+        let views = port.app.core().set_views(space_id);
+        views.into_iter().find(|v| v.id == set).unwrap()
+    };
+    assert_eq!(view(&port, &made).op.as_deref(), Some(worker_op));
+
+    // A rule set is made in the space being worked in.
+    port.app.dispatch(AppAction::ShowSpace(space_id));
+    port.app.dispatch(AppAction::NewRuleSet {
+        name: None,
+        rule: switchboard::core::SetRule::recent(24),
+    });
+    let recent = port
+        .app
+        .core()
+        .set_views(space_id)
+        .into_iter()
+        .find(|v| v.rule.is_some())
+        .expect("the Recent set is in the space")
+        .id;
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+
+    let (notes, hidden) = (format!("{project}/notes.md"), format!("{ticket}/notes.md"));
+    let [s, p, v, r] = [session, planner, supervisor, reviewer];
+    for (set, plain, all) in [
+        (
+            &mixed,
+            vec![&notes, &s, &v],
+            vec![&notes, &hidden, &s, &p, &v, &r],
+        ),
+        (&workers, vec![], vec![&hidden, &p, &r]),
+        (&made, vec![&s], vec![&s, &r]),
+        (&recent, vec![&s, &v], vec![&s, &p, &v, &r]),
+    ] {
+        for (query, expected) in [("", plain), ("?scope=all", all)] {
+            let mut sent = pins_sent(&mut port, &token, &space, set, query);
+            let mut expected: Vec<String> = expected.into_iter().cloned().collect();
+            if set == &recent {
+                // Its members come newest first, which is not checked here.
+                sent.sort();
+                expected.sort();
+            }
+            let name = view(&port, set).name;
+            assert_eq!(sent, expected, "{name}{query}");
+        }
+    }
+    let (_, reply) = get(&mut port, &format!("/api/v1/sets/{recent}"), Some(&token));
+    assert_eq!(reply["body"]["sets"][0]["rule"]["kind"], "recent");
+    assert_eq!(view(&port, &mixed).items.len(), 6, "the saved pins stay");
 }
 
 /// What the effect list would miss: a set rename (`SaveViews`), a trust

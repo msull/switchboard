@@ -422,10 +422,12 @@ function earlierBefore(turns) {
 /**
  * The file pins of every set, in `spaces` order and then each listing's
  * order, as `{set, space, rows}` with a row `{path, project}` per pin.
- * Only projects the page lists are kept, since the sets are not
- * filtered as the projects are; rows go top to bottom, then left to
- * right, as the Mac places the cards; a set left with no rows, and a
- * rule set, whose cards are the host's to choose, is dropped.
+ * The host already leaves out the pins of Dispatch's worker records,
+ * but the page's project list follows the scope it asked for, so a
+ * pin is kept only when its project is in that list too; rows go top to
+ * bottom, then left to right, as the Mac places the cards; a set left
+ * with no rows, and a rule set, whose cards are the host's to choose,
+ * is dropped.
  */
 function pinGroups(spaces, setsBySpace, projects) {
   const byId = new Map(projects.map((p) => [p.id, p]));
