@@ -554,7 +554,7 @@ impl SwitchboardApp {
         // On this thread, before the first frame: `rearm_discoveries`
         // reads the running sessions the list reconciles.
         match self.services.host.list() {
-            Ok(list) => self.host_listed(list),
+            Ok(list) => self.host_listed(list, HashMap::new()),
             Err(e) => log::warn!("host list failed: {e}"),
         }
         self.rearm_discoveries();
@@ -1243,9 +1243,20 @@ impl SwitchboardApp {
         self.host_work.list(self.host_gen, ask_server, logs);
     }
 
-    fn host_listed(&mut self, list: Vec<HostStatus>) {
-        log::debug!("host lists {} pane(s)", list.len());
-        self.dispatch(AppAction::HostListed(list));
+    /// One host poll's answer, with what the Codex panes reported on it.
+    /// Both kinds of poll enter here, so whatever follows a host list
+    /// follows either.
+    fn host_listed(
+        &mut self,
+        statuses: Vec<HostStatus>,
+        codex: HashMap<RecordId, crate::core::CodexStatus>,
+    ) {
+        log::debug!("host lists {} pane(s)", statuses.len());
+        self.dispatch(if codex.is_empty() {
+            AppAction::HostListed(statuses)
+        } else {
+            AppAction::HostObserved { statuses, codex }
+        });
     }
 
     /// What the host workers answered since the last pass, each result
@@ -1280,10 +1291,7 @@ impl SwitchboardApp {
                     Ok(_) if generation != self.host_gen => {
                         log::debug!("dropping a host list older than the last host change");
                     }
-                    Ok(statuses) if !codex.is_empty() => {
-                        self.dispatch(AppAction::HostObserved { statuses, codex });
-                    }
-                    Ok(list) => self.host_listed(list),
+                    Ok(list) => self.host_listed(list, codex),
                     Err(e) => log::warn!("host list failed: {e}"),
                 }
                 if let Some(answer) = server
