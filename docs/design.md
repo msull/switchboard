@@ -7712,10 +7712,11 @@ changes: items stay in `<data dir>/standing-items/<name>.json`.
 - **Redraw keeps focus.** Cards are kept by key with fixed slots; the
   unwanted are removed first and only those not in place inserted, so a
   Needs you card is never moved (a move drops focus and `moveBefore` is
-  not in Safari). A slot is rewritten only when its data changed, and
-  the own-words input is never replaced nor its value set after it is
-  made. The browser test types into it while the host amends and adds
-  items, and checks focus, caret, text, the choice and the reply box.
+  not in Safari). A slot is rewritten only when its data changed. The
+  own-words input is left alone while its draft is live, and is dropped
+  once its words are sent or the item draws as answered. The browser
+  test types into it while the host amends and adds items, and checks
+  focus, caret, text, the choice and the reply box.
 - **A long list still reads** (#632). On the content worker, after
   masking, `fit_items_reply` fits a body past `ITEMS_BODY_BUDGET` (1 MiB
   less 4 KiB): closed items go, the oldest close first, counted in
@@ -7744,6 +7745,14 @@ Known gaps:
 - No per-option reason, held send or runner state is on the wire, so
   the page cannot disable an option for a prompt it cannot see or show
   that a send is held.
+- The remote items reply masks option words (`mask_item`), so an option
+  word that holds a masked secret value reaches the page masked, and the
+  host refuses its tap as "not an option of" that item (`tap`).
+- The headset's items pane records no answer itself. It sends the line it
+  shows as text through `POST /sessions/{id}/send`
+  (`ControlAction::OwnerSend`), so the item waits on the owner until the
+  agent acts on it: a question's answer is recorded as typed, a to-do is
+  closed. The Mac card and the web page record a tap at once.
 
 ## Desktop decisions and settings (2026-12-16)
 
