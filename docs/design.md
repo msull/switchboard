@@ -6901,7 +6901,8 @@ Known gaps:
 ## Escape cancels a rename (2026-12-12)
 
 Escape in a session's or a working set's name field ends the rename
-and keeps the old name. egui blurs the field on Escape before anything
+and keeps the old name; a rule set's hours field in the working set
+view cancels the same way. egui blurs the field on Escape before anything
 is drawn, and the main window's key gate spends that key as "left a
 field"; the gate now also notes which field it left
 (`UiState::cancel_rename`, set every frame), and `rename_field`
@@ -6911,11 +6912,18 @@ terminal pane is on screen: it takes the free focus, and that Escape
 is spent leaving it. Escape in a card's "Send a line" field still only
 leaves the field.
 
+The hours field in a rule set's header ("Sessions active in the last")
+cancels the same way: Escape drops what was typed and the field shows
+the stored hours again. Enter, Tab and a click elsewhere still commit.
+With a dialog open the gate leaves the key in the input, and the field
+reads it there.
+
 Known gaps:
 
 - The controller's Escape (`UiRequest::Escape`) is not a key press: it
   drops focus, the rename field takes it back, and the rename stays
-  open.
+  open. The hours field does not take focus back, so there it commits
+  the typed hours.
 
 ## Test tmux sockets (2026-12-12)
 

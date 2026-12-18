@@ -393,8 +393,8 @@ pub struct UiState {
     pub had_focus: Option<egui::Id>,
     /// The field an Escape left in this frame, set by `keyboard` on
     /// every main-window frame so it never outlives its frame. A
-    /// [`rename_field`] with this id cancels; egui has already blurred
-    /// it, and the gate has spent the key. It names the field that had
+    /// [`rename_field`] or a rule set's hours field with this id
+    /// cancels; egui has already blurred it, and the gate has spent the key. It names the field that had
     /// focus rather than following an open draft, because a draft
     /// outlives its editor (navigating away, a pop-out).
     pub cancel_rename: Option<egui::Id>,
@@ -1041,7 +1041,8 @@ fn keyboard(cx: &mut DrawCtx<'_>, ui: &Ui, view: &View) {
     // field already, and Back would be a second step the user did not
     // ask for. A dialog's field is different: its Escape closes the
     // dialog, and the dialog takes it itself. The field left is kept as
-    // `cancel_rename`, so a rename field can tell its Escape was spent.
+    // `cancel_rename`, so a rename field or a rule set's hours field can
+    // tell its Escape was spent.
     cx.state.cancel_rename = escape_left(ctx, cx.state.had_focus, has_dialog);
     if nothing_focused
         && !has_dialog
