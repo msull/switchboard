@@ -7949,12 +7949,15 @@ gate-only stage failed with "no checks command" (#622).
   keeps working.
 - `like` is stored as written and resolved on each read. A ticket
   stopped by the old failure resolves on its next `rerun`.
+- `dispatch check` warns of each stage whose command gate, its own or by
+  `like`, has no command for a lane or context the stage can run in,
+  where the attempt would fail with "no checks command for context ...".
+  It asks the function the runner asks (`lane_gate_command`), and counts
+  every lane a ticket could choose. It is a warning, so no take and no
+  ticket's own copy is refused.
 
 Known gaps:
 
-- `dispatch check` does not find a lane with no command. A `like` that
-  names a gate not covering the stage's lane still fails the attempt
-  with "no checks command for context ...".
 - An attempt that already failed this way offers no `check` answer. On
   an agent stage its `rerun` is a new paid attempt.
 

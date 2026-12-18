@@ -1271,7 +1271,7 @@ writes = ["seed", { name = "personas", secret = true }]   # a gate-only command 
 writes = ["notes", { name = "evidence", dir = true }]    # one evidence directory: {evidence} and $DISPATCH_WRITES_EVIDENCE are its path; listed at completion, removed evidence_keep_days after close (see "Evidence directories")
 prompt = "..."                # templates: {issue.number} {issue.title} {task.text} {lane} {lane.merge_after} {lanes} {lanes.all} {branch} {worktree} {project.root} {inputs.<artifact>} {decisions.<name>} {decisions.<name>.note}; the full list is the table below
 gate = { kind = "command", argv = ["..."], in = "root" | "lane" | "lane:<name>" }
-     | { kind = "command", per_lane = { <lane> = ["..."] }, in = "lane" }
+     | { kind = "command", per_lane = { <lane> = ["..."] }, in = "lane" }   # a lane not named runs argv; `dispatch check` warns of a lane or context with no command
      | { kind = "command", like = "implement" }   # an earlier stage's command gate by reference: an agent or gate-only stage always runs it, a code review reuses that stage's passing result at the head it accepted; argv and per_lane beside like are ignored, and `dispatch check` warns
      | { kind = "command", argv = ["..."], network = "allow" | "deny" }   # under confine: this gate's network over the policy's; a like gate takes the named gate's
      | { kind = "external", check = "review-finalized" | "pr-checks" | "pr-merged" }

@@ -744,7 +744,8 @@ all: that restart is ranged and refused there.
 
 **`per_lane`** gives one gate a command per lane, run in the lane
 (`in = "lane"`). A lane missing from `per_lane` has no command to run,
-so name every lane the stage can run in.
+so name every lane the stage can run in, or give the gate an `argv` for
+the rest. `dispatch check` warns of a lane with no command.
 
 **`{inputs.*}`, both forms.** `{inputs.notes}` is the newest `notes`
 from this lane's attempts or from a stage that runs in one context.

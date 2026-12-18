@@ -19,9 +19,9 @@ use crate::pipeline::{Gate, OperatorKind, Pipeline, Stage, env_sets};
 use crate::scheduler::{
     Ask, DirtyStep, GateStop, NO_SUCH_SESSION, Owner, RESOLUTION, Runner, SocketDown, arg_vars,
     asks_again, busy, checks_env, confine_for, dirty_step, env_for, find_attempt, find_attempt_mut,
-    gate_network, guidance_prelude, held_in, hold_if_held, idle_polls, lane_gate_argv, lane_plans,
-    latest_attempt, may_rerun, new_attempt, next_n, note_transcript, operator_args, primary_tree,
-    record_of, rework_key, sent_back, session_kind, settle_file, still_listed,
+    gate_network, guidance_prelude, held_in, hold_if_held, idle_polls, lane_gate_command,
+    lane_plans, latest_attempt, may_rerun, new_attempt, next_n, note_transcript, operator_args,
+    primary_tree, record_of, rework_key, sent_back, session_kind, settle_file, still_listed,
     stopped_after_nudges, vars_for,
 };
 use crate::scope;
@@ -1812,10 +1812,7 @@ impl Runner {
         let Some(gate @ Gate::Command { .. }) = p.command_gate(stage) else {
             return self.fail_attempt(t, ps, &key.0, key.1, "no command gate", now_ms);
         };
-        let argv = lane_gate_argv(gate, lane)
-            .cloned()
-            .filter(|v| !v.is_empty());
-        let Some(argv) = argv else {
+        let Some(argv) = lane_gate_command(gate, lane).cloned() else {
             let reason = format!("no checks command for context {}", a.context);
             return self.fail_attempt(t, ps, &key.0, key.1, &reason, now_ms);
         };
@@ -5261,8 +5258,7 @@ pub(crate) fn checks_reused_from<'s>(
     };
     let argv = p
         .command_gate(stage)
-        .and_then(|g| lane_gate_argv(g, lane))
-        .filter(|v| !v.is_empty())?;
+        .and_then(|g| lane_gate_command(g, lane))?;
     let accepting = matches!(round.state, RoundState::Converged | RoundState::Accepted);
     (accepting
         && t.attempts.iter().any(|x| {

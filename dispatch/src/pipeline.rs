@@ -15,6 +15,7 @@ use switchboard_control::valid_set_name;
 
 use crate::NoteUse;
 use crate::history::Commits;
+use crate::scheduler::lane_gate_command;
 
 /// What one file's text holds: problems that refuse it, and notes that
 /// do not.
@@ -2477,6 +2478,7 @@ impl Pipeline {
         };
         warnings.extend(p.note_warnings());
         warnings.extend(p.like_warnings());
+        warnings.extend(p.gate_lane_warnings());
         warnings.extend(p.arg_warnings());
         Report { errors, warnings }
     }
@@ -3317,6 +3319,59 @@ impl Pipeline {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A warning for each stage whose command gate has no command for a
+    /// context the stage can run in: there the attempt fails, after its
+    /// agent has already been paid for. A workflow stage runs no command.
+    fn gate_lane_warnings(&self) -> Vec<String> {
+        self.stages
+            .iter()
+            .filter(|s| s.kind() != StageKind::Workflow)
+            .filter_map(|s| {
+                let gate = self.command_gate(s)?;
+                let missing: Vec<&str> = self
+                    .gate_contexts(s)
+                    .into_iter()
+                    .filter(|(_, lane)| lane_gate_command(gate, *lane).is_none())
+                    .map(|(name, _)| name)
+                    .collect();
+                if missing.is_empty() {
+                    return None;
+                }
+                let (place, remedy) = match &s.context {
+                    Context::Root | Context::Joined => ("context", "give the gate an argv"),
+                    Context::Each | Context::Lane(_) | Context::Lanes(_) => {
+                        ("lane", "add them to per_lane or give the gate an argv")
+                    }
+                };
+                let source = match &s.gate {
+                    Some(Gate::Command {
+                        like: Some(like), ..
+                    }) => format!(" (the gate is stage {like:?}'s, by like)"),
+                    _ => String::new(),
+                };
+                Some(format!(
+                    "stage {}: its command gate has no command for {place} {}; {remedy}{source}",
+                    s.name,
+                    missing.join(", ")
+                ))
+            })
+            .collect()
+    }
+
+    /// Every context a stage can run in on some ticket, as `(name, lane)`:
+    /// `Scheduler::contexts` before a ticket has chosen its lanes. A stage
+    /// on its lane's base looks its command up by that lane too.
+    fn gate_contexts<'a>(&'a self, stage: &'a Stage) -> Vec<(&'a str, Option<&'a str>)> {
+        let lane = |name: &'a String| (name.as_str(), Some(name.as_str()));
+        match &stage.context {
+            Context::Root => vec![("root", None)],
+            Context::Joined => vec![("joined", None)],
+            Context::Each => self.lanes.iter().map(|l| lane(&l.name)).collect(),
+            Context::Lane(name) => vec![lane(name)],
+            Context::Lanes(names) => names.iter().map(lane).collect(),
+        }
     }
 
     /// A warning for each field an agent operator's `args` name that no
@@ -4484,6 +4539,121 @@ writes = ["plan"]"#,
                 },
                 "{own}"
             );
+        }
+    }
+
+    /// Lanes `backend` and `frontend`, and gate-only stages as given.
+    fn gated(stages: &str) -> String {
+        format!(
+            r#"
+version = 1
+
+[project]
+name = "P"
+repo = "git@example.com:o/p.git"
+space = "Dispatch · P"
+
+[source]
+kind = "github"
+repo = "o/p"
+label = "dispatch"
+
+[[lanes]]
+name = "backend"
+path = "backend"
+
+[[lanes]]
+name = "frontend"
+path = "frontend"
+{stages}
+[policy]
+slots = 1
+waiting_on_me = 1
+"#
+        )
+    }
+
+    /// One gate-only stage for `gated`.
+    fn gate_stage(name: &str, context: &str, gate: &str) -> String {
+        format!(
+            "\n[[stages]]\nname = \"{name}\"\ncontext = {context}\ngate = {{ kind = \"command\", {gate} }}\n"
+        )
+    }
+
+    const BACKEND_ONLY: &str = "per_lane = { backend = [\"make\"] }, in = \"lane\"";
+
+    #[test]
+    fn check_warns_of_a_gate_with_no_command_for_a_lane_or_context() {
+        const FIX: &str = "add them to per_lane or give the gate an argv";
+        let implement = gate_stage("implement", "\"each\"", BACKEND_ONLY);
+        let uncovered =
+            format!("stage implement: its command gate has no command for lane frontend; {FIX}");
+        for (stages, expected) in [
+            (implement.clone(), vec![uncovered.clone()]),
+            // The consuming stage is named, and where its gate came from.
+            (
+                implement + &gate_stage("again", "[\"frontend\"]", "like = \"implement\""),
+                vec![
+                    uncovered,
+                    format!(
+                        "stage again: its command gate has no command for lane frontend; {FIX} (the gate is stage \"implement\"'s, by like)"
+                    ),
+                ],
+            ),
+            // A lane the ticket may leave out still counts: the stage then
+            // runs on its base, under the same lane's command.
+            (
+                gate_stage(
+                    "deploy",
+                    "\"lane:backend\"",
+                    "per_lane = { frontend = [\"make\"] }, in = \"lane\"",
+                ) + "without_lane = \"base\"\n",
+                vec![format!(
+                    "stage deploy: its command gate has no command for lane backend; {FIX}"
+                )],
+            ),
+            (
+                gate_stage("build", "\"root\"", "per_lane = { backend = [\"make\"] }"),
+                vec![
+                    "stage build: its command gate has no command for context root; give the gate an argv"
+                        .to_owned(),
+                ],
+            ),
+            // The runner counts an empty argv as no command.
+            (
+                gate_stage("empty", "\"each\"", "argv = []"),
+                vec![format!(
+                    "stage empty: its command gate has no command for lane backend, frontend; {FIX}"
+                )],
+            ),
+        ] {
+            let text = gated(&stages);
+            assert!(Pipeline::parse(&text).is_ok(), "{stages}");
+            assert_eq!(
+                check(&text),
+                Report {
+                    errors: Vec::new(),
+                    warnings: expected,
+                },
+                "{stages}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_is_quiet_when_every_lane_a_stage_runs_in_has_a_command() {
+        // `per_lane` covers one lane and `argv` the rest, and a `like`
+        // stage takes both from its source.
+        let mixed = gate_stage(
+            "implement",
+            "\"each\"",
+            &format!("argv = [\"make\", \"all\"], {BACKEND_ONLY}"),
+        ) + &gate_stage("again", "\"each\"", "like = \"implement\"");
+        // A source with no command for a lane its `like` stage never runs in.
+        let narrow = gate_stage("implement", "\"lane:backend\"", BACKEND_ONLY)
+            + &gate_stage("again", "[\"backend\"]", "like = \"implement\"");
+        for stages in [mixed, narrow] {
+            assert_eq!(check(&gated(&stages)), Report::default(), "{stages}");
         }
     }
 
