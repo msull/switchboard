@@ -3469,10 +3469,58 @@ fn mark_running(harness: &mut Harness<'static, SwitchboardApp>, id: RecordId) {
     harness.run_steps(2);
 }
 
+/// Whether the answer of turn `n` is on screen in the `nth` conversation
+/// from the left: [`answer_in_view`] for a window that shows several,
+/// where every label repeats. Each has one meta line and one message box,
+/// so the two lists, sorted by x, pair up. An answer is the
+/// conversation's own when it starts at the meta line's left edge, give
+/// or take the turn's frame: a board behind a session's window repeats
+/// the last one on its cards.
+fn answer_in_view_of(harness: &Harness<'static, SwitchboardApp>, nth: usize, n: usize) -> bool {
+    let mut metas: Vec<egui::Rect> = harness
+        .query_all_by_label_contains(" turns")
+        .map(|node| node.rect())
+        .collect();
+    metas.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    let boxes = message_fields_by_x(harness);
+    assert_eq!(metas.len(), boxes.len(), "a meta line for each box");
+    let (top, bottom) = (metas[nth].bottom(), boxes[nth].top());
+    harness
+        .query_all_by_label(&format!("answer {n}"))
+        .map(|node| node.rect())
+        .any(|r| {
+            (r.left() - metas[nth].left()).abs() < 30.0 && r.bottom() > top && r.top() < bottom
+        })
+}
+
+/// The answers of `1..=40` on screen in the `nth` conversation from the
+/// left: where it is scrolled, as a value to compare.
+fn answers_in_view_of(harness: &Harness<'static, SwitchboardApp>, nth: usize) -> Vec<usize> {
+    (1..=40)
+        .filter(|n| answer_in_view_of(harness, nth, *n))
+        .collect()
+}
+
+fn message_fields_by_x(harness: &Harness<'static, SwitchboardApp>) -> Vec<egui::Rect> {
+    let mut boxes = message_fields(harness);
+    boxes.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    boxes
+}
+
+/// Roll the wheel up over the `nth` conversation from the left.
+fn scroll_up_over(harness: &mut Harness<'static, SwitchboardApp>, nth: usize) {
+    let over = message_fields_by_x(harness)[nth].center_top();
+    wheel_up_at(harness, over - egui::vec2(0.0, 100.0));
+}
+
 /// Roll the wheel up over the conversation, by more than a screen.
 fn scroll_up(harness: &mut Harness<'static, SwitchboardApp>) {
     let over = harness.get_by_label("Message").rect().center_top();
-    harness.event(egui::Event::PointerMoved(over - egui::vec2(0.0, 100.0)));
+    wheel_up_at(harness, over - egui::vec2(0.0, 100.0));
+}
+
+fn wheel_up_at(harness: &mut Harness<'static, SwitchboardApp>, at: egui::Pos2) {
+    harness.event(egui::Event::PointerMoved(at));
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, 1000.0),
@@ -3992,6 +4040,135 @@ fn sending_goes_to_the_end_and_follows_the_reply() {
     harness.state_mut().poll_now();
     harness.run_steps(2);
     assert!(!answer_in_view(&harness, 32), "scrolled up stays up");
+}
+
+// --- two conversations in one window
+
+/// The session view of one agent with another agent's session in its
+/// right pane, each a conversation of 40 turns; the view's record, then
+/// the pane's.
+fn view_and_pane() -> (Harness<'static, SwitchboardApp>, RecordId, RecordId) {
+    let (mut harness, ids, other) = long_session(&FakeTranscripts::default());
+    harness.set_size(egui::vec2(1600.0, 900.0));
+    let view = ids.agent;
+    seed_long(&mut harness, &[view, other]);
+    harness.state_mut().dispatch(AppAction::ShowSession(view));
+    session_pane_with(
+        &mut harness,
+        view,
+        switchboard::core::PaneSlot::Right,
+        switchboard::core::PaneContent::Session(other),
+    );
+    harness.run_steps(3);
+    (harness, view, other)
+}
+
+fn seed_long(harness: &mut Harness<'static, SwitchboardApp>, records: &[RecordId]) {
+    for id in records {
+        harness
+            .state_mut()
+            .conversations
+            .seed(*id, long_conversation(40));
+    }
+}
+
+/// Both conversations on screen open at their end, and each stays where
+/// the wheel puts it while the other is scrolled and frames pass.
+fn both_open_at_the_end_and_stay_where_scrolled(harness: &mut Harness<'static, SwitchboardApp>) {
+    for nth in [0, 1] {
+        let seen = answers_in_view_of(harness, nth);
+        assert!(seen.contains(&40), "{nth} opens at its end: {seen:?}");
+        assert!(!seen.contains(&1), "{nth} not at its start: {seen:?}");
+    }
+    scroll_up_over(harness, 0);
+    let first = answers_in_view_of(harness, 0);
+    assert!(!first.is_empty() && !first.contains(&40), "{first:?}");
+    assert!(answer_in_view_of(harness, 1, 40), "the second did not move");
+    harness.run_steps(10);
+    assert_eq!(answers_in_view_of(harness, 0), first, "the first stays");
+    scroll_up_over(harness, 1);
+    let second = answers_in_view_of(harness, 1);
+    assert!(!second.is_empty() && !second.contains(&40), "{second:?}");
+    harness.run_steps(10);
+    assert_eq!(answers_in_view_of(harness, 1), second, "the second stays");
+    assert_eq!(answers_in_view_of(harness, 0), first, "and the first");
+}
+
+#[test]
+fn a_session_view_and_a_side_pane_both_keep_where_they_are_scrolled() {
+    let (mut harness, _, _) = view_and_pane();
+    both_open_at_the_end_and_stay_where_scrolled(&mut harness);
+}
+
+#[test]
+fn a_session_windows_conversation_and_its_side_pane_both_keep_where_they_are_scrolled() {
+    let (mut harness, ids) = harness();
+    let (window, other) = popout_with_panes(&mut harness, &ids, None);
+    seed_long(&mut harness, &[window, other]);
+    session_pane_with(
+        &mut harness,
+        window,
+        switchboard::core::PaneSlot::Right,
+        switchboard::core::PaneContent::Session(other),
+    );
+    harness.run_steps(3);
+    both_open_at_the_end_and_stay_where_scrolled(&mut harness);
+}
+
+#[test]
+fn sending_brings_only_its_own_conversation_to_the_end_with_two_on_screen() {
+    let (mut harness, view, other) = view_and_pane();
+    let send = |harness: &mut Harness<'static, SwitchboardApp>, id: RecordId| {
+        harness.state_mut().dispatch(AppAction::SendMessage {
+            id,
+            text: "go on".into(),
+            from: Composer::Line,
+        });
+        harness.run_steps(2);
+    };
+    scroll_up_over(&mut harness, 0);
+    scroll_up_over(&mut harness, 1);
+    let first = answers_in_view_of(&harness, 0);
+    assert!(!first.contains(&40), "the view is scrolled up: {first:?}");
+    assert!(!answer_in_view_of(&harness, 1, 40), "and so is the pane");
+    send(&mut harness, other);
+    assert!(answer_in_view_of(&harness, 1, 40), "the pane's, at its end");
+    assert_eq!(answers_in_view_of(&harness, 0), first, "the view's stays");
+    scroll_up_over(&mut harness, 1);
+    let second = answers_in_view_of(&harness, 1);
+    assert!(!second.contains(&40), "scrolled up again: {second:?}");
+    send(&mut harness, view);
+    assert!(answer_in_view_of(&harness, 0, 40), "the view's, at its end");
+    assert_eq!(answers_in_view_of(&harness, 1), second, "the pane's stays");
+}
+
+#[test]
+fn a_conversation_that_leaves_a_window_and_returns_opens_at_its_end_again() {
+    let (mut harness, view, _) = view_and_pane();
+    let toggle = AppAction::ToggleSessionPane {
+        record: view,
+        slot: switchboard::core::PaneSlot::Right,
+    };
+    // Scrolled up before it goes, so the end is not where it was left.
+    scroll_up_over(&mut harness, 1);
+    let left_at = answers_in_view_of(&harness, 1);
+    assert!(!left_at.contains(&40), "the pane is scrolled: {left_at:?}");
+    harness.state_mut().dispatch(toggle.clone());
+    harness.run_steps(2);
+    assert_eq!(message_fields(&harness).len(), 1, "the pane is closed");
+    scroll_up_over(&mut harness, 0);
+    harness.run_steps(3);
+    assert!(
+        !answer_in_view_of(&harness, 0, 40),
+        "the view is scrolled up"
+    );
+    harness.state_mut().dispatch(toggle);
+    harness.run_steps(3);
+    assert!(answer_in_view_of(&harness, 1, 40), "the pane, at its end");
+    let first = answers_in_view_of(&harness, 0);
+    assert!(!first.contains(&40), "the view was not pulled: {first:?}");
+    harness.run_steps(10);
+    assert_eq!(answers_in_view_of(&harness, 0), first, "and stays");
 }
 
 #[test]
