@@ -1,1 +1,0 @@
-Fixed: A host key that is in the Keychain but cannot be used no longer clears every paired device: the identity and pairings are kept, the Remote devices dialog says the port is not listening and why, and a "New identity…" button, behind a confirmation, is the way out.

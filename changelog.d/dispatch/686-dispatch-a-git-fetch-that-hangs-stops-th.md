@@ -1,1 +1,0 @@
-Fixed: A git fetch or push that Dispatch runs is now stopped and counted as failed when it stalls, or after five minutes at most, instead of holding the runner for as long as the connection stays open.

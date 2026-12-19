@@ -1,1 +1,0 @@
-Fixed: A ticket command sent again from the same device while the first is still under way no longer reaches the runner twice and gets the first one's reply; a different answer, another device's, or the Mac's own in the meantime is refused as in_flight.
