@@ -10,6 +10,34 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-18
+
+### Added
+
+- A session's own window has the two side panes, with their toggles, bars, chooser and Cmd+Shift+H and Cmd+Shift+L; a file path clicked there opens in the window's own panes.
+- dispatch check warns of a stage whose command gate has no command for a lane or context it can run in, naming the stage and the lane, and the stage a like gate came from.
+- dispatch check warns, one line per set, when a stage names an environment set that is not granted to the Dispatch runner, and says when the runner's grants could not be read.
+
+### Changed
+
+- The question at a human gate after a code review lists the points the fixer skipped under a fix note, and says whether a rerun with a note can send one back.
+- The Switchboard pipeline and the Orchard example pipelines name a model for every agent and supervisor, so none of them follows the machine default.
+
+### Fixed
+
+- Pressing Escape in a working set's "Sessions active in the last" hours field now puts the old hours back instead of saving what you typed.
+- A note given with accept at a review question is now refused, with a line saying to accept without one or use fix or more, instead of being taken and read by nothing; the routes shown for the decision say accept takes no note.
+- A paired device or the web page no longer receives the pins of Dispatch's worker projects and sessions in a working set, unless it asks with scope=all.
+- A ticket command sent again from the same device while the first is still under way no longer reaches the runner twice and gets the first one's reply; a different answer, another device's, or the Mac's own in the meantime is refused as in_flight.
+- The remote port's file and diff routes now percent-decode each path segment once, so a file with a space or a non-ASCII name can be asked for; a literal % must be sent as %25, and an encoded slash, an empty or dot segment (docs//a.md, docs/./a.md, a.md/) and a NUL are refused.
+- On the web page, going Back and reopening the same session while "Earlier turns" was loading no longer merges the late turns into the reopened session or leaves it away from the newest turn.
+- A disabled primary button, such as Send on the items card, now reads as disabled with a legible label, and the card's footer wraps inside a narrow pane clear of the message box.
+- The edited files list names the right file when a shell write follows two `cd`s on one line and the second is relative.
+- A host key that is in the Keychain but cannot be used no longer clears every paired device: the identity and pairings are kept, the Remote devices dialog says the port is not listening and why, and a "New identity…" button, behind a confirmation, is the way out.
+- A session started over the control socket is given environment sets only by the Dispatch runner, and only sets granted to it; any other request that names sets is refused with the set and the grant command to run.
+- With two conversations in one window, such as a session and another session in a side pane, each now stays where you scroll it instead of one being sent back toward its start on every frame.
+- A git fetch or push that Dispatch runs is now stopped and counted as failed when it stalls, or after five minutes at most, instead of holding the runner for as long as the connection stays open.
+
 ## [0.31.0] - 2026-12-17
 
 ### Added

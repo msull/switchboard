@@ -1,1 +1,0 @@
-Fixed: A note given with accept at a review question is now refused, with a line saying to accept without one or use fix or more, instead of being taken and read by nothing; the routes shown for the decision say accept takes no note.
