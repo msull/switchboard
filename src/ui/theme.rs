@@ -480,9 +480,30 @@ pub fn tab(ui: &mut Ui, text: &str, current: bool) -> Response {
     ui.add(button)
 }
 
-/// Filled teal button: the one primary action of a view.
+/// The fill and label of a disabled primary button.
+pub(crate) fn disabled_primary(p: &Palette) -> (Color32, Color32) {
+    (p.bg, p.n600)
+}
+
+/// Filled teal button: the one primary action of a view. Disabled, it is
+/// a neutral button at full opacity: egui's fade moves the fill and the
+/// label toward the same ground, which leaves the label unreadable.
 pub fn primary(ui: &mut Ui, text: &str) -> Response {
     let p = palette(ui);
+    if !ui.is_enabled() {
+        let (fill, label) = disabled_primary(p);
+        return ui
+            .scope(|ui| {
+                ui.set_opacity(1.0);
+                ui.add(
+                    Button::new(RichText::new(text).color(label))
+                        .fill(fill)
+                        .stroke(p.hairline())
+                        .corner_radius(6),
+                )
+            })
+            .inner;
+    }
     ui.add(
         Button::new(RichText::new(text).color(p.on_accent))
             .fill(p.accent)
@@ -601,7 +622,7 @@ pub fn dashed_rect(ui: &Ui, rect: egui::Rect, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Color32, DARK, LIGHT, Palette, Stroke, surface_frame};
+    use super::{Color32, DARK, LIGHT, Palette, Stroke, disabled_primary, surface_frame};
 
     fn linear(c: u8) -> f64 {
         let c = f64::from(c) / 255.0;
@@ -721,6 +742,8 @@ mod tests {
         }
         for p in [DARK, LIGHT] {
             at_least("primary button", ratio(p.on_accent, p.accent), 4.5);
+            let (fill, label) = disabled_primary(&p);
+            at_least("disabled primary label", ratio(label, fill), 4.5);
             at_least("waiting, lit", ratio(p.accent_2_text, p.accent_fill), 4.5);
             for ground in [p.bg, p.pane, p.surface, p.raised] {
                 for ink in [p.text, p.n600, p.accent_text, p.accent_2_text] {
@@ -734,6 +757,49 @@ mod tests {
             surface_frame(&LIGHT, LIGHT.surface).stroke,
             Stroke::new(1.0, LIGHT.edge)
         );
+    }
+
+    /// Draws a disabled `primary` and returns the fills of the rectangles
+    /// and the colours of the text it painted.
+    fn painted_disabled_primary(theme: egui::Theme) -> (Vec<Color32>, Vec<Color32>) {
+        let ctx = egui::Context::default();
+        ctx.set_theme(theme);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.add_enabled_ui(false, |ui| super::primary(ui, "Send"));
+        });
+        output.textures_delta.clear();
+        let (mut fills, mut inks) = (Vec::new(), Vec::new());
+        for clipped in &output.shapes {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::Shape::Vec(shapes) => stack.extend(shapes),
+                    egui::Shape::Rect(rect) => fills.push(rect.fill),
+                    egui::Shape::Text(text) => {
+                        inks.extend(text.galley.job.sections.iter().map(|s| s.format.color));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (fills, inks)
+    }
+
+    #[test]
+    fn a_disabled_primary_button_is_painted_at_full_opacity() {
+        for (theme, p) in [(egui::Theme::Dark, DARK), (egui::Theme::Light, LIGHT)] {
+            let (want_fill, want_label) = disabled_primary(&p);
+            let (fills, inks) = painted_disabled_primary(theme);
+            assert!(fills.contains(&want_fill), "{theme:?}: fills {fills:?}");
+            assert!(inks.contains(&want_label), "{theme:?}: inks {inks:?}");
+        }
     }
 
     #[test]

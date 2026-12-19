@@ -19,9 +19,10 @@ use crate::core::{
     AgentKind, AppAction, PaneHolder, PinTarget, SessionKind, SessionRecord, SetId, SetLayout,
 };
 
-/// Room kept under the scrolling list for the card's footer: the
-/// message box's two rows and the buttons.
-const FOOTER_HEIGHT: f32 = 92.0;
+/// Room kept under the scrolling list for the card's footer, without
+/// its row of buttons: the message box's scroll area, which egui never
+/// makes shorter than 64 pt, and the spacing above and below it.
+const FOOTER_HEIGHT: f32 = 72.0;
 
 /// The message box's height before it scrolls: two rows.
 const MESSAGE_ROWS: usize = 2;
@@ -99,7 +100,9 @@ pub(super) fn items_view(
                 });
             }
             let focus = present && needs_you_only(ui, agent);
-            let body_height = (ui.available_height() - FOOTER_HEIGHT).max(MIN_BODY_HEIGHT);
+            let row = FooterRow::load(ui, agent);
+            let body_height =
+                (ui.available_height() - FOOTER_HEIGHT - row.height).max(MIN_BODY_HEIGHT);
             egui::ScrollArea::vertical()
                 .id_salt(("items-card", agent, focus))
                 .max_height(body_height)
@@ -137,7 +140,7 @@ pub(super) fn items_view(
                     }
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.horizontal(|ui| {
+                row.show(ui, |ui| {
                     ui.spacing_mut().button_padding = vec2(8.0, 4.0);
                     if let Some(record) = codex {
                         draft_button(cx, ui, holder, record, agent, &staged);
@@ -166,6 +169,41 @@ pub(super) fn items_view(
                 }
             });
         });
+}
+
+/// The footer's row of buttons, which wraps in a narrow pane. The list
+/// above it is sized, and the bottom-up layout placed, before the row is
+/// drawn, so its height cannot be measured first: it is the height the
+/// row had last frame.
+struct FooterRow {
+    id: egui::Id,
+    height: f32,
+}
+
+impl FooterRow {
+    fn load(ui: &mut Ui, agent: &str) -> Self {
+        let id = ui.make_persistent_id(("items-footer-row", agent));
+        let height = ui
+            .data(|data| data.get_temp::<f32>(id))
+            // One button high: right for a row that does not wrap, and a
+            // wrapped row corrects it on the next frame.
+            .unwrap_or(ui.spacing().interact_size.y);
+        Self { id, height }
+    }
+
+    /// Draw the row, and draw again when it came out at another height.
+    fn show(self, ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
+        let size = vec2(ui.available_width(), self.height);
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        let row = ui
+            .allocate_ui_with_layout(size, layout, |ui| ui.horizontal_wrapped(buttons))
+            .inner;
+        let height = row.response.rect.height();
+        if (height - self.height).abs() > 0.5 {
+            ui.data_mut(|data| data.insert_temp(self.id, height));
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 fn needs_you_only(ui: &mut Ui, agent: &str) -> bool {
