@@ -2287,6 +2287,40 @@ mentions the id ("leave r1/lint-2 skipped") changes nothing. A
 reopened point the fixer does not answer `fixed` is open in the next
 round and in a rerun.
 
+**The human gate after the review lists the skips too.** A review that
+converges asks nothing, so the question of every human gate after it
+lists the skips of the newest finished review, after the owner's notes
+not done (`review::gate_skipped_listing`): each with its text and
+reason, then what sending one back means there. That is worked out from
+the stage a `rerun` at the gate goes to, the nearest agent stage before
+it (a held gate's own stage), never from a stage's name
+(`scheduler::send_back_at`):
+
+- A code review stands between that agent and the gate (`implement`
+  before `review-code` before `try`): a `rerun` with a note sends a
+  point back and the review runs again after it. The note must say the
+  point in words, because the agent is given the note and not the
+  review's points.
+- No code review stands between (a tester is the nearest agent), or no
+  agent stage comes before the gate: sending one back is not offered.
+- The gate does not offer `rerun` (a confirmation gate outside its
+  agent's hold run): "Sending one back is not offered here.", with no
+  word of `rerun`. The options and this line come from one decision.
+
+A lane's gate lists its own lane's skips; a root or joined gate over a
+per-lane review lists none, as with the owner's notes. With no skips
+the question is unchanged.
+
+A point sent back by a `rerun` and then fixed is still listed at the
+next gate, as `a1/<id>`: no review round answered it, so nothing
+records that it was fixed. When the list holds such a point, the
+question says in one line that it was skipped in an earlier review and
+may have been fixed since by what a rerun asked for. The line comes
+from the `a<n>/` the id already carries; nothing is stored and nothing
+is dropped from the list. Only a review that starts over, by "start
+over" in the note of its own `rerun` question, carries no earlier
+skips; those words in the gate's note reach the agent, not the review.
+
 **The note's reading is said.** `dispatch decide` prints, under the
 line that says the answer was taken, how the fix pass reads the note
 over the round's open points (`review::fix_line`): `fix note selects

@@ -7265,6 +7265,14 @@ numbered selection's left-outs are.
 - **Where it is said.** The next review question (with how to send one
   back), the `rerun` question, `summary.md`, `dispatch show`, and the
   next rounds' reviewers, who are told not to raise it.
+- **At the human gate after a converged review (#611).** The gate's
+  question lists the newest finished review's skips, each lane's gate
+  its own and a root gate over a per-lane review none. What it says of
+  sending one back is worked out from where its `rerun` goes: a note in
+  words where a code review follows that agent, not offered where none
+  does, and no word of `rerun` where the gate does not offer it. A point
+  carried from an earlier review (`a<n>/<id>`) stays listed after a
+  rerun fixed it, with one line saying it may have been.
 
 Known gaps:
 
@@ -7273,7 +7281,11 @@ Known gaps:
 - "do not", "no", "without" and "except" reach the end of their clause,
   so "not the naming ones, fix r1/lint-2" asks nothing; "but fix" or
   ", also fix" does.
-- A converged review has no question to send one back from.
+- At a human gate a point is sent back only in words, in a `rerun`
+  note; the agent is not handed the point, and nothing records that it
+  was fixed, so the next gate lists it again as `a<n>/<id>`.
+- "start over" in a gate's `rerun` note reaches the agent, not the code
+  review after it, so that review still carries the earlier skips.
 - The `rerun` question cannot send one back: `check` takes no note, and
   a `rerun` note is the new attempt's, not a fix note.
 - A number written as a word ("points one and three") accepts skips.

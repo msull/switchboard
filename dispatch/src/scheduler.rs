@@ -6140,6 +6140,13 @@ impl Runner {
                 return Ok(());
             }
         }
+        // The one value the options and the send-back hint both read:
+        // whether `rerun` is offered, and if so whether a review follows it.
+        let back = if confirm && !confirm_rerun(p, t.stage) {
+            SendBack::NoRerun
+        } else {
+            send_back_at(p, t.stage, false)
+        };
         let mut all_complete = true;
         for (ctx, cwd, lane) in contexts {
             let Some(attempt) = self.open_gate_attempt(t, stage, &ctx, now_ms)? else {
@@ -6153,19 +6160,20 @@ impl Runner {
             if pending_decision(t, &stage.name, decision, Some(&key)) {
                 continue;
             }
-            let question =
-                self.gate_question(t, p, stage, &attempt, &cwd, lane.as_deref(), own_question);
-            let (kind, options): (DecisionKind, &[&str]) = if confirm {
-                (
-                    DecisionKind::Confirmation,
-                    if confirm_rerun(p, t.stage) {
-                        &["done", "rerun", "park"]
-                    } else {
-                        &["done", "park"]
-                    },
-                )
-            } else {
-                (DecisionKind::Permission, &["proceed", "rerun", "park"])
+            let question = self.gate_question(
+                t,
+                p,
+                stage,
+                &attempt,
+                &cwd,
+                lane.as_deref(),
+                own_question,
+                &back,
+            );
+            let (kind, options): (DecisionKind, &[&str]) = match (confirm, &back) {
+                (true, SendBack::NoRerun) => (DecisionKind::Confirmation, &["done", "park"]),
+                (true, _) => (DecisionKind::Confirmation, &["done", "rerun", "park"]),
+                (false, _) => (DecisionKind::Permission, &["proceed", "rerun", "park"]),
             };
             self.ensure_decision(
                 t,
@@ -6258,10 +6266,13 @@ impl Runner {
     }
 
     /// What a human gate shows: the branch and its head, what it adds
-    /// over its base, the tree to open, the latest notes, and what is
-    /// deployed. A gate's own question is appended by the caller. A git
-    /// read that fails leaves its line out and is logged, so the owner
-    /// is still asked.
+    /// over its base, the tree to open, the latest notes, what is
+    /// deployed, and from the newest code review the owner's notes not
+    /// done and the points its fixer skipped, with what `back` says of
+    /// sending one back. A gate's own question is appended by the caller.
+    /// A git read that fails leaves its line out and is logged, so the
+    /// owner is still asked.
+    #[allow(clippy::too_many_arguments)]
     fn human_question(
         &self,
         t: &Ticket,
@@ -6270,6 +6281,7 @@ impl Runner {
         a: &Attempt,
         cwd: &Path,
         lane: Option<&str>,
+        back: &SendBack,
     ) -> String {
         let mut q = format!("{} ({}):", stage.name, a.context);
         let lane_record = lane.and_then(|l| t.lanes.iter().find(|x| x.name == l));
@@ -6330,8 +6342,10 @@ impl Runner {
             }
         }
         q.push_str(&deployed_and_served(t, p));
-        if let Some(summary) = review_summary(t, p, lane) {
+        if let Some((review, summary)) = newest_review(t, p, lane) {
             q.push_str(&crate::review::owner_notes_listing(summary));
+            let skips = crate::review::skips_of(t, review, u32::MAX);
+            q.push_str(&crate::review::gate_skipped_listing(&skips, back));
         }
         q
     }
@@ -6350,8 +6364,9 @@ impl Runner {
         cwd: &Path,
         lane: Option<&str>,
         own_question: Option<&str>,
+        back: &SendBack,
     ) -> String {
-        let mut question = self.human_question(t, p, stage, a, cwd, lane);
+        let mut question = self.human_question(t, p, stage, a, cwd, lane, back);
         if let Some(q) = own_question {
             match vars_for(t, p, lane).render_checked(q) {
                 Ok(q) => {
@@ -6417,12 +6432,7 @@ impl Runner {
         let Some(gate) = find_attempt(t, stage, *n).cloned() else {
             return Ok(());
         };
-        let Some(back_to) = p
-            .stages
-            .iter()
-            .take(t.stage)
-            .rposition(|s| s.kind() == StageKind::Agent)
-        else {
+        let Some(back_to) = back_to(p, t.stage) else {
             return self.park(
                 t,
                 ps,
@@ -8897,7 +8907,9 @@ impl Runner {
             let _ = write!(q, "proceed was refused: {why}\n\n");
         }
         if let Some(cwd) = ctx.cwd {
-            q.push_str(&self.gate_question(t, ctx.p, stage, a, cwd, ctx.lane, question.as_deref()));
+            let back = send_back_at(ctx.p, t.stage, true);
+            let own = question.as_deref();
+            q.push_str(&self.gate_question(t, ctx.p, stage, a, cwd, ctx.lane, own, &back));
         }
         if let Some(note) = held_note(stage, &a.artifacts) {
             let _ = write!(q, "\n\nRunning note: {}", note.display());
@@ -15066,9 +15078,13 @@ pub(crate) fn rebase_notes(t: &Ticket, p: &Pipeline, lane: Option<&str>, by: Reb
         })
 }
 
-/// The summary of the newest completed code review a reader in `lane`
-/// sees.
-fn review_summary<'a>(t: &'a Ticket, p: &Pipeline, lane: Option<&str>) -> Option<&'a Path> {
+/// The newest completed code review a reader in `lane` sees, with its
+/// summary.
+fn newest_review<'a>(
+    t: &'a Ticket,
+    p: &Pipeline,
+    lane: Option<&str>,
+) -> Option<(&'a Attempt, &'a Path)> {
     t.attempts
         .iter()
         .filter(|a| a.state == AttemptState::Complete && visible(p, lane, a))
@@ -15077,9 +15093,8 @@ fn review_summary<'a>(t: &'a Ticket, p: &Pipeline, lane: Option<&str>) -> Option
                 .iter()
                 .any(|s| s.name == a.stage && s.kind() == StageKind::Review)
         })
-        .filter_map(|a| a.artifacts.get("summary").map(|s| (a.ended_ms, s)))
-        .max_by_key(|(ended, _)| *ended)
-        .map(|(_, s)| s.as_path())
+        .filter_map(|a| a.artifacts.get("summary").map(|s| (a, s.as_path())))
+        .max_by_key(|(a, _)| a.ended_ms)
 }
 
 /// The notes the owner gave with a forward answer whose default stage
@@ -15355,17 +15370,51 @@ fn first_line(bytes: &[u8]) -> Option<String> {
     (!short.is_empty()).then_some(short)
 }
 
+/// The stage a `rerun` at the human gate `gate` goes back to: the
+/// nearest agent stage before it.
+fn back_to(p: &Pipeline, gate: usize) -> Option<usize> {
+    p.stages
+        .iter()
+        .take(gate)
+        .rposition(|s| s.kind() == StageKind::Agent)
+}
+
+/// What a human gate's question says about sending a skipped point back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SendBack {
+    /// `rerun` goes to this agent stage, and a code review reads its
+    /// work again before the gate.
+    Reviewed(String),
+    /// `rerun` is offered, but no code review follows where it goes.
+    NoReview,
+    /// The question does not offer `rerun`.
+    NoRerun,
+}
+
+/// What a `rerun` offered at the human gate `gate` does for a skipped
+/// point. A `held` gate reruns its own stage; any other goes to
+/// `back_to`.
+fn send_back_at(p: &Pipeline, gate: usize, held: bool) -> SendBack {
+    let target = if held { Some(gate) } else { back_to(p, gate) };
+    target
+        .filter(|&to| {
+            p.stages
+                .get(to + 1..gate)
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.kind() == StageKind::Review)
+        })
+        .map_or(SendBack::NoReview, |to| {
+            SendBack::Reviewed(p.stages[to].name.clone())
+        })
+}
+
 /// Whether a `confirm` gate at `stage` offers `rerun`: the agent stage
 /// a send-back returns to stands in the same hold run as the gate for
 /// some resource the gate needs. Going back then takes nothing again
 /// and releases nothing; the stack the agent worked on is still held.
 fn confirm_rerun(p: &Pipeline, stage: usize) -> bool {
-    let Some(back_to) = p
-        .stages
-        .iter()
-        .take(stage)
-        .rposition(|s| s.kind() == StageKind::Agent)
-    else {
+    let Some(back_to) = back_to(p, stage) else {
         return false;
     };
     p.stages.get(stage).is_some_and(|s| {
@@ -17019,6 +17068,31 @@ prompt = "Write {notes}."
             gate("tried", "\"stack\"", true)
         ));
         assert!(!confirm_rerun(&p, 2));
+    }
+
+    #[test]
+    fn a_rerun_sends_a_point_back_only_where_a_review_follows_its_agent() {
+        let agent = |name: &str| {
+            format!(
+                "[[stages]]\nname = \"{name}\"\noperator = \"agent\"\ncontext = \"root\"\nwrites = [\"notes\"]\nprompt = \"Write {{notes}}.\"\n\n"
+            )
+        };
+        let review = "[[stages]]\nname = \"review-code\"\ncontext = \"joined\"\nreviewers = [\"agent\"]\nimplementer = \"agent\"\ngate = { kind = \"command\", argv = [\"true\"] }\n\n";
+        let gate =
+            "[[stages]]\nname = \"tried\"\ngate = { kind = \"human\", decision = \"tried\" }\n\n";
+        let p = confirm_pipeline(&format!("{}{review}{gate}", agent("build")));
+        assert_eq!(
+            send_back_at(&p, 2, false),
+            SendBack::Reviewed("build".into())
+        );
+        // A held gate reruns its own stage, whatever stands before it.
+        assert_eq!(send_back_at(&p, 2, true), SendBack::NoReview);
+        // The nearest agent is the tester, after the review.
+        let p = confirm_pipeline(&format!("{}{review}{}{gate}", agent("build"), agent("try")));
+        assert_eq!(send_back_at(&p, 3, false), SendBack::NoReview);
+        // No agent stage before the gate.
+        let p = confirm_pipeline(&format!("{gate}{}", agent("build")));
+        assert_eq!(send_back_at(&p, 0, false), SendBack::NoReview);
     }
 
     #[test]
