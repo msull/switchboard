@@ -1,0 +1,28 @@
+group 90082 members before signal (pid, pgid, command, with the temp dir elided):
+90082 90082 /Applications/Xcode.app/Contents/Developer/usr/bin/git -C $T/c fetch --quiet --prune http://127.0.0.1:$PORT/x.git +refs/heads/*:refs/remotes/o/*
+90096 90082 /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git remote-http http://127.0.0.1:$PORT/x.git http://127.0.0.1:$PORT/x.git
+90098 90082 /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git-remote-http http://127.0.0.1:$PORT/x.git http://127.0.0.1:$PORT/x.git
+90556 90082 /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git unpack-objects -q --pack_header=2,3
+in-flight files before signal:
+fetch-pack: unexpected disconnect while reading sideband packet
+./kill.sh: line 20: 90082 Terminated: 15          perl -e 'setpgrp(0,0); exec @ARGV' git -C "$T/c" fetch --quiet --prune "$URL" +refs/heads/*:refs/remotes/o/*
+SIGTERM: group gone after about 0 ms; members left: 0
+left in clone after TERM:
+./kill.sh: line 24: 89892 Terminated: 15          python3 -I "$H/slowhttp.py" "$T/up/.git" 1 > "$T/port"
+next fetch exit=0
+2e1bb9d54842934f7234c079b18cf5b45160d83e commit	refs/remotes/o/main
+./kill.sh: line 27: 96270 Terminated: 15          python3 -I "$H/slowhttp.py" "$T/up/.git" 0 > "$T/port2"
+------
+group 6354 members before signal (pid, pgid, command, with the temp dir elided):
+ 6354  6354 /Applications/Xcode.app/Contents/Developer/usr/bin/git -C $T/c fetch --quiet --prune http://127.0.0.1:$PORT/x.git +refs/heads/*:refs/remotes/o/*
+ 6356  6354 /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git remote-http http://127.0.0.1:$PORT/x.git http://127.0.0.1:$PORT/x.git
+ 6357  6354 /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git-remote-http http://127.0.0.1:$PORT/x.git http://127.0.0.1:$PORT/x.git
+ 6486  6354 /Applications/Xcode.app/Contents/Developer/usr/libexec/git-core/git unpack-objects -q --pack_header=2,3
+in-flight files before signal:
+./kill.sh: line 20:  6354 Killed: 9               perl -e 'setpgrp(0,0); exec @ARGV' git -C "$T/c" fetch --quiet --prune "$URL" +refs/heads/*:refs/remotes/o/*
+SIGKILL: group gone after about 0 ms; members left: 0
+left in clone after KILL:
+./kill.sh: line 24:  6305 Terminated: 15          python3 -I "$H/slowhttp.py" "$T/up/.git" 1 > "$T/port"
+next fetch exit=0
+5a154359967d57860a3e16c5c41ac3a79538e108 commit	refs/remotes/o/main
+./kill.sh: line 27:  8919 Terminated: 15          python3 -I "$H/slowhttp.py" "$T/up/.git" 0 > "$T/port2"
