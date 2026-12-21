@@ -8,7 +8,12 @@
 //! (optional; injected into the pane by Switchboard) and
 //! `SWITCHBOARD_DATA_DIR` (defaults to the app's Application Support dir).
 //!
-//! Never prints to stdout: anything a hook prints is fed back to Claude.
+//! Never prints to stdout, since anything a hook prints is fed back to
+//! Claude, with one exception: after a tool call of the main thread it
+//! hands over the lines Switchboard owes a standing agent. Those wait in
+//! `owed/<record id>`; the helper claims the file by renaming it to
+//! `.taken`, prints them as the hook's `additionalContext`, and logs the
+//! file's receipt as `shown` so the app never types them too.
 //!
 //! Besides the log, the helper keeps `crons/<session_id>`: a hash of each
 //! cron prompt the session's last `Stop` listed, never the text, so a
@@ -77,7 +82,22 @@ fn main() {
         }),
         _ => false,
     };
-    let line = build_line(&event, &fields, pending, cron_fired);
+    // `core::RECORD_ID_ENV`; spelled out because this binary is std-only.
+    let record_id = std::env::var("SWITCHBOARD_RECORD_ID").ok();
+    let shown = may_show(&event, &fields)
+        .then(|| {
+            let id = record_id.as_deref()?;
+            show_owed(&data_dir.join("owed"), id, &event, &mut std::io::stdout())
+        })
+        .flatten();
+    let line = build_line(
+        &event,
+        &fields,
+        record_id.as_deref(),
+        pending,
+        cron_fired,
+        shown.as_deref(),
+    );
     if let Err(e) = append_line(&data_dir.join("events.log"), &line) {
         eprintln!("switchboard-hook: cannot append to events.log: {e}");
     }
@@ -93,14 +113,48 @@ fn data_dir() -> PathBuf {
     home.join("Library/Application Support/Switchboard")
 }
 
+/// Whether what this hook prints reaches the agent itself beside a tool
+/// result (`spikes/20261221-2200-hook-context`). A payload with an
+/// `agent_id` is a subagent's call, whose hooks' output goes to that
+/// subagent alone, so a line shown there would be lost.
+fn may_show(event: &str, fields: &[(String, String)]) -> bool {
+    matches!(event, "PostToolUse" | "PostToolUseFailure")
+        && !fields.iter().any(|(k, _)| k == "agent_id")
+}
+
+/// Claims `record_id`'s offer under `dir` and prints it for Claude Code;
+/// the receipt to log. `None` when there is no offer, the usual case, and
+/// when the claim could not be read or printed: with no receipt the app
+/// types the lines later. Hooks of parallel calls overlap, and only one
+/// rename finds the file. Nothing may come between the claim and the
+/// print, where a kill would lose the lines until the app gives up on it.
+fn show_owed(dir: &Path, record_id: &str, event: &str, out: &mut impl Write) -> Option<String> {
+    let offer = session_file(dir, record_id)?;
+    let taken = dir.join(format!("{record_id}.taken"));
+    std::fs::rename(offer, &taken).ok()?;
+    let text = std::fs::read_to_string(taken).ok()?;
+    let (receipt, line) = text.split_once('\n')?;
+    let mut json = String::from("{\"hookSpecificOutput\":{\"hookEventName\":");
+    push_json_string(&mut json, event);
+    json.push_str(",\"additionalContext\":");
+    push_json_string(&mut json, line.trim_end());
+    json.push_str("}}");
+    out.write_all(json.as_bytes()).ok()?;
+    out.flush().ok()?;
+    Some(receipt.to_string())
+}
+
 /// `pending` is `pending_lists`' result, written only for a `Stop`;
 /// `cron_fired` says a `UserPromptSubmit` prompt matched one of the
-/// crons the session's last `Stop` listed.
+/// crons the session's last `Stop` listed; `shown` is the receipt of the
+/// lines this hook printed.
 fn build_line(
     event: &str,
     fields: &[(String, String)],
+    record_id: Option<&str>,
     pending: Option<(Option<String>, Option<String>)>,
     cron_fired: bool,
+    shown: Option<&str>,
 ) -> String {
     let get = |key: &str| {
         fields
@@ -111,8 +165,6 @@ fn build_line(
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    // `core::RECORD_ID_ENV`; spelled out because this binary is std-only.
-    let record_id = std::env::var("SWITCHBOARD_RECORD_ID").ok();
 
     let mut out = String::with_capacity(512);
     let _ = write!(
@@ -122,7 +174,7 @@ fn build_line(
     );
     push_json_string(&mut out, event);
     out.push_str(",\"record_id\":");
-    push_opt(&mut out, record_id.as_deref());
+    push_opt(&mut out, record_id);
     for (source, target) in COPIED {
         out.push_str(",\"");
         out.push_str(target);
@@ -147,6 +199,10 @@ fn build_line(
         out.push_str(tasks.as_deref().unwrap_or("null"));
         out.push_str(",\"crons\":");
         out.push_str(crons.as_deref().unwrap_or("null"));
+    }
+    if let Some(receipt) = shown {
+        out.push_str(",\"shown\":");
+        push_json_string(&mut out, receipt);
     }
     out.push_str("}\n");
     out
@@ -616,6 +672,62 @@ fn parse_unicode_escape(bytes: &[u8], start: usize) -> (char, usize) {
 mod tests {
     use super::*;
 
+    /// `build_line` for an event that showed nothing.
+    fn logged(
+        event: &str,
+        fields: &[(String, String)],
+        pending: Option<(Option<String>, Option<String>)>,
+        cron_fired: bool,
+    ) -> String {
+        build_line(event, fields, None, pending, cron_fired, None)
+    }
+
+    #[test]
+    fn an_offer_is_shown_once_and_its_receipt_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let mut show = |event: &str, id: &str| show_owed(dir.path(), id, event, &mut out);
+        assert_eq!(show("PostToolUse", "r1"), None, "nothing owed");
+        std::fs::write(dir.path().join("r1"), "ticket:D1:5\nsay \"hi\"\n").unwrap();
+        assert_eq!(show("PostToolUse", "../r1"), None);
+        let receipt = show("PostToolUse", "r1");
+        assert_eq!(receipt.as_deref(), Some("ticket:D1:5"));
+        assert_eq!(show("PostToolUse", "r1"), None, "claimed already");
+        assert!(!dir.path().join("r1").exists());
+        assert!(dir.path().join("r1.taken").exists());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"say \"hi\""}}"#
+        );
+        let line = build_line(
+            "PostToolUse",
+            &[],
+            Some("r1"),
+            None,
+            false,
+            receipt.as_deref(),
+        );
+        assert!(line.ends_with(",\"shown\":\"ticket:D1:5\"}\n"), "{line}");
+        assert!(!logged("PostToolUse", &[], None, false).contains("shown"));
+    }
+
+    #[test]
+    fn only_a_finished_or_failed_call_of_the_main_thread_shows() {
+        let of = |json: &str| top_level_strings(json);
+        let main = of(r#"{"session_id":"s","tool_input":{"agent_id":"nested"}}"#);
+        assert!(may_show("PostToolUse", &main));
+        assert!(may_show("PostToolUseFailure", &main));
+        for event in [
+            "Stop",
+            "PermissionRequest",
+            "UserPromptSubmit",
+            "PostToolBatch",
+        ] {
+            assert!(!may_show(event, &main), "{event}");
+        }
+        assert!(!may_show("PostToolUse", &of(r#"{"agent_id":"a06"}"#)));
+    }
+
     #[test]
     fn extracts_top_level_strings_only() {
         let json = r#"{"session_id":"abc","cwd":"/x/y","tool_input":{"cwd":"nested","command":"echo \"cwd\": 1"},"n":5,"list":["cwd"],"reason":"other"}"#;
@@ -645,7 +757,7 @@ mod tests {
             ("reason".to_string(), "say \"hi\"\n".to_string()),
             ("error".to_string(), "rate_limit".to_string()),
         ];
-        let line = build_line("Stop", &fields, None, false);
+        let line = logged("Stop", &fields, None, false);
         assert!(line.ends_with("}\n"));
         assert!(line.contains("\"event\":\"Stop\""));
         assert!(line.contains("\"cwd\":null"));
@@ -660,16 +772,16 @@ mod tests {
             ("session_id".to_string(), "s1".to_string()),
             ("source".to_string(), "resume".to_string()),
         ];
-        let line = build_line("SessionStart", &fields, None, false);
+        let line = logged("SessionStart", &fields, None, false);
         assert!(line.contains("\"source\":\"resume\""), "{line}");
-        let stop = build_line("Stop", &fields[..1], None, false);
+        let stop = logged("Stop", &fields[..1], None, false);
         assert!(stop.contains("\"source\":null"), "{stop}");
     }
 
     #[test]
     fn flags_a_prompt_the_owner_did_not_type() {
         let line = |prompt: &str| {
-            build_line(
+            logged(
                 "UserPromptSubmit",
                 &[("prompt".to_string(), prompt.to_string())],
                 None,
@@ -687,7 +799,7 @@ mod tests {
         assert!(hand_back.contains("\"injected\":true"));
         assert!(!hand_back.contains("secret-sauce"));
         assert!(
-            build_line("UserPromptSubmit", &[], None, false).contains("\"injected\":false"),
+            logged("UserPromptSubmit", &[], None, false).contains("\"injected\":false"),
             "a payload without a prompt reads as typed"
         );
         let ticket = line("Switchboard ticket event, not the owner: d1 merged secret-sauce");
@@ -702,7 +814,7 @@ mod tests {
             line("see: Switchboard ticket event, not the owner: x").contains("\"injected\":false"),
             "a mention inside the text"
         );
-        let other = build_line(
+        let other = logged(
             "Stop",
             &[("prompt".to_string(), "<system-reminder>".into())],
             None,
@@ -716,7 +828,7 @@ mod tests {
         use switchboard::core::schedules::{WAKE_PREFIX, wake_prompt};
         assert_eq!(SCHEDULE_PREFIX, WAKE_PREFIX);
         let prompt = wake_prompt("private task\nsecond line");
-        let line = build_line(
+        let line = logged(
             "UserPromptSubmit",
             &[("prompt".into(), prompt)],
             None,
@@ -768,7 +880,7 @@ mod tests {
             assert!(!fired("s1", "say woke", &crons));
         }
         assert!(!fired("s2", "say woke", &hashes), "another session's cron");
-        let line = build_line(
+        let line = logged(
             "UserPromptSubmit",
             &[("prompt".to_string(), "say woke".to_string())],
             None,
@@ -843,7 +955,7 @@ mod tests {
     #[test]
     fn spike_03s_empty_lists_carry_through() {
         let json = r#"{"hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[],"session_crons":[]}"#;
-        let line = build_line("Stop", &[], Some(pending_lists(json)), false);
+        let line = logged("Stop", &[], Some(pending_lists(json)), false);
         assert!(line.contains(r#""tasks":[],"crons":[]}"#), "{line}");
     }
 
@@ -865,7 +977,7 @@ mod tests {
             crons.as_deref(),
             Some(r#"[{"schedule":"24 22 * * *","recurring":false}]"#)
         );
-        let line = build_line(
+        let line = logged(
             "Stop",
             &top_level_strings(json),
             Some((tasks, crons)),
@@ -883,9 +995,9 @@ mod tests {
         assert_eq!(pending_lists(not_objects), (None, None));
         let truncated = r#"{"background_tasks":[{"type":"shell""#;
         assert_eq!(pending_lists(truncated), (None, None));
-        let line = build_line("Stop", &[], Some(pending_lists(truncated)), false);
+        let line = logged("Stop", &[], Some(pending_lists(truncated)), false);
         assert!(line.contains(r#""tasks":null,"crons":null}"#), "{line}");
-        assert!(!build_line("SessionEnd", &[], None, false).contains("tasks"));
+        assert!(!logged("SessionEnd", &[], None, false).contains("tasks"));
         let deep = format!(
             r#"{{"x":{}1{},"session_crons":[]}}"#,
             "[".repeat(10_000),

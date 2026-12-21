@@ -15,7 +15,17 @@ use crate::ports::events::{EventKind, SessionEvent};
 impl AppCore {
     pub(super) fn apply_events(&mut self, events: Vec<SessionEvent>, now: Clock, out: &mut Out) {
         for event in events {
-            if let Some(id) = self.match_event(&event) {
+            let Some(id) = self.match_event(&event) else {
+                continue;
+            };
+            // Outside the ordering rule of `passed_over`: the
+            // `ToolFinished` of its own log line has just set
+            // `last_event_at` to this `at`, and parallel helpers append
+            // out of order. The receipt says which lines, so a replay
+            // marks nothing twice.
+            if let EventKind::OwedShown { receipt } = &event.kind {
+                self.owed_shown(id, &event, receipt, out);
+            } else {
                 self.apply_event(id, event, now, out);
             }
         }
@@ -79,15 +89,18 @@ impl AppCore {
     }
 
     /// An event the record has moved past: no newer than the last one
-    /// applied (a replay), or from a conversation a launch, a discard or
-    /// its undo took the record off. That one's dying process still
-    /// reports, before or after the new one starts: its end would end the
-    /// new session and its id would pull the record back. Only an in-pane
-    /// `/resume` to it is heard (`docs/design.md`, "Following /clear").
+    /// applied (a replay), or from a replaced conversation.
     fn passed_over(record: &SessionRecord, event: &SessionEvent) -> bool {
-        if record.last_event_at.is_some_and(|last| event.at <= last) {
-            return true;
-        }
+        record.last_event_at.is_some_and(|last| event.at <= last)
+            || Self::from_replaced(record, event)
+    }
+
+    /// An event from a conversation a launch, a discard or its undo took
+    /// the record off. That one's dying process still reports, before or
+    /// after the new one starts: its end would end the new session and
+    /// its id would pull the record back. Only an in-pane `/resume` to it
+    /// is heard (`docs/design.md`, "Following /clear").
+    pub(super) fn from_replaced(record: &SessionRecord, event: &SessionEvent) -> bool {
         let Some(id) = event
             .provider_session_id
             .as_deref()
@@ -315,6 +328,7 @@ fn interpret(kind: &EventKind) -> Option<(Activity, Option<String>)> {
             waiting(&why)
         }
         EventKind::Stopped { .. } => Some((Activity::Idle, None)),
+        EventKind::OwedShown { .. } => None,
         EventKind::SessionEnded { .. } => Some((Activity::Ended, None)),
         EventKind::Notification { kind } => match kind.as_str() {
             "permission_prompt" => waiting("permission"),

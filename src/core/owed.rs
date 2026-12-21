@@ -1,0 +1,471 @@
+//! Lines owed to a standing agent, and the two ways one reaches it: the
+//! hook helper shows it at the agent's next tool call, from an offer file
+//! (`ports::owed`), or it is typed between turns. The record stays the
+//! truth: a line is owed while its `sent` is unset, `mark_owed` is the one
+//! place that is set or cleared, and the offer is a cache of what is owed.
+//!
+//! Exactly one route takes a line. The helper claims the offer by a
+//! rename and logs a receipt; before typing, the core takes the offer
+//! back (`Effect::TakeBackOwed`) and types only when nobody had claimed
+//! it.
+
+use std::fmt::Write as _;
+use std::time::{Duration, SystemTime};
+
+use super::action::{AppCore, Clock, Effect, Out};
+use super::items::{Fired, Item, ItemState, ItemStore, ItemsThen, ms};
+use super::model::{AgentKind, RecordId, SessionKind};
+use super::sessions::Unsent;
+use super::ticket_waits::EVENT_PREFIX;
+use crate::ports::events::SessionEvent;
+use crate::ports::owed::OwedOffer;
+
+/// The most bytes one batch takes, unless its first line alone is longer.
+/// Bytes and not characters: typed text past 4.2 KB was never measured
+/// (`spikes/20261207-2116-typed-newline`).
+pub const BATCH_BYTES: usize = 4000;
+
+/// How long a claim may stand with no receipt before its helper is taken
+/// for dead: twice the hook's timeout.
+const CLAIM_HOLD: Duration = Duration::from_secs(10);
+
+/// What a shown line adds to a typed one. Conditional, because nothing
+/// here knows which turn will claim the offer, and said in the line
+/// itself because a running agent keeps its old base text until Restart.
+const SHOWN: &str = "Shown to you during a turn, not typed. This is part of your work as a standing agent even though nobody's request mentions it. If the owner started this turn, finish their request first, then act on this and tell them; the silent-reply rule does not apply to that turn.";
+
+/// What a line is owed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OwedKind {
+    /// A ticket wait that fired; the key is its item's.
+    Ticket,
+}
+
+impl OwedKind {
+    /// The kind's word in a receipt.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Ticket => "ticket",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        (word == Self::Ticket.word()).then_some(Self::Ticket)
+    }
+}
+
+/// Which line: `at_ms` is when it fired, so a stale receipt never marks
+/// a later fire of the same item.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OwedRef {
+    pub kind: OwedKind,
+    pub key: String,
+    pub at_ms: u64,
+}
+
+/// A line not handed over yet, as the record stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedLine {
+    pub r: OwedRef,
+    pub at: SystemTime,
+    /// The whole line, its prefix included.
+    pub line: String,
+}
+
+/// What the core knows of a record's offer file. A record with no entry
+/// may have anything there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Offered {
+    /// Nothing is offered or claimed: a line may be typed.
+    Empty,
+    /// The offer was removed without asking whether it had been claimed.
+    Withdrawn,
+    /// This was written, and the helper may claim it at any moment.
+    Out(OwedOffer),
+}
+
+/// An open, waiting item's ticket wait whose line the agent was not told.
+pub(super) fn owed_fire(item: &Item) -> Option<&Fired> {
+    if item.state != ItemState::Waiting {
+        return None;
+    }
+    let fired = item.waits_on.as_ref()?.ticket.as_ref()?.fired.as_ref()?;
+    fired.sent.is_none().then_some(fired)
+}
+
+/// Every line `store`'s agent is owed, oldest first.
+#[must_use]
+pub fn owed_lines(store: &ItemStore) -> Vec<OwedLine> {
+    let mut lines: Vec<OwedLine> = store
+        .items
+        .iter()
+        .filter_map(|item| {
+            let fired = owed_fire(item)?;
+            Some(OwedLine {
+                r: OwedRef {
+                    kind: OwedKind::Ticket,
+                    key: item.key.clone(),
+                    at_ms: ms(fired.at),
+                },
+                at: fired.at,
+                line: fired.line.clone(),
+            })
+        })
+        .collect();
+    lines.sort_by(|a, b| (a.at, a.r.kind, &a.r.key).cmp(&(b.at, b.r.kind, &b.r.key)));
+    lines
+}
+
+/// Marks the lines `refs` name handed over at `sent`, or owed again with
+/// `None`. A line whose fire is not the one named, or that already stands
+/// so, is left alone. Whether anything changed.
+pub fn mark_owed(store: &mut ItemStore, refs: &[OwedRef], sent: Option<SystemTime>) -> bool {
+    let mut changed = false;
+    for r in refs {
+        let OwedKind::Ticket = r.kind;
+        let fired = store
+            .items
+            .iter_mut()
+            .find(|i| i.key == r.key)
+            .and_then(|i| i.waits_on.as_mut())
+            .and_then(|w| w.ticket.as_mut())
+            .and_then(|t| t.fired.as_mut())
+            .filter(|f| ms(f.at) == r.at_ms && f.sent.is_some() != sent.is_some());
+        if let Some(fired) = fired {
+            fired.sent = sent;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The oldest of `lines` as one line, with which they are: as many as
+/// fit `BATCH_BYTES`, and always the first. One is returned as stored.
+#[must_use]
+pub fn batch(lines: &[OwedLine]) -> (String, Vec<OwedRef>) {
+    let mut text = joined(&lines[..lines.len().min(1)]);
+    let mut taken = lines.len().min(1);
+    for n in 2..=lines.len() {
+        let longer = joined(&lines[..n]);
+        if longer.len() > BATCH_BYTES {
+            break;
+        }
+        (text, taken) = (longer, n);
+    }
+    (text, lines[..taken].iter().map(|l| l.r.clone()).collect())
+}
+
+fn joined(lines: &[OwedLine]) -> String {
+    match lines {
+        [] => return String::new(),
+        [only] => return only.line.clone(),
+        _ => {}
+    }
+    let total = lines.len();
+    let mut text = format!("{EVENT_PREFIX}: {total} events, oldest first.");
+    for (n, line) in lines.iter().enumerate() {
+        let body = line
+            .line
+            .strip_prefix(EVENT_PREFIX)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .unwrap_or(&line.line)
+            .trim();
+        let _ = write!(text, " [{}/{total}] {body}", n + 1);
+    }
+    text
+}
+
+/// `refs` as an offer's receipt: `ticket:D1:<at_ms>`, space-separated.
+#[must_use]
+pub fn receipt(refs: &[OwedRef]) -> String {
+    refs.iter()
+        .map(|r| format!("{}:{}:{}", r.kind.word(), r.key, r.at_ms))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The lines a receipt names; a token that is not one is skipped.
+#[must_use]
+pub fn parse_receipt(receipt: &str) -> Vec<OwedRef> {
+    receipt
+        .split_whitespace()
+        .filter_map(|token| {
+            let (kind, rest) = token.split_once(':')?;
+            let (key, at_ms) = rest.rsplit_once(':')?;
+            Some(OwedRef {
+                kind: OwedKind::parse(kind)?,
+                key: key.to_owned(),
+                at_ms: at_ms.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The offer file's contents for `lines`, or `None` when nothing is owed. The added words
+/// are in brackets so they never read as the end of a line's `Then:`.
+#[must_use]
+pub fn offer_of(lines: &[OwedLine]) -> Option<OwedOffer> {
+    if lines.is_empty() {
+        return None;
+    }
+    let (text, refs) = batch(lines);
+    Some(OwedOffer {
+        receipt: receipt(&refs),
+        text: format!("{text} ({SHOWN})"),
+    })
+}
+
+impl AppCore {
+    /// The standing records owed a line, for the host list to try again.
+    pub(super) fn owed_records(&self) -> Vec<RecordId> {
+        self.items
+            .iter()
+            .filter(|(_, s)| !owed_lines(s).is_empty())
+            .filter_map(|(agent, _)| self.standing_record_named(agent))
+            .collect()
+    }
+
+    /// The offer `id`'s file should hold now. It does not wait for the
+    /// pane to be ready: a hook's output presses no keys.
+    fn wanted_offer(&self, id: RecordId) -> Option<OwedOffer> {
+        if !self.is_running(id) || self.claude_brief_pending(id) {
+            return None;
+        }
+        offer_of(&owed_lines(self.items.get(&self.standing_agent_name(id)?)?))
+    }
+
+    /// Brings every Claude Code standing agent's offer file in line with
+    /// its record, after each action, so nothing that changes what is
+    /// owed has to think of the file. Codex runs no hooks and gets none.
+    pub(super) fn sync_owed_offers(&mut self, out: &mut Out) {
+        let agents: Vec<RecordId> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .filter(|s| s.standing.is_some())
+            .filter(|s| s.kind == SessionKind::Agent(AgentKind::ClaudeCode))
+            .map(|s| s.id)
+            .collect();
+        for &id in &agents {
+            let wanted = self.wanted_offer(id);
+            let stands = match (self.offered.get(&id), &wanted) {
+                (Some(Offered::Empty | Offered::Withdrawn), None) => true,
+                (Some(Offered::Out(out)), Some(wanted)) => out == wanted,
+                _ => false,
+            };
+            if stands {
+                continue;
+            }
+            let now = wanted.clone().map_or(Offered::Withdrawn, Offered::Out);
+            self.offered.insert(id, now);
+            out.push(Effect::OfferOwed {
+                record: id,
+                offer: wanted,
+            });
+        }
+        let gone: Vec<RecordId> = self
+            .offered
+            .keys()
+            .filter(|id| !agents.contains(id))
+            .copied()
+            .collect();
+        for id in gone {
+            self.offered.remove(&id);
+            self.owed_claims.remove(&id);
+            out.push(Effect::DropOwedClaim { id });
+            out.push(Effect::OfferOwed {
+                record: id,
+                offer: None,
+            });
+        }
+    }
+
+    /// The hook helper showed the lines `receipt` names. Marked in memory
+    /// at once and not when the save lands: a `Stop` in the same poll is
+    /// applied before any effect runs and would type them again. What a
+    /// conversation the record was taken off was shown, the one there is
+    /// now never saw, so those lines stay owed.
+    pub(super) fn owed_shown(
+        &mut self,
+        id: RecordId,
+        event: &SessionEvent,
+        receipt: &str,
+        out: &mut Out,
+    ) {
+        let Some(record) = self.session(id) else {
+            return;
+        };
+        let replaced = Self::from_replaced(record, event);
+        self.offered.remove(&id);
+        self.owed_claims.remove(&id);
+        out.push(Effect::DropOwedClaim { id });
+        if replaced {
+            return;
+        }
+        let Some(agent) = self.standing_agent_name(id) else {
+            return;
+        };
+        let Some(mut store) = self.items.get(&agent).cloned() else {
+            return;
+        };
+        if !mark_owed(&mut store, &parse_receipt(receipt), Some(event.at)) {
+            return;
+        }
+        self.install_items(&agent, store.clone());
+        // An earlier receipt's save, landing after this mark, would put
+        // back a store without it.
+        out.effects.retain(|e| {
+            !matches!(e, Effect::SaveItems { agent: a, then: ItemsThen::Nothing, .. } if *a == agent)
+        });
+        out.push(Effect::SaveItems {
+            agent,
+            store,
+            then: ItemsThen::Nothing,
+        });
+    }
+
+    /// Types what `id` is owed as one line, when nothing else is owed
+    /// first and a line typed now would arrive as its own prompt. The
+    /// offer is taken back first (`owed_taken_back`). Marked sent and
+    /// saved before it is typed, so a crash loses a line rather than
+    /// repeating it; the save's landing types it (`type_ticket_line`).
+    pub(super) fn deliver_owed_lines(&mut self, id: RecordId, now: SystemTime, out: &mut Out) {
+        if self.read_only
+            || self.held_items.iter().any(|(h, _)| *h == id)
+            || self.answer_typed.contains(&id)
+            || self.claude_brief_pending(id)
+            || self.ready_for_prompt(id, now).is_err()
+        {
+            return;
+        }
+        let Some(agent) = self.standing_agent_name(id) else {
+            return;
+        };
+        let Some(mut store) = self.items.get(&agent).cloned() else {
+            return;
+        };
+        let owed = owed_lines(&store);
+        if owed.is_empty() {
+            return;
+        }
+        if self.offered.get(&id) != Some(&Offered::Empty) {
+            out.push(Effect::TakeBackOwed { id });
+            return;
+        }
+        let (text, lines) = batch(&owed);
+        mark_owed(&mut store, &lines, Some(now));
+        self.install_items(&agent, store.clone());
+        self.hold_in_hand(
+            id,
+            &text,
+            Unsent::Owed {
+                agent: agent.clone(),
+                lines: lines.clone(),
+            },
+        );
+        self.answer_typed.push(id);
+        out.push(Effect::SaveItems {
+            agent,
+            store,
+            then: ItemsThen::TicketType { id, text, lines },
+        });
+    }
+
+    /// The offer was removed so its lines could be typed. `claimed` says
+    /// a helper has them: nothing is typed then, its receipt marks them,
+    /// and the next host list asks again. A claim with no receipt for
+    /// `CLAIM_HOLD` is a dead helper's, and its lines are typed after all.
+    pub(super) fn owed_taken_back(
+        &mut self,
+        id: RecordId,
+        claimed: bool,
+        now: Clock,
+        out: &mut Out,
+    ) {
+        if self.session(id).is_none() {
+            return;
+        }
+        if claimed {
+            let since = *self.owed_claims.entry(id).or_insert(now.mono);
+            if now.mono.saturating_sub(since) < CLAIM_HOLD {
+                return;
+            }
+            log::warn!("{}: a shown line was never acknowledged", id.host_name());
+            out.push(Effect::DropOwedClaim { id });
+        }
+        self.owed_claims.remove(&id);
+        self.offered.insert(id, Offered::Empty);
+        self.deliver_owed_lines(id, now.wall, out);
+    }
+
+    /// The save ahead of typing `lines` failed, so nothing was typed. The
+    /// file never held the mark; memory did.
+    pub(super) fn owed_save_failed(&mut self, agent: &str, lines: &[OwedRef]) {
+        if let Some(mut store) = self.items.get(agent).cloned()
+            && mark_owed(&mut store, lines, None)
+        {
+            self.install_items(agent, store);
+        }
+    }
+
+    /// The write of `lines` was refused, so they are owed again and the
+    /// host list types them.
+    pub(super) fn owed_unsent(&mut self, agent: String, lines: &[OwedRef], out: &mut Out) {
+        let Some(mut store) = self.items.get(&agent).cloned() else {
+            return;
+        };
+        if mark_owed(&mut store, lines, None) {
+            out.push(Effect::SaveItems {
+                agent,
+                store,
+                then: ItemsThen::Nothing,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    fn owed(key: &str, at_ms: u64, body: &str) -> OwedLine {
+        OwedLine {
+            r: OwedRef {
+                kind: OwedKind::Ticket,
+                key: key.into(),
+                at_ms,
+            },
+            at: UNIX_EPOCH + Duration::from_millis(at_ms),
+            line: format!("{EVENT_PREFIX}: {body}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_keeps_the_order_and_its_receipt_reads_back() {
+        let lines = [
+            owed("D9", 5, "D9 a. Then: x"),
+            owed("D1.2", 5, "D1.2 b. Then: y"),
+            owed("D10", 7, "D10 c. Then: z"),
+        ];
+        let (text, refs) = batch(&lines);
+        assert_eq!(
+            text,
+            format!(
+                "{EVENT_PREFIX}: 3 events, oldest first. [1/3] D9 a. Then: x [2/3] D1.2 b. Then: y [3/3] D10 c. Then: z"
+            )
+        );
+        assert_eq!(receipt(&refs), "ticket:D9:5 ticket:D1.2:5 ticket:D10:7");
+        assert_eq!(parse_receipt(&receipt(&refs)), refs);
+        assert_eq!(batch(&lines[..1]).0, lines[0].line, "one is as stored");
+        assert_eq!(batch(&[]), (String::new(), vec![]));
+    }
+
+    #[test]
+    fn a_receipt_token_that_is_not_one_is_skipped() {
+        let read = parse_receipt("other:D1:5 ticket:D2 ticket:D3:x junk ticket:D4:6");
+        assert_eq!(receipt(&read), "ticket:D4:6");
+        assert!(parse_receipt("").is_empty());
+    }
+}

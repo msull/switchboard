@@ -178,7 +178,7 @@ pub struct TicketWait {
 }
 
 /// A ticket wait that fired: the line for the agent, and when it was
-/// typed.
+/// handed over, typed or shown at a tool call (`core::owed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fired {
     pub at: SystemTime,
@@ -1981,16 +1981,17 @@ pub enum ItemsThen {
         message: Option<String>,
         op: Option<String>,
     },
-    /// Ticket waits of the agent `id` fired and are on disk: type the
-    /// oldest owed line when the agent is between turns.
+    /// Ticket waits of the agent `id` fired and are on disk: type what it
+    /// is owed when it is between turns.
     TicketFired {
         id: RecordId,
     },
-    /// A fired ticket wait's line is marked sent on disk: type `text`
-    /// into the agent's pane now.
+    /// The owed lines `lines` are marked sent on disk: type `text`, all
+    /// of them as one line, into the agent's pane now.
     TicketType {
         id: RecordId,
         text: String,
+        lines: Vec<super::owed::OwedRef>,
     },
 }
 
@@ -2038,7 +2039,7 @@ pub struct BoardItem {
     pub host_chip: Option<&'static str>,
     /// The line a ticket wait fired with.
     pub fired: Option<String>,
-    /// Where that line stands: waits to be typed, sent, or not
+    /// Where that line stands: waits to reach the agent, sent, or not
     /// delivered to Codex.
     pub delivery: Option<&'static str>,
     /// An unanswered question with options and none named `other` takes
@@ -2173,7 +2174,7 @@ impl AppCore {
         });
     }
 
-    fn install_items(&mut self, agent: &str, store: ItemStore) {
+    pub(super) fn install_items(&mut self, agent: &str, store: ItemStore) {
         let agent = agent_key(agent);
         *self.items_revs.entry(agent.clone()).or_default() += 1;
         self.items.insert(agent, store);
@@ -2218,7 +2219,9 @@ impl AppCore {
                         self.hold_items(id, send, out);
                     }
                     ItemsThen::TicketFired { id } => self.deliver_at_stop(id, now.wall, out),
-                    ItemsThen::TicketType { id, text } => self.type_ticket_line(id, text, now, out),
+                    ItemsThen::TicketType { id, text, .. } => {
+                        self.type_ticket_line(id, text, now, out);
+                    }
                 }
             }
             Err(e) => {
@@ -2233,9 +2236,10 @@ impl AppCore {
                     // The next poll or host list tries these again by
                     // itself, so they are said once until a save lands.
                     ItemsThen::TicketFired { .. } => self.ticket_save_failed(agent, error),
-                    ItemsThen::TicketType { id, .. } => {
+                    ItemsThen::TicketType { id, lines, .. } => {
                         // Nothing was typed, so the next turn's end may try again.
                         self.answer_typed.retain(|r| *r != id);
+                        self.owed_save_failed(agent, &lines);
                         self.ticket_save_failed(agent, error);
                     }
                     ItemsThen::Nothing => self.error(error),
@@ -2434,7 +2438,7 @@ impl AppCore {
     }
 
     /// What waits for a turn's end: an answered ask first, else the held
-    /// items send, else a fired ticket wait's line. Only one is typed,
+    /// items send, else its owed lines, as one. Only one is typed,
     /// since the first starts a turn and the second would queue behind
     /// it; the next waits for that turn's `Stop`. Each marks
     /// `answer_typed` when it types, which holds the ones after it.
@@ -2443,7 +2447,7 @@ impl AppCore {
             return;
         }
         self.deliver_held_items(id, out);
-        self.deliver_ticket_line(id, now, out);
+        self.deliver_owed_lines(id, now, out);
     }
 
     /// Types the send held for `id` once the pane is between turns,
@@ -2735,7 +2739,7 @@ impl AppCore {
         let (armed, said) = armed.unzip();
         let replaced = match &call {
             wire::ItemCall::Wait { key, .. } => unsent_line(store, key)
-                .map(|line| format!("; it replaces a fired line never typed: {line}")),
+                .map(|line| format!("; it replaces a fired line you were never told: {line}")),
             _ => None,
         };
         match apply_armed(store, call, now.wall, armed) {
@@ -2828,7 +2832,7 @@ fn ticket_row(
             row.fired = Some(f.line.clone());
             row.delivery = Some(match (codex, f.sent) {
                 (true, _) => "not delivered to Codex",
-                (false, None) => "waits to be typed",
+                (false, None) => "waits to reach the agent",
                 (false, Some(_)) => "sent, not yet carried out",
             });
         }

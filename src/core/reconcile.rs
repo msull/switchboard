@@ -254,7 +254,7 @@ impl AppCore {
         self.close_runs(now, out);
         // A `Stop` replayed after a restart lands before the first host
         // list, while no pane reads as running; the answer, a held items
-        // send, or a fired ticket wait's line goes out here.
+        // send, or an owed line goes out here.
         let mut waiting: Vec<_> = self
             .workspaces
             .iter()
@@ -262,7 +262,7 @@ impl AppCore {
             .filter(|s| s.asking.as_ref().is_some_and(|a| a.answer.is_some()))
             .map(|s| s.id)
             .chain(self.held_items.iter().map(|(id, _)| *id))
-            .chain(self.owed_ticket_records())
+            .chain(self.owed_records())
             .collect();
         waiting.sort_unstable();
         waiting.dedup();

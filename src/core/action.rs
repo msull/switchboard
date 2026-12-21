@@ -862,6 +862,12 @@ pub enum AppAction {
         agent: String,
         result: Result<Option<crate::core::items::ItemStore>, String>,
     },
+    /// `Effect::TakeBackOwed` ran. `claimed` when the hook helper already
+    /// had the offer, or when that could not be told.
+    OwedTakenBack {
+        id: RecordId,
+        claimed: bool,
+    },
     /// The write of `store` for `agent` finished; on `Ok` it becomes the
     /// store in memory and `then` runs, on `Err` memory stays as it was.
     ItemsSaved {
@@ -1274,6 +1280,24 @@ pub enum Effect {
     ReturnItemMessage {
         agent: String,
         text: String,
+    },
+    /// Make a standing agent's offer file hold `offer`, or remove it:
+    /// what the hook helper shows at its next tool call (`core::owed`).
+    /// Runs ahead of every other effect; reports nothing.
+    OfferOwed {
+        record: RecordId,
+        offer: Option<crate::ports::owed::OwedOffer>,
+    },
+    /// Remove a standing agent's offer so its lines can be typed (reports
+    /// `OwedTakenBack`).
+    TakeBackOwed {
+        id: RecordId,
+    },
+    /// Remove a standing agent's claimed offer: its receipt was applied,
+    /// or its helper died. Runs ahead of `OfferOwed`, which writes
+    /// nothing over a claim; reports nothing.
+    DropOwedClaim {
+        id: RecordId,
     },
     /// Raw bytes to the pane, no Enter (Escape, control characters).
     SendKeys {
@@ -1781,8 +1805,8 @@ pub struct AppCore {
     /// answers stay on the record.
     pub(super) held_items: Vec<(RecordId, crate::core::items::HeldSend)>,
     /// Records something was just typed into for the agent's next turn:
-    /// an answered ask, a held items send, the launch brief or a ticket
-    /// wait's line. Nothing else is typed while one is here, so each
+    /// an answered ask, a held items send, the launch brief or its owed
+    /// lines. Nothing else is typed while one is here, so each
     /// prompt arrives alone. Cleared by the next event that moves the
     /// activity. Transient.
     pub(super) answer_typed: Vec<RecordId>,
@@ -1795,6 +1819,13 @@ pub struct AppCore {
     /// what to put back if the write is refused at a dialog
     /// (`send_blocked`). Transient.
     pub(super) in_hand: Vec<(RecordId, String, super::sessions::Unsent)>,
+    /// What each Claude Code standing agent's offer file holds as far as
+    /// is known; absent when it is not. Transient: the first action after
+    /// a start writes or removes each anew.
+    pub(super) offered: HashMap<RecordId, super::owed::Offered>,
+    /// When, on the clock's `mono`, a claim on a record's offer was first
+    /// seen with no receipt for it. Transient.
+    pub(super) owed_claims: HashMap<RecordId, Duration>,
     /// What is known about local network access under the tmux server.
     /// Transient: every start asks again.
     pub(super) lan: Option<super::lan::LanFinding>,
@@ -1952,6 +1983,9 @@ impl AppCore {
             | AppAction::ItemAnswer { .. }
             | AppAction::ItemsSend { .. }
             | AppAction::ItemSeen { .. } => self.items_action(action, now, &mut out),
+            AppAction::OwedTakenBack { id, claimed } => {
+                self.owed_taken_back(id, claimed, now, &mut out);
+            }
             AppAction::Tick => self.tick(now, &mut out),
             AppAction::SetEnvSetup { open } => {
                 self.env_setup_until = open.then_some(now.mono + ENV_SETUP_WINDOW);
@@ -2103,6 +2137,7 @@ impl AppCore {
         self.remember_view(&mut out);
         self.prune_working_set(&mut out);
         self.refresh_rule_members(now.wall);
+        self.sync_owed_offers(&mut out);
         self.finish(out)
     }
 
@@ -2732,15 +2767,41 @@ impl AppCore {
         self.update_settings(out, |s| s.last_view = saved);
     }
 
-    /// Turns the gathered output into the effect list: one `Save` per
-    /// dirty workspace first, then the rest. A read-only instance never
-    /// writes, so its persistence effects are dropped here.
-    fn finish(&self, out: Out) -> Vec<Effect> {
+    /// Turns the gathered output into the effect list: the offer files,
+    /// then one `Save` per dirty workspace, then the rest. A read-only
+    /// instance never writes, so its persistence effects are dropped here.
+    fn finish(&self, mut out: Out) -> Vec<Effect> {
         let mut effects = Vec::with_capacity(out.effects.len() + out.dirty.len());
-        // The operations log comes first: a record found on disk without
-        // its log line would read as never asked for.
-        let (logs, rest): (Vec<Effect>, Vec<Effect>) = out
+        if self.read_only {
+            out.effects.retain(|e| {
+                !matches!(
+                    e,
+                    Effect::Delete(_)
+                        | Effect::SaveItems { .. }
+                        | Effect::OfferOwed { .. }
+                        | Effect::TakeBackOwed { .. }
+                        | Effect::DropOwedClaim { .. }
+                )
+            });
+        }
+        // The shell dispatches an effect's reply, and runs all that
+        // follows from it, before the next effect here. An offer left to
+        // its turn could be written after a nested action had typed its
+        // lines. These two report nothing, so run first they always write
+        // from the newest state; claims go before offers, which write
+        // nothing over one.
+        let (claims, rest): (Vec<Effect>, Vec<Effect>) = out
             .effects
+            .into_iter()
+            .partition(|e| matches!(e, Effect::DropOwedClaim { .. }));
+        let (offers, rest): (Vec<Effect>, Vec<Effect>) = rest
+            .into_iter()
+            .partition(|e| matches!(e, Effect::OfferOwed { .. }));
+        effects.extend(claims);
+        effects.extend(offers);
+        // The operations log comes before any save: a record found on disk
+        // without its log line would read as never asked for.
+        let (logs, rest): (Vec<Effect>, Vec<Effect>) = rest
             .into_iter()
             .partition(|e| matches!(e, Effect::LogOperation { .. }));
         effects.extend(logs);
@@ -2751,9 +2812,7 @@ impl AppCore {
                 }
             }
         }
-        effects.extend(rest.into_iter().filter(|e| {
-            !(self.read_only && matches!(e, Effect::Delete(_) | Effect::SaveItems { .. }))
-        }));
+        effects.extend(rest);
         effects
     }
 

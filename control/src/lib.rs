@@ -985,7 +985,7 @@ pub struct ItemTicketWaitView {
     /// The line the wait fired with, once it fired.
     pub fired: Option<String>,
     pub fired_ms: Option<u64>,
-    /// When the line was typed into the agent's session.
+    /// When the agent was handed the line, typed or shown at a tool call.
     pub sent_ms: Option<u64>,
 }
 

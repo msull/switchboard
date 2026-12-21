@@ -10195,7 +10195,7 @@ fn the_items_card_shows_a_ticket_wait_armed_and_fired_and_a_note_that_never_fire
     harness.get_by_label("runner not answering");
     harness.get_by_label("on CI is green (a note; does not fire)");
     harness.get_by_label(line);
-    harness.get_by_label("waits to be typed");
+    harness.get_by_label("waits to reach the agent");
 }
 
 /// A wait on a paired host names the host on the card, and says when

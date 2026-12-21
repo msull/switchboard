@@ -83,6 +83,10 @@ struct LogLine {
     /// What began a `SessionStart`; absent from an older helper.
     #[serde(default)]
     source: Option<String>,
+    /// The receipt of the owed lines the helper showed beside this tool
+    /// result; absent when it showed none.
+    #[serde(default)]
+    shown: Option<String>,
 }
 
 /// One background task as the helper keeps it (`spikes/20-stop-pending`).
@@ -184,6 +188,20 @@ fn fire_time<Tz: chrono::TimeZone>(
 }
 
 impl LogLine {
+    /// The line's events: one, and after it an `OwedShown` when the
+    /// helper showed the agent something there.
+    fn into_events(mut self) -> Vec<SessionEvent> {
+        let shown = self.shown.take();
+        let Some(event) = self.into_event() else {
+            return Vec::new();
+        };
+        let shown = shown.map(|receipt| SessionEvent {
+            kind: EventKind::OwedShown { receipt },
+            ..event.clone()
+        });
+        std::iter::once(event).chain(shown).collect()
+    }
+
     fn into_event(self) -> Option<SessionEvent> {
         let at = UNIX_EPOCH + Duration::from_millis(self.at);
         let kind = match self.event.as_str() {
@@ -308,11 +326,8 @@ fn read_from(path: &Path, offset: u64) -> (Vec<SessionEvent>, u64) {
     while let Some(nl) = buf[start..].iter().position(|&b| b == b'\n') {
         let line = &buf[start..start + nl];
         start += nl + 1;
-        if let Some(event) = serde_json::from_slice::<LogLine>(line)
-            .ok()
-            .and_then(LogLine::into_event)
-        {
-            events.push(event);
+        if let Ok(line) = serde_json::from_slice::<LogLine>(line) {
+            events.extend(line.into_events());
         }
     }
     offset += start as u64;
@@ -686,6 +701,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_line_with_a_receipt_is_a_finished_tool_and_then_the_shown_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = line(1, "PostToolUse", ",\"shown\":\"ticket:D1:5 ticket:D2:6\"");
+        text.push_str(&line(2, "PostToolUseFailure", ""));
+        fs::write(dir.path().join(LOG_FILE), text).unwrap();
+        let events = HookLog::new(dir.path()).poll();
+        let kinds: Vec<EventKind> = events.iter().map(|e| e.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EventKind::ToolFinished,
+                EventKind::OwedShown {
+                    receipt: "ticket:D1:5 ticket:D2:6".into()
+                },
+                EventKind::ToolFinished,
+            ]
+        );
+        assert_eq!(events[0].at, events[1].at);
+        assert_eq!(events[0].record_id, events[1].record_id);
+        assert_eq!(events[0].provider_session_id, events[1].provider_session_id);
     }
 
     #[test]

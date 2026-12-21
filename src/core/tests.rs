@@ -20880,10 +20880,13 @@ mod items {
     }
     mod ticket_waits {
         use super::*;
+        use crate::adapters::fakes::FakeOwed;
         use crate::core::items::{TicketWait, TicketWhat};
+        use crate::core::owed::{BATCH_BYTES, parse_receipt};
         use crate::core::standing::SILENT_REPLY;
         use crate::core::ticket_waits::{EVENT_PREFIX, RUNNER_SILENT};
         use crate::ports::dispatch::{DONE_REASON, DecisionView, Status, TicketView};
+        use crate::ports::owed::{OwedOffer, OwedOffers as _};
 
         const NEXT: &str = "look at it";
 
@@ -20922,29 +20925,48 @@ mod items {
             }
         }
 
-        /// Every save among `effects` lands, as the shell runs them, and
-        /// the saves that follow do too; the other effects.
-        fn settle(core: &mut AppCore, mut effects: Vec<Effect>, at: u64) -> Vec<Effect> {
-            let mut kept = Vec::new();
-            while !effects.is_empty() {
-                let mut next = Vec::new();
-                for effect in effects {
-                    match effect {
-                        Effect::SaveItems { agent, store, then } => next.extend(core.dispatch(
-                            AppAction::ItemsSaved {
-                                agent,
-                                store,
-                                result: Ok(()),
-                                then,
-                            },
-                            Clock::at(at),
-                        )),
-                        other => kept.push(other),
+        /// Runs `effects` in the shell's order (`dispatch_inner`): each
+        /// one's reply is dispatched, and all that follows from it run,
+        /// before the next. Every save lands, and the offers go to
+        /// `files`. All that ran but the saves, in that order.
+        fn run(core: &mut AppCore, files: &FakeOwed, effects: Vec<Effect>, at: u64) -> Vec<Effect> {
+            let mut ran = Vec::new();
+            for effect in effects {
+                let reply = match effect.clone() {
+                    Effect::SaveItems { agent, store, then } => Some(AppAction::ItemsSaved {
+                        agent,
+                        store,
+                        result: Ok(()),
+                        then,
+                    }),
+                    Effect::OfferOwed { record, offer } => {
+                        files.offer(record, offer.as_ref());
+                        None
                     }
+                    Effect::TakeBackOwed { id } => Some(AppAction::OwedTakenBack {
+                        id,
+                        claimed: files.take_back(id),
+                    }),
+                    Effect::DropOwedClaim { id } => {
+                        files.drop_claim(id);
+                        None
+                    }
+                    _ => None,
+                };
+                if !matches!(effect, Effect::SaveItems { .. }) {
+                    ran.push(effect);
                 }
-                effects = next;
+                if let Some(reply) = reply {
+                    let next = core.dispatch(reply, Clock::at(at));
+                    ran.extend(run(core, files, next, at));
+                }
             }
-            kept
+            ran
+        }
+
+        /// [`run`] with no hook helper about: nothing is ever claimed.
+        fn settle(core: &mut AppCore, effects: Vec<Effect>, at: u64) -> Vec<Effect> {
+            run(core, &FakeOwed::default(), effects, at)
         }
 
         /// A status poll answered with `tickets`, or not answered.
@@ -21130,7 +21152,7 @@ mod items {
                 reply.starts_with("D1 waiting on ticket t1 (decision)"),
                 "{reply}"
             );
-            assert!(reply.contains("types one line"), "{reply}");
+            assert!(reply.contains("hands this session one line"), "{reply}");
             let wait = wait_of(&core, "D1");
             assert_eq!(wait.what, TicketWhat::Decision);
             assert_eq!((wait.host, wait.stage), (None, 1));
@@ -21366,7 +21388,7 @@ mod items {
             assert_eq!(typed(&effects).len(), 1, "{effects:?}");
             submitted(&mut core, id, 11_000);
             let reply = arm(&mut core, id, "D1", None, 12_000);
-            assert!(!reply.contains("never typed"), "{reply}");
+            assert!(!reply.contains("never told"), "{reply}");
             assert_eq!(wait_of(&core, "D1").told, ["d1"]);
             poll(&mut core, Some(vec![gate(&["d1"])]), 13_000);
             assert_eq!(fired_line(&core, "D1"), None);
@@ -21379,7 +21401,10 @@ mod items {
                 poll(&mut core, Some(vec![gate(&["d1"])]), 10_000);
                 let old = fired_line(&core, "D1").unwrap();
                 let reply = arm(&mut core, id, "D1", None, 11_000);
-                assert!(reply.contains(&format!("never typed: {old}")), "{reply}");
+                assert!(
+                    reply.contains(&format!("you were never told: {old}")),
+                    "{reply}"
+                );
                 poll(&mut core, Some(vec![gate(&["d1"])]), 12_000);
                 assert_eq!(fired_line(&core, "D1"), None, "{kind:?}");
                 assert!(typed(&stop(&mut core, id, 20_000)).is_empty());
@@ -21474,7 +21499,7 @@ mod items {
             let reply = call_ok(&mut core, id, "w", call, 11);
             assert_eq!(
                 reply,
-                format!("D1 waiting; it replaces a fired line never typed: {old}")
+                format!("D1 waiting; it replaces a fired line you were never told: {old}")
             );
         }
 
@@ -21509,7 +21534,10 @@ mod items {
             assert_eq!(core.notices().len(), before + 1);
             // One that lands ends the stretch, so the next is said.
             let effects = core.dispatch(gate(), Clock::at(16_000));
-            let Some(Effect::SaveItems { agent, store, then }) = effects.into_iter().next() else {
+            let save = effects
+                .into_iter()
+                .find(|e| matches!(e, Effect::SaveItems { .. }));
+            let Some(Effect::SaveItems { agent, store, then }) = save else {
                 panic!("no save");
             };
             let landed = AppAction::ItemsSaved {
@@ -21518,7 +21546,9 @@ mod items {
                 result: Ok(()),
                 then,
             };
-            let effects = core.dispatch(landed, Clock::at(16_000));
+            core.dispatch(landed, Clock::at(16_000));
+            let taken_back = AppAction::OwedTakenBack { id, claimed: false };
+            let effects = core.dispatch(taken_back, Clock::at(16_000));
             fail(&mut core, effects, 16_000);
             assert_eq!(core.notices().len(), before + 2);
         }
@@ -21530,7 +21560,7 @@ mod items {
             let effects = poll(&mut core, Some(vec![gate]), 10_000);
             assert!(typed(&effects).is_empty(), "{effects:?}");
             let board = core.item_board("ops", Clock::at(11_000).wall, UNIX_EPOCH);
-            assert_eq!(board.answered[0].delivery, Some("waits to be typed"));
+            assert_eq!(board.answered[0].delivery, Some("waits to reach the agent"));
             assert!(board.waiting.is_empty());
             let want = line("D1", "ticket t1 asks decision d1 (approve-plan)");
             assert_eq!(
@@ -21608,33 +21638,610 @@ mod items {
             );
         }
 
-        #[test]
-        fn two_events_go_in_two_turns_oldest_first() {
+        /// An agent mid-turn whose D1, D2 and so on each wait on t1, t2
+        /// and so on.
+        fn armed_many(n: usize) -> (AppCore, RecordId) {
             let (mut core, id) = core_with(agent(), true);
-            call_ok(&mut core, id, "q1", question("Merge?"), 3);
-            call_ok(&mut core, id, "q2", question("Ship?"), 4);
-            poll(
-                &mut core,
-                Some(vec![ticket("t1", "active", 0), ticket("t2", "active", 0)]),
-                5,
+            let active = (1..=n).map(|i| ticket(&format!("t{i}"), "active", 0));
+            poll(&mut core, Some(active.collect()), 2);
+            for i in 1..=n {
+                let at = 2 + i as u64;
+                call_ok(&mut core, id, &format!("q{i}"), question("Merge?"), at);
+                let wait = wait_on(&format!("D{i}"), &format!("t{i}"), None, None);
+                call_ok(&mut core, id, &format!("w{i}"), wait, at);
+            }
+            (core, id)
+        }
+
+        /// A poll in which `parked` of `n` tickets are parked, not run.
+        fn parks(core: &mut AppCore, parked: &[usize], n: usize, at: u64) -> Vec<Effect> {
+            let tickets = (1..=n)
+                .map(|i| {
+                    let id = format!("t{i}");
+                    if parked.contains(&i) {
+                        ended(&id, "parked", "stuck")
+                    } else {
+                        ticket(&id, "active", 0)
+                    }
+                })
+                .collect();
+            let status = Status {
+                tickets,
+                ..Status::default()
+            };
+            core.dispatch(AppAction::DispatchStatus(Some(status)), Clock::at(at))
+        }
+
+        /// The offers among `effects`, in order.
+        fn offers(effects: &[Effect]) -> Vec<Option<OwedOffer>> {
+            effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::OfferOwed { offer, .. } => Some(offer.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The keys whose lines are marked handed over.
+        fn told(core: &AppCore) -> Vec<String> {
+            let store = store(core);
+            let sent = |i: &&crate::core::items::Item| {
+                i.waits_on
+                    .as_ref()
+                    .and_then(|w| w.ticket.as_ref())
+                    .and_then(|t| t.fired.as_ref())
+                    .is_some_and(|f| f.sent.is_some())
+            };
+            store
+                .items
+                .iter()
+                .filter(sent)
+                .map(|i| i.key.clone())
+                .collect()
+        }
+
+        /// What one log line of the helper's reads as when it showed
+        /// `receipt`: two events at one time.
+        fn shown_at(id: RecordId, receipt: &str, at: u64) -> Vec<SessionEvent> {
+            [
+                EventKind::ToolFinished,
+                EventKind::OwedShown {
+                    receipt: receipt.into(),
+                },
+            ]
+            .into_iter()
+            .map(|kind| SessionEvent {
+                record_id: Some(id),
+                ..event(kind, at)
+            })
+            .collect()
+        }
+
+        fn stopped_at(id: RecordId, at: u64) -> SessionEvent {
+            let kind = EventKind::Stopped {
+                last_message: None,
+                pending: None,
+            };
+            SessionEvent {
+                record_id: Some(id),
+                ..event(kind, at)
+            }
+        }
+
+        fn has_save(effects: &[Effect]) -> bool {
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::SaveItems { .. }))
+        }
+
+        #[test]
+        fn a_fire_mid_turn_is_offered_and_types_nothing() {
+            let (mut core, id) = armed_many(1);
+            let files = FakeOwed::default();
+            let effects = parks(&mut core, &[1], 1, 9_000);
+            let ran = run(&mut core, &files, effects, 9_000);
+            assert!(typed(&ran).is_empty(), "{ran:?}");
+            let offer = files.state().offers[&id].clone();
+            println!("shown to the agent:\n{}", offer.text);
+            let want = line("D1", "ticket t1 parked: stuck");
+            assert_eq!(
+                offer.text,
+                format!(
+                    "{want} (Shown to you during a turn, not typed. This is part of your work as a standing agent even though nobody's request mentions it. If the owner started this turn, finish their request first, then act on this and tell them; the silent-reply rule does not apply to that turn.)"
+                )
             );
-            arm(&mut core, id, "D2", None, 6);
-            call_ok(&mut core, id, "a1", wait_on("D1", "t2", None, None), 7);
-            poll(
-                &mut core,
-                Some(vec![ended("t1", "parked", "a"), ticket("t2", "active", 0)]),
-                8_000,
+            let fired = wait_of(&core, "D1").fired.unwrap();
+            let refs = parse_receipt(&offer.receipt);
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0].key, "D1");
+            assert_eq!(refs[0].at_ms, crate::core::items::ms(fired.at));
+            // Nothing changed, so nothing is written again.
+            let effects = core.dispatch(AppAction::Tick, Clock::at(9_500));
+            assert!(offers(&effects).is_empty(), "{effects:?}");
+            // The owner typing holds what is typed, never what is shown.
+            core.dispatch(AppAction::InputTyped { id }, Clock::at(9_600));
+            assert!(files.state().offers.contains_key(&id));
+        }
+
+        /// The receipt's time is its own `ToolFinished`'s, which the
+        /// ordering rule would drop as a replay.
+        #[test]
+        fn a_receipt_at_the_same_time_as_its_tool_call_marks_the_line() {
+            for stop_in_the_same_poll in [true, false] {
+                let (mut core, id) = armed_many(1);
+                let files = FakeOwed::default();
+                let effects = parks(&mut core, &[1], 1, 9_000);
+                run(&mut core, &files, effects, 9_000);
+                let offer = files.claim(id).expect("offered");
+                let mut events = shown_at(id, &offer.receipt, 10_000);
+                assert_eq!(events[0].at, events[1].at);
+                if stop_in_the_same_poll {
+                    events.push(stopped_at(id, 11_000));
+                }
+                let effects = core.dispatch(AppAction::Events(events), Clock::at(11_000));
+                assert_eq!(told(&core), ["D1"], "in memory before any effect runs");
+                assert_eq!(
+                    core.session(id).unwrap().last_event_at,
+                    Some(
+                        Clock::at(if stop_in_the_same_poll {
+                            11_000
+                        } else {
+                            10_000
+                        })
+                        .wall
+                    )
+                );
+                let saved = effects.iter().find_map(|e| match e {
+                    Effect::SaveItems { store, then, .. } => Some((store, then)),
+                    _ => None,
+                });
+                assert_eq!(saved, Some((&store(&core), &ItemsThen::Nothing)));
+                let ran = run(&mut core, &files, effects, 11_000);
+                assert!(typed(&ran).is_empty(), "{ran:?}");
+                assert!(files.state().taken.is_empty(), "the claim is dropped");
+                if !stop_in_the_same_poll {
+                    let effects = core.dispatch(
+                        AppAction::Events(vec![stopped_at(id, 12_000)]),
+                        Clock::at(12_000),
+                    );
+                    let ran = run(&mut core, &files, effects, 12_000);
+                    assert!(typed(&ran).is_empty(), "{ran:?}");
+                }
+                assert!(typed(&listed(&mut core, id, 13_000)).is_empty());
+                // The same line read again changes nothing.
+                let effects = core.dispatch(
+                    AppAction::Events(shown_at(id, &offer.receipt, 10_000)),
+                    Clock::at(14_000),
+                );
+                assert!(!has_save(&effects), "{effects:?}");
+            }
+        }
+
+        #[test]
+        fn a_receipt_from_a_replaced_conversation_marks_nothing() {
+            let (mut core, id) = armed_many(1);
+            let files = FakeOwed::default();
+            let effects = parks(&mut core, &[1], 1, 9_000);
+            run(&mut core, &files, effects, 9_000);
+            let offer = files.claim(id).expect("offered");
+            let old = Uuid::new_v4();
+            core.session_mut(id).unwrap().replaced.push(old);
+            let events = shown_at(id, &offer.receipt, 10_000)
+                .into_iter()
+                .map(|e| SessionEvent {
+                    provider_session_id: Some(old.to_string()),
+                    ..e
+                })
+                .collect();
+            let effects = core.dispatch(AppAction::Events(events), Clock::at(10_000));
+            assert!(!has_save(&effects), "{effects:?}");
+            run(&mut core, &files, effects, 10_000);
+            assert!(told(&core).is_empty());
+            // The conversation there is now is offered it afresh.
+            assert!(files.state().taken.is_empty());
+            assert_eq!(files.state().offers.get(&id), Some(&offer));
+        }
+
+        #[test]
+        fn a_receipt_for_an_earlier_fire_marks_nothing() {
+            let (mut core, id) = armed_many(1);
+            let effects = parks(&mut core, &[1], 1, 9_000);
+            settle(&mut core, effects, 9_000);
+            let at_ms = crate::core::items::ms(wait_of(&core, "D1").fired.unwrap().at);
+            let stale = format!("ticket:D1:{}", at_ms - 1_000);
+            let effects = core.dispatch(
+                AppAction::Events(shown_at(id, &stale, 10_000)),
+                Clock::at(10_000),
             );
-            poll(
-                &mut core,
-                Some(vec![ended("t1", "parked", "a"), ended("t2", "parked", "b")]),
-                9_000,
+            assert!(!has_save(&effects), "{effects:?}");
+            assert!(told(&core).is_empty());
+        }
+
+        /// The offers are written before anything a nested dispatch
+        /// types, whatever the order they were asked for in.
+        #[test]
+        fn no_offer_ever_holds_a_line_already_typed() {
+            let check = |core: &AppCore, files: &FakeOwed, ran: &[Effect], label: &str| {
+                let told = told(core);
+                let holds_told = |offer: &OwedOffer| {
+                    parse_receipt(&offer.receipt)
+                        .iter()
+                        .any(|r| told.contains(&r.key))
+                };
+                assert!(!files.state().offers.values().any(holds_told), "{label}");
+                let taken_back = ran
+                    .iter()
+                    .position(|e| matches!(e, Effect::TakeBackOwed { .. }));
+                if let Some(at) = taken_back {
+                    let late = offers(&ran[at..]).into_iter().flatten();
+                    assert!(
+                        !late.into_iter().any(|o| holds_told(&o)),
+                        "{label}: {ran:?}"
+                    );
+                }
+            };
+
+            // A second fire while an offer is out on an idle agent whose
+            // owner stopped typing.
+            let (mut core, id) = armed_many(2);
+            let files = FakeOwed::default();
+            core.session_mut(id).unwrap().activity = Activity::Idle;
+            core.dispatch(AppAction::InputTyped { id }, Clock::at(8_000));
+            let effects = parks(&mut core, &[1], 2, 9_000);
+            let ran = run(&mut core, &files, effects, 9_000);
+            assert!(typed(&ran).is_empty(), "{ran:?}");
+            assert!(files.state().offers.contains_key(&id));
+            let effects = parks(&mut core, &[1, 2], 2, 80_000);
+            let ran = run(&mut core, &files, effects, 80_000);
+            assert_eq!(typed(&ran).len(), 1, "{ran:?}");
+            assert_eq!(told(&core), ["D1", "D2"]);
+            check(&core, &files, &ran, "a second fire");
+            assert!(files.state().offers.is_empty());
+
+            // The first host list after a restart, over the offer the app
+            // left behind.
+            let saved = {
+                let (mut core, _) = armed_many(1);
+                let effects = parks(&mut core, &[1], 1, 9_000);
+                settle(&mut core, effects, 9_000);
+                store(&core)
+            };
+            let (seeded, id) = core_with(agent(), true);
+            let mut workspaces = seeded.workspaces().to_vec();
+            workspaces[0].sessions[0].activity = Activity::Idle;
+            let files = FakeOwed::default();
+            let left = OwedOffer {
+                receipt: "ticket:D1:1".into(),
+                text: "left".into(),
+            };
+            files.offer(id, Some(&left));
+            let mut core = AppCore::new();
+            let effects = core.dispatch(
+                AppAction::StoreLoaded(Ok(Loaded {
+                    workspaces,
+                    ..Loaded::default()
+                })),
+                Clock::at(0),
             );
+            run(&mut core, &files, effects, 0);
+            assert!(
+                files.state().offers.is_empty(),
+                "the old offer is withdrawn"
+            );
+            let effects = core.dispatch(
+                AppAction::ItemsLoaded {
+                    agent: "ops".into(),
+                    result: Ok(Some(saved)),
+                },
+                Clock::at(1),
+            );
+            run(&mut core, &files, effects, 1);
+            let effects = core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(2));
+            let ran = run(&mut core, &files, effects, 2);
+            assert_eq!(typed(&ran), [line("D1", "ticket t1 parked: stuck")]);
+            check(&core, &files, &ran, "a restart");
+            assert!(files.state().offers.is_empty());
+
+            // A receipt and the turn's end in one poll, with a later fire
+            // still owed.
+            let (mut core, id) = armed_many(2);
+            let files = FakeOwed::default();
+            let effects = parks(&mut core, &[1], 2, 9_000);
+            run(&mut core, &files, effects, 9_000);
+            let offer = files.claim(id).expect("offered");
+            let effects = parks(&mut core, &[1, 2], 2, 10_000);
+            run(&mut core, &files, effects, 10_000);
+            let mut events = shown_at(id, &offer.receipt, 10_000);
+            events.push(stopped_at(id, 11_000));
+            let effects = core.dispatch(AppAction::Events(events), Clock::at(11_000));
+            let ran = run(&mut core, &files, effects, 11_000);
+            assert_eq!(typed(&ran), [line("D2", "ticket t2 parked: stuck")]);
+            assert_eq!(told(&core), ["D1", "D2"]);
+            check(&core, &files, &ran, "a receipt and a stop");
+            assert!(files.state().offers.is_empty() && files.state().taken.is_empty());
+        }
+
+        #[test]
+        fn several_events_go_in_one_line_oldest_first() {
+            let (mut core, id) = armed_many(3);
+            for (n, at) in [(2, 7_000), (1, 8_000), (3, 9_000)] {
+                let so_far = [2, 1, 3];
+                let upto = so_far.iter().position(|x| *x == n).unwrap();
+                let effects = parks(&mut core, &so_far[..=upto], 3, at);
+                settle(&mut core, effects, at);
+            }
             let first = typed(&stop(&mut core, id, 10_000));
-            assert_eq!(first, [line("D2", "ticket t1 parked: a")]);
+            assert_eq!(first.len(), 1);
+            println!("typed to the agent:\n{}", first[0]);
+            let body =
+                |n: usize| format!("D{n} ticket t{n} parked: stuck. {SPENT} D{n}. Then: {NEXT}");
+            assert_eq!(
+                first[0],
+                format!(
+                    "{EVENT_PREFIX}: 3 events, oldest first. [1/3] {} [2/3] {} [3/3] {}",
+                    body(2),
+                    body(1),
+                    body(3)
+                )
+            );
+            assert!(crate::core::ticket_waits::is_event_line(&first[0]));
+            assert_eq!(told(&core), ["D1", "D2", "D3"]);
+            injected(&mut core, id, 11_000);
+            assert!(typed(&stop(&mut core, id, 12_000)).is_empty());
+        }
+
+        #[test]
+        fn a_batch_is_bounded_in_bytes_and_the_rest_stays_owed() {
+            let (mut core, id) = core_with(agent(), true);
+            let n = 12;
+            let active = (1..=n).map(|i| ticket(&format!("t{i}"), "active", 0));
+            poll(&mut core, Some(active.collect()), 2);
+            for i in 1..=n {
+                let at = 2 + i as u64;
+                call_ok(&mut core, id, &format!("q{i}"), question("Merge?"), at);
+                let ItemCall::Wait { key, ticket, .. } =
+                    wait_on(&format!("D{i}"), &format!("t{i}"), None, None)
+                else {
+                    unreachable!()
+                };
+                let wide = ItemCall::Wait {
+                    key,
+                    due: None,
+                    event: None,
+                    next: "é".repeat(190),
+                    authorized: false,
+                    note: None,
+                    ticket,
+                    host: None,
+                    what: None,
+                };
+                call_ok(&mut core, id, &format!("w{i}"), wide, at);
+            }
+            let all: Vec<usize> = (1..=n).collect();
+            let effects = parks(&mut core, &all, n, 9_000);
+            settle(&mut core, effects, 9_000);
+            let first = typed(&stop(&mut core, id, 10_000));
+            assert_eq!(first.len(), 1);
+            assert!(first[0].len() <= BATCH_BYTES, "{}", first[0].len());
+            assert!(first[0].chars().count() < first[0].len());
+            let taken = told(&core).len();
+            assert!(taken > 1 && taken < n, "{taken}");
+            // One more would not have fitted.
+            assert!(first[0].len() + first[0].len() / taken > BATCH_BYTES);
             injected(&mut core, id, 11_000);
             let second = typed(&stop(&mut core, id, 12_000));
-            assert_eq!(second, [line("D1", "ticket t2 parked: b")]);
+            assert_eq!(second.len(), 1);
+            assert!(told(&core).len() > taken);
+        }
+
+        #[test]
+        fn a_refused_write_and_a_failed_save_put_the_whole_batch_back() {
+            let two = || {
+                let (mut core, id) = armed_many(2);
+                let effects = parks(&mut core, &[1, 2], 2, 9_000);
+                settle(&mut core, effects, 9_000);
+                (core, id)
+            };
+            let (mut core, id) = two();
+            let text = typed(&stop(&mut core, id, 10_000)).remove(0);
+            assert_eq!(told(&core), ["D1", "D2"]);
+            let blocked = AppAction::SendBlocked {
+                id,
+                text: text.clone(),
+                queued: true,
+            };
+            let effects = core.dispatch(blocked, Clock::at(10_500));
+            let saves = effects
+                .iter()
+                .filter(|e| matches!(e, Effect::SaveItems { .. }));
+            assert_eq!(saves.count(), 1);
+            settle(&mut core, effects, 10_500);
+            assert!(told(&core).is_empty());
+            core.dispatch(
+                AppAction::PaneDialogSeen { id, seen: false },
+                Clock::at(12_000),
+            );
+            assert_eq!(
+                typed(&listed(&mut core, id, 13_000)),
+                std::slice::from_ref(&text)
+            );
+
+            // The save ahead of the typing fails.
+            let (mut core, id) = two();
+            let stop = AppAction::Events(vec![stopped_at(id, 10_000)]);
+            let effects = core.dispatch(stop, Clock::at(10_000));
+            assert!(
+                effects.contains(&Effect::TakeBackOwed { id }),
+                "{effects:?}"
+            );
+            let taken_back = AppAction::OwedTakenBack { id, claimed: false };
+            let effects = core.dispatch(taken_back, Clock::at(10_000));
+            assert_eq!(told(&core), ["D1", "D2"], "marked ahead of the write");
+            let failed = effects
+                .into_iter()
+                .find_map(|e| match e {
+                    Effect::SaveItems { agent, store, then } => Some(AppAction::ItemsSaved {
+                        agent,
+                        store,
+                        result: Err("disk full".into()),
+                        then,
+                    }),
+                    _ => None,
+                })
+                .expect("a save");
+            let effects = core.dispatch(failed, Clock::at(10_000));
+            assert!(typed(&effects).is_empty(), "{effects:?}");
+            assert!(told(&core).is_empty(), "cleared in memory too");
+            assert_eq!(typed(&listed(&mut core, id, 11_000)), [text]);
+        }
+
+        #[test]
+        fn a_claimed_offer_is_not_typed_unless_its_helper_died() {
+            let claimed = || {
+                let (mut core, id) = armed_many(1);
+                let files = FakeOwed::default();
+                let effects = parks(&mut core, &[1], 1, 9_000);
+                run(&mut core, &files, effects, 9_000);
+                let offer = files.claim(id).expect("offered");
+                let stop = AppAction::Events(vec![stopped_at(id, 10_000)]);
+                let effects = core.dispatch(stop, Clock::at(10_000));
+                let ran = run(&mut core, &files, effects, 10_000);
+                assert!(typed(&ran).is_empty(), "{ran:?}");
+                (core, id, files, offer)
+            };
+            let host = |core: &mut AppCore, files: &FakeOwed, id: RecordId, at: u64| {
+                let list = AppAction::HostListed(vec![running(id)]);
+                let effects = core.dispatch(list, Clock::at(at));
+                typed(&run(core, files, effects, at))
+            };
+
+            // The receipt arrives, later than the stop it was shown before.
+            let (mut core, id, files, offer) = claimed();
+            assert!(host(&mut core, &files, id, 11_000).is_empty());
+            let events = AppAction::Events(shown_at(id, &offer.receipt, 9_500));
+            let effects = core.dispatch(events, Clock::at(11_500));
+            run(&mut core, &files, effects, 11_500);
+            assert_eq!(told(&core), ["D1"]);
+            assert!(host(&mut core, &files, id, 30_000).is_empty());
+
+            // It never does.
+            let (mut core, id, files, _) = claimed();
+            assert!(host(&mut core, &files, id, 19_999).is_empty());
+            assert!(told(&core).is_empty());
+            let want = line("D1", "ticket t1 parked: stuck");
+            assert_eq!(host(&mut core, &files, id, 20_000), [want]);
+            assert!(files.state().taken.is_empty() && files.state().offers.is_empty());
+            assert!(host(&mut core, &files, id, 21_000).is_empty());
+        }
+
+        #[test]
+        fn whatever_ends_the_need_withdraws_the_offer() {
+            let offered = || {
+                let (mut core, id) = armed_many(1);
+                let files = FakeOwed::default();
+                let effects = parks(&mut core, &[1], 1, 9_000);
+                run(&mut core, &files, effects, 9_000);
+                assert!(files.state().offers.contains_key(&id));
+                (core, id, files)
+            };
+            let close = ItemCall::Done {
+                key: "D1".into(),
+                note: None,
+            };
+            for call in [close, wait_on("D1", "t1", Some("done"), None)] {
+                let (mut core, id, files) = offered();
+                let label = format!("{call:?}");
+                let effects = control(&mut core, id, "c", call, 10_000);
+                run(&mut core, &files, effects, 10_000);
+                assert!(files.state().offers.is_empty(), "{label}");
+            }
+
+            let (mut core, _, files) = offered();
+            let effects = core.dispatch(AppAction::HostListed(vec![]), Clock::at(10_000));
+            run(&mut core, &files, effects, 10_000);
+            assert!(files.state().offers.is_empty(), "a dead pane");
+
+            let (mut core, id, files) = offered();
+            let standing = |core: &mut AppCore, owed: bool| {
+                let record = core.session_mut(id).unwrap();
+                record.standing.as_mut().unwrap().brief_pending = owed;
+            };
+            standing(&mut core, true);
+            let effects = core.dispatch(AppAction::Tick, Clock::at(10_000));
+            run(&mut core, &files, effects, 10_000);
+            assert!(files.state().offers.is_empty(), "an owed brief");
+            standing(&mut core, false);
+            let effects = core.dispatch(AppAction::Tick, Clock::at(11_000));
+            run(&mut core, &files, effects, 11_000);
+            assert!(files.state().offers.contains_key(&id));
+
+            let (mut core, id, files) = offered();
+            assert!(files.claim(id).is_some());
+            let effects = core.dispatch(AppAction::RemoveStanding(id), Clock::at(10_000));
+            run(&mut core, &files, effects, 10_000);
+            let state = files.state();
+            assert!(state.offers.is_empty() && state.taken.is_empty(), "removed");
+        }
+
+        #[test]
+        fn codex_and_a_read_only_instance_are_offered_nothing() {
+            let is_owed = |e: &Effect| {
+                matches!(
+                    e,
+                    Effect::OfferOwed { .. }
+                        | Effect::TakeBackOwed { .. }
+                        | Effect::DropOwedClaim { .. }
+                )
+            };
+            let gate = || Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+            let (mut core, id) = armed(codex(), None);
+            let ran = poll(&mut core, gate(), 10_000);
+            assert!(fired_line(&core, "D1").is_some());
+            assert!(!ran.iter().any(is_owed), "{ran:?}");
+            assert!(!listed(&mut core, id, 11_000).iter().any(is_owed));
+
+            let (mut core, id) = armed_many(1);
+            let effects = parks(&mut core, &[1], 1, 9_000);
+            settle(&mut core, effects, 9_000);
+            core.read_only = true;
+            // The offer would change, and the turn's end would type.
+            core.offered.clear();
+            let stop = AppAction::Events(vec![stopped_at(id, 10_000)]);
+            let effects = core.dispatch(stop, Clock::at(10_000));
+            assert!(!effects.iter().any(is_owed), "{effects:?}");
+        }
+
+        #[test]
+        fn a_shown_line_leaves_the_turn_as_it_was() {
+            use crate::core::standing::TurnState;
+            let show = |core: &mut AppCore, id: RecordId, at: u64| {
+                let fired = wait_of(core, "D1").fired.unwrap();
+                let receipt = format!("ticket:D1:{}", crate::core::items::ms(fired.at));
+                let events = AppAction::Events(shown_at(id, &receipt, at));
+                let effects = core.dispatch(events, Clock::at(at));
+                settle(core, effects, at);
+                assert_eq!(told(core), ["D1"]);
+            };
+            // A person's turn: the reply is shown whatever it says.
+            let (mut core, id) = armed_many(1);
+            submitted(&mut core, id, 8_000);
+            let effects = parks(&mut core, &[1], 1, 9_000);
+            settle(&mut core, effects, 9_000);
+            show(&mut core, id, 10_000);
+            assert_eq!(core.turn_state(id), Some(TurnState::Person));
+            stop_with(&mut core, id, SILENT_REPLY, 11_000);
+            assert_eq!(silent_count(&core, id), 0);
+
+            // A wake's: its silent reply stays silent.
+            injected(&mut core, id, 12_000);
+            arm(&mut core, id, "D1", Some("done"), 12_500);
+            let closed = Some(vec![ended("t1", "closed", DONE_REASON)]);
+            poll(&mut core, closed, 13_000);
+            show(&mut core, id, 14_000);
+            assert_eq!(core.turn_state(id), Some(TurnState::Wake));
+            stop_with(&mut core, id, SILENT_REPLY, 15_000);
+            assert_eq!(silent_count(&core, id), 1);
         }
 
         #[test]

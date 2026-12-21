@@ -12,6 +12,8 @@ use switchboard::adapters::dispatch::DispatchSocket;
 use switchboard::adapters::ghostty::MacOpener;
 use switchboard::adapters::git::GitChanges;
 use switchboard::adapters::hooks::{HookLog, WakeSocket, write_hook_settings};
+use switchboard::adapters::items::ItemFiles;
+use switchboard::adapters::owed::OwedFiles;
 use switchboard::adapters::paired_hosts::PairedHostFiles;
 use switchboard::adapters::project_config::FileConfigReader;
 use switchboard::adapters::store::JsonStore;
@@ -259,9 +261,8 @@ fn main() -> eframe::Result {
                     switchboard::adapters::standing::StandingDirs::new(data_dir.clone())
                         .with_item_helper(item_helper.clone()),
                 ),
-                items: Box::new(switchboard::adapters::items::ItemFiles::new(
-                    data_dir.clone(),
-                )),
+                items: Box::new(ItemFiles::new(data_dir.clone())),
+                owed: Box::new(OwedFiles::new(data_dir.clone())),
                 round_files: Box::new(switchboard::adapters::round_files::DiskRoundFiles),
                 changes: std::sync::Arc::new(GitChanges),
                 working: std::sync::Arc::new(GitChanges),

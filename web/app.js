@@ -1585,7 +1585,7 @@ function waitLine(item) {
 /** What became of a fired ticket wait's line. */
 function firedDelivery(item, codex) {
   if (codex) return 'not delivered to Codex';
-  return item.waits_on.ticket.sent_ms == null ? 'waits to be typed' : 'sent, not yet carried out';
+  return item.waits_on.ticket.sent_ms == null ? 'waits to reach the agent' : 'sent, not yet carried out';
 }
 
 /** The agents whose boards are unfolded, from what was stored. */

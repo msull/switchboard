@@ -6248,14 +6248,14 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   can never fire is the silent failure the issue is about. `--for`
   defaults to `decision`. A new wait replaces the item's last one; on
   the same ticket it carries `told`, the marks of earlier fires, plus
-  the last fire's mark whether its line was typed or not, so a gate
-  still pending never fires twice. A line never typed is quoted in the
-  reply of whatever wait replaces it, on a ticket or not. A close
-  already told refuses the wait, as a park already told refuses
-  `failed`; the other kinds keep the park's mark while the ticket stays
-  parked, and drop it once it is brought back so it can park again. A
-  gate already pending, or a ticket already ended, fires at the next
-  poll.
+  the last fire's mark whether its line reached the agent or not, so a
+  gate still pending never fires twice. A line the agent was never told
+  is quoted in the reply of whatever wait replaces it, on a ticket or
+  not. A close already told refuses the wait, as a park already told
+  refuses `failed`; the other kinds keep the park's mark while the
+  ticket stays parked, and drop it once it is brought back so it can
+  park again. A gate already pending, or a ticket already ended, fires
+  at the next poll.
   **On a paired host** (`--host <name>`, a host paired in Settings >
   Paired hosts, `core::paired_hosts`): the name resolves to one pairing,
   case ignored, and the wait stores the host's `server_id`, so a rename
@@ -6313,25 +6313,76 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   (`DecisionView.head`, filled by the runner from the attempt; many
   gates have none, and the line reads whole without it); the decision's
   question is left out.
-- **Delivery** is the third step of `deliver_at_stop`, after an answered
-  ask and held answers, never joined to either. It types only when
+- **Delivery** (`core::owed`, #537) has two routes, and a line takes
+  exactly one. A line is *owed* while its `Fired.sent` is unset on an
+  open, waiting item; `sent` means handed to the agent, by either route,
+  and `mark_owed` is the one place it is set or cleared. Ticket waits are
+  the first `OwedKind`; another kind of line owed to a standing agent
+  adds a variant and its arms there.
+  *Shown at the next tool call.* Claude Code puts a `PostToolUse` or
+  `PostToolUseFailure` hook's `additionalContext` in the model's next
+  request (`spikes/20261221-2200-hook-context`), and both hooks are
+  already registered. For each running Claude Code standing agent whose
+  launch brief is not owed, the app keeps what is owed in an offer file,
+  `<data dir>/owed/<record id>` (0600 in a 0700 directory, temp file and
+  rename): a receipt, `ticket:D1:<fire time in ms>` per line, and under it
+  the text, the owed lines followed in brackets by words that say the
+  line was shown and not typed, is part of the agent's work, and waits
+  for the owner's request in a turn the owner started. The file is a
+  cache: `sync_owed_offers` runs after every action and writes or removes
+  it whenever the record wants something else, so firing, closing,
+  re-arming, a dead pane and removal need no code of their own. It does
+  not wait for the pane to be ready, since a hook presses no keys.
+  `switchboard-hook` claims the file by renaming it to `<record
+  id>.taken`, prints it, and logs the receipt as `shown` on the tool
+  call's own line; a payload with an `agent_id` never claims, because a
+  subagent's hook output reaches that subagent alone. The log reader
+  turns `shown` into a second event, `EventKind::OwedShown`, at the tool
+  call's `at`, so the core applies it outside the "no newer than the last
+  event" rule; the fire time in the receipt makes a replay or a stale one
+  harmless. The lines are marked in memory at once, because a `Stop` in
+  the same poll is applied before any effect runs. A receipt from a
+  replaced conversation marks nothing. A shown line leaves the turn's
+  state alone, so a wake stays a wake and a person's turn theirs, and it
+  is not drawn in the conversation view.
+  *Typed between turns* is the fallback, for a turn with no tool call
+  left: the third step of `deliver_at_stop`, after an answered ask and
+  held answers, never joined to either. It types only when
   `ready_for_prompt` says the line would arrive as its own prompt
   (Claude Code, running, between turns, no trust question, no answer
   waiting, the owner has not typed in the embedded terminal within
   `TYPED_HOLD`), no answers are held, nothing was typed this turn
   (`answer_typed`, which held answers and the launch brief now set too,
   and which the answered ask waits on), and the launch brief is not
-  owed. The oldest owed line is saved as sent first
+  owed. The offer is taken back first (`Effect::TakeBackOwed`): unclaimed,
+  it is gone and every check is made again before typing; claimed, nothing
+  is typed and the next host list asks again. A claim with no receipt for
+  10 s, twice the hook's timeout, is a dead helper's and its lines are
+  typed. The lines are marked sent in memory, saved
   (`ItemsThen::TicketType`), then typed, marked relayed so a question
   the agent has open for the owner stands, and marked as a prompt being
-  submitted. A failed save puts nothing in the pane and lets a later
-  turn try again. The host list visits agents with an owed line, so a
+  submitted. A failed save puts nothing in the pane, clears the mark and
+  lets a later turn try again; a write refused at a dialog clears it with
+  one save. The host list visits agents with an owed line, so a
   line fired with no pane is typed in the next session, after its brief,
   once. Closing the item cancels its line. While the tmux server
   restarts `ready_for_prompt` refuses, so an owed line stays unsent
   through the restart and is typed in the agent's next session like any
-  line owed with no pane; the save and the typing run in one dispatch,
-  so a restart cannot start between them.
+  line owed with no pane.
+  *Order.* The app runs each effect's reply, and all that follows from
+  it, before the next effect, so `finish` puts every `DropOwedClaim` and
+  then every `OfferOwed` first: neither reports anything, and an offer
+  left to its turn could be written after a nested action had typed its
+  lines. After a restart nothing is known of the files: `poll_events`
+  replays receipts logged meanwhile before the first host list, and the
+  first action rewrites or removes each offer.
+  *Several at once* go as one line on either route: `Switchboard ticket
+  event, not the owner: 3 events, oldest first. [1/3] D5 ... [2/3] ...`,
+  each part the stored line without its prefix, while the whole stays
+  within `BATCH_BYTES` (4000 bytes); the rest stay owed for the next
+  delivery. One line alone goes exactly as stored.
+  *Trust.* What is in `owed/` enters the agent's context. The data
+  directory is already trusted as the source of the lines that are typed.
 - **Codex** gets nothing typed: its wait fires on the card and in `list
   --waits`, marked not delivered, and the base text tells it to look.
 - **The card** shows an armed wait as `on ticket 8a0dd2c1 (decision)` in
@@ -6340,8 +6391,8 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   with `host not answering` from a lost link until a ticket is read
   again, or `its runner not answering` while that host's runner is, a
   free-text `--on` as `(a note; does not fire)`, and a fired
-  wait in Answered with its line and `waits to be typed`, `sent, not
-  yet carried out` or `not delivered to Codex`. `list --waits` gives
+  wait in Answered with its line and `waits to reach the agent`, `sent,
+  not yet carried out` or `not delivered to Codex`. `list --waits` gives
   the same state per item, or `no armed waits`, rendered from the masked
   views every helper read uses (`ticket_waits::waits_text`); `list` and
   `show` name an item's ticket wait too.
@@ -6379,6 +6430,17 @@ Known gaps:
   `list --waits` still shows it.
 - A line typed as a turn starts can fold into that turn: Claude Code
   queues a message typed while it works.
+- A turn with no tool call left, or one long blocking call, gets the line
+  only at its end.
+- A helper killed after it printed and before it logged, or a receipt
+  whose save fails and is followed by an app restart, shows a line twice.
+- A turn interrupted after a logged claim can lose the line; `list
+  --waits` still shows it.
+- Whether models larger than haiku act on a shown line as often was not
+  measured (`ticket_event_shown_live` is haiku's; the spike has the
+  counts).
+- `PostToolBatch`, which fires once per batch of calls, is not used: a
+  running session does not pick up a hook added to its settings.
 - A draft left in the embedded terminal past `TYPED_HOLD` is submitted
   with the event line as one prompt, as the owner's words, with nobody
   there (as for the supervisor's deliveries). Keys typed into an outside
@@ -6391,6 +6453,9 @@ Known gaps:
   rewrites the base text. The base text's silent paragraph names the
   ticket line as a wake: do its Then step and arm again or close first,
   then reply `NO_UPDATE` alone, never when the event needs the owner.
+- `ticket_event_shown_live` ran once with haiku (2026-12-21): asked only
+  for `sleep 1`, the agent was shown the line at its first tool call, ran
+  the `Then:` step in that turn and told the owner in its reply.
 - `ticket_event_live` ran twice with haiku (2026-12-07), in a throwaway
   pane on a private socket with a stub helper. With the first wording
   the agent read the line as an event and not the owner's word and did

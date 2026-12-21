@@ -131,6 +131,9 @@ impl Gate {
             items: Box::new(switchboard::adapters::items::ItemFiles::new(
                 self.data_dir.clone(),
             )),
+            owed: Box::new(switchboard::adapters::owed::OwedFiles::new(
+                self.data_dir.clone(),
+            )),
             round_files: Box::new(switchboard::adapters::round_files::DiskRoundFiles),
             changes: std::sync::Arc::new(switchboard::adapters::git::GitChanges),
             working: std::sync::Arc::new(switchboard::adapters::git::GitChanges),

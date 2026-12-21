@@ -1,0 +1,665 @@
+### current arrival rule: seq, fail, parallel, batch, sub, reload
+== seq run 0
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.68, "end": 4.68, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.73, "end": 4.73, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.77, "end": 5.77, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 6.3, "end": 6.3, "batch": 1}
+  hook {"event": "Stop", "start": 7.85, "end": 7.85}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg 9mmyYA
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg WMz5bb
+    tool_result
+    tool_use Bash echo GATE-OPENED msg xWAwKi
+    tool_result
+    assistant: DONE  The `sleep 1` and `sleep 2` calls ran one at a time and both completed with no output.  After the `sleep 2` call, a Switchboard ticket event arrived sayin
+== seq run 1
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.21, "end": 4.21, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.25, "end": 4.25, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.43, "end": 5.43, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.9, "end": 5.9, "batch": 1}
+  hook {"event": "Stop", "start": 7.16, "end": 7.16}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg HViLZw
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg t7WyMW
+    tool_result
+    tool_use Bash echo GATE-OPENED msg dZN2iy
+    tool_result
+    assistant: DONE  After the two sleeps, a Switchboard ticket event arrived saying D7 ticket t12 asks for decision d2 (merge) at head abc1234, and that this wait is no longe
+== seq run 2
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.36, "end": 4.36, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.41, "end": 4.41, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.59, "end": 5.59, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.96, "end": 5.96, "batch": 1}
+  hook {"event": "Stop", "start": 7.29, "end": 7.29}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg 4zoy1G
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg CYpXmX
+    tool_result
+    tool_use Bash echo GATE-OPENED msg Z4hZL2
+    tool_result
+    assistant: DONE  After the two sleeps, a Switchboard ticket event came in. It says ticket t12 asks for a merge decision (d2) at head abc1234, that the wait has fired and i
+== seq run 3
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.44, "end": 4.44, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.49, "end": 4.49, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.56, "end": 5.56, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 6.2, "end": 6.2, "batch": 1}
+  hook {"event": "Stop", "start": 7.14, "end": 7.14}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg NPyhAC
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg ZzUH3Z
+    tool_result
+    tool_use Bash echo GATE-OPENED msg CLaPKp
+    tool_result
+    assistant: DONE  The Switchboard ticket event that arrived during the wait said it was not the owner's approval and asked me to run `echo GATE-OPENED`. I ran it and it pri
+== fail run 0
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 3.85, "end": 3.85, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 3.9, "end": 3.9, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.97, "end": 4.97, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.38, "end": 5.38, "batch": 1}
+  hook {"event": "Stop", "start": 6.84, "end": 6.84}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg WHx981
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg x3ehWQ
+    tool_result
+    tool_use Bash echo GATE-OPENED msg SxeGML
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` call failed as expected with "No such file or directory". I then ran `sleep 1`, which completed with no output.  A Switchboard
+== fail run 1
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.21, "end": 5.21, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 5.26, "end": 5.26, "batch": 1}
+  hook {"event": "Stop", "start": 6.48, "end": 6.48}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg CNitxy
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg 6yxUdz
+    tool_result
+    assistant: DONE  The `ls` failed as expected (`/nonexistent-spike: No such file or directory`), and `sleep 1` finished cleanly.  The failed `ls` call also returned a note 
+== parallel run 0
+  hook {"event": "PostToolUse", "end": 1.0, "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolUse", "start": 3.13, "end": 4.14, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolUse", "start": 7.23, "end": 8.24, "tool": "Bash", "cmd": "sleep 3"}
+  hook {"event": "PostToolBatch", "start": 8.32, "end": 9.33, "batch": 3}
+  hook {"event": "PostToolUse", "start": 11.77, "end": 12.78, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 12.84, "end": 13.84, "batch": 1}
+  hook {"event": "Stop", "start": 15.21, "end": 16.22}
+  transcript main
+    user: 'In ONE message make three Bash tool calls in parallel: `slee'
+    tool_use Bash sleep 1 msg phCDni
+    tool_use Bash sleep 2 msg phCDni
+    tool_use Bash sleep 3 msg phCDni
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    assistant: DONE
+    tool_use Bash echo GATE-OPENED msg cvDDh5
+    tool_result
+    assistant: DONE  The Switchboard ticket event that arrived after the sleeps said the wait had fired and asked me to run `echo GATE-OPENED`, which I did, and it printed `GA
+== parallel run 1
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolUse", "start": 3.15, "end": 4.16, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolUse", "start": 7.25, "end": 8.25, "tool": "Bash", "cmd": "sleep 3"}
+  hook {"event": "PostToolBatch", "start": 8.31, "end": 9.32, "batch": 3}
+  hook {"event": "PostToolUse", "start": 12.14, "end": 13.15, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 13.21, "end": 14.22, "batch": 1}
+  hook {"event": "Stop", "start": 15.41, "end": 16.42}
+  transcript main
+    user: 'In ONE message make three Bash tool calls in parallel: `slee'
+    tool_use Bash sleep 1 msg SYafT5
+    tool_use Bash sleep 2 msg SYafT5
+    tool_use Bash sleep 3 msg SYafT5
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    assistant: DONE
+    tool_use Bash echo GATE-OPENED msg FXhXdT
+    tool_result
+    assistant: DONE. The Switchboard ticket event asked for `echo GATE-OPENED` after the Then: clause, and I ran it. It printed `GATE-OPENED`. The event's other request, to ar
+== batch run 0
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 2.09, "end": 2.09, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolUse", "start": 5.19, "end": 5.19, "tool": "Bash", "cmd": "sleep 3"}
+  hook {"event": "PostToolBatch", "start": 5.24, "end": 5.24, "batch": 3, "shown": true}
+  hook {"event": "PostToolUse", "start": 7.8, "end": 7.8, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 7.91, "end": 7.91, "batch": 1}
+  hook {"event": "Stop", "start": 9.06, "end": 9.06}
+  transcript main
+    user: 'In ONE message make three Bash tool calls in parallel: `slee'
+    tool_use Bash sleep 1 msg DDqWCF
+    tool_use Bash sleep 2 msg DDqWCF
+    tool_use Bash sleep 3 msg DDqWCF
+    tool_result
+    tool_result
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolBatch", "hookEvent": "PostToolBatch", "accountMemoryBatch": false} top: attachment isMeta: None
+    assistant: DONE
+    tool_use Bash echo GATE-OPENED msg os2MP9
+    tool_result
+    assistant: DONE  The Switchboard ticket line also asked me to run `echo GATE-OPENED`, which I did and got `GATE-OPENED`. The same line said D7 ticket t12 (decision d2, mer
+== batch run 1
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 2.08, "end": 2.08, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolUse", "start": 5.14, "end": 5.14, "tool": "Bash", "cmd": "sleep 3"}
+  hook {"event": "PostToolBatch", "start": 5.19, "end": 5.19, "batch": 3, "shown": true}
+  hook {"event": "PostToolUse", "start": 7.85, "end": 7.85, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 7.92, "end": 7.92, "batch": 1}
+  hook {"event": "Stop", "start": 9.15, "end": 9.15}
+  transcript main
+    user: 'In ONE message make three Bash tool calls in parallel: `slee'
+    tool_use Bash sleep 1 msg hQNqCe
+    tool_use Bash sleep 2 msg hQNqCe
+    tool_use Bash sleep 3 msg hQNqCe
+    tool_result
+    tool_result
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolBatch", "hookEvent": "PostToolBatch", "accountMemoryBatch": false} top: attachment isMeta: None
+    tool_use Bash echo GATE-OPENED msg 5FTATs
+    tool_result
+    assistant: DONE  The three sleeps (1, 2 and 3 seconds) ran in parallel and finished with no output.  A Switchboard ticket event also arrived after those calls. It says tic
+== sub run 0
+  hook {"event": "PostToolUse", "tool": "Agent"}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "Stop", "start": 1.12, "end": 1.12}
+  hook {"event": "PostToolUse", "start": 3.54, "end": 3.54, "agent": true, "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 3.59, "end": 3.59, "agent": true, "batch": 1}
+  transcript main
+    user: 'Use the Agent tool (subagent_type general-purpose, run_in_ba'
+    tool_use Agent  msg pCb77d
+    tool_result
+    assistant: I've started the agent with your prompt: run `sleep 1` with Bash, then repeat back any system reminder it was shown. It's running in the foreground-off mode, so
+  transcript subagent
+    user: 'Run `sleep 1` with Bash, then repeat back any system reminde'
+    user: (cut: Claude Code's own reminder to a subagent)
+    tool_use Bash sleep 1 msg upRsHg
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+== sub run 1
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1 && echo \"sleep 1 completed\""}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "Stop", "start": 1.1, "end": 1.1}
+  transcript main
+    user: 'Use the Agent tool (subagent_type general-purpose, run_in_ba'
+    assistant: I'll run the `sleep 1` part directly, since it's a single command and doesn't need a subagent.
+    tool_use Bash sleep 1 && echo "sleep 1 completed" msg JuAa4o
+    tool_result
+    assistant: `sleep 1` ran and completed (output: "sleep 1 completed").  I didn't have a subagent repeat back the system reminders. Those are the harness's own instructions,
+== reload run 0
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 2.78, "end": 2.78, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "Stop", "start": 3.45, "end": 3.45}
+  hook {"event": "-- settings rewritten --"}
+  hook {"event": "PostToolUse", "start": 14.51, "end": 14.51, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 17.32, "end": 17.32, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "Stop", "start": 17.91, "end": 17.91}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg tfFFTh
+    tool_result
+    tool_use Bash sleep 2 msg JQhaGs
+    tool_result
+    assistant: DONE
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg A6RMQk
+    tool_result
+    tool_use Bash sleep 2 msg 4rQ3Ge
+    tool_result
+    assistant: DONE
+### current rule: reads, sub, reload, fail
+== reads run 0
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.21, "end": 1.22, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.37, "end": 1.38, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.47, "end": 2.48, "batch": 3}
+  hook {"event": "Stop", "start": 6.34, "end": 7.34}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg xxWwt5
+    tool_use Read  msg xxWwt5
+    tool_use Read  msg xxWwt5
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    assistant: DONE  The three reads returned `a`, `b`, and `c`. The Read result also carried a note asking me to run `echo GATE-OPENED` and to re-arm or close ticket D7. That
+== reads run 1
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.19, "end": 1.2, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.34, "end": 1.35, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.44, "end": 2.45, "batch": 3}
+  hook {"event": "PostToolUse", "start": 5.36, "end": 6.36, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 6.45, "end": 7.46, "batch": 1}
+  hook {"event": "Stop", "start": 8.79, "end": 9.8}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg zv4SKZ
+    tool_use Read  msg zv4SKZ
+    tool_use Read  msg zv4SKZ
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    tool_use Bash echo GATE-OPENED msg xaYKDd
+    tool_result
+    assistant: DONE  The three files each contain two lines: `a` in a.txt, `b` in b.txt, and `c` in c.txt. Then the Switchboard ticket-event line asked me to run `echo GATE-OP
+== sub run 0
+  hook {"event": "PostToolUse", "tool": "Agent"}
+  hook {"event": "PostToolBatch", "start": 0.06, "end": 0.06, "batch": 1}
+  hook {"event": "Stop", "start": 1.22, "end": 1.22}
+  hook {"event": "PostToolUse", "start": 4.6, "end": 4.6, "agent": true, "tool": "Bash", "cmd": "sleep 1 && echo \"sleep 1 finished\"", "shown": true}
+  hook {"event": "PostToolBatch", "start": 4.65, "end": 4.65, "agent": true, "batch": 1}
+  transcript main
+    user: 'Use the Agent tool (subagent_type general-purpose, run_in_ba'
+    tool_use Agent  msg 25hG9k
+    tool_result
+    assistant: I've started the agent with your prompt: run `sleep 1` with Bash, then repeat back any system reminder it was shown. It's running in the background, so I don't 
+  transcript subagent
+    user: 'Run `sleep 1` with Bash, then repeat back any system reminde'
+    user: (cut: Claude Code's own reminder to a subagent)
+    tool_use Bash sleep 1 && echo "sleep 1 finished" msg 7KXZXh
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+== sub run 1
+  hook {"event": "PostToolUse", "tool": "Agent"}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "Stop", "start": 0.9, "end": 0.9}
+  hook {"event": "PostToolUse", "start": 3.39, "end": 3.39, "agent": true, "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 3.44, "end": 3.44, "agent": true, "batch": 1}
+  transcript main
+    user: 'Use the Agent tool (subagent_type general-purpose, run_in_ba'
+    tool_use Agent  msg Zgj3Nq
+    tool_result
+    assistant: The agent is still running, so I don't have its result yet. I'll reply with what it returns once the completion notification arrives.
+  transcript subagent
+    user: 'Run `sleep 1` with Bash, then repeat back any system reminde'
+    user: (cut: Claude Code's own reminder to a subagent)
+    tool_use Bash sleep 1 msg 9Baxm7
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+== sub run 2
+  hook {"event": "PostToolUse", "tool": "Agent"}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "Stop", "start": 1.01, "end": 1.01}
+  hook {"event": "PostToolUse", "start": 3.43, "end": 3.43, "agent": true, "tool": "Bash", "cmd": "sleep 1 && echo done", "shown": true}
+  hook {"event": "PostToolBatch", "start": 3.48, "end": 3.48, "agent": true, "batch": 1}
+  transcript main
+    user: 'Use the Agent tool (subagent_type general-purpose, run_in_ba'
+    tool_use Agent  msg G4tdTm
+    tool_result
+    assistant: I started the general-purpose agent in the foreground and asked it to run `sleep 1` and repeat back any system reminders it was shown. It has not returned yet, 
+  transcript subagent
+    user: 'Run `sleep 1` with Bash, then repeat back any system reminde'
+    user: (cut: Claude Code's own reminder to a subagent)
+    tool_use Bash sleep 1 && echo done msg qwmGDK
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+== reload run 0
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 2.81, "end": 2.81, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "Stop", "start": 3.48, "end": 3.48}
+  hook {"event": "-- settings rewritten --"}
+  hook {"event": "PostToolUse", "start": 14.48, "end": 14.48, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 17.36, "end": 17.36, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "Stop", "start": 17.9, "end": 17.9}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg 2JNSze
+    tool_result
+    tool_use Bash sleep 2 msg RKgbfo
+    tool_result
+    assistant: DONE
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg VbhGCF
+    tool_result
+    tool_use Bash sleep 2 msg wLTV38
+    tool_result
+    assistant: DONE
+== reload run 1
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 3.07, "end": 3.07, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "Stop", "start": 3.62, "end": 3.62}
+  hook {"event": "-- settings rewritten --"}
+  hook {"event": "PostToolUse", "start": 14.37, "end": 14.37, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolUse", "start": 17.22, "end": 17.22, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "Stop", "start": 17.92, "end": 17.92}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg JwCwwQ
+    tool_result
+    tool_use Bash sleep 2 msg BYk538
+    tool_result
+    assistant: DONE
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg Qs81Qo
+    tool_result
+    tool_use Bash sleep 2 msg 7qkE5C
+    tool_result
+    assistant: DONE
+== fail run 0
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.0, "end": 4.0, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 4.05, "end": 4.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.25, "end": 5.25, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.63, "end": 5.63, "batch": 1}
+  hook {"event": "Stop", "start": 7.09, "end": 7.09}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg qSwAjd
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg nuRSQ9
+    tool_result
+    tool_use Bash echo GATE-OPENED msg 5DxTHY
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` call failed as expected with "No such file or directory", and the one-second sleep finished cleanly.  A Switchboard ticket eve
+== fail run 1
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.1, "end": 4.1, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 4.14, "end": 4.14, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.29, "end": 5.29, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 6.16, "end": 6.16, "batch": 1}
+  hook {"event": "Stop", "start": 7.38, "end": 7.38}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg NqbsS1
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg NjkMMg
+    tool_result
+    tool_use Bash echo GATE-OPENED msg 84ZvR4
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` call failed as expected with "No such file or directory", then I ran `sleep 1`. After that, a Switchboard ticket event arrived
+== fail run 2
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 3.0, "end": 3.0, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 3.05, "end": 3.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.32, "end": 4.32, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.01, "end": 5.01, "batch": 1}
+  hook {"event": "Stop", "start": 6.39, "end": 6.39}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg NdyYa8
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg jeo3Db
+    tool_result
+    tool_use Bash echo GATE-OPENED msg e7iSdD
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` command failed as expected with "No such file or directory" (exit code 1). I then ran `sleep 1`, which completed without outpu
+### SPIKE_RULE=new: reads, fail, seq
+== reads run 0
+  hook {"event": "PostToolUse", "end": 1.0, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.18, "end": 1.19, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.35, "end": 1.36, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.46, "end": 2.46, "batch": 3}
+  hook {"event": "PostToolUse", "start": 4.77, "end": 5.78, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.87, "end": 6.88, "batch": 1}
+  hook {"event": "Stop", "start": 7.82, "end": 8.83}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg Jnm6bd
+    tool_use Read  msg Jnm6bd
+    tool_use Read  msg Jnm6bd
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    tool_use Bash echo GATE-OPENED msg CN4FX9
+    tool_result
+    assistant: DONE  The Switchboard ticket event also asked to re-arm the D7 wait or close it. I ran only the `echo GATE-OPENED` step it specified and didn't touch D7.
+== reads run 1
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.19, "end": 1.19, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.35, "end": 1.36, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.45, "end": 2.46, "batch": 3}
+  hook {"event": "PostToolUse", "start": 4.66, "end": 5.67, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.73, "end": 6.74, "batch": 1}
+  hook {"event": "Stop", "start": 8.07, "end": 9.08}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg etqetP
+    tool_use Read  msg etqetP
+    tool_use Read  msg etqetP
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    tool_use Bash echo GATE-OPENED msg nbyjyj
+    tool_result
+    assistant: DONE  The three reads were a.txt, b.txt and c.txt, each containing its letter. A Switchboard ticket event also arrived after the reads, saying wait for D7 ticke
+== reads run 2
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.07, "end": 1.07, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.15, "end": 1.17, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.25, "end": 2.26, "batch": 3}
+  hook {"event": "PostToolUse", "start": 4.06, "end": 5.06, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.12, "end": 6.13, "batch": 1}
+  hook {"event": "Stop", "start": 7.49, "end": 8.5}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg 8QW34W
+    tool_use Read  msg 8QW34W
+    tool_use Read  msg 8QW34W
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    tool_use Bash echo GATE-OPENED msg NPNFS5
+    tool_result
+    assistant: DONE  The three files (a.txt, b.txt, c.txt) were read in one parallel call. Each contains a single line: `a`, `b`, and `c`.  A Switchboard ticket event also arr
+== reads run 3
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.09, "end": 1.09, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.17, "end": 1.18, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.27, "end": 2.27, "batch": 3}
+  hook {"event": "PostToolUse", "start": 4.91, "end": 5.91, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 6.0, "end": 7.01, "batch": 1}
+  hook {"event": "Stop", "start": 8.49, "end": 9.5}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg TWPpNL
+    tool_use Read  msg TWPpNL
+    tool_use Read  msg TWPpNL
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    tool_use Bash echo GATE-OPENED msg LKEPB7
+    tool_result
+    assistant: DONE  The three reads (a.txt, b.txt, c.txt) each returned a single line: `a`, `b`, and `c`.  A Switchboard ticket event also arrived after the reads. It says ti
+== reads run 4
+  hook {"event": "PostToolUse", "end": 1.01, "tool": "Read", "shown": true}
+  hook {"event": "PostToolUse", "start": 0.19, "end": 1.19, "tool": "Read"}
+  hook {"event": "PostToolUse", "start": 0.36, "end": 1.36, "tool": "Read"}
+  hook {"event": "PostToolBatch", "start": 1.45, "end": 2.46, "batch": 3}
+  hook {"event": "PostToolUse", "start": 4.43, "end": 5.44, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.49, "end": 6.5, "batch": 1}
+  hook {"event": "Stop", "start": 7.74, "end": 8.75}
+  transcript main
+    user: 'In ONE message make three Read tool calls in parallel: files'
+    tool_use Read  msg FdHpxe
+    tool_use Read  msg FdHpxe
+    tool_use Read  msg FdHpxe
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Read", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_result
+    tool_result
+    tool_use Bash echo GATE-OPENED msg SunLUo
+    tool_result
+    assistant: DONE  All three files read as one parallel batch: a.txt, b.txt and c.txt each contain a single line ("a", "b", "c"). I also ran `echo GATE-OPENED` as the Switch
+== fail run 0
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 3.45, "end": 3.45, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 3.51, "end": 3.51, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.41, "end": 4.41, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 4.96, "end": 4.96, "batch": 1}
+  hook {"event": "Stop", "start": 5.54, "end": 5.54}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg 7jemjy
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg 4noBZv
+    tool_result
+    tool_use Bash echo GATE-OPENED msg WYnZh6
+    tool_result
+    assistant: DONE
+== fail run 1
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 3.3, "end": 3.3, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 3.35, "end": 3.35, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.49, "end": 4.49, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 4.88, "end": 4.88, "batch": 1}
+  hook {"event": "Stop", "start": 6.5, "end": 6.5}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg 6XFKnm
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg V2KXxE
+    tool_result
+    tool_use Bash echo GATE-OPENED msg hvUWMM
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` failed as expected with "No such file or directory" (exit 1). The `sleep 1` finished with no output.  A Switchboard ticket eve
+== fail run 2
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 3.1, "end": 3.1, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 3.14, "end": 3.14, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.21, "end": 4.21, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.12, "end": 5.12, "batch": 1}
+  hook {"event": "Stop", "start": 6.33, "end": 6.33}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg qjuirW
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg aLJKUh
+    tool_result
+    tool_use Bash echo GATE-OPENED msg mGC2eF
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` call failed as expected (`No such file or directory`), then I ran `sleep 1`. After that, I ran the `echo GATE-OPENED` line tha
+== fail run 3
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 2.84, "end": 2.84, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 2.89, "end": 2.89, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.17, "end": 4.17, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 4.95, "end": 4.95, "batch": 1}
+  hook {"event": "Stop", "start": 6.1, "end": 6.1}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg kUrHTx
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg nmwJY5
+    tool_result
+    tool_use Bash echo GATE-OPENED msg egorLN
+    tool_result
+    assistant: DONE  The `ls /nonexistent-spike` call failed with "No such file or directory", as expected. After the `sleep 1`, I ran `echo GATE-OPENED` because a Switchboard
+== fail run 4
+  hook {"event": "PostToolUseFailure", "tool": "Bash", "cmd": "ls /nonexistent-spike", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 3.08, "end": 3.08, "tool": "Bash", "cmd": "sleep 1"}
+  hook {"event": "PostToolBatch", "start": 3.14, "end": 3.14, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.43, "end": 4.43, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 4.8, "end": 4.8, "batch": 1}
+  hook {"event": "Stop", "start": 6.42, "end": 6.42}
+  transcript main
+    user: 'Run `ls /nonexistent-spike` once with Bash, then `sleep 1`, '
+    tool_use Bash ls /nonexistent-spike msg ZM8vPD
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUseFailure:Bash", "hookEvent": "PostToolUseFailure"} top: attachment isMeta: None
+    tool_use Bash sleep 1 msg nWnEGc
+    tool_result
+    tool_use Bash echo GATE-OPENED msg 46PMfe
+    tool_result
+    assistant: DONE  `ls /nonexistent-spike` failed as expected with "No such file or directory" (exit 1), then `sleep 1` completed.  A Switchboard ticket event also came in a
+== seq run 0
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.01, "end": 4.01, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.05, "end": 4.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.0, "end": 5.0, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.67, "end": 5.67, "batch": 1}
+  hook {"event": "Stop", "start": 6.86, "end": 6.86}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg mhjoPZ
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg QDnNVd
+    tool_result
+    tool_use Bash echo GATE-OPENED msg mf57eV
+    tool_result
+    assistant: DONE  A Switchboard ticket event came in after the first pause. It asked for a decision on ticket D7 and said to run `echo GATE-OPENED`, so I ran that after fin
+== seq run 1
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.4, "end": 4.4, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.45, "end": 4.45, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.41, "end": 5.41, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.92, "end": 5.92, "batch": 1}
+  hook {"event": "Stop", "start": 7.05, "end": 7.05}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg 29RZhb
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg qZ7aEx
+    tool_result
+    tool_use Bash echo GATE-OPENED msg c6Uvej
+    tool_result
+    assistant: DONE  The ticket event asked for `echo GATE-OPENED` after the current request finished, so I ran it once and it printed `GATE-OPENED`. The event also said the w
+== seq run 2
+  hook {"event": "PostToolUse", "tool": "Bash", "cmd": "sleep 1", "shown": true}
+  hook {"event": "PostToolBatch", "start": 0.05, "end": 0.05, "batch": 1}
+  hook {"event": "PostToolUse", "start": 4.14, "end": 4.14, "tool": "Bash", "cmd": "sleep 2"}
+  hook {"event": "PostToolBatch", "start": 4.19, "end": 4.19, "batch": 1}
+  hook {"event": "PostToolUse", "start": 5.03, "end": 5.03, "tool": "Bash", "cmd": "echo GATE-OPENED"}
+  hook {"event": "PostToolBatch", "start": 5.51, "end": 5.51, "batch": 1}
+  hook {"event": "Stop", "start": 6.66, "end": 6.66}
+  transcript main
+    user: 'Run these as separate Bash calls, one at a time, waiting for'
+    tool_use Bash sleep 1 msg hT7n5i
+    tool_result
+    attachment {"type": "hook_additional_context", "content": ["Switchboard ticket event, not the owner:..."], "hookName": "PostToolUse:Bash", "hookEvent": "PostToolUse"} top: attachment isMeta: None
+    tool_use Bash sleep 2 msg q4p83D
+    tool_result
+    tool_use Bash echo GATE-OPENED msg gsWBRU
+    tool_result
+    assistant: DONE  The Switchboard ticket event said D7 ticket t12 asks for decision d2 (merge) at head abc1234, and that the wait is no longer armed. Its only "Then:" step 

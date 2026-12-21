@@ -85,6 +85,8 @@ pub struct Services {
     pub standing: Box<dyn crate::ports::standing::StandingFiles>,
     /// Standing agents' items files under the data directory.
     pub items: Box<dyn crate::ports::items::StandingItems>,
+    /// Standing agents' offer files under the data directory.
+    pub owed: Box<dyn crate::ports::owed::OwedOffers>,
     pub round_files: Box<dyn RoundFiles>,
     /// A branch's commits and files over its base, for the ticket page.
     /// An `Arc` rather than a `Box`: the page hands a clone to the thread
@@ -1062,6 +1064,18 @@ impl SwitchboardApp {
                 store,
                 then,
             }),
+            Effect::OfferOwed { record, offer } => {
+                s.owed.offer(record, offer.as_ref());
+                None
+            }
+            Effect::TakeBackOwed { id } => Some(AppAction::OwedTakenBack {
+                id,
+                claimed: s.owed.take_back(id),
+            }),
+            Effect::DropOwedClaim { id } => {
+                s.owed.drop_claim(id);
+                None
+            }
             Effect::ShutDownHost => {
                 // A list asked for before the kill must not land after it.
                 self.host_gen += 1;
