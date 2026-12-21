@@ -8390,6 +8390,32 @@ Known gaps:
 - A lane whose rebaser waits for a slot is not read again until one is
   free, so a conflict that goes away meanwhile is noticed only then.
 
+## A relay's owner-channel message is headed as relayed (2026-12-21)
+
+Guidance could say that one sender's messages carry the owner's word while
+the heading over each of them said "not the owner" (#438). The pipeline's
+`[supervisor] relays` now lists such senders by paired device name.
+`subscribe::ask_text` heads a message as relayed when it has a device and
+its sender's name is on the list, and as before otherwise. The list is
+read from the live pipeline when the message is delivered; nothing is
+added to a record. The sender's name is typed on one line whatever it
+holds. `dispatch check` warns of a listed name the guidance never
+mentions and of an `mcp:<name>` in the guidance that is not listed. The
+seed also asks for each `dispatch` call as its own plain command, which
+is the shape the supervisor's allow rule covers.
+
+Two limits:
+
+- The relayed line does not make relayed work pass Claude Code's
+  permission check. In `spikes/20261221-2158-relay-heading/`, of the
+  attempts the check decided, 1 of 5 ran under the old line and 2 of 13
+  under the relayed one. Relayed work outside the allow rules needs an
+  allow rule or the owner's own words.
+- The relayed line does not prove who sent the message. Two paired
+  devices can share a name, and Dispatch's socket takes the device from
+  the request, so a process running as the owner can send one itself: a
+  known gap.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

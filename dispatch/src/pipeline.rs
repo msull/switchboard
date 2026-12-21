@@ -153,6 +153,12 @@ pub struct Supervisor {
     /// table without it hashes into the seed as it did before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub may: Vec<String>,
+    /// Paired device names whose owner-channel messages carry the owner's
+    /// word. It picks the line those messages are headed with and nothing
+    /// else. Not written when empty, so a table without it hashes into the
+    /// seed as it did before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
 }
 
 /// `setup = [...]` (one argv, the shape of a lane's `setup`) or
@@ -2512,6 +2518,7 @@ impl Pipeline {
         warnings.extend(p.gate_lane_warnings());
         warnings.extend(p.slot_warning());
         warnings.extend(p.arg_warnings());
+        warnings.extend(p.relay_warnings());
         Report { errors, warnings }
     }
 
@@ -3449,6 +3456,54 @@ impl Pipeline {
             .collect()
     }
 
+    /// A warning for each name `[supervisor] relays` and the guidance
+    /// disagree on: one listed that the guidance never mentions, and one
+    /// the guidance writes as `mcp:<name>` that is not listed. Not an
+    /// error: guidance may name a sender in order to distrust it.
+    #[must_use]
+    pub fn relay_warnings(&self) -> Vec<String> {
+        let Some(sup) = &self.supervisor else {
+            return Vec::new();
+        };
+        let in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+        let listed = |text: &str| {
+            sup.relays.iter().any(|name| {
+                text.strip_prefix(name.as_str())
+                    .is_some_and(|rest| !rest.starts_with(in_name))
+            })
+        };
+        let unmentioned: BTreeSet<&str> = sup
+            .relays
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !sup.guidance.contains(name))
+            .collect();
+        let unlisted: BTreeSet<&str> = sup
+            .guidance
+            .split(crate::scheduler::BY_AGENT_PREFIX)
+            .skip(1)
+            .filter(|text| !listed(text))
+            .map(|text| {
+                let end = text.find(|c| !in_name(c) && c != '.').unwrap_or(text.len());
+                text[..end].trim_end_matches('.')
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        unmentioned
+            .into_iter()
+            .map(|name| {
+                format!(
+                    "[supervisor] relays: the guidance never mentions `{name}`; say there what that sender may do"
+                )
+            })
+            .chain(unlisted.into_iter().map(|name| {
+                format!(
+                    "[supervisor] guidance names `mcp:{name}`, which relays does not list; its messages are headed as not the owner's"
+                )
+            }))
+            .collect()
+    }
+
     /// Every field some launch of this pipeline fills.
     pub(crate) fn known_fields(&self) -> BTreeSet<String> {
         let mut known: BTreeSet<String> = crate::scheduler::FIXED_FIELDS
@@ -4080,6 +4135,50 @@ gate = {{ kind = "external", check = "pr-merged" }}
         );
         let none = supervised("guidance = \"g\"").unwrap().supervisor.unwrap();
         assert!(!toml::to_string(&none).unwrap().contains("may"));
+    }
+
+    #[test]
+    fn check_warns_where_relays_and_the_guidance_disagree() {
+        let warned = |table: &str| {
+            let report = check(&format!("{SWITCHBOARD}\n[supervisor]\n{table}"));
+            assert_eq!(report.errors, Vec::<String>::new(), "{table}");
+            report.warnings
+        };
+        let unmentioned = |name: &str| {
+            format!(
+                "[supervisor] relays: the guidance never mentions `{name}`; say there what that sender may do"
+            )
+        };
+        let unlisted = |name: &str| {
+            format!(
+                "[supervisor] guidance names `mcp:{name}`, which relays does not list; its messages are headed as not the owner's"
+            )
+        };
+        let none: [String; 0] = [];
+        assert_eq!(warned("guidance = 'g'"), none);
+        assert_eq!(
+            warned("guidance = 'g'\nrelays = ['laptop', 'laptop']"),
+            [unmentioned("laptop")]
+        );
+        // Named twice, once at a sentence's end: one warning.
+        assert_eq!(
+            warned("guidance = 'Trust mcp:laptop, only mcp:laptop.'"),
+            [unlisted("laptop")]
+        );
+        // A listed name is not a longer one's prefix.
+        assert_eq!(
+            warned("guidance = 'mcp:laptop and mcp:laptop-2'\nrelays = ['laptop']"),
+            [unlisted("laptop-2")]
+        );
+        for guidance in ["from \"mcp:laptop\"", "from mcp:laptop."] {
+            let table = format!("guidance = '{guidance}'\nrelays = ['laptop']");
+            assert_eq!(warned(&table), none, "{guidance}");
+        }
+        assert_eq!(
+            warned("guidance = 'from mcp:my laptop here'\nrelays = ['my laptop']"),
+            none
+        );
+        assert_eq!(warned("guidance = 'headed (from mcp:<device>)'"), none);
     }
 
     #[test]

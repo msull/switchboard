@@ -2091,6 +2091,73 @@ fn a_queued_ask_is_typed_before_a_due_burst_with_its_header() {
     assert_eq!(env.sent().len(), 2);
 }
 
+const NOT_THE_OWNER: &str =
+    "An orchestrating session, not the owner, asks; answer in your next response.";
+const RELAYED: &str = "Relayed for the owner by a session the pipeline trusts to carry the \
+                       owner's word; answer in your next response.";
+
+/// What one message from `by` is typed as, its id replaced by `ID`, with
+/// `relays` (a TOML array) in Orchard's live pipeline when it is
+/// delivered. `None` is a pipeline that does not parse.
+fn typed_for(relays: Option<&str>, by: &str, device: Option<&str>) -> String {
+    let mut env = Env::new();
+    env.idle_supervisor();
+    let now = env.tick();
+    let id = env
+        .runner
+        .supervisor_ask(ORCHARD, "Is #1 blocked?", by, device, now)
+        .unwrap()
+        .id;
+    // Edited while the message waits: the list is read at delivery.
+    let text = match relays {
+        Some(list) => format!("{}relays = {list}\n", pipeline(ORCHARD, &["finalize"])),
+        None => "not = = toml".to_owned(),
+    };
+    std::fs::write(env.data.pipeline(ORCHARD), text).unwrap();
+    env.deliver();
+    let sent = env.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    sent[0].1.replace(&id, "ID")
+}
+
+#[test]
+fn a_message_from_a_listed_relay_is_headed_as_relayed() {
+    let headed =
+        |by: &str, second: &str| format!("Owner message ID (from {by}):\n{second}\nIs #1 blocked?");
+    assert_eq!(
+        typed_for(Some(r#"["laptop"]"#), "mcp:laptop", Some(DEVICE)),
+        headed("mcp:laptop", RELAYED)
+    );
+    // Not listed.
+    assert_eq!(
+        typed_for(Some(r#"["shepherd"]"#), "mcp:laptop", Some(DEVICE)),
+        headed("mcp:laptop", NOT_THE_OWNER)
+    );
+    // The listed name, but no paired device behind it.
+    assert_eq!(
+        typed_for(Some(r#"["laptop"]"#), "mcp:laptop", None),
+        headed("mcp:laptop", NOT_THE_OWNER)
+    );
+    // A pipeline that does not parse lists nobody.
+    assert_eq!(
+        typed_for(None, "mcp:laptop", Some(DEVICE)),
+        headed("mcp:laptop", NOT_THE_OWNER)
+    );
+}
+
+#[test]
+fn a_sender_whose_name_breaks_the_line_is_typed_on_one_line_and_never_relayed() {
+    for (list, by) in [
+        (r#"["lap\ntop"]"#, "mcp:lap\ntop"),
+        (r#"["lap\u2028top"]"#, "mcp:lap\u{2028}top"),
+    ] {
+        assert_eq!(
+            typed_for(Some(list), by, Some(DEVICE)),
+            format!("Owner message ID (from mcp:lap top):\n{NOT_THE_OWNER}\nIs #1 blocked?")
+        );
+    }
+}
+
 #[test]
 fn an_ask_to_a_busy_pane_stays_queued_and_says_why() {
     let mut env = Env::new();

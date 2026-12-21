@@ -20,7 +20,7 @@ use dispatch_control::{NO_SUCH_MESSAGE, NO_SUPERVISOR, NOT_QUEUED, QUEUE_FULL};
 
 use crate::UsageError;
 use crate::events::{self, Event, Kind};
-use crate::scheduler::Runner;
+use crate::scheduler::{BY_AGENT_PREFIX, Runner};
 use crate::store::read_ticket;
 use crate::ticket::{
     ASK_RETAIN_MS, ASKS_KEPT, Ask, AskState, Delivery, ProjectState, Subscription, Supervision,
@@ -48,15 +48,49 @@ pub const UPDATE_THE_APP: &str = "Switchboard does not know session.prompt; upda
 /// them, anywhere in it (see [`reached_prompt`]).
 pub const ASK_HEADER: &str = "Owner message";
 
+/// The heading's second line for a sender `relays` does not list.
+const FROM_A_SESSION: &str =
+    "An orchestrating session, not the owner, asks; answer in your next response.";
+
+/// The heading's second line for a paired device `relays` lists. A label
+/// for the supervisor to read: it does not prove who sent the message,
+/// and it changes nothing about what a permission check allows.
+const RELAYED: &str = "Relayed for the owner by a session the pipeline trusts to carry the \
+     owner's word; answer in your next response.";
+
 /// What an owner-channel message is typed as: the header with its id
-/// and sender, who it is from, then the text.
+/// and sender, who it is from, then the text. `relays` is the live
+/// `[supervisor]` table's list. The sender's name is typed on one line,
+/// so a name cannot add lines of its own to the heading.
 #[must_use]
-pub fn ask_text(ask: &Ask) -> String {
+pub fn ask_text(ask: &Ask, relays: &[String]) -> String {
+    let second = if is_relay(ask, relays) {
+        RELAYED
+    } else {
+        FROM_A_SESSION
+    };
     format!(
-        "{ASK_HEADER} {} (from {}):\nAn orchestrating session, not the owner, asks; answer in \
-         your next response.\n{}",
-        ask.id, ask.by, ask.text
+        "{ASK_HEADER} {} (from {}):\n{second}\n{}",
+        ask.id,
+        ask.by.replace(breaks_line, " "),
+        ask.text
     )
+}
+
+/// Whether the message came with a paired device's id, from a name
+/// `relays` lists that would be typed as it is.
+fn is_relay(ask: &Ask, relays: &[String]) -> bool {
+    ask.device.is_some()
+        && ask
+            .by
+            .strip_prefix(BY_AGENT_PREFIX)
+            .is_some_and(|name| !name.contains(breaks_line) && relays.iter().any(|r| r == name))
+}
+
+/// A control character, or one of the two Unicode line breaks that are
+/// not control characters.
+fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// How long after it was typed a message's header is looked for in the
@@ -680,7 +714,7 @@ impl Runner {
         let (due, unparked) = match &queued {
             Some(ask) => (
                 Some(Due {
-                    text: ask_text(ask),
+                    text: ask_text(ask, &crate::supervisor::relays(&self.data, project)),
                     through: Vec::new(),
                     closes: Vec::new(),
                     parks: Vec::new(),
