@@ -1,0 +1,1 @@
+Added: a pipeline stage may set counts = false so a ticket waiting there holds no slot; a ticket moved back to agent work without a slot (a gate's rerun, a fixer at ready) now waits for a free one instead of starting over the limit.

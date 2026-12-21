@@ -901,6 +901,11 @@ pub struct Stage {
     /// not choose that lane; absent, the stage is skipped.
     #[serde(default)]
     pub without_lane: Option<WithoutLane>,
+    /// `false`: a ticket at this stage holds none of the project's
+    /// `slots`, whatever runs or is held there. An `Option`, so a
+    /// written `true` survives the round trip `unknown_keys` compares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<bool>,
 }
 
 /// What a lane's deploy runs when the ticket did not choose the lane.
@@ -1193,6 +1198,13 @@ impl Stage {
             .iter()
             .filter(|w| w.secret)
             .map(|w| w.name.as_str())
+    }
+
+    /// Whether a ticket at this stage may hold one of the project's
+    /// `slots`.
+    #[must_use]
+    pub fn counts_slot(&self) -> bool {
+        self.counts != Some(false)
     }
 
     /// The review passes a code review stage may make.
@@ -2498,6 +2510,7 @@ impl Pipeline {
         warnings.extend(p.note_warnings());
         warnings.extend(p.like_warnings());
         warnings.extend(p.gate_lane_warnings());
+        warnings.extend(p.slot_warning());
         warnings.extend(p.arg_warnings());
         Report { errors, warnings }
     }
@@ -3387,6 +3400,13 @@ impl Pipeline {
                 ))
             })
             .collect()
+    }
+
+    /// A warning when no stage counts against `slots`: the limit is then
+    /// written down and limits nothing.
+    fn slot_warning(&self) -> Option<String> {
+        (!self.stages.is_empty() && !self.stages.iter().any(Stage::counts_slot))
+            .then(|| "every stage sets counts = false, so slots limits nothing".to_owned())
     }
 
     /// Every context a stage can run in on some ticket, as `(name, lane)`:
@@ -4667,6 +4687,28 @@ waiting_on_me = 1
                 "{stages}"
             );
         }
+    }
+
+    #[test]
+    fn counts_parses_on_any_stage_and_warns_only_when_every_stage_is_outside() {
+        let marked = |value: &str| {
+            gated(&gate_stage("deploy", "\"each\"", "argv = [\"make\"]"))
+                .replace("[[stages]]\n", &format!("[[stages]]\ncounts = {value}\n"))
+        };
+        let p = Pipeline::parse(&marked("false")).unwrap();
+        assert!(p.stages.iter().all(|s| !s.counts_slot()));
+        assert_eq!(
+            check(&marked("false")).warnings,
+            ["every stage sets counts = false, so slots limits nothing"]
+        );
+        // A written default is kept, so it is not called unknown.
+        let p = Pipeline::parse(&marked("true")).unwrap();
+        assert!(p.stages.iter().all(Stage::counts_slot));
+        assert_eq!(check(&marked("true")).warnings, Vec::<String>::new());
+        // One stage inside the limit is enough.
+        let one = marked("false").replacen("counts = false\n", "", 1);
+        assert_eq!(p.stages.len(), 1 + one.matches("counts = false").count());
+        assert_eq!(check(&one).warnings, Vec::<String>::new());
     }
 
     #[test]

@@ -542,10 +542,9 @@ fn status() -> Result<()> {
     }
     for p in dispatch::serve::status(&runner)?.projects {
         say!(
-            "{}: {} of {} slots in use, {} of {} decisions waiting{}",
+            "{}: {}, {} of {} decisions waiting{}",
             p.name,
-            p.running,
-            p.slots,
+            p.slots_line(),
             p.pending,
             p.waiting_on_me,
             p.held()
@@ -572,10 +571,10 @@ fn status() -> Result<()> {
             )
         });
         let pending = t.waiting_on_you().len();
-        let holding = if let Some(why) = p.as_ref().and_then(|p| {
-            dispatch::clone::waiting_for(&runner.data, t, p)
-                .or_else(|| dispatch::services::waiting_for(t, p, &tickets))
-        }) {
+        let holding = if let Some(why) = p
+            .as_ref()
+            .and_then(|p| dispatch::serve::waiting_for(&runner.data, t, p, &tickets))
+        {
             format!(" · waiting for {why}")
         } else if t.holds.is_empty() {
             String::new()
@@ -583,8 +582,10 @@ fn status() -> Result<()> {
             let held: Vec<&str> = t.holds.iter().map(|h| h.resource.as_str()).collect();
             format!(" · holds {}", held.join(", "))
         };
+        let slot = dispatch::serve::slot_words(&runner, t, p.as_ref())
+            .map_or_else(String::new, |words| format!(" · {words}"));
         say!(
-            "{} {} {} {} · stage {stage} · {standing}{last}{holding}{}",
+            "{} {} {} {} · stage {stage} · {standing}{last}{holding}{slot}{}",
             t.id,
             t.project,
             t.source.label(),
@@ -1229,6 +1230,7 @@ fn show(args: &[&str]) -> Result<()> {
     let pipeline = runner.pipeline_of(&t).ok();
     let mut view = ticket_view(&t, pipeline.as_ref());
     view.paths = ticket_paths(&t, pipeline.as_ref());
+    view.slot_wait = dispatch::serve::slot_words(&runner, &t, pipeline.as_ref());
     if f.on("--json") {
         say!("{}", serde_json::to_string_pretty(&view)?);
         return Ok(());
@@ -1246,6 +1248,9 @@ fn show(args: &[&str]) -> Result<()> {
         say!("stages: {}", stages_line(&view));
     }
     say!("state {}", t.state.label());
+    if let Some(words) = &view.slot_wait {
+        say!("{words}");
+    }
     for (name, c) in [
         ("park command", &view.park_command),
         ("close command", &view.close_command),

@@ -9640,6 +9640,7 @@ mod dispatch_page {
                 slots: 2,
                 waiting_on_me: 2,
                 running: 0,
+                waiting_outside: 0,
                 pending: 1,
                 min_free_gb: 0,
                 free_gb: None,
@@ -9708,6 +9709,35 @@ mod dispatch_page {
         assert_eq!(core.ticket_standing(&st.tickets[0]), "investigate running");
         st.tickets[0].decisions = status(None).tickets[0].decisions.clone();
         assert_eq!(core.ticket_standing(&st.tickets[0]), "1 waiting on you");
+    }
+
+    /// A wait for a slot is said before anything else of an active
+    /// ticket's own, whether or not its last attempt is open, and a
+    /// ticket outside the limit is not held by a full project.
+    #[test]
+    fn ticket_standing_says_a_ticket_waits_for_a_slot() {
+        let (mut core, _) = loaded(vec![], vec![]);
+        let mut st = status(None);
+        st.projects[0].running = 2;
+        st.tickets[0].decisions.clear();
+        core.dispatch(AppAction::DispatchStatus(Some(st.clone())), Clock::at(2));
+        let t = &mut st.tickets[0];
+        t.slot_wait = Some("answered, waiting for a slot".into());
+        assert_eq!(core.ticket_standing(t), "answered, waiting for a slot");
+        t.attempts[0].state = "running".into();
+        assert_eq!(core.ticket_standing(t), "answered, waiting for a slot");
+        t.slot_wait = None;
+        t.attempts[0].state = "complete".into();
+        assert_eq!(core.ticket_standing(t), "held: all 2 slots in use");
+        t.outside_limit = true;
+        assert_eq!(core.ticket_standing(t), "investigate complete");
+        // The other limits hold it like any ticket.
+        st.projects[0].pending = 2;
+        core.dispatch(AppAction::DispatchStatus(Some(st.clone())), Clock::at(3));
+        assert_eq!(
+            core.ticket_standing(&st.tickets[0]),
+            "held: 2 decision(s) waiting, the limit is 2"
+        );
     }
 
     /// The table's order and narrowing are the core's: a total order

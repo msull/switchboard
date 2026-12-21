@@ -39,7 +39,7 @@ use crate::ticket::{
     DecisionKind, DecisionState, Evidence, EvidenceFile, Forgotten, GateRun, HELD_IDLE_POLLS,
     HeadMove, HeadReading, Held, LaneRecord, MergeWait, Operation, OrphanKill, ProjectState,
     PullRequestRecord, PullRequestSource, RELAUNCH, RefreshConflict, Refreshed, Released,
-    RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK, ServiceState, Settle,
+    RoundState, RunSession, SETTLE_POLLS, STOP_IDLE_POLLS, STUCK, ServiceState, Settle, SlotWait,
     SourceSnapshot, Ticket, TicketBase, TicketState, TranscriptRef, WaitUntil, held_polls_after,
 };
 
@@ -169,6 +169,35 @@ pub struct Runner {
     /// so an `[after]` command it starts is one it can poll. A CLI or the
     /// port's runner never steps, and leaves the command to the runner.
     pub(crate) stepping: bool,
+    /// The slot limit as the ticket being stepped sees it.
+    slot: SlotPass,
+}
+
+/// One ticket's pass against the project's `slots`: set by `step_one`
+/// before the step, settled into `Ticket::slot_wait` after it.
+struct SlotPass {
+    /// A slot is free. True outside `step_one`.
+    room: bool,
+    /// The stage the pass began at.
+    stage: usize,
+    /// A start was held back for want of a slot.
+    start: bool,
+    /// The contexts whose fixer or rebaser was held back.
+    remedies: BTreeSet<String>,
+    /// The contexts whose pull request was read.
+    read: BTreeSet<String>,
+}
+
+impl Default for SlotPass {
+    fn default() -> Self {
+        Self {
+            room: true,
+            stage: 0,
+            start: false,
+            remedies: BTreeSet::new(),
+            read: BTreeSet::new(),
+        }
+    }
 }
 
 /// The runner's own Switchboard record and launch token, from
@@ -378,6 +407,7 @@ impl Runner {
             last_evidence_sweep_ms: None,
             build: dispatch_control::BuildId::default(),
             stepping: false,
+            slot: SlotPass::default(),
         }
     }
 
@@ -787,6 +817,8 @@ impl Runner {
             services: Vec::new(),
             transcripts: BTreeMap::new(),
             bases,
+            slot_given_up: false,
+            slot_wait: None,
             created_ms: now_ms,
             updated_ms: now_ms,
         };
@@ -1221,9 +1253,23 @@ impl Runner {
         }
         self.recover_unanswered(t, ps, now_ms)?;
         self.fail_stranded(t, ps, now_ms)?;
+        let had_slot = ticket_costs_slot(t, Some(p));
         self.act_on_answers(t, ps, p, now_ms)?;
         if !t.active() {
             return Ok(());
+        }
+        // A ticket free to be stepped without a slot (a gate's question)
+        // may have been sent back to a stage that needs one. One that had
+        // a slot when the pass began keeps it through its answers.
+        if !had_slot && needs_slot(t, p) {
+            if self.waits_for_slot(t, p) {
+                self.slot.start = true;
+                return self.let_go_queued(t, ps, p, now_ms);
+            }
+            if t.slot_given_up && !outside_limit(t, p) && !self.stranded(t, p)? {
+                t.slot_given_up = false;
+                self.save_ticket(t, now_ms)?;
+            }
         }
         // A `waiting off` lost on the socket, or held back behind an
         // older request never answered, is sent again until it lands.
@@ -1390,6 +1436,12 @@ impl Runner {
         {
             return Ok(true);
         }
+        // A lane whose rebaser was held back for want of a slot is read
+        // again once there is one, not fetched and rebased every pass.
+        if t.slot_wait == Some(SlotWait::Start) && self.waits_for_slot(t, p) {
+            self.slot.start = true;
+            return Ok(true);
+        }
         // The tree is brought up before the lane skip rule: that rule keeps
         // deployed lane code still, and the services serve the lanes'
         // worktrees, not the tree.
@@ -1468,14 +1520,14 @@ impl Runner {
                 }
                 Some(a) => {
                     if !held_in(t, RESOLUTION, ctx) && may_rerun(t, &a) {
-                        self.start_review(t, ps, p, &shape, ctx, cwd, Some(ctx), now_ms)?;
+                        self.start_resolution(t, ps, p, &shape, &lane, now_ms)?;
                     } else if asks_again(t, &a, false) {
                         self.ask_rerun(t, ps, &a, now_ms)?;
                     }
                 }
                 None => {
                     if !held_in(t, RESOLUTION, ctx) {
-                        self.start_review(t, ps, p, &shape, ctx, cwd, Some(ctx), now_ms)?;
+                        self.start_resolution(t, ps, p, &shape, &lane, now_ms)?;
                     }
                 }
             }
@@ -1485,6 +1537,25 @@ impl Runner {
             }
         }
         Ok(holds)
+    }
+
+    /// `lane`'s resolution review started, unless the ticket must wait
+    /// for a slot: a gate-only stage is stepped without one.
+    fn start_resolution(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        shape: &Stage,
+        lane: &LaneRecord,
+        now_ms: u64,
+    ) -> Result<()> {
+        if self.waits_for_slot(t, p) {
+            self.slot.start = true;
+            return Ok(());
+        }
+        let ctx = lane.name.as_str();
+        self.start_review(t, ps, p, shape, ctx, &lane.worktree, Some(ctx), now_ms)
     }
 
     /// A lane's branch the refresh rewrote, pushed when the lane has an
@@ -1962,6 +2033,9 @@ impl Runner {
             .count();
         let rebaser = p.policy.rebaser.clone();
         match rebaser {
+            Some(_) if tried < p.policy.max_rebases as usize && self.waits_for_slot(t, p) => {
+                self.slot.start = true;
+            }
             Some(operator) if tried < p.policy.max_rebases as usize => {
                 self.start_refresh_rebaser(t, ps, p, i, &operator, &onto, now_ms)?;
             }
@@ -3414,6 +3488,7 @@ impl Runner {
         t.state_by = by;
         t.park_command = None;
         t.park_held = false;
+        t.slot_wait = None;
         Self::withdraw_open_decisions(t, false);
     }
 
@@ -5855,7 +5930,8 @@ impl Runner {
     /// The start of a PR-reading poll: where to look and the tree's
     /// head. `None` while the attempt's poll interval runs (at most one
     /// reading per `PR_POLL_MS` unless a recheck answer cleared the
-    /// clock), or once the ticket is parked because the stage names a
+    /// clock, or a slot is free for the fixer or rebaser the last reading
+    /// asked for), or once the ticket is parked because the stage names a
     /// remote no provider serves.
     fn pr_poll_target(
         &mut self,
@@ -5872,12 +5948,17 @@ impl Runner {
             cwd,
             lane,
         } = *poll;
-        if a.pr
-            .as_ref()
-            .is_some_and(|pr| pr.checked_ms != 0 && now_ms < pr.checked_ms + PR_POLL_MS)
+        let remedy_due = self.slot.room
+            && matches!(&t.slot_wait, Some(SlotWait::Remedy { stage, contexts })
+                if *stage == t.stage && contexts.contains(&a.context));
+        if !remedy_due
+            && a.pr
+                .as_ref()
+                .is_some_and(|pr| pr.checked_ms != 0 && now_ms < pr.checked_ms + PR_POLL_MS)
         {
             return Ok(None);
         }
+        self.slot.read.insert(a.context.clone());
         // A project named by `root` has no remote in the pipeline; the
         // tree's own origin is what its PRs are against.
         let origin = self.git.remote_url(cwd)?;
@@ -8470,6 +8551,9 @@ impl Runner {
     /// that runs in the lane, cloned from the lane's last finished agent
     /// so it knows the change, once per head and at most the policy's
     /// cap; otherwise, or without such an operator, it is a question.
+    /// With every slot taken nothing starts: the ticket is marked
+    /// waiting, and the pull request is read again as soon as one is
+    /// free.
     #[allow(clippy::too_many_arguments)]
     fn remedy(
         &mut self,
@@ -8511,6 +8595,10 @@ impl Runner {
                 },
                 now_ms,
             );
+        }
+        if self.waits_for_slot(t, p) {
+            self.slot.remedies.insert(a.context.clone());
+            return Ok(());
         }
         self.start_remedy(t, ps, p, a, cwd, lane, pr, remedy, now_ms)
     }
@@ -10588,7 +10676,10 @@ impl Runner {
         let mut running = 0u32;
         let mut pending = 0u32;
         for t in &tickets {
-            if ticket_costs_slot(t) {
+            // The pipeline copy can only take a ticket off the count, so
+            // it is read only for one that would be on it.
+            if ticket_costs_slot(t, None) && ticket_costs_slot(t, self.pipeline_of(t).ok().as_ref())
+            {
                 running += 1;
             }
             pending += u32::try_from(t.waiting_on_you().len()).unwrap_or(u32::MAX);
@@ -10689,13 +10780,24 @@ impl Runner {
                 return Ok(None);
             }
         };
+        let outside = outside_limit(t, &p);
+        let stranded = self.stranded(t, &p)?;
+        // A ticket enters a stage at the end of a step and cannot leave
+        // it before the next pass, so this sees every marked stage.
+        if (outside || stranded) && !t.slot_given_up {
+            t.slot_given_up = true;
+            self.save_ticket(t, now_ms)?;
+        }
+        let had_slot = ticket_costs_slot(t, Some(&p));
         let has_open = t.attempts.iter().any(Attempt::is_open);
         // Watching what runs is free, and so is a gate-only stage (a
         // lanes choice, a PR read) or closing a ticket past its last
         // stage: they launch nothing. Starting an agent takes a slot and
         // is refused while too much waits on the user. Taking a resource
         // takes a slot too, gate-only or not; a ticket that already
-        // holds one has its slot and starts the stage's agent in it.
+        // holds one has its slot and starts the stage's agent in it,
+        // unless it has given that slot up: then it owes one. At such a stage no slot is needed, and the
+        // other limits stand.
         let stage = p.stages.get(t.stage);
         let gate_only = stage.is_none_or(|s| s.kind() == StageKind::GateOnly);
         let takes_hold = stage.is_some_and(|s| {
@@ -10705,11 +10807,30 @@ impl Runner {
                     .any(|n| !t.holds.iter().any(|h| &h.resource == n))
         });
         let policy = live_policy.unwrap_or(&p.policy);
-        let may_start = has_open
-            || (gate_only && !takes_hold)
-            || ((running < policy.slots || ticket_costs_slot(t))
-                && pending < policy.waiting_on_me
-                && !self.disk_hold(policy, free_gb));
+        let room = running < policy.slots;
+        let owes = t.slot_given_up && !outside && !t.holds.is_empty() && needs_slot(t, &p);
+        let free_entry = has_open || (gate_only && !takes_hold && !owes);
+        // The disk is read last, and only for a ticket it could hold: a
+        // hold is logged when it begins.
+        let within = (!free_entry || t.slot_given_up)
+            && pending < policy.waiting_on_me
+            && !self.disk_hold(policy, free_gb);
+        let may_start = free_entry || ((outside || room || had_slot) && within);
+        // Given a slot, what it holds counts again. An open attempt that
+        // counts has its slot already.
+        if t.slot_given_up
+            && !outside
+            && !stranded
+            && ((room && within && needs_slot(t, &p)) || t.attempts.iter().any(costs_slot))
+        {
+            t.slot_given_up = false;
+            self.save_ticket(t, now_ms)?;
+        }
+        self.slot = SlotPass {
+            room,
+            stage: t.stage,
+            ..SlotPass::default()
+        };
         if !may_start {
             // A clone running off the pass is taken up, and the next one
             // started, without a slot: nothing else would poll it.
@@ -10724,7 +10845,7 @@ impl Runner {
             }
             // Letting go of what the ticket has left behind starts
             // nothing, so it does not wait for a slot either.
-            if let Err(e) = self.release_left(t, ps, &p, now_ms) {
+            if let Err(e) = self.let_go_queued(t, ps, &p, now_ms) {
                 log_step_error(&t.id, &e);
             }
             // Asking launches nothing, so a resumed ticket's
@@ -10736,21 +10857,79 @@ impl Runner {
                     0
                 }
             };
+            let queued = !outside
+                && !room
+                && !ticket_costs_slot(t, Some(&p))
+                && t.pending_decisions().is_empty();
+            self.settle_slot_wait(t, queued, now_ms)?;
             return Ok(Some(Stepped {
                 took_slot: false,
                 asked,
             }));
         }
-        let had_slot = ticket_costs_slot(t);
         match self.step(t, ps, &p, now_ms) {
             Ok(()) => self.health.borrow_mut().stepped(&t.id),
             Err(e) => log_step_error(&t.id, &e),
         }
-        let took_slot = !had_slot && ticket_costs_slot(t);
+        self.settle_slot_wait(t, false, now_ms)?;
+        let took_slot = !had_slot && ticket_costs_slot(t, Some(&p));
         Ok(Some(Stepped {
             took_slot,
             asked: 0,
         }))
+    }
+
+    /// Whether a ticket with nothing running holds a resource while it
+    /// waits for one whose holder owes a slot. Keeping its own, each
+    /// would wait for the other. The other tickets are read only for one
+    /// that holds something.
+    fn stranded(&self, t: &Ticket, p: &Pipeline) -> Result<bool> {
+        Ok(!outside_limit(t, p)
+            && !t.holds.is_empty()
+            && needs_slot(t, p)
+            && !t.attempts.iter().any(costs_slot)
+            && crate::services::waits_on_slotless(t, p, &self.tickets()?))
+    }
+
+    /// Nothing may start for this ticket until a slot is free. Asked
+    /// where something is about to be launched, before anything of the
+    /// launch is written, so the next pass tries again.
+    fn waits_for_slot(&self, t: &Ticket, p: &Pipeline) -> bool {
+        !self.slot.room && !outside_limit(t, p) && !ticket_costs_slot(t, Some(p))
+    }
+
+    /// The ticket's wait mark brought to what this pass found, and saved
+    /// only when it changed. `queued`: the ticket could not be stepped
+    /// for want of a slot. A held-back fixer or rebaser stays marked
+    /// until its own context's pull request is read again, so one lane's
+    /// reading does not drop another's wait.
+    fn settle_slot_wait(&mut self, t: &mut Ticket, queued: bool, now_ms: u64) -> Result<()> {
+        let pass = std::mem::take(&mut self.slot);
+        let mut contexts = match &t.slot_wait {
+            Some(SlotWait::Remedy { stage, contexts }) if *stage == t.stage => contexts.clone(),
+            _ => BTreeSet::new(),
+        };
+        contexts.retain(|c| !pass.read.contains(c));
+        if pass.stage == t.stage {
+            contexts.extend(pass.remedies);
+        }
+        let mark = if !t.active() {
+            None
+        } else if queued {
+            Some(SlotWait::Start)
+        } else if !contexts.is_empty() {
+            Some(SlotWait::Remedy {
+                stage: t.stage,
+                contexts,
+            })
+        } else {
+            pass.start.then_some(SlotWait::Start)
+        };
+        if t.slot_wait != mark {
+            t.slot_wait = mark;
+            self.save_ticket(t, now_ms)?;
+        }
+        Ok(())
     }
 
     /// Every project with a state file.
@@ -11446,11 +11625,33 @@ pub(crate) fn costs_slot(a: &Attempt) -> bool {
     a.is_open() && a.kind != AttemptKind::GateOnly
 }
 
-/// Whether a ticket counts against the policy's `slots`: active, with a
-/// running attempt or a resource held.
+/// Whether a ticket counts against the policy's `slots`: active, not at
+/// a stage outside the limit, with a running attempt or a resource held
+/// in a slot it was given. `p` is the ticket's pipeline copy; one that
+/// cannot be read marks no stage.
 #[must_use]
-pub fn ticket_costs_slot(t: &Ticket) -> bool {
-    t.active() && (t.attempts.iter().any(costs_slot) || !t.holds.is_empty())
+pub fn ticket_costs_slot(t: &Ticket, p: Option<&Pipeline>) -> bool {
+    t.active()
+        && !p.is_some_and(|p| outside_limit(t, p))
+        && (t.attempts.iter().any(costs_slot) || (!t.holds.is_empty() && !t.slot_given_up))
+}
+
+/// Whether the ticket stands at a `counts = false` stage that runs for
+/// it: whatever is open or held there, it takes no slot.
+#[must_use]
+pub fn outside_limit(t: &Ticket, p: &Pipeline) -> bool {
+    p.stages
+        .get(t.stage)
+        .is_some_and(|s| !s.counts_slot() && !Runner::skipped(t, s))
+}
+
+/// Whether the ticket's current stage starts something or holds a
+/// resource, so a ticket there needs a slot unless the stage is outside
+/// the limit. A stage skipped for the ticket, or none, needs nothing.
+fn needs_slot(t: &Ticket, p: &Pipeline) -> bool {
+    p.stages.get(t.stage).is_some_and(|s| {
+        !Runner::skipped(t, s) && (s.kind() != StageKind::GateOnly || !s.needs.is_empty())
+    })
 }
 
 /// A lane a close removes on its own: one not removed yet with a
@@ -16025,6 +16226,8 @@ network = "deny"
             services: Vec::new(),
             transcripts: BTreeMap::new(),
             bases: BTreeMap::new(),
+            slot_given_up: false,
+            slot_wait: None,
             created_ms: 0,
             updated_ms: 0,
         };
@@ -16184,6 +16387,8 @@ gate = { kind = "human", decision = "inspect" }
             services: Vec::new(),
             transcripts: BTreeMap::new(),
             bases: BTreeMap::new(),
+            slot_given_up: false,
+            slot_wait: None,
             created_ms: 0,
             updated_ms: 0,
         }
@@ -16681,6 +16886,8 @@ gate = { kind = "human", decision = "each" }
             services: vec![],
             transcripts: BTreeMap::new(),
             bases: BTreeMap::new(),
+            slot_given_up: false,
+            slot_wait: None,
             created_ms: 0,
             updated_ms: 0,
         }

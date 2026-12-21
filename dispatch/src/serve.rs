@@ -251,7 +251,11 @@ impl Handler {
     }
 
     fn view(&self, t: &Ticket) -> TicketView {
-        ticket_view(t, self.runner.pipeline_of(t).ok().as_ref())
+        let p = self.runner.pipeline_of(t).ok();
+        TicketView {
+            slot_wait: slot_words(&self.runner, t, p.as_ref()),
+            ..ticket_view(t, p.as_ref())
+        }
     }
 }
 
@@ -600,47 +604,26 @@ fn round_views(t: &Ticket, a: &crate::ticket::Attempt) -> Vec<dispatch_control::
 /// Every project's queue and every ticket.
 pub fn status(runner: &Runner) -> Result<Status> {
     let records = runner.tickets()?;
+    let copies: Vec<Option<Pipeline>> =
+        records.iter().map(|t| runner.pipeline_of(t).ok()).collect();
     let mut projects = Vec::new();
     for name in runner.projects()? {
         let ps = runner.load_project(&name)?;
-        // The limits come from the project's current pipeline file; the
-        // counts are the scheduler's: an active ticket with an open
-        // attempt holds a slot, and every pending decision counts.
-        let live = fs::read_to_string(runner.data.pipeline(&name))
-            .ok()
-            .and_then(|text| Pipeline::parse(&text).ok());
-        let supervisor = live
-            .as_ref()
-            .and_then(|p| p.supervisor.as_ref())
-            .map(|table| supervisor_view(&name, &ps.supervisor, table));
-        let policy = live.map(|p| p.policy).unwrap_or_default();
-        let mine = records.iter().filter(|t| t.project == name);
-        let running = mine
-            .clone()
-            .filter(|t| crate::scheduler::ticket_costs_slot(t))
-            .count();
-        let pending = mine.map(|t| t.waiting_on_you().len()).sum::<usize>();
-        projects.push(ProjectView {
-            name,
-            queue: ps.queue,
-            slots: policy.slots,
-            waiting_on_me: policy.waiting_on_me,
-            running: u32::try_from(running).unwrap_or(u32::MAX),
-            pending: u32::try_from(pending).unwrap_or(u32::MAX),
-            min_free_gb: policy.min_free_gb,
-            free_gb: runner.free_gb(),
-            supervisor,
-        });
+        let mine = records
+            .iter()
+            .zip(&copies)
+            .map(|(t, p)| (t, p.as_ref()))
+            .filter(|(t, _)| t.project == name);
+        projects.push(project_view(runner, &ps, mine));
     }
     let mut tickets = Vec::new();
-    for t in &records {
-        let p = runner.pipeline_of(t).ok();
+    for (t, p) in records.iter().zip(&copies) {
         let mut view = ticket_view(t, p.as_ref());
-        // The cut comes before any stage, so a clone is named first.
-        view.waiting_for = p.as_ref().and_then(|p| {
-            crate::clone::waiting_for(&runner.data, t, p)
-                .or_else(|| crate::services::waiting_for(t, p, &records))
-        });
+        view.waiting_for = p
+            .as_ref()
+            .and_then(|p| waiting_for(&runner.data, t, p, &records));
+        // `slot_words`, without reading every ticket a second time.
+        view.slot_wait = slot_clause(t).filter(|_| view.waiting_for.is_none());
         tickets.push(view);
     }
     tickets.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
@@ -651,6 +634,87 @@ pub fn status(runner: &Runner) -> Result<Status> {
         tickets,
         runner: runner.build.clone(),
     })
+}
+
+/// A project against its limits. `mine` is its tickets, each with its
+/// pipeline copy when that can be read. The limits come from the
+/// project's live pipeline file; the counts are the scheduler's.
+pub fn project_view<'a>(
+    runner: &Runner,
+    ps: &crate::ticket::ProjectState,
+    mine: impl Iterator<Item = (&'a Ticket, Option<&'a Pipeline>)>,
+) -> ProjectView {
+    let live = fs::read_to_string(runner.data.pipeline(&ps.name))
+        .ok()
+        .and_then(|text| Pipeline::parse(&text).ok());
+    let supervisor = live
+        .as_ref()
+        .and_then(|p| p.supervisor.as_ref())
+        .map(|table| supervisor_view(&ps.name, &ps.supervisor, table));
+    let policy = live.map(|p| p.policy).unwrap_or_default();
+    let (mut running, mut outside, mut pending) = (0u32, 0u32, 0usize);
+    for (t, p) in mine {
+        running += u32::from(crate::scheduler::ticket_costs_slot(t, p));
+        outside +=
+            u32::from(t.active() && p.is_some_and(|p| crate::scheduler::outside_limit(t, p)));
+        pending += t.waiting_on_you().len();
+    }
+    ProjectView {
+        name: ps.name.clone(),
+        queue: ps.queue.clone(),
+        slots: policy.slots,
+        waiting_on_me: policy.waiting_on_me,
+        running,
+        waiting_outside: outside,
+        pending: u32::try_from(pending).unwrap_or(u32::MAX),
+        min_free_gb: policy.min_free_gb,
+        free_gb: runner.free_gb(),
+        supervisor,
+    }
+}
+
+/// What an active ticket waits for besides a slot: a repository's first
+/// clone, named first since the cut comes before any stage, or a
+/// resource and who holds it. `all` is every ticket on disk.
+#[must_use]
+pub fn waiting_for(data: &DataDir, t: &Ticket, p: &Pipeline, all: &[Ticket]) -> Option<String> {
+    crate::clone::waiting_for(data, t, p).or_else(|| crate::services::waiting_for(t, p, all))
+}
+
+/// `slot_clause`, unless the ticket waits for a clone or a resource,
+/// which is named instead. The other tickets are read only for one
+/// marked as waiting.
+#[must_use]
+pub fn slot_words(runner: &Runner, t: &Ticket, p: Option<&Pipeline>) -> Option<String> {
+    let words = slot_clause(t)?;
+    let all = runner.tickets().unwrap_or_default();
+    p.and_then(|p| waiting_for(&runner.data, t, p, &all))
+        .is_none()
+        .then_some(words)
+}
+
+/// That the ticket waits for a slot: `waiting for a slot`, with
+/// `answered, ` before it when someone's answer is newer than every
+/// attempt that took one, so an answer that seems to do nothing says
+/// why. A gate-only attempt does not hide the answer: `lanes` and a
+/// deploy's gate write one after it. `None` while a question is open.
+fn slot_clause(t: &Ticket) -> Option<String> {
+    if !t.active() || t.slot_wait.is_none() || !t.pending_decisions().is_empty() {
+        return None;
+    }
+    let last_start = t
+        .attempts
+        .iter()
+        .filter(|a| a.kind != AttemptKind::GateOnly)
+        .map(|a| a.started_ms)
+        .max()
+        .unwrap_or(0);
+    let answered = t.decisions.iter().any(|d| {
+        matches!(&d.state, DecisionState::Answered { answer, by, at_ms, .. }
+            if by != crate::scheduler::BY_DISPATCH && answer != "park" && *at_ms >= last_start)
+    });
+    let answered = if answered { "answered, " } else { "" };
+    Some(format!("{answered}waiting for a slot"))
 }
 
 /// A project's supervisor as the page shows it.
@@ -981,6 +1045,9 @@ pub fn ticket_view(t: &Ticket, p: Option<&Pipeline>) -> TicketView {
         holds: t.holds.iter().map(|h| h.resource.clone()).collect(),
         // Filled by `status`, which reads every ticket.
         waiting_for: None,
+        outside_limit: t.active() && p.is_some_and(|p| crate::scheduler::outside_limit(t, p)),
+        // Filled by whoever has the other tickets: `slot_words`.
+        slot_wait: None,
         services: service_views(t),
         created_ms: t.created_ms,
         updated_ms: t.updated_ms,
@@ -1948,9 +2015,9 @@ slots = 1
         let b = crate::brief::build(&h.runner, "P", "dispatch decide", 5_000).unwrap();
         let handoff = h.runner.data.supervisor_dir("P").join("handoff.md");
         assert_eq!(b.events.len(), 1);
-        // What `dispatch brief` printed before it was built as a view.
         let want = format!(
-            "supervisor: none (no [supervisor] table in pipelines/P.toml)\n{}\n\n\
+            "supervisor: none (no [supervisor] table in pipelines/P.toml)\n{}\n\
+             0 of 1 slots in use\n\n\
              tickets:\n  {id} #7 Seven · stage investigate · active\n\n\
              waiting on you:\n  nothing\n\n\
              last events:\n  {}\n  follow from seq 1\n\n\

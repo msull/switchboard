@@ -1027,9 +1027,9 @@ impl AppCore {
     }
 
     /// `investigate running`, `parked: <reason>`, `2 waiting on you`, an
-    /// agent at a prompt of its own, or why a ticket with nothing open
-    /// is not moving: a resource another ticket holds, or its project at
-    /// a limit.
+    /// agent at a prompt of its own, that it waits for a slot, or why a
+    /// ticket with nothing open is not moving: a resource another ticket
+    /// holds, or its project at a limit.
     #[must_use]
     pub fn ticket_standing(&self, t: &TicketView) -> String {
         let waiting = t.decisions.iter().filter(|d| d.state == "pending").count();
@@ -1044,6 +1044,11 @@ impl AppCore {
         }
         match t.state.as_str() {
             "active" => {
+                // Ahead of the last attempt: a gate whose fixer waits has
+                // its own attempt open.
+                if let Some(words) = &t.slot_wait {
+                    return words.clone();
+                }
                 // A resource another ticket holds stops this one before
                 // any limit of its project does.
                 if let Some(what) = t.waiting_for.as_ref().filter(|_| !last_attempt_open(t)) {
@@ -1057,7 +1062,13 @@ impl AppCore {
                         .projects
                         .iter()
                         .find(|p| p.name == t.project)
-                        .and_then(crate::ports::dispatch::ProjectView::held)
+                        .and_then(|p| {
+                            if t.outside_limit {
+                                p.held_outside_slots()
+                            } else {
+                                p.held()
+                            }
+                        })
                 };
                 match (held, t.attempts.last()) {
                     (Some(why), _) => format!("held: {why}"),

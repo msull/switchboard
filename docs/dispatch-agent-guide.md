@@ -131,7 +131,9 @@ Rules the command enforces, so you do not have to check first:
   tickets start.
 
 Before taking, check the project's load with `dispatch status`: each
-project line shows slots in use and decisions waiting. A project with
+project line shows slots in use and decisions waiting. `2 of 2 slots
+in use, 3 waiting outside the limit` means three more tickets stand at
+stages the pipeline does not count; they hold up nobody. A project with
 all slots busy still accepts the take; the ticket simply waits. A
 project at its decision limit (five waiting) starts nothing new until
 the owner answers something, so a take then is not wrong, just slow.
@@ -167,7 +169,11 @@ decisions waiting, and whether anything is holding new starts), then
 one line per ticket. Each ticket line reads: id, project, source,
 title, current stage, state (`active`, `parked: <why>`,
 `closed: <why>`), the latest attempt and whether a decision is
-pending. The source is `#12` for an issue ticket and `pr <lane>/<n>`
+pending. `waiting for a slot` after the state means the ticket has work
+to start and every slot is taken; `answered, waiting for a slot` means
+the owner's answer was taken up and nothing more is needed from them.
+`dispatch brief` says the same on its ticket lines, and has the
+project's slots under the build line. The source is `#12` for an issue ticket and `pr <lane>/<n>`
 for a pull-request ticket (two lanes joined with `+`), as `take`
 spells them, so an issue and a PR with the same number never read
 alike. Grep by ticket id when reporting on one item; the output may
