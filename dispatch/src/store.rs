@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 44;
+pub const RECORD_VERSION: u32 = 45;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -718,6 +718,12 @@ pub fn migrate(mut value: Value) -> Value {
         // build that would drop them must refuse the record, or a ticket
         // carrying a resource off a `counts = false` stage would read as
         // having a slot it was never given.
+        //
+        // 44 to 45: an attempt's evidence gains `pictured`, empty from its
+        // serde default: what an older record's pictures show is unknown.
+        // Nothing is transformed. A build that would drop it must refuse
+        // the record, or a try question would say nothing of pictures
+        // that show the content being tried.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -1549,6 +1555,43 @@ mod tests {
         let written: Value = read_json(&path).unwrap();
         assert_eq!(written["attempts"][0]["evidence"]["name"], "evidence");
         assert_eq!(written["close"]["closed_ms"], 5_000);
+        assert_eq!(read_ticket(&path).unwrap(), t);
+    }
+
+    #[test]
+    fn a_version_forty_four_record_migrates_with_nothing_pictured() {
+        let attempt = r#"{"stage": "try", "n": 1, "context": "root", "kind": "agent", "state": "running", "project": null, "session": "s-1", "run": null, "artifacts": {}, "settle": {}, "stop_at_ms": null, "head": null, "evidence": {"name": "evidence", "dir": "/x/evidence", "files": [{"rel": "home.png", "bytes": 3, "modified_ms": 1000}], "over_cap": [], "swept": null}, "started_ms": 1000, "ended_ms": null}"#;
+        let text = TICKET_V0
+            .replacen('{', "{\n  \"version\": 44,", 1)
+            .replacen(
+                r#""attempts": [],"#,
+                &format!(r#""attempts": [{attempt}],"#),
+                1,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, text).unwrap();
+        let mut t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        let ev = t.attempts[0].evidence.as_mut().unwrap();
+        assert_eq!(ev.files[0].rel, "home.png");
+        assert!(ev.pictured.is_empty());
+        ev.pictured.insert(
+            "r1".into(),
+            crate::ticket::Pictured {
+                tree: "t1".into(),
+                base: None,
+                head: "h1".into(),
+                files: Vec::new(),
+            },
+        );
+        write_ticket(&path, &t).unwrap();
+        let written: Value = read_json(&path).unwrap();
+        assert_eq!(written["version"], RECORD_VERSION);
+        assert_eq!(
+            written["attempts"][0]["evidence"]["pictured"]["r1"]["tree"],
+            "t1"
+        );
         assert_eq!(read_ticket(&path).unwrap(), t);
     }
 

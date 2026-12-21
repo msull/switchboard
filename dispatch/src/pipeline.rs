@@ -1842,8 +1842,10 @@ impl Pipeline {
         Ok(())
     }
 
-    /// What a stage may write: a gate-only stage writes only through a
-    /// command it runs itself, in one context, never its own `checks`;
+    /// What a stage may write: a gate-only stage writes files only through
+    /// a command it runs itself, in one context, never its own `checks`,
+    /// and a human gate other than `lanes` keeps an evidence directory
+    /// alone, in any context, since no stage reads one;
     /// no stage writes `commit`, which `inputs.<stage>.commit` already
     /// means; and a secret is written by a gate-only command, under a
     /// name Dispatch never reads, in a stage that holds a resource whose
@@ -1860,7 +1862,11 @@ impl Pipeline {
         if stage.write_names().any(|w| w == "commit") {
             bail!("stage {name:?} writes \"commit\", which inputs.{name}.commit already names");
         }
-        if stage.kind() == StageKind::GateOnly && !stage.writes.is_empty() {
+        let keeps_at_a_gate = matches!(
+            &stage.gate,
+            Some(Gate::Human { decision, .. }) if decision != "lanes"
+        ) && stage.writes.iter().all(|w| w.dir);
+        if stage.kind() == StageKind::GateOnly && !stage.writes.is_empty() && !keeps_at_a_gate {
             let runs = matches!(
                 &stage.gate,
                 Some(Gate::Command {
@@ -1872,7 +1878,7 @@ impl Pipeline {
             );
             if !runs {
                 bail!(
-                    "stage {name:?}: a gate-only stage writes only with a command gate of its own (argv or per_lane, not like)"
+                    "stage {name:?}: a gate-only stage writes only with a command gate of its own (argv or per_lane, not like), or keeps an evidence directory alone at a human gate other than lanes"
                 );
             }
             if stage.write_names().any(|w| w == "checks") {
@@ -1917,9 +1923,9 @@ impl Pipeline {
             bail!("stage {name:?} keeps more than one evidence directory");
         }
         let ev = &dir.name;
-        if !matches!(stage.kind(), StageKind::Agent | StageKind::GateOnly) {
+        if stage.kind() == StageKind::Workflow {
             bail!(
-                "stage {name:?}: evidence directory {ev:?}: only an agent stage or a gate-only command keeps one"
+                "stage {name:?}: evidence directory {ev:?}: only an agent stage, a code review, a gate-only command or a human gate keeps one"
             );
         }
         if dir.secret {
@@ -2524,13 +2530,19 @@ impl Pipeline {
 
     /// A code review stage: reviewers that exist, once each; an
     /// implementer that is Claude Code (its Stop is the one completion
-    /// signal); a cap of at least one; the branch as its only subject;
+    /// signal); a cap of at least one; the branch as its only subject; no
+    /// file of its own to write, though its fix passes may keep evidence;
     /// its own command gate; none of an agent or workflow stage's
     /// fields; and a project with branches to review.
     fn validate_review_stage(&self, stage: &Stage) -> Result<()> {
         let name = &stage.name;
-        if stage.operator.is_some() || stage.review.is_some() || !stage.writes.is_empty() {
-            bail!("stage {name:?}: reviewers go with no operator, review or writes");
+        if stage.operator.is_some()
+            || stage.review.is_some()
+            || stage.write_names().next().is_some()
+        {
+            bail!(
+                "stage {name:?}: reviewers go with no operator, review or writes, except an evidence directory"
+            );
         }
         let mut seen = std::collections::BTreeSet::new();
         for r in &stage.reviewers {
@@ -3511,7 +3523,10 @@ impl Pipeline {
             .map(|f| (*f).to_owned())
             .collect();
         for s in &self.stages {
-            known.extend(s.writes.iter().map(|w| w.name.clone()));
+            // A gate's or a fix pass's directory is no launch's field.
+            let agent = s.kind() == StageKind::Agent;
+            let filled = s.writes.iter().filter(|w| agent || !w.dir);
+            known.extend(filled.map(|w| w.name.clone()));
             for name in produced(s) {
                 known.insert(format!("inputs.{name}"));
                 known.insert(format!("inputs.{}.{name}", s.name));
@@ -5127,6 +5142,10 @@ ports = [3100, 3199]
                 "merge"
             ]
         );
+        for name in ["implement", "review-code", "try"] {
+            let stage = p.stages.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(stage.evidence_dir(), Some("evidence"), "{name}");
+        }
     }
 
     /// The example under `pipelines/examples/` is copied to other machines
@@ -5425,6 +5444,49 @@ ports = [3100, 3199]
         let text = secret_half().replace("\"seed\"]", "\"seed\", { name = \"logs\", dir = true }]");
         let p = Pipeline::parse(&text).unwrap();
         assert_eq!(p.stages[3].evidence_dir(), Some("logs"));
+    }
+
+    /// A per-lane human gate and a code review, each with `writes`.
+    fn gate_and_review(gate: &str, review: &str) -> Result<Pipeline> {
+        let text = include_str!("../../pipelines/Switchboard.toml");
+        let edit = |text: &str, stage: &str, writes: &str| {
+            let at = text.find(&format!("name = \"{stage}\"")).unwrap();
+            let line = at + text[at..].find("\nwrites = ").unwrap() + 1;
+            let end = line + text[line..].find('\n').unwrap();
+            format!("{}{writes}{}", &text[..line], &text[end..])
+        };
+        Pipeline::parse(&edit(&edit(text, "try", gate), "review-code", review))
+    }
+
+    #[test]
+    fn a_human_gate_and_a_code_review_keep_an_evidence_directory_and_no_file() {
+        let dir = "writes = [{ name = \"evidence\", dir = true }]";
+        let both = "writes = [\"notes\", { name = \"evidence\", dir = true }]";
+        let p = gate_and_review(dir, dir).unwrap();
+        for name in ["review-code", "try"] {
+            let stage = p.stages.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(stage.evidence_dir(), Some("evidence"), "{name}");
+            assert!(stage.runs_per_lane(), "{name}");
+        }
+        let refused = |gate: &str, review: &str, want: &str| {
+            let e = gate_and_review(gate, review).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        };
+        refused(both, dir, "keeps an evidence directory alone");
+        refused(dir, both, "except an evidence directory");
+        // The `lanes` gate asks its own question, and an external gate has
+        // nobody at it.
+        let text = include_str!("../../pipelines/Switchboard.toml");
+        for gate in [
+            "gate = { kind = \"human\", decision = \"lanes\" }",
+            "gate = { kind = \"external\", check = \"pr-checks\" }",
+        ] {
+            assert!(text.contains(gate), "{gate}");
+            let e = Pipeline::parse(&text.replacen(gate, &format!("{dir}\n{gate}"), 1))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("keeps an evidence directory alone"), "{e}");
+        }
     }
 
     #[test]

@@ -496,6 +496,9 @@ Version 43 adds a ticket's `park_command` and `park_held` and its close
 progress's `command`, the runs of the pipeline's `[after]` commands;
 they are absent in older records, which ran none. A build that would
 drop them refuses the record, or it would start a command again.
+Version 45 adds `pictured` to an attempt's `evidence`, the content its
+pictures show; it is empty in older records, whose pictures' content is
+unknown.
 
 A runner cannot read a record that a newer build wrote at a higher
 record version, and one record it cannot read takes its whole `status`
@@ -1339,17 +1342,19 @@ semantics". A workflow stage names the artifact it reviews with
 stage may write only with a command gate of its own (`argv` or
 `per_lane`; not `like`, since the command has to write this stage's
 files, not the named stage's): the command must leave each file at the
-path it is given, or its exit 0 fails the attempt and asks `rerun`. Validation refuses: `checks` in a
-gate-only stage's `writes` (it is the command's own log); `writes` on a
-gate-only stage that runs per lane (`each`, or `lanes` naming more than
-one), since a reader takes the stage's newest artifact whichever lane
-wrote it; `commit` as a
-name anywhere (`{inputs.<stage>.commit}` already means the head); two
-names in the pipeline that make the same variable name (`a-b` and
-`a_b` are both `A_B`); and `secret = true` on any stage but a gate-only
-one, on `plan`, `notes`, `summary` or `checks` (which Dispatch reads
-itself), on a stage whose `needs` names no `[[resources]]` entry, or on
-an artifact a later review stage names as its `subject`.
+path it is given, or its exit 0 fails the attempt and asks `rerun`. The
+one exception is an evidence directory alone at a human gate other than
+`lanes`: it needs no command and may run per lane. Validation refuses:
+`checks` in a gate-only stage's `writes` (it is the command's own log);
+`writes` on a gate-only stage that runs per lane (`each`, or `lanes`
+naming more than one), since a reader takes the stage's newest artifact
+whichever lane wrote it; `commit` as a name anywhere
+(`{inputs.<stage>.commit}` already means the head); two names in the
+pipeline that make the same variable name (`a-b` and `a_b` are both
+`A_B`); and `secret = true` on any stage but a gate-only one, on `plan`,
+`notes`, `summary` or `checks` (which Dispatch reads itself), on a stage
+whose `needs` names no `[[resources]]` entry, or on an artifact a later
+review stage names as its `subject`.
 
 A command gate runs with `DISPATCH_TICKET`, `DISPATCH_LANE` and
 `DISPATCH_BRANCH` (in a lane context), `DISPATCH_STAGE`,
@@ -1500,8 +1505,9 @@ A runner older than these keys ignores them and names the branch
 ### Evidence directories
 
 `{ name = "evidence", dir = true }` in `writes` gives an agent stage,
-or a gate-only command stage, one directory for files it produced
-beside its artifacts (screenshots, logs). Dispatch makes
+a gate-only command stage, a code review stage or a human gate other
+than `lanes`, one directory for files it produced beside its artifacts
+(screenshots, logs). Dispatch makes
 `tickets/<id>/<stage>/<n>/<context>/<name>/`, mode 0700, before the
 launch. An agent is told its path as `{<name>}` in the prompt and as
 `DISPATCH_WRITES_<NAME>` in its session, which Switchboard keeps on
@@ -1521,13 +1527,27 @@ skips links, FIFOs, sockets and devices. A file over
 `evidence_attempt_mb`, stays on disk but goes to `evidence.over_cap`,
 with a warning in the runner's log. The listing is what the ticket
 page, `show`, `report` and `dispatch evidence <ticket> [<stage>]`
-read; nothing reads the directory again. The `tried` question names
+read; no reader walks the directory. The `tried` question names
 the count beside the notes it came with (`· evidence: 3 files`).
+
+A human gate's directory is listed on every pass while its attempt is
+open, whatever stage the ticket stands at, and saved only when the
+listing changed; any attempt but a gate-only command's is also listed as
+it fails or is cancelled. A code review's fix pass writes to
+`<name>/r<n>/`, listed on the review attempt when the pass is fixed, and
+a rebaser or CI fixer gets a directory when the code review stage
+declares one. `evidence.pictured` records, for each of those that kept a
+picture (key `""` for a whole attempt, `r<n>` for a fix pass), the tree,
+base and head it was taken at, which the human gate's question compares
+with the content being tried, and the pictures' sizes and times, by which
+a retake is told ("Evidence at a human gate" in
+`docs/design.md`).
 
 Validation refuses two evidence directories on one stage, one that is
 also `secret`, one named `commit`, `plan`, `notes`, `summary` or
 `checks`, one on a stage whose operator is `codex` (its sandbox writes
-only inside its cwd) or on a workflow or code review stage, one whose
+only inside its cwd) or on a workflow stage or the `lanes` gate, one
+beside a file artifact on a human gate or a code review stage, one whose
 variable name is a file artifact's, and any template that names it as
 `{inputs.<name>}` or `{inputs.<stage>.<name>}`.
 
@@ -2593,13 +2613,14 @@ group no record names, which for a command reviewer is failed "lost"
 with nothing killed.
 
 **Validation** refuses: an unknown or repeated reviewer, a command
-reviewer with no `argv`, a missing implementer or one that is not
-Claude Code, `cap = 0`, a subject other than `branch`, no command
-gate, `operator`, `review` or `writes` beside `reviewers`, a project
-without branches, a command operator anywhere but as a reviewer, and
-a `like` that names no earlier stage with a command gate of its own,
-and `commits` on a stage without reviewers, or other than `keep` in a
-pull-request pipeline (an unknown value is a parse error).
+reviewer with no `argv`, a missing implementer or one that is not Claude
+Code, `cap = 0`, a subject other than `branch`, no command gate,
+`operator`, `review` or `writes` beside `reviewers` (an evidence
+directory excepted), a project without branches, a command operator
+anywhere but as a reviewer, and a `like` that names no earlier stage
+with a command gate of its own, and `commits` on a stage without
+reviewers, or other than `keep` in a pull-request pipeline (an unknown
+value is a parse error).
 
 **Templates.** `review_prompt` takes `{base}`, `{head}`, `{worktree}`,
 `{feedback}`, `{no_feedback}`, `{plan}`, `{branch}` and the `{issue.*}`
@@ -3737,24 +3758,24 @@ itself.
 
 **The actor.** `dispatch` reads `SWITCHBOARD_RECORD_ID`, which the
 supervisor's pane sets and its Bash tool inherits. When it names a
-project's current or past supervisor, the command is that
-supervisor's: it may read anything, `take` and `queue` on its own
-project, and `decide`, `park`, `resume --no-rerun` and `close` on its
+project's current or past supervisor, the command is that supervisor's:
+it may read anything, `take` and `queue` on its own project, and
+`decide`, `park`, `resume --no-rerun`, `close` and `evidence add` on its
 own project's tickets, but not `close --allow-untracked`; a plain
 `resume`, which reruns what the park cancelled, needs `rerun` in
-`decides`. `run`, `restart` and `runner` (each
-unless `may` lists it), `worktrees` with a path or `--migrate`, `supervisor --fresh`, `--resume` and
-`--kill`, any verb not on the list, and any other project are refused
-with exit 1. A `decide` on a name outside `decides` saves a refusal on
-the decision and logs a `refused` event; the decision still waits on
-the owner. The refusal names the owner's two routes: the decision's
-buttons on the ticket page, or `dispatch decide` from any shell but a
-supervisor's pane, a Switchboard shell session included. A command typed
-in the supervisor's pane, the owner's own `!` line included, inherits
-`SWITCHBOARD_RECORD_ID` and is the supervisor's. No flag or variable
-makes it count as the owner. What a supervisor does is stamped
-`supervisor`: the answer's `by`, `state_by`, `taken_by`, and the events'
-`actor`.
+`decides`. `run`, `restart` and `runner` (each unless `may` lists it),
+`worktrees` with a path or `--migrate`, `supervisor --fresh`, `--resume`
+and `--kill`, any verb not on the list, and any other project are
+refused with exit 1. A `decide` on a name outside `decides` saves a
+refusal on the decision and logs a `refused` event; the decision still
+waits on the owner. The refusal names the owner's two routes: the
+decision's buttons on the ticket page, or `dispatch decide` from any
+shell but a supervisor's pane, a Switchboard shell session included. A
+command typed in the supervisor's pane, the owner's own `!` line
+included, inherits `SWITCHBOARD_RECORD_ID` and is the supervisor's. No
+flag or variable makes it count as the owner. What a supervisor does is
+stamped `supervisor`: the answer's `by`, `state_by`, `taken_by`, and the
+events' `actor`.
 
 **Subscriptions.** A supervisor does not watch: `dispatch subscribe
 <ticket> [--since <seq>]` puts the ticket on the project's record

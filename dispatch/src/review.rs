@@ -15,14 +15,15 @@ use switchboard_control::{self as wire, Body, Reply};
 
 use crate::events::{names_list, short};
 use crate::history::{self, Commits};
+use crate::pictures::pass_flags;
 use crate::pipeline::{Gate, OperatorKind, Pipeline, Stage, env_sets};
 use crate::scheduler::{
     Ask, DirtyStep, GateStop, NO_SUCH_SESSION, Owner, RESOLUTION, Runner, SendBack, SocketDown,
     arg_vars, asks_again, busy, checks_env, confine_for, dirty_step, env_for, find_attempt,
     find_attempt_mut, gate_network, guidance_prelude, held_in, hold_if_held, idle_polls,
-    lane_gate_command, lane_plans, latest_attempt, may_rerun, new_attempt, next_n, note_transcript,
-    operator_args, primary_tree, record_of, rework_key, sent_back, session_kind, settle_file,
-    still_listed, stopped_after_nudges, vars_for,
+    lane_gate_command, lane_plans, latest_attempt, make_evidence, may_rerun, new_attempt, next_n,
+    note_transcript, operator_args, primary_tree, record_of, rework_key, sent_back, session_kind,
+    settle_file, still_listed, stopped_after_nudges, vars_for,
 };
 use crate::scope;
 use crate::template::Vars;
@@ -238,7 +239,8 @@ impl Runner {
             return Ok(());
         }
         let n = next_n(t, &stage.name);
-        self.attempt_dir(t, &stage.name, n, ctx)?;
+        let dir = self.attempt_dir(t, &stage.name, n, ctx)?;
+        let evidence = make_evidence(stage, &dir)?;
         let mut attempt = new_attempt(
             &stage.name,
             n,
@@ -249,6 +251,7 @@ impl Runner {
             now_ms,
         );
         attempt.project = Some(project);
+        attempt.evidence = evidence;
         // A note from a later human gate goes to the first implementer
         // of this attempt, not to the reviewers. It leaves the ticket
         // now, so it does not keep the context sent back, and a note a
@@ -1336,7 +1339,7 @@ impl Runner {
     }
 
     /// A fresh implementer on the round's findings.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn start_fix(
         &mut self,
         t: &mut Ticket,
@@ -1380,6 +1383,7 @@ impl Runner {
                 return self.fail_round(t, ps, key, round.n, &reason, now_ms);
             }
         };
+        let pictures = pass_flags(&a, round.n, &response, op.kind, &mut prompt)?;
         let sets = env_sets(Some(&op), Some(stage));
         let rendered = self
             .with_env_sentence(&mut prompt, &sets)
@@ -1395,6 +1399,7 @@ impl Runner {
             }
         };
         args.extend(op.kind.write_flags(&rdir));
+        args.extend(pictures);
         let launch = if args.is_empty() {
             wire::Launch::Shell
         } else {
@@ -1658,6 +1663,7 @@ impl Runner {
         let r = round_of(t, &key, round.n);
         r.head_after = Some(head.clone());
         r.state = RoundState::Fixed;
+        self.keep_pass_pictures(t, p, &key, round.n, cwd, lane);
         log::info!(
             "ticket {} {}/{} round {} fixed; head {head}; checks next",
             t.id,

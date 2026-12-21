@@ -1278,6 +1278,51 @@ lets the browser read any local file, so it is your choice per
 operator. An empty directory never fails the attempt. Codex writes only
 in its cwd, so `dir = true` on a Codex stage is refused.
 
+**A human gate's directory** is for pictures of the try itself. A gate
+with no operator (any but `lanes`) may write
+`[{ name = "evidence", dir = true }]` and nothing else. It is made as
+the gate opens, once per lane when the gate runs per lane, and is empty
+again after a send-back; the earlier files stay on the earlier attempt.
+The runner lists it on every pass while the gate is open and once more
+at the answer, a park or a close, so a file copied in by hand appears on
+the ticket page without a command. `dispatch evidence add <ticket>
+[--lane <name>] <file>...` copies files in and lists them at once. It is
+meant for the owner, or for the supervisor or shepherd putting in
+pictures of what was tried; ticket agents keep writing to `{evidence}`.
+That is guidance: a process that is not a supervisor's counts as the
+owner. A supervisor may add only to its own project's tickets.
+
+Such a gate's question also carries:
+
+- where pictures go, and the `evidence add` command for this lane;
+- the plan's `## To try` section, quoted after the plan's path, or a line
+  saying the plan has none. Tell the planner to write one: the steps, what
+  should be seen and the pictures to keep. Any heading level and case
+  works; the quote stops at 40 lines or 4 KiB;
+- which pictures show the content being tried.
+
+**Pictures from the passes that change the branch.** A code review stage
+may declare the same directory (and no file). Each fix pass then has its
+own, `r<n>/` under it, and its prompt ends with a paragraph Dispatch
+writes: retake all of the plan's pictures if the change touched anything
+one of them shows, and say so in the response on a line starting
+`Pictures:`. The rebaser and the policy's `fixer` get a directory and the
+paragraph too. How a picture is taken belongs in those operators'
+guidance. Nothing checks that an agent took what the plan asked for.
+
+When a pass that kept a picture finishes, Dispatch records the git tree
+it was taken at and the commits the branch's change ran from and to. The
+gate's question then says one of three things:
+
+- pictures of the content being tried, when the tree is the same (a fold
+  or a squash leaves it alone);
+- pictures of this change, taken before the branch was brought up to a
+  newer base, when replaying the pictured change onto that base gives
+  exactly the tree being tried. They do not show what the newer base
+  itself changed;
+- that there are none of the content being tried, with the newest there
+  are and the last `Pictures:` line written since.
+
 ```toml
 version = 1
 

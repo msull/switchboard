@@ -3615,8 +3615,10 @@ command. While the writer settles, the directory is one settle entry
 (total size, newest time); when it finishes, one walk that never
 follows a symlink lists its regular files, with anything over
 `evidence_file_mb` or past `evidence_attempt_mb` kept but not listed.
-The listing is recorded once and never re-read, so the ticket page,
-`show`, `report` and `dispatch evidence` agree after a sweep. The
+Readers take the recorded listing and never walk the directory, so the
+ticket page, `show`, `report` and `dispatch evidence` agree, after a
+sweep too; an open human gate's is recorded again on every pass
+("Evidence at a human gate"). The
 `tried` question names the count.
 
 A closed ticket's directories are removed `evidence_keep_days` (30)
@@ -8541,6 +8543,59 @@ Known gaps:
 - The document preview still draws an image of any size.
 - The pane does not follow the ticket a standing agent last named:
   nothing records it.
+
+## Evidence at a human gate (2026-12-21)
+
+A human gate such as `try` may keep an evidence directory, and its
+question says what to try and which pictures show the content being
+tried. No agent runs there: the pictures come from the passes that
+change the branch, and from whoever tries it.
+
+The record: a human gate's attempt carries the same `Attempt.evidence`
+as any other, made as the gate opens. `Evidence.pictured` (record version
+45) maps `""`, or `r<n>` for a code review's fix pass, to the git tree
+its pictures were taken at, the commits the branch's change ran from and
+to, and the pictures' sizes and times. An older record has none: what its
+pictures show is unknown. A `check` answer finishes the same stop again,
+so `""` is recorded anew only when a listed picture is not among those it
+was recorded with: a commit by hand or a picture removed retakes nothing.
+
+- **Listing.** `step` lists every open human gate's directory first
+  thing, whatever stage the ticket stands at, since a rerun on one lane's
+  gate leaves another's open; it saves only when the listing changed, which
+  is what moves `updated_ms` and makes the app and the phone read again.
+  An attempt that fails, parks, is sent back or closes is listed as it
+  ends. A deploy's directory is its command's and is listed at exit 0 only.
+- **`dispatch evidence add`** checks every file before it copies any, by
+  the resolved path for a secret of any ticket, and refuses what the
+  listing would leave out. A supervisor may use it on its own project.
+- **Which pictures are current** is judged by content, not by the head: a
+  fold moves the head and changes nothing. The same tree is current. Else
+  the pictured change is replayed as one onto the current base
+  (`Repo::replayed_tree`, `git merge-tree --write-tree --merge-base`); the
+  same tree out of that means the change is the one pictured and only the
+  base moved. `git patch-id` was measured and rejected: it hashes context
+  lines, so a base edit two lines away changes the id, and `--stable`
+  ignores whitespace.
+
+Known gaps:
+
+- Pictures from before a bring-up do not show what the newer base itself
+  changed. Dispatch's own clean rebase runs no agent to retake them.
+- Nothing checks that an agent took the pictures the plan asked for.
+- `evidence_attempt_mb` covers all of a review attempt's passes and lists
+  in path order, so later passes go over the cap first (kept on disk,
+  named as over).
+- A picture taken before the agent's last edit counts as that attempt's
+  content.
+- The pictured commits are held only by the clone's reflog once rewritten.
+  When git has pruned them, or the replay conflicts, the question reads as
+  no pictures of the content, with the reason in the runner's log; so does
+  a rebase whose conflict was resolved by hand, even when it kept the
+  intent.
+- After a send-back the gate's directory starts empty; the earlier files
+  stay on the earlier attempt.
+- Nothing is listed while no runner is going.
 
 ## Open questions
 
