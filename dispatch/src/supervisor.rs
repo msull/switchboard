@@ -132,7 +132,9 @@ pub fn seed(
          You supervise Dispatch's tickets for the project `{project}`. Your working \
          directory is {workspace}.\n\n\
          Dispatch's command is `{exe_text}`. Type every command with that full path: your \
-         permission to run it matches the path, and nothing else.\n\n\
+         permission to run it matches the path, and nothing else. Run each `dispatch` call \
+         as its own plain command, one per call, with no shell variable, loop, pipe or `&&` \
+         in front of it.\n\n\
          ## How you work\n\n\
          The owner talks to you in this session and hands you work; you take no initiative \
          of your own. You do not take issues, file issues, answer decisions, merge, or edit \
@@ -560,6 +562,18 @@ pub fn may(data: &DataDir, project: &str) -> Vec<String> {
         .ok()
         .and_then(|p| p.supervisor)
         .map(|s| s.may)
+        .unwrap_or_default()
+}
+
+/// The paired device names a project's live `[supervisor]` table lists as
+/// carrying the owner's word; empty without one, or when the pipeline
+/// cannot be read or parsed.
+#[must_use]
+pub fn relays(data: &DataDir, project: &str) -> Vec<String> {
+    live_pipeline(data, project)
+        .ok()
+        .and_then(|p| p.supervisor)
+        .map(|s| s.relays)
         .unwrap_or_default()
 }
 
@@ -1227,6 +1241,7 @@ mod tests {
             decides: vec!["finalize".into(), "rerun".into()],
             merges: false,
             may: Vec::new(),
+            relays: Vec::new(),
         }
     }
 
@@ -1239,6 +1254,27 @@ mod tests {
             Path::new("/trees/supervisor-orchard"),
             None,
         )
+    }
+
+    #[test]
+    fn the_seed_asks_for_each_dispatch_call_as_its_own_plain_command() {
+        let s = seed_of(&table());
+        assert!(
+            s.contains(
+                "and nothing else. Run each `dispatch` call as its own plain command, one per \
+                 call, with no shell variable, loop, pipe or `&&` in front of it.\n"
+            ),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_table_with_no_relays_writes_no_key_and_keeps_its_hash() {
+        let mut sup = table();
+        assert!(!toml::to_string(&sup).unwrap().contains("relays"));
+        let before = seed_hash("orchard", &sup);
+        sup.relays = vec!["laptop".into()];
+        assert_ne!(seed_hash("orchard", &sup), before);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+plain           ran  <root>/bin/dispatch take demo 1
+and             ran  <root>/bin/dispatch take demo 1 && <root>/bin/dispatch take demo 2
+cd-and          ran  cd <root> && <root>/bin/dispatch take demo 1
+pipe-readonly   ran  <root>/bin/dispatch show 1 | head -5
+pipe-writer     NOT covered  <root>/bin/dispatch show 1 | tee out.txt
+for-literal     NOT covered  for t in 1 2 3; do <root>/bin/dispatch take demo 1; done
+for-var         NOT covered  for t in 1 2 3; do <root>/bin/dispatch take demo $t; done
+env-prefix      NOT covered  FOO=1 <root>/bin/dispatch take demo 1
+var-as-program  NOT covered  D=<root>/bin/dispatch; $D take demo 1

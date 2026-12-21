@@ -484,6 +484,16 @@ Everything else is refused with exit 1: `run`, `restart` and `runner`
 tickets. This is a guard against mistakes, not
 a boundary: an agent can unset the variable.
 
+An agent on a paired device reaches the supervisor through the owner
+channel. Its message is typed into the pane headed `Owner message <id>
+(from mcp:<device>):`, and the next line is one of two: "An orchestrating
+session, not the owner, asks", or, for a device the pipeline's
+`[supervisor] relays` lists, "Relayed for the owner by a session the
+pipeline trusts to carry the owner's word". The guidance says what a
+listed sender may ask for, and `dispatch check` warns when the list and
+the guidance disagree. What the relayed line does not prove or allow is
+in `docs/remote-client.md` §4.6.
+
 ## Answering decisions
 
 A decision is a question Dispatch has recorded for the owner. The

@@ -2,7 +2,8 @@
 //! (optional while only one is paired), and maps to the host's remote
 //! port. There is no raw `send` and no shell: what an agent may type
 //! into another agent goes through the owner channel, headed as its
-//! own, and what it may run is what the owner made or approved.
+//! own unless the project's pipeline lists the device in `relays`, and
+//! what it may run is what the owner made or approved.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,7 +195,7 @@ fn table() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
         ),
         (
             "ask_supervisor",
-            "Message a Dispatch project's supervisor session through the owner channel. It is typed into the supervisor's pane when it is idle, headed as from this agent, not the owner. Returns a receipt: the message's `id`, its `state` and, while queued, the `reason` it waits and the supervisor's standing. States: queued (nothing typed; can be withdrawn), typed (keys sent, not yet seen in the conversation; a reason says if a dialog may have taken them), delivered (seen in the conversation), answered (with `reply`), dropped (the supervisor it was for was replaced or killed) or withdrawn. With `wait`, polls until answered, dropped or withdrawn, or the timeout, and returns the last receipt; read it again later with `ask_status` and the id, never by sending it again.",
+            "Message a Dispatch project's supervisor session through the owner channel. It is typed into the supervisor's pane when it is idle, headed as from this agent, not the owner, unless the project's pipeline lists the device in `relays`. Returns a receipt: the message's `id`, its `state` and, while queued, the `reason` it waits and the supervisor's standing. States: queued (nothing typed; can be withdrawn), typed (keys sent, not yet seen in the conversation; a reason says if a dialog may have taken them), delivered (seen in the conversation), answered (with `reply`), dropped (the supervisor it was for was replaced or killed) or withdrawn. With `wait`, polls until answered, dropped or withdrawn, or the timeout, and returns the last receipt; read it again later with `ask_status` and the id, never by sending it again.",
             json!({ "project": s("Dispatch project name"), "text": s("The message"), "wait": b("Wait for the answer"), "timeout": n("Seconds to wait (default 45)") }),
             vec!["project", "text"],
         ),

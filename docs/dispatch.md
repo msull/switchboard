@@ -1327,6 +1327,7 @@ model = "sonnet"              # the session's --model
 decides = ["finalize", "rerun"]   # decisions it may answer: Dispatch's own, or one a gate of this file asks
 merges = false                # true: it merges a green, clean pull request itself
 may = ["runner", "restart"]   # capabilities beyond decisions; never written empty
+relays = ["laptop"]           # paired devices whose owner-channel messages are headed as relayed for the owner; a label only (docs/remote-client.md §4.6); never written empty
 ```
 
 An agent stage needs no `gate` line: "the agent stopped and every
@@ -3661,6 +3662,14 @@ is done), and a runner started after the request for `restart`. On
 timeout it prints `health`'s lines and exits 1. A ticket with an open
 attempt whose pipeline copy will not read refuses a `stop` or
 `restart` too, since it cannot be told apart from a deploy.
+
+`relays` lists paired devices by name, matched whole and by case against
+the sender `mcp:<name>`: a message from a listed one is headed as relayed
+for the owner rather than as not the owner's. It changes that heading
+only, neither proving the sender nor allowing anything more
+(`remote-client.md` §4.6). `dispatch check` warns of a listed name the
+guidance never mentions, and of an `mcp:<name>` in the guidance that is
+not listed.
 
 **Where it lives.** `projects/<project>/supervisor/` in the data
 directory holds `seed.md`, `handoff.md` and every earlier hand-off as

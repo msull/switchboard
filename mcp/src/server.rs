@@ -229,15 +229,16 @@ fn server_info() -> Value {
 }
 
 /// What the client is told the server is for.
-const INSTRUCTIONS: &str = "Watch and drive paired Switchboard hosts: their projects, sessions, \
-    Dispatch tickets and supervisors. Every tool takes `host` (see `hosts`). `ask_supervisor` \
-    messages a project's supervisor through the owner channel; it is headed as yours, not the \
-    owner's. It returns a receipt with the message's id and state: queued (with the reason it \
-    waits), typed, delivered, answered (with the reply), dropped or withdrawn. Read it later \
-    with `ask_status` and that id, never by sending the message again; a timed-out send is \
-    unknown, so check `brief` first. `withdraw_ask` takes back a message still queued. Session \
-    tools take an id or a unique prefix of at least 8 characters. `resume` spends a paid turn: \
-    set `confirm` only when the owner said to resume that session. `run` starts only commands \
-    the owner made or approved. Ticket replies are fitted to a tool result: `ticket_events` and \
-    a ticket `wait` return `last`, an event seq; pass it back as `since` to read on from there \
+const INSTRUCTIONS: &str = "Watch and drive paired Switchboard hosts: their projects, \
+    sessions, Dispatch tickets and supervisors. Every tool takes `host` (see `hosts`). \
+    `ask_supervisor` messages a project's supervisor through the owner channel; it is headed \
+    as yours, not the owner's, unless the project's pipeline lists the device in `relays`. It \
+    returns a receipt with the message's id and state: queued (with the reason it waits), \
+    typed, delivered, answered (with the reply), dropped or withdrawn. Read it later with \
+    `ask_status` and that id, never by sending the message again; a timed-out send is unknown, \
+    so check `brief` first. `withdraw_ask` takes back a message still queued. Session tools \
+    take an id or a unique prefix of at least 8 characters. `resume` spends a paid turn: set \
+    `confirm` only when the owner said to resume that session. `run` starts only commands the \
+    owner made or approved. Ticket replies are fitted to a tool result: `ticket_events` and a \
+    ticket `wait` return `last`, an event seq; pass it back as `since` to read on from there \
     without missing an event.";
