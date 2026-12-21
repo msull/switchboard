@@ -8355,6 +8355,41 @@ Known gaps:
   git leads its own group. A plain stall still ends by the stall limits; a
   TLS handshake that is never answered can outlive the runner.
 
+## Stages outside the slot limit (2026-12-21)
+
+A pipeline stage may set `counts = false`: a ticket standing at it costs
+no slot, so one that waits a day for a PR review does not hold up the
+next. The rule and its consequences are in `docs/dispatch.md`,
+"Resources and slots". What is on the record (dispatch `RECORD_VERSION`
+44):
+
+- `Ticket.slot_given_up`: what the ticket holds does not count until it
+  is given a slot. It is set at a marked stage, so two tickets that each
+  carry a resource off one cannot hold each other's slot closed, and on
+  a ticket waiting for a resource whose holder has it set, so a second
+  resource cannot close the same circle.
+- `Ticket.slot_wait`: what waits for a slot, `start` or the lanes whose
+  fixer or rebaser was held back at one stage. It is what `status`,
+  `brief` and the Dispatch page read, and it is written only when it
+  changes, so a full project does not rewrite records every pass.
+
+The slot test used to be made only on the stage before a step. Three
+starts inside a step got past it (`spikes/20261221-2157-slot-bypass/`): a
+gate's `rerun`, a fixer or rebaser at a pull request gate, and a rebaser
+or resolution review of the bring-up. Each now asks where it starts,
+before it writes anything of the launch.
+
+Known gaps:
+
+- `counts` marks a whole stage. A held stage cannot count while its agent
+  works and stop counting once it only waits for the owner.
+- The starts inside a step test `slots` alone: `waiting_on_me` and the
+  disk limit are still read only before the step, so a rerun, fixer or
+  rebaser can start past either. Whether they should wait is the owner's
+  call.
+- A lane whose rebaser waits for a slot is not read again until one is
+  free, so a conflict that goes away meanwhile is noticed only then.
+
 ## Open questions
 
 - Shared project config runs with a hash-and-approve flow and no

@@ -6858,6 +6858,7 @@ fn dispatch_status() -> switchboard::ports::dispatch::Status {
                 slots: 2,
                 waiting_on_me: 2,
                 running: 2,
+                waiting_outside: 0,
                 pending: 1,
                 min_free_gb: 0,
                 free_gb: None,
@@ -6869,6 +6870,7 @@ fn dispatch_status() -> switchboard::ports::dispatch::Status {
                 slots: 1,
                 waiting_on_me: 2,
                 running: 0,
+                waiting_outside: 0,
                 pending: 0,
                 min_free_gb: 0,
                 free_gb: None,
@@ -6942,6 +6944,27 @@ fn dispatch_page_keeps_the_supervisor_above_a_long_queue() {
         .fold(f32::INFINITY, f32::min);
     assert!(first.is_finite(), "the queue is drawn");
     assert!(controls.bottom() <= first, "{controls:?} is above {first}");
+}
+
+/// A project's line has both numbers: its slots, and the tickets at
+/// stages that hold none. A ticket waiting for a slot says so.
+#[test]
+fn dispatch_page_shows_the_slots_and_the_tickets_outside_the_limit() {
+    let (mut harness, _) = harness();
+    let mut status = dispatch_status();
+    status.projects[0].waiting_outside = 3;
+    status.tickets[1].slot_wait = Some("answered, waiting for a slot".into());
+    harness
+        .state_mut()
+        .dispatch(AppAction::DispatchStatus(Some(status)));
+    harness.run_steps(2);
+    click(&mut harness, "Dispatch");
+    harness.run_steps(2);
+    harness.get_by_label(
+        "2 of 2 slots in use, 3 waiting outside the limit · 1 of 2 decisions waiting",
+    );
+    harness.get_by_label("0 of 1 slots in use · 0 of 2 decisions waiting");
+    harness.get_by_label("answered, waiting for a slot");
 }
 
 /// The ticket table: one row per ticket with the title as its link,

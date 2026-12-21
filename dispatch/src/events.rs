@@ -2033,6 +2033,8 @@ mod tests {
             services: Vec::new(),
             transcripts: BTreeMap::new(),
             bases: BTreeMap::new(),
+            slot_given_up: false,
+            slot_wait: None,
             created_ms: 0,
             updated_ms: 0,
         }

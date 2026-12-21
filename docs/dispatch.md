@@ -1283,6 +1283,7 @@ gate = { kind = "command", argv = ["..."], in = "root" | "lane" | "lane:<name>" 
      # on an agent stage, a human gate holds its session open for the owner until proceed (see "A held stage"): refused with confirm, on a workflow stage, with a codex operator, or with no file in writes (the first is the running note)
 on_dirty = { nudge = 1 } | "ask"   # an agent stage with a command gate, or a code review stage's implementer: overrides the policy's
 without_lane = "base"         # a gate-only command stage in lane:<name>: when the ticket did not choose the lane, run it on the lane's base from the project's base tree
+counts = false                # any stage: a ticket at it holds no slot, whatever runs or is held there (see "Resources and slots")
 services = ["frontend"]       # lanes with a serve, started for this stage if the ticket cut them; needs a [[resources]] entry in needs and [policy] ports
 before = { frontend = ["npm", "run", "link-env"] }   # per served lane: run before its service starts, after the lane's setup finished; idempotent; keys among services
 needs = ["resource name"]     # held over each run of consecutive stages that name it, released at its end and retaken at the next; a workflow stage only last in a run; never a code review stage (refused at take and restart)
@@ -1297,7 +1298,7 @@ commits = "keep"              # "fold": fix rounds fold into the commits they am
 env = ["aws-dev"]             # Switchboard environment sets: added to the stage's agents' after their operator's; on a command gate, the gate runs under switchboard-env (see below)
 
 [policy]
-slots = 1                     # tickets with a running attempt or a held resource; read live from <project>.toml on every pass, not from a ticket's copy
+slots = 1                     # tickets with a running attempt or a held resource, not counting those at a stage with counts = false; read live from <project>.toml on every pass, not from a ticket's copy
 waiting_on_me = 2             # pending decisions across the project before nothing new starts; live as well
 ports = [3100, 3199]          # the range services' ports are allocated from, each tested free before use; required by a stage with services
 rates = { "claude-sonnet-5-5" = [2.0, 10.0, 2.50, 4.0, 0.10], ... }   # $ per million tokens: input, output, 5m cache write, 1h cache write, cache read ([input, output] prices the cache at zero); read live from <project>.toml, each row replacing the built-in default for its model
@@ -2693,7 +2694,9 @@ ticket's slot as any open attempt does).
   question also takes a `waiting_on_me` seat. After a park, `dispatch
   resume` retakes the hold and sends the ticket back to the start of
   its `needs` run with a `rerun` question, so the build starts a fresh
-  attempt and a fresh note; the branch keeps its commits.
+  attempt and a fresh note; the branch keeps its commits. With
+  `counts = false` on the held stage it keeps the resource and the
+  `waiting_on_me` seat, and no slot.
 - `slots` counts tickets that have a running attempt or hold a
   resource. A ticket sitting at a human gate with no holds costs no
   slot, and neither does a gate-only stage (`lanes`, `ready`) or a
@@ -2701,6 +2704,38 @@ ticket's slot as any open attempt does).
   run beside a full project. When `waiting_on_me` pending decisions exist in a project,
   nothing new is started there until one is answered; running attempts
   finish.
+- A stage with `counts = false` is outside the limit: a ticket standing
+  at it costs no slot, whatever is open or held there, and enters it
+  with every slot taken. That is the whole stage, so an agent that runs
+  at it runs over `slots`; a resource in the stage's `needs` is how to
+  cap it. `waiting_on_me` and `min_free_gb` still apply. A stage that
+  does not run for a ticket (a lane it did not choose) marks nothing.
+  `dispatch status`, `dispatch brief` and the Dispatch page say `N of M
+  slots in use, K waiting outside the limit`, the second part only when
+  there are some.
+- A resource carried off such a stage does not count until the ticket
+  is given a slot. Until then the ticket queues with the resource in its
+  hands: two tickets that each carry one take the one slot in turn. A
+  resource the next stage does not name is let go while it waits, and
+  services a send-back marked to stop are stopped.
+- A ticket that holds one resource and waits for another, whose holder
+  owes a slot, gives its own slot up until it can move, so the holder
+  can take one and let go.
+- **A ticket moved back to agent work from a point where it held no slot
+  (a gate's `rerun`, a fixer at `ready`) now waits for a free slot
+  instead of starting over the limit.** So do a rebaser and a resolution
+  review at a stage that is entered without a slot. The answer is taken
+  up at once; only the start waits. A ticket that had a slot when the
+  pass began keeps it through its own answers.
+- Such a ticket reads `waiting for a slot`, or `answered, waiting for a
+  slot` when an answer is newer than its last agent. The freed slot goes
+  by queue order, so a ticket sent back goes ahead of one taken after it.
+  A fixer or rebaser held back at a pull request gate starts on the pass
+  after a slot frees, without waiting out the poll interval; while the
+  project is full the pull request is read no more often than before,
+  and a pull request that turns green ends the wait. A lane whose
+  rebaser is held back is fetched again when there is a slot, not on
+  every pass.
 
 ## PR checks and merges
 

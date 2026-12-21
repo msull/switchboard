@@ -23,7 +23,7 @@ use crate::ticket::{ProjectState, Ticket};
 /// carried a version reads as 0 and is brought up by `migrate`. A
 /// record above it was written by a newer `dispatch` and is refused
 /// both ways, so this build never drops fields it does not know.
-pub const RECORD_VERSION: u32 = 43;
+pub const RECORD_VERSION: u32 = 44;
 
 /// A lock file held while this lives: the writer lock, the runner's
 /// claim, or a ticket's close.
@@ -712,6 +712,12 @@ pub fn migrate(mut value: Value) -> Value {
         // defaults. Nothing is transformed. A build that would drop them
         // must refuse the record, or a runner would start a pipeline's
         // `[after]` command a second time.
+        //
+        // 43 to 44: a ticket gains `slot_given_up`, false, and `slot_wait`,
+        // absent, from their serde defaults. Nothing is transformed. A
+        // build that would drop them must refuse the record, or a ticket
+        // carrying a resource off a `counts = false` stage would read as
+        // having a slot it was never given.
         if version == 1 {
             settle_from_verdicts(&mut value);
         }
@@ -2110,6 +2116,26 @@ mod tests {
             "service:try:frontend:1",
             "its ledger entry still matches"
         );
+    }
+
+    #[test]
+    fn a_version_forty_three_ticket_has_given_up_no_slot_and_waits_for_none() {
+        let mut value: Value = serde_json::from_str(TICKET_V0).unwrap();
+        value["version"] = 43.into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(&path, value.to_string()).unwrap();
+        let mut t = read_ticket(&path).unwrap();
+        assert_eq!(t.version, RECORD_VERSION);
+        assert!(!t.slot_given_up);
+        assert_eq!(t.slot_wait, None);
+        t.slot_given_up = true;
+        t.slot_wait = Some(crate::ticket::SlotWait::Remedy {
+            stage: 3,
+            contexts: ["repo".to_owned()].into(),
+        });
+        write_ticket(&path, &t).unwrap();
+        assert_eq!(read_ticket(&path).unwrap(), t);
     }
 
     #[test]

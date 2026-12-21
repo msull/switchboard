@@ -1646,6 +1646,20 @@ states its own `trust_folders`, `decisions`, `ports` and so on.
   attempt or a held resource. A ticket waiting at a human gate with
   no hold costs no slot. More slots run more tickets at once, and
   spend more at once.
+- **`counts = false`** is a key of a stage, not of `[policy]`: a ticket
+  at that stage is outside `slots`. Use it on a stage that only waits,
+  such as one waiting on a PR review, so that a ticket sitting there
+  does not keep the next one from starting. The whole stage is
+  uncounted, even while an agent runs in it, so a marked agent stage can
+  run any number of agents at once; name a `[[resources]]` entry in its
+  `needs` to cap them. Leaving the stage for agent work, the ticket
+  waits for a free slot like any other. `dispatch check` warns when
+  every stage is marked, since `slots` then limits nothing. The key is
+  read from the ticket's copy: a ticket already waiting at the stage
+  picks it up with `dispatch restart <ticket>`. At a held stage a
+  restart parks the ticket first, which ends the session, and asks
+  `rerun` before any agent runs, so there it is better left for the
+  next ticket.
 - **`waiting_on_me`** (default 2) is the number of pending decisions
   across the project before nothing new starts. Running attempts
   finish either way. Raise it and more work piles up unanswered. Lower
@@ -2236,6 +2250,7 @@ Each row is a key from the steps above, and what goes wrong without it.
 | `fixer` | every red pull request is a question |
 | `resolution_reviewer` | the last code review stage's first non-`style` reviewer checks a resolution |
 | `slots` | one ticket at a time |
+| a stage's `counts` | a ticket at the stage counts against `slots` while an attempt runs or a resource is held there |
 | `waiting_on_me` | the project stops starting work at two pending decisions |
 | `max_reruns` | three failures, then the ticket parks |
 | `on_dirty` | one nudge, then a question |

@@ -64,7 +64,8 @@ impl Runner {
                 )?;
                 return Ok(true);
             };
-            let holders = holders_of(&self.tickets()?, t, need);
+            let all = self.tickets()?;
+            let holders = holders_of(&all, t, need);
             if holders.len() < resource.count as usize {
                 t.holds.push(Hold {
                     resource: need.clone(),
@@ -92,7 +93,7 @@ impl Runner {
                     "ticket {} at {} waits for {need}, held by {}",
                     t.id,
                     stage.name,
-                    holders.join(", ")
+                    holder_names(&holders)
                 );
                 self.held_back.insert(t.id.clone(), need.clone());
             }
@@ -176,6 +177,25 @@ impl Runner {
         }
         self.save_ticket(t, now_ms)?;
         Ok(false)
+    }
+
+    /// `release_left`, and every service a send-back marked stopped too,
+    /// for a ticket waiting for a slot: `ensure_services` would do the
+    /// second, but it runs only in a step, and stopping starts nothing.
+    pub(crate) fn let_go_queued(
+        &mut self,
+        t: &mut Ticket,
+        ps: &mut ProjectState,
+        p: &Pipeline,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.release_left(t, ps, p, now_ms)?;
+        for i in 0..t.services.len() {
+            if t.active() && marked_to_stop(&t.services[i]) {
+                self.stop_service(t, ps, i, now_ms)?;
+            }
+        }
+        Ok(())
     }
 
     /// Every secret artifact whose reason to exist has ended deleted,
@@ -332,13 +352,7 @@ impl Runner {
             let marked: Vec<usize> = records
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    t.services[i].stopping_ms.is_some()
-                        && matches!(
-                            t.services[i].state,
-                            ServiceState::Before | ServiceState::Starting | ServiceState::Ready
-                        )
-                })
+                .filter(|&i| marked_to_stop(&t.services[i]))
                 .collect();
             if !marked.is_empty() {
                 ready = false;
@@ -1373,6 +1387,15 @@ fn session_gone(view: &std::result::Result<wire::SessionView, String>) -> bool {
     }
 }
 
+/// Marked by a send-back and not yet confirmed stopped.
+fn marked_to_stop(rec: &ServiceRecord) -> bool {
+    rec.stopping_ms.is_some()
+        && matches!(
+            rec.state,
+            ServiceState::Before | ServiceState::Starting | ServiceState::Ready
+        )
+}
+
 fn is_failed(rec: &ServiceRecord) -> bool {
     matches!(rec.state, ServiceState::Failed { .. })
 }
@@ -1587,15 +1610,43 @@ fn render_env_value(
 
 /// The other tickets of `t`'s project that hold `resource`, as
 /// `<id> (<source>) from <stage>`, the stage each holds it from.
-fn holders_of(all: &[Ticket], t: &Ticket, resource: &str) -> Vec<String> {
+fn holders_of<'a>(all: &'a [Ticket], t: &Ticket, resource: &str) -> Vec<(&'a Ticket, &'a Hold)> {
     all.iter()
         .filter(|o| o.id != t.id && o.project == t.project)
         .filter(|o| !matches!(o.state, TicketState::Closed { .. }))
         .filter_map(|o| {
             let h = o.holds.iter().find(|h| h.resource == resource)?;
-            Some(format!("{} ({}) from {}", o.id, o.source.label(), h.stage))
+            Some((o, h))
         })
         .collect()
+}
+
+/// `holders_of` as a reader sees them, by ticket and the stage it holds
+/// from.
+fn holder_names(holders: &[(&Ticket, &Hold)]) -> String {
+    let names: Vec<String> = holders
+        .iter()
+        .map(|(o, h)| format!("{} ({}) from {}", o.id, o.source.label(), h.stage))
+        .collect();
+    names.join(", ")
+}
+
+/// Whether the current stage waits for a resource that a ticket owing a
+/// slot holds. That holder cannot move, and so cannot let go, until a
+/// slot is free, so `t` must not keep one while it waits.
+pub(crate) fn waits_on_slotless(t: &Ticket, p: &Pipeline, all: &[Ticket]) -> bool {
+    p.stages.get(t.stage).is_some_and(|stage| {
+        stage
+            .needs
+            .iter()
+            .filter(|n| !t.holds.iter().any(|h| &h.resource == *n))
+            .any(|need| {
+                let holders = holders_of(all, t, need);
+                p.resource(need)
+                    .is_some_and(|r| holders.len() >= r.count as usize)
+                    && holders.iter().any(|(o, _)| o.slot_given_up)
+            })
+    })
 }
 
 /// What an active ticket waits for: a resource its current stage needs
@@ -1616,7 +1667,7 @@ pub fn waiting_for(t: &Ticket, p: &Pipeline, all: &[Ticket]) -> Option<String> {
             let resource = p.resource(need)?;
             let holders = holders_of(all, t, need);
             (holders.len() >= resource.count as usize)
-                .then(|| format!("{need}, held by {}", holders.join(", ")))
+                .then(|| format!("{need}, held by {}", holder_names(&holders)))
         })
 }
 

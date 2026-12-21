@@ -1512,8 +1512,32 @@ pub struct Ticket {
     /// since take saves it before any lane exists.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bases: BTreeMap<String, TicketBase>,
+    /// Set while what the ticket holds does not count: it has stood at a
+    /// `counts = false` stage, or waits for a resource whose holder has
+    /// this set, and has not been given a slot since.
+    #[serde(default)]
+    pub slot_given_up: bool,
+    /// Why the ticket is waiting for a slot, when it is.
+    #[serde(default)]
+    pub slot_wait: Option<SlotWait>,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+/// A start the runner held back because the project's `slots` were all
+/// taken. Recorded, not derived: at a gate-only stage an open attempt
+/// with a deferred fixer looks the same as one still being watched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SlotWait {
+    /// The stage's own work; recomputed by every pass.
+    Start,
+    /// A fixer or rebaser a pull-request read asked for at `stage` in
+    /// these contexts; kept between reads.
+    Remedy {
+        stage: usize,
+        contexts: std::collections::BTreeSet<String>,
+    },
 }
 
 /// A restart applied: the ticket put at a stage under a fresh copy of
@@ -2583,6 +2607,8 @@ pub(crate) fn blank() -> Ticket {
         services: Vec::new(),
         transcripts: BTreeMap::new(),
         bases: BTreeMap::new(),
+        slot_given_up: false,
+        slot_wait: None,
         created_ms: 0,
         updated_ms: 0,
     }

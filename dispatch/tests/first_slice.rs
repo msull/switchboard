@@ -29009,7 +29009,7 @@ fn a_behind_a_full_slot() -> (Env, String, String) {
     std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
     let b = take_orchard(&mut env, 42, BOTH);
     env.steps_until(&b, "B holds a slot", |t, _| {
-        dispatch::scheduler::ticket_costs_slot(t)
+        dispatch::scheduler::ticket_costs_slot(t, None)
     });
     let [_, backend, frontend] = orchard_clones(&env);
     hold_clone(&env, &backend);
@@ -32890,4 +32890,846 @@ fn a_supervisors_close_runs_the_close_command_once_and_keeps_the_trees_until_it_
     assert_eq!(t.state_by.as_deref(), Some("supervisor"));
     assert_eq!(env.repo.lock().unwrap().removed, workspace_trees(&env, &id));
     assert_eq!(after_checks(&env, AfterKind::Close).len(), 1);
+}
+
+// --- stages outside the slot limit, and tickets waiting for a slot
+
+/// One lane: `build`, then `look`, a gate outside the slot limit that
+/// holds one of two rigs, then `ship`, which carries the rig on.
+const OUTSIDE: &str = r#"
+version = 1
+
+[project]
+name = "Orchard"
+repo = "git@example.com:example-org/orchard.git"
+worktrees = "{worktrees}"
+space = "Dispatch · Orchard"
+
+[source]
+kind = "github"
+repo = "example-org/orchard"
+label = "dispatch"
+
+[[lanes]]
+name = "repo"
+path = "."
+
+[[resources]]
+name = "rig"
+count = 2
+
+[operators.builder]
+kind = "claude"
+
+[[stages]]
+name = "build"
+operator = "builder"
+writes = ["notes"]
+prompt = "Build; notes to {notes}."
+
+[[stages]]
+name = "look"
+needs = ["rig"]
+counts = false
+gate = { kind = "human", decision = "look" }
+
+[[stages]]
+name = "ship"
+operator = "builder"
+needs = ["rig"]
+writes = ["notes"]
+prompt = "Ship; notes to {notes}."
+
+[policy]
+slots = 2
+waiting_on_me = 9
+trust_folders = true
+"#;
+
+fn outside_env(text: &str) -> Env {
+    let env = Env::new();
+    let text = text.replace("{worktrees}", &env.worktrees.display().to_string());
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    env
+}
+
+/// The live pipeline file of `project` with `slots` set.
+fn slots(env: &Env, project: &str, slots: u32) {
+    let path = env.data.pipeline(project);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| match line.strip_prefix("slots = ") {
+            Some(_) => format!("slots = {slots}"),
+            None => line.to_owned(),
+        })
+        .collect();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
+/// Another ticket's agent holds the only slot of the test project.
+fn fill_the_slot(env: &mut Env) -> String {
+    slots(env, PROJECT, 2);
+    let other = env.take(99).id;
+    env.steps_until(&other, "the other ticket's agent", |t, _| {
+        t.attempts.iter().any(Attempt::is_open)
+    });
+    slots(env, PROJECT, 1);
+    other
+}
+
+/// `(running, waiting_outside)` as `status` counts them.
+fn counted(env: &Env, project: &str) -> (u32, u32) {
+    let status = dispatch::serve::status(&env.runner).unwrap();
+    let p = status.projects.iter().find(|p| p.name == project).unwrap();
+    (p.running, p.waiting_outside)
+}
+
+/// What `status` says of the ticket's wait for a slot, checked against
+/// the brief's line for it.
+fn slot_words(env: &Env, id: &str) -> Option<String> {
+    let status = dispatch::serve::status(&env.runner).unwrap();
+    let words = status
+        .tickets
+        .iter()
+        .find(|v| v.id == id)
+        .unwrap()
+        .slot_wait
+        .clone();
+    let t = env.ticket(id);
+    let line = dispatch::brief::ticket_line(&env.runner, &t, env.now);
+    match &words {
+        Some(words) => assert!(line.contains(&format!(" · {words}")), "{line}"),
+        None => assert!(!line.contains("waiting for a slot"), "{line}"),
+    }
+    words
+}
+
+const WAITING: Option<&str> = Some("waiting for a slot");
+const ANSWERED: Option<&str> = Some("answered, waiting for a slot");
+
+/// Open attempts with an agent or a review in them.
+fn agents_open(t: &Ticket) -> usize {
+    t.attempts
+        .iter()
+        .filter(|a| a.is_open() && a.kind != AttemptKind::GateOnly)
+        .count()
+}
+
+/// Passes in which nothing about the ticket changes write no record: a
+/// write replaces the file, so its inode would change.
+#[track_caller]
+fn assert_quiet(env: &mut Env, id: &str) {
+    use std::os::unix::fs::MetadataExt as _;
+    let path = env.data.ticket_file(id);
+    let file = || {
+        (
+            std::fs::metadata(&path).unwrap().ino(),
+            std::fs::read_to_string(&path).unwrap(),
+        )
+    };
+    let before = file();
+    for _ in 0..5 {
+        env.step();
+    }
+    assert_eq!(file(), before, "no write while nothing changes");
+}
+
+fn looked(env: &Env) -> u32 {
+    env.prs.lock().unwrap().looked
+}
+
+/// The open agent of `stage` finishes and its ticket moves on.
+fn stage_done(env: &mut Env, id: &str, stage: &str) {
+    env.steps_until(id, stage, |t, _| {
+        t.attempts_of(stage)
+            .last()
+            .is_some_and(|a| a.is_open() && a.session.is_some())
+    });
+    let t = env.ticket(id);
+    env.finish(
+        &session_of(&t, stage),
+        &artifact_of(&t, stage, "notes"),
+        "# done",
+    );
+}
+
+/// An `OUTSIDE` ticket at its `look` question, holding a rig.
+fn at_look(env: &mut Env, number: u64) -> String {
+    let id = take_orchard(env, number, &[]);
+    stage_done(env, &id, "build");
+    env.steps_until(&id, "the look question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "look")
+    });
+    assert_eq!(holds(&env.ticket(&id)), ["rig"]);
+    id
+}
+
+#[test]
+fn a_marked_gate_with_needs_holds_no_slot_and_status_counts_it_apart() {
+    let mut env = outside_env(OUTSIDE);
+    slots(&env, "Orchard", 1);
+    let a = at_look(&mut env, 1);
+    let b = take_orchard(&mut env, 2, &[]);
+    env.step();
+    assert_eq!(agents_open(&env.ticket(&b)), 1, "the slot is free");
+    assert_eq!(counted(&env, "Orchard"), (1, 1));
+    let status = dispatch::serve::status(&env.runner).unwrap();
+    let view = |id: &str| status.tickets.iter().find(|v| v.id == id).unwrap();
+    assert!(view(&a).outside_limit && !view(&b).outside_limit);
+    let brief = dispatch::brief::build(&env.runner, "Orchard", "decide", env.now).unwrap();
+    assert_eq!(
+        brief.slots,
+        "1 of 1 slots in use, 1 waiting outside the limit"
+    );
+    assert!(dispatch::brief::render(&brief).contains(&format!("\n{}\n", brief.slots)));
+}
+
+#[test]
+fn a_marked_held_stage_holds_no_slot_while_its_session_runs() {
+    let mut env = Env::new();
+    let text = held_pipeline(&env.worktrees)
+        .replace("name = \"build\"\n", "name = \"build\"\ncounts = false\n");
+    let (a, ..) = at_build_of(&mut env, &text);
+    slots(&env, PROJECT, 1);
+    let b = env.take(32).id;
+    env.step();
+    assert_eq!(agents_open(&env.ticket(&a)), 1);
+    assert_eq!(agents_open(&env.ticket(&b)), 1, "started beside it");
+    assert_eq!(counted(&env, PROJECT), (1, 1));
+}
+
+#[test]
+fn a_marked_stage_takes_its_resource_with_every_slot_taken() {
+    let mut env = outside_env(OUTSIDE);
+    slots(&env, "Orchard", 1);
+    let a = take_orchard(&mut env, 1, &[]);
+    env.step();
+    let b = take_orchard(&mut env, 2, &[]);
+    stage_done(&mut env, &a, "build");
+    // The slot `a` left goes to `b` before `a` takes the rig.
+    env.steps_until(&b, "the slot taken", |t, _| agents_open(t) == 1);
+    let t = env.ticket(&a);
+    assert_eq!(stage_name(&t), "look");
+    assert!(t.holds.is_empty());
+    env.steps_until(&a, "the look question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "look")
+    });
+    assert_eq!(holds(&env.ticket(&a)), ["rig"]);
+    assert_eq!(agents_open(&env.ticket(&b)), 1);
+    assert_eq!(counted(&env, "Orchard"), (1, 1));
+}
+
+/// A `rerun` at a bare gate, marked or not, sends the ticket to an agent
+/// stage: with every slot taken nothing launches, the ticket says so,
+/// and it launches on the pass after a slot frees.
+#[test]
+fn a_rerun_at_a_gate_waits_for_a_slot() {
+    for marked in [false, true] {
+        let mut env = Env::new();
+        if marked {
+            let path = env.data.pipeline(PROJECT);
+            let text = std::fs::read_to_string(&path).unwrap().replace(
+                "name = \"inspect\"\n",
+                "name = \"inspect\"\ncounts = false\n",
+            );
+            std::fs::write(&path, text).unwrap();
+        }
+        let id = at_inspect(&mut env);
+        fill_the_slot(&mut env);
+        assert_eq!(counted(&env, PROJECT), (1, u32::from(marked)));
+        let launched = env.sb().kinds_called("session.new");
+        env.inspect(&id, "rerun", Some("use a set"));
+        for _ in 0..3 {
+            env.step();
+            assert_eq!(counted(&env, PROJECT).0, 1);
+        }
+        let t = env.ticket(&id);
+        assert_eq!(stage_name(&t), "implement");
+        assert_eq!(agents_open(&t), 0, "marked {marked}: {t:#?}");
+        assert_eq!(env.sb().kinds_called("session.new"), launched);
+        assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+        assert_quiet(&mut env, &id);
+        slots(&env, PROJECT, 2);
+        env.step();
+        let t = env.ticket(&id);
+        assert_eq!(agents_open(&t), 1);
+        assert!(!t.slot_given_up && t.slot_wait.is_none(), "{t:#?}");
+        assert_eq!(slot_words(&env, &id), None);
+        assert!(last_prompt_of(&env, "implementer").contains("use a set"));
+    }
+}
+
+/// One lane sent back while the other's gate question is open: that open
+/// gate lets the ticket be stepped, and must not let an agent start.
+#[test]
+fn a_lane_sent_back_beside_an_open_gate_waits_for_a_slot() {
+    let mut env = Env::new();
+    let text = two_lane_pipeline(&env.worktrees);
+    let id = two_lanes(&mut env, &text);
+    for (_, _, key) in two_lanes_checking(&mut env, &id) {
+        env.repo.lock().unwrap().check_exits.insert(key, 0);
+    }
+    env.steps_until(&id, "both looks", |t, _| t.pending_decisions().len() == 2);
+    slots(&env, PROJECT, 0);
+    let asked = env.pending(&id);
+    answer(&mut env, &id, &asked[0], "rerun");
+    for _ in 0..3 {
+        env.step();
+    }
+    let t = env.ticket(&id);
+    assert_eq!(stage_name(&t), "implement");
+    assert_eq!(agents_open(&t), 0, "{t:#?}");
+    assert_eq!(slot_words(&env, &id), None, "the open question is named");
+    answer(&mut env, &id, &asked[1], "proceed");
+    env.step();
+    assert_eq!(env.pending(&id).len(), 0, "acted on without a slot");
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    slots(&env, PROJECT, 4);
+    env.step();
+    assert_eq!(agents_open(&env.ticket(&id)), 1, "the one lane again");
+}
+
+/// A fixer at `ready` with every slot taken: the owner's `recheck` reads
+/// as waiting though the gate's own attempt is open, the PR is read no
+/// more often than before, and the fixer starts on the pass after the
+/// slot frees, ahead of a later ticket.
+#[test]
+fn a_fixer_waits_for_a_slot_and_starts_as_soon_as_one_is_free() {
+    let mut env = Env::new();
+    with_fixer(&env, "");
+    let id = at_ready(&mut env);
+    let other = fill_the_slot(&mut env);
+    let later = env.take(100).id;
+    env.pr_is(&id, "base0000", "open", Checks::Failed(vec!["test".into()]));
+    env.recheck(&id);
+    env.step();
+    let t = env.ticket(&id);
+    assert_eq!(agents_open(&t), 0, "{t:#?}");
+    assert!(env.sb().cloned.is_empty());
+    assert!(
+        t.attempts_of("ready").last().unwrap().is_open(),
+        "the gate is still watched"
+    );
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    assert_eq!(slot_words(&env, &later).as_deref(), WAITING);
+    let reads = looked(&env);
+    assert_quiet(&mut env, &id);
+    assert_eq!(looked(&env), reads, "one reading a poll interval");
+    env.wait(PR_POLL_MS);
+    env.step();
+    env.step();
+    assert_eq!(looked(&env), reads + 1);
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    // The holder parks, and the freed slot goes to the fixer.
+    park_by_hand(&mut env, &other);
+    for _ in 0..6 {
+        env.step();
+        assert!(counted(&env, PROJECT).0 <= 1);
+    }
+    assert_eq!(env.sb().cloned.len(), 1, "the fixer");
+    assert_eq!(agents_open(&env.ticket(&id)), 1);
+    assert_eq!(slot_words(&env, &id), None);
+    assert!(env.ticket(&later).attempts.is_empty(), "still behind it");
+}
+
+/// The first reading at `ready` finds red checks with no answer newer
+/// than the implementer: the wait does not claim one.
+#[test]
+fn an_automatic_fixer_waits_without_claiming_an_answer_and_green_clears_it() {
+    let mut env = Env::new();
+    with_fixer(&env, "");
+    let path = env.data.pipeline(PROJECT);
+    let inspect = "[[stages]]\nname = \"inspect\"\ncontext = \"each\"\ngate = { kind = \"human\", decision = \"inspect\" }\n";
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(inspect));
+    std::fs::write(&path, text.replace(inspect, "")).unwrap();
+    let (id, implementer) = at_implement(&mut env);
+    fill_the_slot(&mut env);
+    slots(&env, PROJECT, 2);
+    env.pr_is(&id, "base0000", "open", Checks::Failed(vec!["test".into()]));
+    implementer_stops(&mut env, &id, &implementer);
+    env.steps_until(&id, "the checks starting", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    env.repo
+        .lock()
+        .unwrap()
+        .check_exits
+        .insert(format!("{id}/implement/1"), 0);
+    // Full again before the first reading, as when a later ticket took
+    // the slot the implementer left.
+    at_stage(&mut env, &id, "ready");
+    slots(&env, PROJECT, 1);
+    env.steps_until(&id, "the deferred fixer", |t, _| t.slot_wait.is_some());
+    assert_eq!(agents_open(&env.ticket(&id)), 0);
+    assert_eq!(slot_words(&env, &id).as_deref(), WAITING);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    env.wait(PR_POLL_MS);
+    env.step();
+    assert_eq!(env.ticket(&id).slot_wait, None, "nothing left to start");
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+#[test]
+fn a_rebaser_a_pull_request_reading_asks_for_waits_for_a_slot() {
+    let mut env = Env::new();
+    let id = at_ready(&mut env);
+    fill_the_slot(&mut env);
+    env.pr_is_with(&id, "base0000", "open", Checks::Passed, Some("conflicting"));
+    env.recheck(&id);
+    for _ in 0..3 {
+        env.step();
+    }
+    assert!(!rebaser_launched(&env));
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    assert_quiet(&mut env, &id);
+    slots(&env, PROJECT, 2);
+    env.step();
+    assert!(rebaser_launched(&env));
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+/// The rebaser of the bring-up at a stage free to enter (`ready`). The
+/// lane is not fetched and rebased again every pass while it waits.
+#[test]
+fn a_rebaser_the_stage_start_refresh_asks_for_waits_for_a_slot() {
+    let mut env = Env::new();
+    let (id, tree) = main_moved_before_ready(&mut env, "rebased2", 2);
+    env.repo.lock().unwrap().rebase_conflicts.push(tree.clone());
+    fill_the_slot(&mut env);
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "the deferred rebaser", |t, _| t.slot_wait.is_some());
+    let t = env.ticket(&id);
+    assert_eq!(stage_name(&t), "ready");
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    let tried = rebases_of(&env, &tree);
+    assert_quiet(&mut env, &id);
+    assert_eq!(rebases_of(&env, &tree), tried);
+    assert!(!rebaser_launched(&env));
+    slots(&env, PROJECT, 2);
+    env.step();
+    assert!(rebaser_launched(&env));
+    let t = env.ticket(&id);
+    assert_eq!(t.attempts_of(REFRESH).count(), 1);
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+/// A bare command gate is free to enter and launches no rebaser: the
+/// stage-start refresh passes it by, whatever its base did.
+#[test]
+fn a_bare_command_gate_brings_no_lane_up_so_no_rebaser_starts_there() {
+    let mut env = Env::new();
+    let path = env.data.pipeline(PROJECT);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "[[stages]]\nname = \"ready\"\n",
+        "[[stages]]\nname = \"smoke\"\ncontext = \"each\"\ngate = { kind = \"command\", argv = [\"sh\", \"-c\", \"smoke\"], in = \"lane\" }\n\n[[stages]]\nname = \"ready\"\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    let (id, tree) = main_moved_before_ready(&mut env, "rebased2", 2);
+    env.repo.lock().unwrap().rebase_conflicts.push(tree.clone());
+    fill_the_slot(&mut env);
+    env.inspect(&id, "proceed", None);
+    env.steps_until(&id, "the smoke command", |t, _| {
+        t.attempts_of("smoke").any(|a| a.gate.is_some())
+    });
+    let t = env.ticket(&id);
+    assert!(t.attempts_of(REFRESH).next().is_none(), "{t:#?}");
+    assert_eq!(rebases_of(&env, &tree), 0);
+    assert_eq!(counted(&env, PROJECT).0, 1, "the command costs no slot");
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+#[test]
+fn a_resolution_review_at_a_gate_waits_for_a_slot() {
+    let mut env = Env::new();
+    let (id, tree) = reviewed_at_inspect(&mut env);
+    slots(&env, PROJECT, 2);
+    base_moves_into_a_conflict(&env, &tree);
+    env.pr_is(&id, "base0000", "open", Checks::Passed);
+    env.inspect(&id, "proceed", None);
+    let rebase = rebaser_started(&mut env, &id);
+    fill_the_slot(&mut env);
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.rebase_conflicts.clear();
+        repo.behind.clear();
+        repo.heads.insert(tree.clone(), "resolv01".into());
+    }
+    env.finish(
+        &rebase.session.clone().unwrap(),
+        &rebase.artifacts["notes"].clone(),
+        "# rebased",
+    );
+    env.steps_until(&id, "the deferred review", |t, _| t.slot_wait.is_some());
+    assert_eq!(agents_open(&env.ticket(&id)), 0);
+    assert_eq!(launches_of(&env, "resolver"), 0);
+    assert_eq!(
+        slot_words(&env, &id).as_deref(),
+        WAITING,
+        "the rebaser started after the last answer"
+    );
+    assert_quiet(&mut env, &id);
+    slots(&env, PROJECT, 2);
+    resolver_started(&mut env, &id);
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+/// Two tickets carry a rig off the marked gate with one slot: what they
+/// carry counts for neither until it is given the slot, so one starts,
+/// the other queues with its rig, and it follows when the first is done.
+#[test]
+fn two_tickets_carrying_holds_off_a_marked_gate_take_one_slot_in_turn() {
+    let mut env = outside_env(OUTSIDE);
+    let a = at_look(&mut env, 1);
+    let b = at_look(&mut env, 2);
+    slots(&env, "Orchard", 1);
+    assert_eq!(counted(&env, "Orchard"), (0, 2));
+    answer_named(&mut env, &a, "look", "proceed");
+    answer_named(&mut env, &b, "look", "proceed");
+    for _ in 0..5 {
+        env.step();
+        assert!(counted(&env, "Orchard").0 <= 1);
+    }
+    let (ta, tb) = (env.ticket(&a), env.ticket(&b));
+    assert_eq!((agents_open(&ta), agents_open(&tb)), (1, 0));
+    assert_eq!(
+        (stage_name(&ta), stage_name(&tb)),
+        ("ship".into(), "ship".into())
+    );
+    assert_eq!(
+        (holds(&ta), holds(&tb)),
+        (vec!["rig".into()], vec!["rig".into()])
+    );
+    assert!(!ta.slot_given_up && tb.slot_given_up);
+    assert_eq!(counted(&env, "Orchard"), (1, 0));
+    assert_eq!(slot_words(&env, &b).as_deref(), ANSWERED);
+    let shown = show_text(&env, &b);
+    assert!(shown.contains("answered, waiting for a slot\n"), "{shown}");
+    assert_quiet(&mut env, &b);
+    stage_done(&mut env, &a, "ship");
+    for _ in 0..6 {
+        env.step();
+        assert!(counted(&env, "Orchard").0 <= 1);
+    }
+    assert!(!env.ticket(&a).active(), "the first closed");
+    assert_eq!(agents_open(&env.ticket(&b)), 1, "the second follows");
+    assert_eq!(slot_words(&env, &b), None);
+}
+
+/// One slot, and a ticket off the marked gate with the only rig: one that
+/// holds `db` and waits for that rig gives its slot up, or neither could
+/// move again.
+#[test]
+fn a_ticket_waiting_on_a_slotless_holder_gives_its_slot_up() {
+    let both = OUTSIDE.replace(
+        "[[resources]]\nname = \"rig\"\ncount = 2\n",
+        "[[resources]]\nname = \"rig\"\ncount = 1\n\n[[resources]]\nname = \"db\"\ncount = 1\n",
+    );
+    let mut env = outside_env(&both);
+    let b = at_look(&mut env, 1);
+    slots(&env, "Orchard", 1);
+    // The second ticket's copy goes from `build` straight to the stage
+    // that needs both.
+    let look = both.find("[[stages]]\nname = \"look\"").unwrap();
+    let ship = both.find("[[stages]]\nname = \"ship\"").unwrap();
+    let straight = format!("{}{}", &both[..look], &both[ship..])
+        .replace("needs = [\"rig\"]", "needs = [\"db\", \"rig\"]")
+        .replace("slots = 2", "slots = 1")
+        .replace("{worktrees}", &env.worktrees.display().to_string());
+    std::fs::write(env.data.pipeline("Orchard"), straight).unwrap();
+    let a = take_orchard(&mut env, 2, &[]);
+    stage_done(&mut env, &a, "build");
+    for _ in 0..4 {
+        env.step();
+    }
+    let ta = env.ticket(&a);
+    assert_eq!(holds(&ta), ["db"]);
+    assert!(ta.slot_given_up);
+    assert_eq!(counted(&env, "Orchard"), (0, 1));
+    assert_quiet(&mut env, &a);
+
+    answer_named(&mut env, &b, "look", "proceed");
+    stage_done(&mut env, &b, "ship");
+    env.steps_until(&a, "the first ticket's ship", |t, _| {
+        t.attempts_of("ship").any(Attempt::is_open)
+    });
+    assert!(!env.ticket(&b).active());
+    assert!(!env.ticket(&a).slot_given_up);
+    assert_eq!(counted(&env, "Orchard"), (1, 0));
+}
+
+/// A rig carried off the marked gate into a gate that counts: the gate
+/// is not entered until a slot is free, and the rig is kept.
+#[test]
+fn a_carried_hold_at_a_counted_gate_waits_for_a_slot() {
+    let mut env = outside_env(&OUTSIDE.replace(
+        "[[stages]]\nname = \"ship\"\n",
+        "[[stages]]\nname = \"sign\"\nneeds = [\"rig\"]\ngate = { kind = \"human\", decision = \"sign\" }\n\n[[stages]]\nname = \"ship\"\n",
+    ));
+    let a = at_look(&mut env, 1);
+    slots(&env, "Orchard", 0);
+    answer_named(&mut env, &a, "look", "proceed");
+    for _ in 0..3 {
+        env.step();
+    }
+    let t = env.ticket(&a);
+    assert_eq!(stage_name(&t), "sign");
+    assert!(t.attempts_of("sign").next().is_none() && t.pending_decisions().is_empty());
+    assert_eq!(holds(&t), ["rig"]);
+    assert_eq!(slot_words(&env, &a).as_deref(), ANSWERED);
+    assert_quiet(&mut env, &a);
+    slots(&env, "Orchard", 1);
+    env.steps_until(&a, "the sign question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "sign")
+    });
+    assert_eq!(counted(&env, "Orchard"), (1, 0), "the hold counts now");
+}
+
+/// A hold the next stage does not need is let go while the ticket waits,
+/// and a ticket past its last stage closes with every slot taken.
+#[test]
+fn a_hold_the_next_stage_does_not_need_is_released_without_a_slot() {
+    let ship = "[[stages]]\nname = \"ship\"\noperator = \"builder\"\nneeds = [\"rig\"]\n";
+    assert!(OUTSIDE.contains(ship));
+    let free = OUTSIDE.replace(ship, &ship.replace("needs = [\"rig\"]\n", ""));
+    let mut env = outside_env(&free);
+    let a = at_look(&mut env, 1);
+    slots(&env, "Orchard", 0);
+    answer_named(&mut env, &a, "look", "proceed");
+    for _ in 0..3 {
+        env.step();
+    }
+    let t = env.ticket(&a);
+    assert!(t.holds.is_empty() && t.attempts_of("ship").next().is_none());
+    assert_eq!(slot_words(&env, &a).as_deref(), ANSWERED);
+
+    let at = OUTSIDE.find(ship).unwrap();
+    let last = format!(
+        "{}{}",
+        &OUTSIDE[..at],
+        &OUTSIDE[OUTSIDE.find("[policy]").unwrap()..]
+    );
+    let mut env = outside_env(&last);
+    let a = at_look(&mut env, 1);
+    slots(&env, "Orchard", 0);
+    answer_named(&mut env, &a, "look", "proceed");
+    env.steps_until(&a, "the close", |t, _| {
+        matches!(t.state, TicketState::Closed { .. })
+    });
+}
+
+/// `BACK_HALF` with two of `my-dev` and one stage outside the limit.
+fn back_half_outside(stage: &str) -> Env {
+    let name = format!("name = \"{stage}\"\n");
+    assert!(BACK_HALF.contains(&name));
+    outside_env(
+        &BACK_HALF
+            .replace("name = \"my-dev\"\n", "name = \"my-dev\"\ncount = 2\n")
+            .replace(&name, &format!("{name}counts = false\n")),
+    )
+}
+
+/// Given a slot, a ticket whose services are still coming up has no
+/// attempt to show for it yet. The slot stays its own, even from a
+/// ticket ahead of it in the queue.
+#[test]
+fn an_admitted_ticket_whose_services_are_starting_keeps_its_slot() {
+    let mut env = back_half_outside("deploy");
+    let b = take_orchard(&mut env, 41, &["area:frontend"]);
+    slots(&env, "Orchard", 0);
+    let a = take_orchard(&mut env, 42, BOTH);
+    deployed(&mut env, &a);
+    at_stage(&mut env, &b, "try");
+    for _ in 0..2 {
+        env.step();
+    }
+    assert_eq!(counted(&env, "Orchard").0, 0);
+    let now = env.tick();
+    env.runner.reorder_queue("Orchard", &[&a, &b]).unwrap();
+    slots(&env, "Orchard", 1);
+    env.runner.step_all(now).unwrap();
+    let t = env.ticket(&a);
+    assert!(
+        !t.slot_given_up && t.attempts_of("try").next().is_none(),
+        "{t:#?}"
+    );
+    assert_eq!(t.services.len(), 1, "its service is starting");
+    assert_eq!(counted(&env, "Orchard").0, 1);
+    env.runner.reorder_queue("Orchard", &[&b, &a]).unwrap();
+    for _ in 0..4 {
+        env.step();
+        assert_eq!(counted(&env, "Orchard").0, 1);
+    }
+    let tb = env.ticket(&b);
+    assert!(tb.holds.is_empty() && tb.services.is_empty(), "{tb:#?}");
+    assert_eq!(slot_words(&env, &b).as_deref(), WAITING);
+    served(&mut env, &a);
+}
+
+/// A send-back marks the services to stop; they stop while the ticket
+/// waits for its slot, and start afresh once it has one.
+#[test]
+fn a_ticket_sent_back_stops_its_services_while_it_waits_for_a_slot() {
+    let mut env = back_half_outside("tried");
+    let id = take_orchard(&mut env, 42, BOTH);
+    at_tried(&mut env, &id);
+    let session = env.ticket(&id).services[0].session.clone().unwrap();
+    slots(&env, "Orchard", 0);
+    tried_rerun(&mut env, &id, "the page 500s");
+    env.repo.lock().unwrap().answering.clear();
+    for _ in 0..4 {
+        env.step();
+    }
+    let t = env.ticket(&id);
+    assert_eq!(stage_name(&t), "try");
+    assert_eq!(t.services.len(), 1, "none started: {:#?}", t.services);
+    assert_eq!(t.services[0].state, ServiceState::Stopped);
+    assert!(env.sb().killed.contains(&session));
+    assert_eq!(holds(&t), ["my-dev"], "carried while it waits");
+    assert_eq!(counted(&env, "Orchard").0, 0);
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    assert_quiet(&mut env, &id);
+    slots(&env, "Orchard", 1);
+    restarting(&mut env, &id, 2);
+    answering_again(&mut env, &id, 2);
+}
+
+/// The queue decides who takes a freed slot: a ticket sent back to agent
+/// work goes ahead of one taken after it.
+#[test]
+fn a_reentering_ticket_takes_the_freed_slot_ahead_of_a_later_one() {
+    let mut env = Env::new();
+    let id = at_inspect(&mut env);
+    let other = fill_the_slot(&mut env);
+    let later = env.take(100).id;
+    env.inspect(&id, "rerun", None);
+    for _ in 0..2 {
+        env.step();
+    }
+    assert_eq!(slot_words(&env, &later).as_deref(), WAITING);
+    park_by_hand(&mut env, &other);
+    env.steps_until(&id, "the implementer again", |t, _| agents_open(t) == 1);
+    for _ in 0..3 {
+        env.step();
+    }
+    assert!(env.ticket(&later).attempts.is_empty());
+    assert_eq!(counted(&env, PROJECT).0, 1);
+}
+
+#[test]
+fn a_proceed_into_a_stage_waiting_for_a_slot_says_it_was_answered() {
+    let mut env = Env::new();
+    let text = held_pipeline(&env.worktrees).replace(
+        "[[stages]]\nname = \"inspect\"\n",
+        "[[stages]]\nname = \"polish\"\noperator = \"builder\"\ncontext = \"each\"\nwrites = [\"notes\"]\nprompt = \"Polish; notes to {notes}.\"\n\n[[stages]]\nname = \"inspect\"\n",
+    );
+    let (id, session, note) = at_build_of(&mut env, &text);
+    fill_the_slot(&mut env);
+    std::fs::write(&note, "# built").unwrap();
+    let now = env.now;
+    env.sb().stop(&session, now);
+    env.step();
+    let d = asked(&env, &id, "built");
+    answer(&mut env, &id, &d, "proceed");
+    for _ in 0..3 {
+        env.step();
+    }
+    let t = env.ticket(&id);
+    assert_eq!(stage_name(&t), "polish");
+    assert_eq!(agents_open(&t), 0);
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    slots(&env, PROJECT, 2);
+    env.step();
+    assert_eq!(agents_open(&env.ticket(&id)), 1);
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+/// `lanes` writes a gate-only attempt after its answer, which does not
+/// hide the answer that waits.
+#[test]
+fn lanes_answered_with_every_slot_taken_says_it_was_answered() {
+    let mut env = Env::new();
+    let text = two_lane_pipeline(&env.worktrees);
+    std::fs::write(env.data.pipeline(PROJECT), text).unwrap();
+    slots(&env, PROJECT, 0);
+    let id = env.take(21).id;
+    env.steps_until(&id, "the lanes question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "lanes")
+    });
+    let d = asked(&env, &id, "lanes");
+    answer(&mut env, &id, &d, "repo,docs");
+    for _ in 0..3 {
+        env.step();
+    }
+    let t = env.ticket(&id);
+    let answered = match &t.decisions[0].state {
+        DecisionState::Answered { at_ms, .. } => *at_ms,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(stage_name(&t), "plan");
+    assert!(t.attempts.last().unwrap().started_ms > answered);
+    assert_eq!(slot_words(&env, &id).as_deref(), ANSWERED);
+    slots(&env, PROJECT, 1);
+    env.step();
+    assert_eq!(agents_open(&env.ticket(&id)), 2);
+    assert_eq!(slot_words(&env, &id), None);
+}
+
+/// Two lanes at one PR gate, both with a fixer held back: a reading of
+/// one lane's pull request says nothing of the other's.
+#[test]
+fn one_lanes_reading_keeps_the_other_lanes_deferred_fixer() {
+    use dispatch::ticket::SlotWait;
+    let mut env = Env::new();
+    let id = two_lanes_to_merge(&mut env, "", true);
+    let copy = env.ticket(&id).pipeline_file;
+    let text = std::fs::read_to_string(&copy)
+        .unwrap()
+        .replace(
+            "[operators.rebaser]\n",
+            "[operators.fixer]\nkind = \"claude\"\n\n[operators.rebaser]\n",
+        )
+        .replace(
+            "rebaser = \"rebaser\"\n",
+            "rebaser = \"rebaser\"\nfixer = \"fixer\"\n",
+        );
+    std::fs::write(&copy, text).unwrap();
+    for (_, _, checks) in &mut env.prs.lock().unwrap().checks {
+        *checks = Checks::Failed(vec!["test".into()]);
+    }
+    slots(&env, PROJECT, 0);
+    let waiting = |t: &Ticket| match &t.slot_wait {
+        Some(SlotWait::Remedy { contexts, .. }) => contexts.iter().cloned().collect(),
+        _ => Vec::<String>::new(),
+    };
+    env.steps_until(&id, "both fixers held back", |t, _| waiting(t).len() == 2);
+    // Only the `repo` lane is due, and its checks are running again.
+    for (repo, _, checks) in &mut env.prs.lock().unwrap().checks {
+        if repo == "msull/switchboard" {
+            *checks = Checks::Pending;
+        }
+    }
+    let mut t = env.ticket(&id);
+    let a = t
+        .attempts
+        .iter_mut()
+        .find(|a| a.stage == "ready" && a.context == "repo" && a.is_open())
+        .unwrap();
+    a.pr.as_mut().unwrap().checked_ms = 0;
+    let now = env.tick();
+    env.runner.save_ticket(&mut t, now).unwrap();
+    env.step();
+    assert_eq!(waiting(&env.ticket(&id)), ["docs"]);
+    slots(&env, PROJECT, 1);
+    env.step();
+    let t = env.ticket(&id);
+    assert_eq!(agents_open(&t), 1);
+    assert!(
+        t.attempts_of("ready")
+            .any(|a| a.kind == AttemptKind::Agent && a.context == "docs")
+    );
+    assert_eq!(t.slot_wait, None);
 }

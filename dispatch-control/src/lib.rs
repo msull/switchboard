@@ -283,6 +283,9 @@ pub struct BriefView {
     pub supervisor: String,
     /// Whether the runner runs the build on disk, in one line.
     pub build: String,
+    /// The project's slots in one line; empty from an older runner.
+    #[serde(default)]
+    pub slots: String,
     /// The project's open tickets.
     pub tickets: Vec<BriefTicket>,
     /// Every decision waiting on the owner.
@@ -703,8 +706,13 @@ pub struct ProjectView {
     /// The policy's limit on decisions that may wait on the user before
     /// nothing new starts.
     pub waiting_on_me: u32,
-    /// Active tickets with an open attempt, against `slots`.
+    /// Active tickets that hold one of `slots`: a running attempt or a
+    /// resource, at a stage that counts.
     pub running: u32,
+    /// Active tickets at a stage outside the limit (`counts = false`),
+    /// which hold no slot whatever runs there.
+    #[serde(default)]
+    pub waiting_outside: u32,
     /// Pending decisions across the project's tickets, against
     /// `waiting_on_me`.
     pub pending: u32,
@@ -740,12 +748,31 @@ pub struct SupervisorView {
 }
 
 impl ProjectView {
+    /// `2 of 4 slots in use`, and `, 4 waiting outside the limit` when
+    /// tickets stand at stages that hold no slot.
+    #[must_use]
+    pub fn slots_line(&self) -> String {
+        let outside = match self.waiting_outside {
+            0 => String::new(),
+            n => format!(", {n} waiting outside the limit"),
+        };
+        format!("{} of {} slots in use{outside}", self.running, self.slots)
+    }
+
     /// Nothing new starts: every slot is taken, or too much waits.
     #[must_use]
     pub fn held(&self) -> Option<String> {
         if self.running >= self.slots {
             Some(format!("all {} slots in use", self.slots))
-        } else if let Some(free) = self.free_gb.filter(|free| *free < self.min_free_gb) {
+        } else {
+            self.held_outside_slots()
+        }
+    }
+
+    /// `held` for a ticket that needs no slot: the other limits.
+    #[must_use]
+    pub fn held_outside_slots(&self) -> Option<String> {
+        if let Some(free) = self.free_gb.filter(|free| *free < self.min_free_gb) {
             Some(format!(
                 "{free} GB free on the worktrees' volume, the policy wants {}",
                 self.min_free_gb
@@ -763,6 +790,8 @@ impl ProjectView {
 
 /// Where a ticket stands: the record as a reader needs it, with the
 /// pipeline's stage names resolved and every id as a string.
+// Each flag is one fact of the record for a reader to test by name.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TicketView {
@@ -819,6 +848,14 @@ pub struct TicketView {
     /// clone of the tree` or `the clone of lane <name>`, or a resource
     /// and who holds it, as `my-dev, held by baea8dbe (#56)`.
     pub waiting_for: Option<String>,
+    /// The ticket stands at a stage outside the project's `slots`.
+    #[serde(default)]
+    pub outside_limit: bool,
+    /// That the ticket waits for a slot, in the words to show: `waiting
+    /// for a slot`, or `answered, waiting for a slot` when the owner's
+    /// answer is what waits.
+    #[serde(default)]
+    pub slot_wait: Option<String>,
     /// The lanes served for its stages that are not stopped.
     pub services: Vec<ServiceView>,
     pub created_ms: u64,
@@ -1864,6 +1901,7 @@ mod tests {
                     slots: 2,
                     waiting_on_me: 2,
                     running: 1,
+                    waiting_outside: 3,
                     pending: 1,
                     min_free_gb: 0,
                     free_gb: None,
@@ -1890,6 +1928,21 @@ mod tests {
         for reply in replies {
             assert_eq!(Reply::parse(reply.to_line().trim_end()), Ok(reply));
         }
+    }
+
+    #[test]
+    fn the_slots_line_names_the_tickets_outside_the_limit_only_when_there_are_some() {
+        let mut p = ProjectView {
+            slots: 4,
+            running: 2,
+            ..ProjectView::default()
+        };
+        assert_eq!(p.slots_line(), "2 of 4 slots in use");
+        p.waiting_outside = 4;
+        assert_eq!(
+            p.slots_line(),
+            "2 of 4 slots in use, 4 waiting outside the limit"
+        );
     }
 
     #[test]

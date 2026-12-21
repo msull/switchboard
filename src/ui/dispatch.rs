@@ -246,8 +246,10 @@ fn project_limits<'a>(
             ui.label(theme::meta_text(
                 ui,
                 format!(
-                    "{} of {} slots in use · {} of {} decisions waiting",
-                    project.running, project.slots, project.pending, project.waiting_on_me
+                    "{} · {} of {} decisions waiting",
+                    project.slots_line(),
+                    project.pending,
+                    project.waiting_on_me
                 ),
             ));
             if let Some(why) = project.held() {

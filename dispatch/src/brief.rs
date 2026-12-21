@@ -14,7 +14,7 @@ use crate::report::{self, TicketReport};
 use crate::scheduler::Runner;
 use crate::subscribe;
 use crate::supervisor::Standing;
-use crate::ticket::{Ask, AskState, Ticket, TicketState};
+use crate::ticket::{Ask, AskState, ProjectState, Ticket, TicketState};
 
 /// How many of the project's last events a brief carries.
 pub const BRIEF_EVENTS: usize = 20;
@@ -108,6 +108,7 @@ pub fn build(runner: &Runner, project: &str, decide: &str, now: u64) -> Result<B
         project: project.to_owned(),
         supervisor,
         build,
+        slots: slots_line(runner, &ps, &tickets),
         tickets: tickets
             .iter()
             .map(|t| BriefTicket {
@@ -125,6 +126,14 @@ pub fn build(runner: &Runner, project: &str, decide: &str, now: u64) -> Result<B
         asks,
         supervisor_session,
     })
+}
+
+/// The project's slots as `status` counts them, over its open tickets.
+fn slots_line(runner: &Runner, ps: &ProjectState, tickets: &[Ticket]) -> String {
+    let copies: Vec<Option<Pipeline>> =
+        tickets.iter().map(|t| runner.pipeline_of(t).ok()).collect();
+    let mine = tickets.iter().zip(copies.iter().map(Option::as_ref));
+    crate::serve::project_view(runner, ps, mine).slots_line()
 }
 
 /// The standing of supervisor session `session` as the app at `port`
@@ -166,7 +175,11 @@ pub fn add_standing(b: &mut BriefView, port: Option<&mut dyn crate::port::Port>)
 /// The brief as `dispatch brief` prints it, without a final newline.
 #[must_use]
 pub fn render(b: &BriefView) -> String {
-    let mut out: Vec<String> = vec![b.supervisor.clone(), b.build.clone(), "\ntickets:".into()];
+    let mut out: Vec<String> = vec![b.supervisor.clone(), b.build.clone()];
+    if !b.slots.is_empty() {
+        out.push(b.slots.clone());
+    }
+    out.push("\ntickets:".into());
     if b.tickets.is_empty() {
         out.push("  none".into());
     }
@@ -286,8 +299,10 @@ pub fn ticket_line(runner: &Runner, t: &Ticket, now: u64) -> String {
         .as_ref()
         .and_then(|p| p.stages.get(t.stage).map(|s| s.name.clone()))
         .unwrap_or_else(|| "done".to_owned());
+    let slot = crate::serve::slot_words(runner, t, pipeline.as_ref())
+        .map_or_else(String::new, |words| format!(" · {words}"));
     format!(
-        "{} {} {} · stage {stage} · {}{}{}",
+        "{} {} {} · stage {stage} · {}{slot}{}{}",
         t.id,
         t.source.label(),
         t.source.title,
