@@ -88,6 +88,7 @@ pub fn services() -> Services {
         updates: Arc::new(FakeUpdates::default()),
         paired_hosts: Box::new(FakePairedHosts::default()),
         host_link: Box::new(FakeHostLink::default()),
+        evidence: Box::new(FakeEvidence::default()),
     }
 }
 
@@ -126,6 +127,43 @@ impl crate::ports::paired_hosts::HostStore for FakePairedHosts {
     }
 }
 
+/// A picture reader that answers with what the test put under a path;
+/// one it has nothing for stays unanswered.
+#[derive(Debug, Clone, Default)]
+pub struct FakeEvidence(pub Arc<Mutex<FakeEvidenceState>>);
+
+#[derive(Debug, Default)]
+pub struct FakeEvidenceState {
+    pub files: HashMap<PathBuf, Result<crate::ports::evidence::FileBody, String>>,
+    /// Every read asked for, oldest first.
+    pub asked: Vec<crate::ports::evidence::EvidenceRequest>,
+    /// What the next `poll` hands over.
+    pub done: Vec<crate::ports::evidence::EvidenceRead>,
+}
+
+impl FakeEvidence {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, FakeEvidenceState> {
+        self.0.lock().expect("fake evidence lock")
+    }
+}
+
+impl crate::ports::evidence::EvidenceReader for FakeEvidence {
+    fn read(&self, request: crate::ports::evidence::EvidenceRequest) {
+        let mut s = self.state();
+        if let Some(result) = s.files.get(&request.path).cloned() {
+            s.done.push(crate::ports::evidence::EvidenceRead {
+                ticket: request.ticket.clone(),
+                key: request.key.clone(),
+                result,
+            });
+        }
+        s.asked.push(request);
+    }
+    fn poll(&self) -> Vec<crate::ports::evidence::EvidenceRead> {
+        std::mem::take(&mut self.state().done)
+    }
+}
+
 /// A host link that records what it was asked and reports what the
 /// test queued. A lookup or a pairing answers at once with `found` or
 /// `paired` when set.
@@ -137,6 +175,10 @@ pub struct FakeHostLinkState {
     pub lookups: Vec<Vec<String>>,
     pub pairs: Vec<crate::ports::paired_hosts::PairRequest>,
     pub reads: Vec<(uuid::Uuid, String)>,
+    /// The hosts whose listing was asked for once.
+    pub lists: Vec<uuid::Uuid>,
+    /// The files asked for: host, ticket and key.
+    pub fetches: Vec<(uuid::Uuid, String, String)>,
     /// Every follow set it was given, oldest first.
     pub follows: Vec<Vec<crate::ports::paired_hosts::HostWatch>>,
     pub found: Option<Result<crate::ports::paired_hosts::FoundHost, String>>,
@@ -170,6 +212,12 @@ impl crate::ports::paired_hosts::HostLink for FakeHostLink {
     }
     fn read(&self, host: crate::ports::paired_hosts::PairedHost, ticket: String) {
         self.state().reads.push((host.server_id, ticket));
+    }
+    fn list(&self, host: crate::ports::paired_hosts::PairedHost) {
+        self.state().lists.push(host.server_id);
+    }
+    fn fetch(&self, host: crate::ports::paired_hosts::PairedHost, ticket: String, key: String) {
+        self.state().fetches.push((host.server_id, ticket, key));
     }
     fn follow(&self, watches: Vec<crate::ports::paired_hosts::HostWatch>) {
         self.state().follows.push(watches);

@@ -14090,3 +14090,270 @@ fn schedule_delivers_once_to_the_existing_pane_without_changing_the_draft() {
         State::Sent
     );
 }
+
+// --- the Dispatch tickets side pane
+
+/// A picture as the reader hands it over: an 8 by 8 PNG of one colour,
+/// declared as `width` by `height`, so one too large to draw costs nothing.
+fn pane_picture(width: u32, height: u32) -> switchboard::ports::evidence::FileBody {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 8, image::Rgb([40, 120, 110]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    switchboard::ports::evidence::FileBody::Picture(switchboard::ports::evidence::Picture {
+        bytes: out.into_inner().into(),
+        width,
+        height,
+    })
+}
+
+/// Orchard with one ticket at an open gate, whose attempt left two
+/// pictures, notes and a secret.
+fn orchard_at_a_gate() -> switchboard::ports::dispatch::Status {
+    use switchboard::ports::dispatch::{
+        AttemptView, DecisionView, EvidenceView, ProjectView, Status, TicketView,
+    };
+    let shot = |rel: &str| EvidenceView {
+        path: format!("/d/t1/try/{rel}").into(),
+        rel: rel.into(),
+        bytes: 9,
+        modified_ms: 5,
+    };
+    Status {
+        projects: vec![ProjectView {
+            name: "Orchard".into(),
+            ..ProjectView::default()
+        }],
+        tickets: vec![TicketView {
+            id: "t1".into(),
+            project: "Orchard".into(),
+            number: Some(12),
+            title: "One file per entry".into(),
+            state: "active".into(),
+            stages: vec!["try".into(), "accept".into()],
+            stage: 1,
+            updated_ms: 10,
+            decisions: vec![DecisionView {
+                id: "d1".into(),
+                ticket: "t1".into(),
+                stage: "accept".into(),
+                name: "accept".into(),
+                question: "Does it look right?".into(),
+                options: vec!["accept".into(), "fix".into()],
+                recommendation: Some("accept".into()),
+                state: "pending".into(),
+                ..DecisionView::default()
+            }],
+            attempts: vec![AttemptView {
+                stage: "try".into(),
+                n: 1,
+                state: "complete".into(),
+                head: Some("abcdef1234567890".into()),
+                ended_ms: Some(9),
+                artifacts: vec![
+                    ("notes".into(), "/d/t1/try/notes.md".into()),
+                    ("token".into(), "/d/t1/try/token".into()),
+                ],
+                secret: vec!["token".into()],
+                evidence: vec![shot("gate.png"), shot("wide.png")],
+                ..AttemptView::default()
+            }],
+            ..TicketView::default()
+        }],
+        ..Status::default()
+    }
+}
+
+/// A standing agent's items harness with its session card shown in the
+/// set's carousel, Orchard's status in, and the pictures of `evidence`.
+fn tickets_pane_harness(
+    evidence: &fakes::FakeEvidence,
+) -> (Harness<'static, SwitchboardApp>, switchboard::core::SetId) {
+    use switchboard::core::SetLayout;
+    evidence.state().files = [
+        (PathBuf::from("/d/t1/try/gate.png"), Ok(pane_picture(8, 8))),
+        (
+            PathBuf::from("/d/t1/try/wide.png"),
+            Ok(pane_picture(90_000, 8)),
+        ),
+    ]
+    .into();
+    let services = Services {
+        evidence: Box::new(evidence.clone()),
+        ..fakes::services()
+    };
+    let (mut harness, _) = harness_sized(services, egui::vec2(1512.0, 982.0));
+    egui_extras::install_image_loaders(&harness.ctx);
+    let mut p = project("Standing agents", at(100));
+    p.root = PathBuf::from(fakes::FakeStanding::ROOT);
+    let mut r = record(p.id, "ops", SessionKind::Agent(AgentKind::ClaudeCode), 0);
+    r.cwd = PathBuf::from(fakes::FakeStanding::ROOT).join("ops");
+    r.standing = Some(switchboard::core::Standing::default());
+    let id = r.id;
+    let mut ws = Workspace::new(p);
+    ws.sessions = vec![r];
+    let app = harness.state_mut();
+    app.core_mut_for_seeding().seed(vec![ws], vec![]);
+    app.dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(None),
+    });
+    app.dispatch(AppAction::DispatchStatus(Some(orchard_at_a_gate())));
+    app.dispatch(AppAction::NewWorkingSet {
+        name: Some("Desk".into()),
+        clone_of: None,
+        with: Some(PinTarget::Session(id)),
+        columns: 24,
+    });
+    let set = app.core().working_sets()[0].id;
+    app.dispatch(AppAction::SetSetLayout {
+        set,
+        layout: SetLayout::Carousel,
+    });
+    showing(&mut harness, View::WorkingSet(set));
+    (harness, set)
+}
+
+#[test]
+fn tickets_sit_left_and_items_right_of_a_standing_agent_with_the_gates_picture_drawn() {
+    use switchboard::core::{PaneContent, PaneSlot, TicketsSource};
+    let evidence = fakes::FakeEvidence::default();
+    let (mut harness, set) = tickets_pane_harness(&evidence);
+    let card = harness.state().core().active_card(set).unwrap();
+    for (slot, content) in [
+        (PaneSlot::Right, Some(PaneContent::Items("ops".into()))),
+        (PaneSlot::Left, None),
+    ] {
+        harness.state_mut().dispatch(AppAction::SetPaneContent {
+            set,
+            card: card.clone(),
+            slot,
+            content,
+        });
+    }
+    harness.state_mut().dispatch(AppAction::TogglePane {
+        set,
+        slot: PaneSlot::Left,
+    });
+    harness.run_steps(2);
+    click(&mut harness, "Tickets · Orchard");
+    assert!(actions(&harness).contains(&AppAction::SetPaneContent {
+        set,
+        card,
+        slot: PaneSlot::Left,
+        content: Some(PaneContent::Tickets(TicketsSource {
+            host: None,
+            project: "Orchard".into(),
+        })),
+    }));
+    // The gate's question and the picture, without the ticket's page.
+    harness.get_by_label("Does it look right?");
+    harness.get_by_label("• accept (recommended)");
+    harness.get_by_label("try · attempt 1 · abcdef12");
+    frames_until(&mut harness, "the picture read", |h| {
+        h.query_by_label_contains("too large to draw here")
+            .is_some()
+    });
+    let left = harness.get_by_label("Tickets · Orchard").rect();
+    let right = harness.get_by_label("Items · ops").rect();
+    assert!(left.right() < right.left(), "{left:?} {right:?}");
+    assert!(matches!(harness.state().core().view(), View::WorkingSet(_)));
+
+    // The other picture is over what a texture may be; a secret is never
+    // asked for.
+    harness.get_by_label_contains("90000 by 8 pixels is too large to draw here");
+    let asked: Vec<PathBuf> = evidence
+        .state()
+        .asked
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            PathBuf::from("/d/t1/try/gate.png"),
+            PathBuf::from("/d/t1/try/wide.png")
+        ],
+        "each once"
+    );
+    assert!(harness.query_by_label("token").is_none());
+
+    // One click to the full picture, and Done back.
+    click(&mut harness, "Picture gate.png");
+    harness.get_by_label("8 × 8");
+    click(&mut harness, "Done");
+    assert!(harness.query_by_label("8 × 8").is_none());
+    assert!(actions(&harness).iter().any(|a| matches!(
+        a,
+        AppAction::PaneGroupSeen { stage, n: 1, .. } if stage == "try"
+    )));
+}
+
+#[test]
+fn the_chooser_asks_a_paired_host_once_and_offers_its_projects() {
+    use switchboard::adapters::fakes::FakeHostLink;
+    use switchboard::core::tickets::{TicketListing, TicketProject, TicketSummary};
+    use switchboard::core::{PaneContent, PaneSlot, TicketsSource};
+    use switchboard::ports::paired_hosts::{HostEvent, HostReport, PairedHost};
+    let link = FakeHostLink::default();
+    let services = Services {
+        host_link: Box::new(link.clone()),
+        ..fakes::services()
+    };
+    let (mut harness, ids) = harness_sized(services, egui::vec2(1512.0, 982.0));
+    let studio = uuid::Uuid::from_u128(3);
+    let record = ids.agent;
+    let app = harness.state_mut();
+    app.dispatch(AppAction::PairedHostsLoaded(Ok(vec![PairedHost {
+        server_id: studio,
+        name: "studio".into(),
+        addresses: vec!["studio.local:43187".into()],
+        scope: switchboard::ports::remote::Scope::Read,
+        paired: at(0),
+        token_id: uuid::Uuid::from_u128(4),
+        broken: None,
+    }])));
+    app.dispatch(AppAction::ToggleSessionPane {
+        record,
+        slot: PaneSlot::Left,
+    });
+    showing(&mut harness, View::Session(record));
+    harness.run_steps(4);
+    assert_eq!(link.state().lists, [studio], "asked once");
+    let listing = TicketListing {
+        connected: true,
+        projects: vec![TicketProject {
+            name: "Orchard".into(),
+            ..TicketProject::default()
+        }],
+        tickets: vec![TicketSummary {
+            id: "t1".into(),
+            project: "Orchard".into(),
+            title: "One file per entry".into(),
+            state: "active".into(),
+            ..TicketSummary::default()
+        }],
+        dropped: 0,
+    };
+    link.state().events.push(HostEvent::Report {
+        server_id: studio,
+        report: HostReport::Listing(Box::new(listing)),
+    });
+    harness.run_steps(3);
+    click(&mut harness, "Tickets · Orchard");
+    let source = TicketsSource {
+        host: Some(studio),
+        project: "Orchard".into(),
+    };
+    assert!(
+        actions(&harness).contains(&AppAction::SetSessionPaneContent {
+            record,
+            slot: PaneSlot::Left,
+            content: Some(PaneContent::Tickets(source)),
+        })
+    );
+    harness.get_by_label("Tickets · Orchard on studio");
+    let watch = link.state().follows.last().unwrap()[0].clone();
+    assert!(watch.listing && watch.tickets.is_empty());
+    assert_eq!(watch.details, ["t1"]);
+}

@@ -161,14 +161,14 @@ impl EditedDiffs {
 }
 
 /// Whether `content` would be drawn twice beside `other`: the card's own
-/// session or items, or the same session, edited files or items in an
-/// open pane.
+/// session or items, or the same session, edited files, items or tickets
+/// in an open pane.
 fn clashes(card: &PinTarget, other: &Pane, content: &PaneContent) -> bool {
     let twin = other.open && other.content.as_ref() == Some(content);
     match content {
         PaneContent::Session(id) => *card == PinTarget::Session(*id) || twin,
         PaneContent::Items(name) => *card == PinTarget::StandingItems(name.clone()) || twin,
-        PaneContent::Edited => twin,
+        PaneContent::Edited | PaneContent::Tickets(_) => twin,
         PaneContent::Document(_) => false,
     }
 }
@@ -191,9 +191,10 @@ fn reopen_clashes(panes: Option<&CardPanes>, card: &PinTarget, slot: PaneSlot) -
 /// read as "fits"): an open document pane (left, then right), else an
 /// open chooser (right, then left), else a closed empty pane (right,
 /// then left), else a closed pane holding a document (right, then left).
-/// A closed pane keeping anything else (a session, items, edited files)
-/// is never chosen, so a link cannot replace what the owner put away,
-/// and a pane the view is too narrow to draw is never chosen either.
+/// A closed pane keeping anything else (a session, items, edited files,
+/// tickets) is never chosen, so a link cannot replace what the owner put
+/// away, and a pane the view is too narrow to draw is never chosen
+/// either.
 #[must_use]
 pub fn pane_for_link(
     left: &Pane,
@@ -428,12 +429,16 @@ impl AppCore {
             pane.content = content;
             pane.line = None;
         });
+        // A tickets pane fills now, not on the next tick.
+        self.refresh_ticket_panes();
+        self.follow_hosts(out);
     }
 
     /// Whether `content` may fill `card`'s pane `slot` of `holder`: it is
     /// not already drawn by the card or the other open pane, and a
     /// session is one of the store.
-    fn content_fits_pane(
+    #[must_use]
+    pub fn content_fits_pane(
         &self,
         holder: PaneHolder,
         card: &PinTarget,

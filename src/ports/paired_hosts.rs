@@ -1,6 +1,7 @@
 //! The other side of the remote port: hosts this Mac paired with as a
 //! read device, so a standing agent's ticket wait can follow a ticket
-//! that runs on another Mac.
+//! that runs on another Mac, and a tickets pane can show that Mac's
+//! tickets and their files.
 //!
 //! The record is `paired-hosts.json` in the data directory, written
 //! through the store's atomic path. The bearer token and the key it is
@@ -13,7 +14,9 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::tickets::{TicketDetail, TicketListing};
 use crate::ports::dispatch::TicketView;
+use crate::ports::evidence::FileBody;
 use crate::ports::remote::Scope;
 
 /// The file name inside the data directory.
@@ -139,11 +142,18 @@ pub struct PairRequest {
     pub scope: Scope,
 }
 
-/// One host to follow and the tickets watched on it.
+/// One host to follow, the tickets its ticket waits watch, and what the
+/// side panes read of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWatch {
     pub host: PairedHost,
+    /// The waits' tickets, each reported as `HostReport::Ticket`.
     pub tickets: Vec<String>,
+    /// A side pane shows this host's tickets: report each listing.
+    pub listing: bool,
+    /// The tickets side panes show, each reported in full when it
+    /// changed.
+    pub details: Vec<String>,
 }
 
 /// One ticket as a paired host reported it: whether the host's runner
@@ -168,6 +178,14 @@ pub enum HostReport {
     Silent(String),
     /// The pairing no longer works.
     Broken(Broken),
+    /// The host's tickets, for the side panes and the pane chooser. Like
+    /// the two after it, it says nothing to a ticket wait.
+    Listing(Box<TicketListing>),
+    /// A ticket a side pane shows, in full.
+    Detail(Box<TicketDetail>),
+    /// A read for a side pane was refused, or one asked for once did not
+    /// get through: why. The link itself may be well.
+    PaneFailed(String),
 }
 
 /// What the link reports, drained each frame.
@@ -180,6 +198,13 @@ pub enum HostEvent {
     Paired(Result<PairedHost, String>),
     /// News of a paired host.
     Report { server_id: Uuid, report: HostReport },
+    /// A fetched file of a ticket, or in one line why there is none.
+    File {
+        server_id: Uuid,
+        ticket: String,
+        key: String,
+        result: Result<FileBody, String>,
+    },
 }
 
 /// The connections to paired hosts. Every call returns at once; the work
@@ -193,6 +218,10 @@ pub trait HostLink: Send {
     fn pair(&self, request: PairRequest);
     /// Read one ticket once.
     fn read(&self, host: PairedHost, ticket: String);
+    /// Read the host's ticket listing once.
+    fn list(&self, host: PairedHost);
+    /// Read one file of a ticket, by its key in the ticket's listing.
+    fn fetch(&self, host: PairedHost, ticket: String, key: String);
     /// Follow exactly these hosts: start the new, stop the gone, and
     /// restart one whose pairing changed.
     fn follow(&self, watches: Vec<HostWatch>);

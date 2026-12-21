@@ -118,6 +118,8 @@ pub struct Services {
     pub paired_hosts: Box<dyn crate::ports::paired_hosts::HostStore>,
     /// The connections to paired hosts, for ticket waits on them.
     pub host_link: Box<dyn crate::ports::paired_hosts::HostLink>,
+    /// Pictures of a ticket's evidence, for the tickets side pane.
+    pub evidence: Box<dyn crate::ports::evidence::EvidenceReader>,
 }
 
 /// The environment sessions of `pid` get: global variables, the
@@ -945,7 +947,10 @@ impl SwitchboardApp {
             | Effect::PairHost(_)
             | Effect::ForgetHostToken(_)
             | Effect::ReadHostTicket { .. }
-            | Effect::FollowHosts(_) => self.run_host_effect(effect),
+            | Effect::FollowHosts(_)
+            | Effect::ListHostTickets(_)
+            | Effect::ReadHostFile { .. }
+            | Effect::ReadEvidenceFile(_) => self.run_host_effect(effect),
             Effect::CheckForUpdate | Effect::DownloadUpdate(_) | Effect::InstallUpdate(_) => {
                 self.run_update_effect(effect)
             }
@@ -2204,8 +2209,9 @@ impl SwitchboardApp {
         None
     }
 
-    /// The paired hosts' file and link. The link's calls return at once;
-    /// what they find comes back through `poll_host_link`.
+    /// The paired hosts' file and link, and the picture reader. The
+    /// calls that read return at once; what they find comes back through
+    /// `poll_host_link`.
     fn run_host_effect(&mut self, effect: Effect) -> Option<AppAction> {
         let s = &self.services;
         match effect {
@@ -2238,12 +2244,24 @@ impl SwitchboardApp {
                 s.host_link.follow(watches);
                 None
             }
+            Effect::ListHostTickets(host) => {
+                s.host_link.list(host);
+                None
+            }
+            Effect::ReadHostFile { host, ticket, key } => {
+                s.host_link.fetch(host, ticket, key);
+                None
+            }
+            Effect::ReadEvidenceFile(request) => {
+                s.evidence.read(request);
+                None
+            }
             _ => unreachable!("not a paired-host effect"),
         }
     }
 
-    /// What the paired-host link found since the last frame, each one an
-    /// action.
+    /// What the paired-host link and the picture reader found since the
+    /// last frame, each one an action.
     pub fn poll_host_link(&mut self) {
         use crate::ports::paired_hosts::HostEvent;
         for event in self.services.host_link.poll() {
@@ -2253,6 +2271,25 @@ impl SwitchboardApp {
                 HostEvent::Report { server_id, report } => {
                     AppAction::HostReported { server_id, report }
                 }
+                HostEvent::File {
+                    server_id,
+                    ticket,
+                    key,
+                    result,
+                } => AppAction::PaneFileLanded {
+                    host: Some(server_id),
+                    ticket,
+                    key,
+                    result,
+                },
+            });
+        }
+        for read in self.services.evidence.poll() {
+            self.dispatch(AppAction::PaneFileLanded {
+                host: None,
+                ticket: read.ticket,
+                key: read.key,
+                result: read.result,
             });
         }
     }
@@ -4681,6 +4718,9 @@ impl SwitchboardApp {
             // No mask reads pixels; the attempt's `env` tells the
             // device it ran with grants, and the owner accepted that
             // when granting the set, as with a tool result.
+            if request.param("large") == Some("1") {
+                return self.remote_large_image(request, file, path, reply);
+            }
             return Served::Now(self.remote_ticket_image(request, &file, &path));
         }
         if !file.inline {
@@ -4731,44 +4771,77 @@ impl SwitchboardApp {
 
     /// An evidence image as base64 with its media type, read from the
     /// disk here: the file is one the runner recorded under the ticket,
-    /// and the app opens the same path for the owner on the Mac. The
-    /// base64 is a long field up to the body cap, and the length is
-    /// checked again after the read because the file can grow between
-    /// the stat and the read.
+    /// and the app opens the same path for the owner on the Mac. Only a
+    /// regular file: one swapped for a link since it was listed could
+    /// name anything this user can read. The base64 is a long field up
+    /// to the body cap.
     fn remote_ticket_image(
         &self,
         request: &RemoteRequest,
         file: &crate::core::tickets::TicketFile,
         path: &Path,
     ) -> RemoteReply {
-        let too_large = || {
-            self.refuse(
+        match crate::adapters::evidence::read_regular(path, IMAGE_CAP) {
+            Ok(bytes) => self.remote_json(
                 request,
-                413,
-                "too_large",
-                "the image is over what the port serves; open it on the host",
-                true,
-            )
-        };
-        let len = match std::fs::metadata(path) {
-            Ok(m) => m.len(),
-            Err(_) => return self.refuse(request, 404, "not_found", "the file is gone", true),
-        };
-        if len > IMAGE_CAP {
-            return too_large();
+                image_body(&file.key, path, &bytes),
+                &[("data", BODY_CAP)],
+            ),
+            Err(why) => {
+                let (status, code, message) = image_refusal(why);
+                self.refuse(request, status, code, message, true)
+            }
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            return self.refuse(request, 404, "not_found", "the file is gone", true);
+    }
+
+    /// An evidence image up to the larger cap, for a reader that asked
+    /// with `large=1` and takes a reply past the port's usual cap. The
+    /// file is checked here, then read and encoded on a thread: tens of
+    /// megabytes would hold the frame. The thread's envelope carries the
+    /// epoch and revision of the request, and no mask applies to pixels.
+    fn remote_large_image(
+        &self,
+        request: &RemoteRequest,
+        file: crate::core::tickets::TicketFile,
+        path: PathBuf,
+        reply: &mpsc::SyncSender<RemoteReply>,
+    ) -> Served {
+        use crate::adapters::evidence::{Refused, read_regular};
+        use crate::ports::evidence::LARGE_IMAGE_CAP;
+        let checked = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() <= LARGE_IMAGE_CAP => Ok(()),
+            Ok(m) if m.is_file() => Err(Refused::TooLarge),
+            _ => Err(Refused::Gone),
         };
-        if bytes.len() as u64 > IMAGE_CAP {
-            return too_large();
+        if let Err(why) = checked {
+            let (status, code, message) = image_refusal(why);
+            return Served::Now(self.refuse(request, status, code, message, true));
         }
-        let value = serde_json::json!({
-            "key": file.key,
-            "media": crate::core::tickets::image_media(path).unwrap_or("application/octet-stream"),
-            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        let (epoch, revision) = (self.epoch, self.revision);
+        let reply = reply.clone();
+        std::thread::spawn(move || {
+            let error = |status: u16, code: &str, message: &str| {
+                RemoteReply::new(status, failure_json(epoch, revision, code, message), true)
+            };
+            let answer = match read_regular(&path, LARGE_IMAGE_CAP) {
+                Ok(bytes) => {
+                    let body = image_body(&file.key, &path, &bytes);
+                    let text = body_json(epoch, revision, &body);
+                    if text.len() > LARGE_BODY_CAP {
+                        error(500, "too_large", "the reply is over the port's body cap")
+                    } else {
+                        RemoteReply::new(200, text, true)
+                    }
+                }
+                Err(why) => {
+                    let (status, code, message) = image_refusal(why);
+                    error(status, code, message)
+                }
+            };
+            // The connection may have given up on the answer.
+            let _ = reply.try_send(answer);
         });
-        self.remote_json(request, value, &[("data", BODY_CAP)])
+        Served::Deferred
     }
 
     /// A JSON body for a device: strings bounded, the fields in `longs`
@@ -6309,31 +6382,16 @@ impl SwitchboardApp {
 
     /// A content reply at the revision its key holds.
     fn envelope_at(&self, revision: u64, body: &serde_json::Value) -> RemoteReply {
-        let text = serde_json::json!({
-            "epoch": self.epoch,
-            "revision": revision,
-            "body": body,
-        });
-        RemoteReply::new(200, text.to_string().into_bytes(), true)
+        RemoteReply::new(200, body_json(self.epoch, revision, body), true)
     }
 
     fn envelope(&self, status: u16, body: &serde_json::Value, authenticated: bool) -> RemoteReply {
-        let text = serde_json::json!({
-            "epoch": self.epoch,
-            "revision": self.revision,
-            "body": body,
-        });
-        RemoteReply::new(status, text.to_string().into_bytes(), authenticated)
+        let text = body_json(self.epoch, self.revision, body);
+        RemoteReply::new(status, text, authenticated)
     }
 
     fn error_json(&self, code: &str, message: &str) -> Vec<u8> {
-        serde_json::json!({
-            "epoch": self.epoch,
-            "revision": self.revision,
-            "error": { "code": code, "message": message },
-        })
-        .to_string()
-        .into_bytes()
+        failure_json(self.epoch, self.revision, code, message)
     }
 
     /// A refusal, logged by method, path and code only, at debug; the
@@ -7101,6 +7159,48 @@ const FILE_CAP: usize = 256 * 1024;
 /// The most of an evidence image the port serves, as base64 inside the
 /// body cap; a screenshot is well under it.
 const IMAGE_CAP: u64 = 700 * 1024;
+/// The most of the one reply that carries an image asked for with
+/// `large=1`: `LARGE_IMAGE_CAP` as base64, and the envelope.
+const LARGE_BODY_CAP: usize = 44 * 1024 * 1024;
+
+/// A reply that carries `body`, as of `epoch` and `revision`.
+fn body_json(epoch: uuid::Uuid, revision: u64, body: &serde_json::Value) -> Vec<u8> {
+    serde_json::json!({ "epoch": epoch, "revision": revision, "body": body })
+        .to_string()
+        .into_bytes()
+}
+
+/// A reply that says why there is no body.
+fn failure_json(epoch: uuid::Uuid, revision: u64, code: &str, message: &str) -> Vec<u8> {
+    serde_json::json!({
+        "epoch": epoch,
+        "revision": revision,
+        "error": { "code": code, "message": message },
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// An image read's body: its bytes as base64 with their media type.
+fn image_body(key: &str, path: &Path, bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "key": key,
+        "media": crate::core::tickets::image_media(path).unwrap_or("application/octet-stream"),
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// How the port refuses an image it did not read.
+fn image_refusal(why: crate::adapters::evidence::Refused) -> (u16, &'static str, &'static str) {
+    match why {
+        crate::adapters::evidence::Refused::Gone => (404, "not_found", "the file is gone"),
+        crate::adapters::evidence::Refused::TooLarge => (
+            413,
+            "too_large",
+            "the image is over what the port serves; open it on the host",
+        ),
+    }
+}
 /// How long a browser keeps its pairing cookie: 400 days, the most a
 /// browser honours.
 const COOKIE_MAX_AGE_SECS: u64 = 400 * 24 * 60 * 60;

@@ -4483,7 +4483,8 @@ Built so far:
   sent whole, and the length is checked again after the read so a file
   that grew past the limit gets the documented 413 `too_large`.
   `tests/remote.rs` reads a 200 KiB image and one at the limit whole
-  and refuses one a byte over. Known gaps: the evidence path is read as
+  and refuses one a byte over. A paired Mac's side pane asks with
+  `large=1` for up to 32 MiB (2026-12-21). Known gaps: the evidence path is read as
   Dispatch's status names it, with no containment check in the core; a
   real runner's image and a paired device were not run.
 
@@ -5553,7 +5554,9 @@ Known gaps in the fitted replies:
 - With an `unavailable` event log, `wait for: decision` cannot place a
   decision and ignores `since`: a loop passing `last` back gets the same
   pending decision again at once.
-- A text file over 768 KiB and an image over 700 KiB stay refused.
+- A text file over 768 KiB and an image over 700 KiB stay refused. The
+  port serves a larger image with `large=1` (2026-12-21), which
+  `switchboard-mcp` does not ask for.
 - A plan round file read while half written stays partial until the
   ticket moves.
 - A single-ticket read over the port's 1 MiB is still refused before the
@@ -8480,6 +8483,64 @@ Two limits:
   devices can share a name, and Dispatch's socket takes the device from
   the request, so a process running as the owner can send one itself: a
   known gap.
+
+## A Dispatch tickets side pane (2026-12-21)
+
+A side pane shows one Dispatch project's tickets, on this Mac or a paired
+one, with each attempt's pictures and texts (#694). It sits beside a
+card like any other pane content, so tickets can stand left of a
+standing agent's conversation with its items on the right. It reads
+only: a gate is still answered on the ticket page or in the console.
+
+- **Stored.** `PaneContent::Tickets(TicketsSource)` in `views.json` v13:
+  the paired host's `server_id` (absent for this Mac) and the project's
+  name. The picked ticket, what is new, and everything read of a ticket
+  are in memory only, so nothing of another host's tickets goes on disk
+  here. After a restart the pane reads and follows again.
+- **One model.** Both sources go through the port's own wire shapes
+  (`core::tickets`), which now read back too, every field defaulted, so
+  an older host's reply lacks only what it did not send. This Mac's come
+  from the status poll, a paired host's through its pinned link.
+- **Which ticket.** The owner's pick while it exists, closed or not; else
+  the open one asked about last, else one that waits, else the one
+  already shown, else the one last written (`core::ticket_pane`).
+- **Groups.** One per attempt with files, or whose evidence was swept,
+  newest first; every attempt stays. Pictures, then texts. A secret and a
+  review round's files are left out.
+- **New.** The first listing a runner stands behind sets one time per
+  host, by that host's clock. An attempt whose evidence landed after it is
+  new until a click in its group, or until another ticket is picked once
+  it was on screen. The marks do not survive a restart.
+- **The paired link.** A host is followed while a wait is armed on it or
+  an open pane shows its tickets, drawn or not. `HostWatch` names the
+  waits' tickets apart from the pane's, and the pane's reports
+  (`Listing`, `Detail`, `PaneFailed`) fire no wait and end no outage. A
+  pane's ticket is read again only when its `updated_ms` in the listing
+  moved. A pane's refused read is tried again after 30 seconds and never
+  ends the link.
+- **Pictures.** Read off the frame's thread, three files at once at most,
+  and only near the visible part; regular files only, never through a
+  link. A picture over the GPU's side limit or 40 million pixels is named
+  and not drawn, since an over-limit texture panics wgpu. The decoded
+  texture is let go once the picture leaves the near area.
+- **Larger pictures.** `GET dispatch/tickets/{id}/files/{key}?large=1`
+  raises an image's cap from 700 KiB to 32 MiB and that one reply's body
+  to 44 MiB, read and encoded on a thread. By default Dispatch lists no
+  evidence file over 25 MB, so every picture it lists is served. Without
+  the parameter nothing changed, so the headset, the web page and
+  `switchboard-mcp` keep their caps. An older host ignores it and answers
+  413, which the pane says in words. The cost is measured in
+  `spikes/20261221-2203-image-reply-cost/`.
+
+Known gaps:
+
+- Evidence is listed when its writer finishes, so pictures appear at the
+  end of an attempt, not while it runs.
+- An image read refuses a link at the file itself but follows one in a
+  parent directory; Dispatch contains the texts, not the pictures.
+- The document preview still draws an image of any size.
+- The pane does not follow the ticket a standing agent last named:
+  nothing records it.
 
 ## Open questions
 

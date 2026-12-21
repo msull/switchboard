@@ -14,9 +14,12 @@ use switchboard::adapters::items::ItemFiles;
 use switchboard::adapters::paired_hosts::{HostThreads, PairedHostFiles};
 use switchboard::adapters::store::JsonStore;
 use switchboard::app::Services;
-use switchboard::core::AppAction;
 use switchboard::core::paired_hosts::{HOST_DOWN_CHIP, PairFlow};
-use switchboard::ports::dispatch::{DecisionView, Status, TicketView};
+use switchboard::core::ticket_pane::PaneFile;
+use switchboard::core::{AppAction, PaneContent, PaneSlot, RecordId, TicketsSource};
+use switchboard::ports::dispatch::{
+    AttemptView, DecisionView, EvidenceView, ProjectView, Status, TicketView,
+};
 use switchboard::ports::paired_hosts::Broken;
 use switchboard::ports::remote::Scope;
 use switchboard::ports::secrets::SecretStore as _;
@@ -243,34 +246,11 @@ fn arm(
     first
 }
 
-#[test]
-#[allow(clippy::too_many_lines)] // one life of a pairing, read in order
-fn a_wait_on_a_paired_host_arms_fires_survives_a_restart_and_ends_on_revocation() {
-    let remote = FakeRemoteStore::default();
-    let keys = FakeSecrets::default();
-    let mut o = other(&remote, &keys, 0);
-    let name = o.app.core().identity().unwrap().server_name.clone();
-    let dir = tempfile::tempdir().unwrap();
-    let secrets = FakeSecrets::default();
-    let mut h = here(dir.path(), &secrets);
-
-    // Look up and pair, in a control window: this Mac asks for read.
-    pair(&mut o, &mut h, &remote);
-    assert_eq!(h.app.core().pair_flow(), &PairFlow::Paired(name.clone()));
-    let spki = remote.state().identity.clone().unwrap().spki_sha256;
-    let pairing = h.app.core().paired_hosts().unwrap()[0].clone();
-    assert_eq!(pairing.scope, Scope::Read);
-    assert_eq!(remote.state().devices.last().unwrap().scope, Scope::Read);
-    let text_file = std::fs::read_to_string(dir.path().join("paired-hosts.json")).unwrap();
-    assert!(
-        !text_file.contains(&spki),
-        "the pin is in the Keychain only"
-    );
-
-    // A standing agent and its question.
+/// A standing agent `ops` with its question D1: its session and token.
+fn agent(o: &mut Other, h: &mut Here) -> (String, String) {
     let reply = call(
-        &mut Some(&mut o),
-        &mut h,
+        &mut Some(&mut *o),
+        h,
         Body::StandingNew {
             name: "ops".into(),
             agent: None,
@@ -312,13 +292,217 @@ fn a_wait_on_a_paired_host_arms_fires_survives_a_restart_and_ends_on_revocation(
         detail: String::new(),
     };
     assert_eq!(
-        text(&call(
-            &mut Some(&mut o),
-            &mut h,
-            item(&session, &token, open)
-        )),
+        text(&call(&mut Some(&mut *o), h, item(&session, &token, open))),
         "D1"
     );
+    (session, token)
+}
+
+/// A PNG of 12 MiB and more: a small picture, then bytes after its end,
+/// which a decoder leaves unread.
+fn large_png() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(64, 48)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    let mut bytes = out.into_inner();
+    bytes.extend((0..12 * 1024 * 1024).map(|i: u32| u8::try_from(i * 31 % 251).unwrap()));
+    bytes
+}
+
+/// Every file under `dir` that holds `needle`.
+fn naming(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(naming(&path, needle));
+        } else if std::fs::read(&path)
+            .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// A pane of the other Mac's tickets, with a wait armed on the ticket it
+/// shows: the picture arrives whole, the wait fires once with the line it
+/// has without the pane, and nothing of the ticket is written here but
+/// the wait's own record.
+#[test]
+#[allow(clippy::too_many_lines)] // one pane's life, read in order
+fn a_pane_shows_a_paired_hosts_evidence_beside_a_wait_on_the_same_ticket() {
+    let remote = FakeRemoteStore::default();
+    let mut o = other(&remote, &FakeSecrets::default(), 0);
+    let name = o.app.core().identity().unwrap().server_name.clone();
+    let there = tempfile::tempdir().unwrap();
+    let shot = there.path().join("shot.png");
+    let bytes = large_png();
+    std::fs::write(&shot, &bytes).unwrap();
+    let status = |decisions: Vec<DecisionView>, updated_ms: u64| {
+        let mut status = ticket(decisions);
+        status.projects = vec![ProjectView {
+            name: "Orchard".into(),
+            ..ProjectView::default()
+        }];
+        let t = &mut status.tickets[0];
+        t.title = "A title only the other Mac holds".into();
+        t.updated_ms = updated_ms;
+        t.attempts = vec![AttemptView {
+            stage: "build".into(),
+            n: 1,
+            state: "complete".into(),
+            head: Some("abcdef1234567890".into()),
+            started_ms: 5,
+            ended_ms: Some(9),
+            evidence: vec![EvidenceView {
+                path: shot.clone(),
+                rel: "shot.png".into(),
+                bytes: bytes.len() as u64,
+                modified_ms: 8,
+            }],
+            ..AttemptView::default()
+        }];
+        status
+    };
+    o.app
+        .dispatch(AppAction::DispatchStatus(Some(status(vec![], 10))));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = here(dir.path(), &FakeSecrets::default());
+    pair(&mut o, &mut h, &remote);
+    let (session, token) = agent(&mut o, &mut h);
+    arm(&mut Some(&mut o), &mut h, &session, &token, &name);
+    let host = h.app.core().paired_hosts().unwrap()[0].server_id;
+    let source = TicketsSource {
+        host: Some(host),
+        project: "Orchard".into(),
+    };
+    h.app.dispatch(AppAction::SetSessionPaneContent {
+        record: RecordId(uuid::Uuid::parse_str(&session).unwrap()),
+        slot: PaneSlot::Left,
+        content: Some(PaneContent::Tickets(source.clone())),
+    });
+    pump(&mut Some(&mut o), &mut h, "the ticket in full", |h| {
+        h.app.core().pane_tickets(&source).detail.is_some()
+    });
+    let core = h.app.core();
+    let groups = core.pane_groups(&source);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].attempt.head.as_deref(), Some("abcdef1234567890"));
+    assert!(!groups[0].new, "there before this app first asked");
+    let key = groups[0].pictures[0].key.clone();
+    assert!(core.pane_file_due(&source, "t1", &key));
+    h.app.dispatch(AppAction::PaneFileWanted {
+        source: source.clone(),
+        ticket: "t1".into(),
+        key: key.clone(),
+    });
+    pump(&mut Some(&mut o), &mut h, "the picture", |h| {
+        h.app.core().pane_file(&source, "t1", &key) != PaneFile::Reading
+    });
+    match h.app.core().pane_file(&source, "t1", &key) {
+        PaneFile::Picture(p) => {
+            assert_eq!((p.width, p.height), (64, 48));
+            assert!(p.bytes[..] == bytes[..], "{} bytes", p.bytes.len());
+        }
+        other => panic!("{other:?}"),
+    }
+
+    o.app.dispatch(AppAction::DispatchStatus(Some(status(
+        asking().tickets[0].decisions.clone(),
+        20,
+    ))));
+    pump(
+        &mut Some(&mut o),
+        &mut h,
+        "the fire and the question",
+        |h| {
+            let asks = h
+                .app
+                .core()
+                .pane_tickets(&source)
+                .detail
+                .is_some_and(|d| !d.summary.decisions.is_empty());
+            asks && fired(h, "D1").is_some()
+        },
+    );
+    let line = fired(&h, "D1").unwrap();
+    assert!(
+        line.contains(&format!(
+            "ticket t1 on {name} asks decision d1 (finalize) at head abcdef123456"
+        )),
+        "{line}"
+    );
+    // More of the ticket's news fires nothing more.
+    let asked = |h: &Here| {
+        h.app
+            .core()
+            .standing_items("ops")
+            .unwrap()
+            .item("D1")
+            .unwrap()
+            .history
+            .iter()
+            .filter(|e| format!("{e:?}").contains("asks decision d1"))
+            .count()
+    };
+    let once = asked(&h);
+    assert!(once > 0, "the count reads the line's own words");
+    o.app.dispatch(AppAction::DispatchStatus(Some(status(
+        asking().tickets[0].decisions.clone(),
+        30,
+    ))));
+    pump(&mut Some(&mut o), &mut h, "the next read", |h| {
+        h.app
+            .core()
+            .pane_tickets(&source)
+            .detail
+            .is_some_and(|d| d.summary.updated_ms == 30)
+    });
+    assert_eq!(asked(&h), once);
+
+    for secret in ["A title only the other Mac holds", "shot.png", &key] {
+        assert_eq!(
+            naming(dir.path(), secret),
+            Vec::<PathBuf>::new(),
+            "{secret}"
+        );
+    }
+    let views = std::fs::read_to_string(dir.path().join("views.json")).unwrap();
+    assert!(
+        views.contains("Orchard") && !views.contains("\"t1\""),
+        "{views}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one life of a pairing, read in order
+fn a_wait_on_a_paired_host_arms_fires_survives_a_restart_and_ends_on_revocation() {
+    let remote = FakeRemoteStore::default();
+    let keys = FakeSecrets::default();
+    let mut o = other(&remote, &keys, 0);
+    let name = o.app.core().identity().unwrap().server_name.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = FakeSecrets::default();
+    let mut h = here(dir.path(), &secrets);
+
+    // Look up and pair, in a control window: this Mac asks for read.
+    pair(&mut o, &mut h, &remote);
+    assert_eq!(h.app.core().pair_flow(), &PairFlow::Paired(name.clone()));
+    let spki = remote.state().identity.clone().unwrap().spki_sha256;
+    let pairing = h.app.core().paired_hosts().unwrap()[0].clone();
+    assert_eq!(pairing.scope, Scope::Read);
+    assert_eq!(remote.state().devices.last().unwrap().scope, Scope::Read);
+    let text_file = std::fs::read_to_string(dir.path().join("paired-hosts.json")).unwrap();
+    assert!(
+        !text_file.contains(&spki),
+        "the pin is in the Keychain only"
+    );
+
+    // A standing agent and its question.
+    let (session, token) = agent(&mut o, &mut h);
 
     // Refused while it reads, then armed.
     let first = arm(&mut Some(&mut o), &mut h, &session, &token, &name);

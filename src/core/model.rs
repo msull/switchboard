@@ -665,8 +665,11 @@ pub struct WindowFrame {
 /// session bar widths) and the line a link named in a document pane
 /// (`Pane.line`); a v11 file reads with no session panes and the
 /// default bars, and the bump keeps an older build from dropping them
-/// on its next save.
-pub const VIEWS_SCHEMA_VERSION: u32 = 12;
+/// on its next save. v13 added a pane of Dispatch tickets
+/// (`PaneContent::Tickets`); a v12 file reads unchanged, and the bump
+/// keeps an older build, which cannot read such a pane, from rewriting
+/// a file that holds one.
+pub const VIEWS_SCHEMA_VERSION: u32 = 13;
 
 /// Switchboard's own id for a space. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -920,6 +923,19 @@ pub enum PaneContent {
     Edited,
     /// A standing agent's items, by name.
     Items(String),
+    /// A Dispatch project's tickets with their evidence.
+    Tickets(TicketsSource),
+}
+
+/// Whose tickets a pane shows. The ticket on screen, what is new and
+/// everything read of them are never saved.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TicketsSource {
+    /// The paired host's `server_id`; `None` is this Mac.
+    #[serde(default)]
+    pub host: Option<Uuid>,
+    /// The Dispatch project's name on that host.
+    pub project: String,
 }
 
 /// One side pane: whether it is open, and what it shows. Closed, the

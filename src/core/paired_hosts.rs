@@ -3,10 +3,11 @@
 //! read of each ticket a wait asked about. A standing agent's ticket
 //! wait on another Mac is armed and fired from here; the wait itself is
 //! the same item record as a local one, with the host's `server_id` in
-//! `TicketWait.host`.
+//! `TicketWait.host`. An open tickets pane follows a host over the same
+//! link, for the listing and tickets it draws (`ticket_pane.rs`).
 //!
-//! Nothing about the other host's tickets is kept on disk. At start the
-//! items and the pairings together say which hosts to follow, and every
+//! Nothing about the other host's tickets is kept on disk. The items, the
+//! views and the pairings together say which hosts to follow, and every
 //! follow begins with a read, so a gate asked while the app was shut is
 //! caught on the first read, as locally.
 
@@ -179,6 +180,15 @@ impl AppCore {
         &self.paired.following
     }
 
+    pub(super) fn usable_host(&self, server_id: Uuid) -> Option<&PairedHost> {
+        self.paired_host(server_id).filter(|h| usable(h))
+    }
+
+    /// Whether the host serves tickets, once it said.
+    pub(super) fn host_serves_tickets(&self, server_id: Uuid) -> Option<bool> {
+        self.paired.live.get(&server_id)?.tickets
+    }
+
     fn paired_host(&self, server_id: Uuid) -> Option<&PairedHost> {
         self.paired
             .hosts
@@ -221,13 +231,25 @@ impl AppCore {
         if let Some(why) = host.broken {
             return format!("pair again: {}", why.why());
         }
-        let followed = self
+        let Some(watch) = self
             .paired
             .following
             .iter()
-            .any(|w| w.host.server_id == host.server_id);
-        if !followed {
+            .find(|w| w.host.server_id == host.server_id)
+        else {
             return "idle: no wait is armed on it".to_owned();
+        };
+        // `live` counts a host silent until a wait's ticket is read, so
+        // one followed for a pane alone goes by what the pane heard.
+        if watch.tickets.is_empty()
+            && self.host_serves_tickets(host.server_id) != Some(false)
+            && let Some(link) = self.pane_link(host.server_id)
+        {
+            return match link {
+                Err(why) => format!("not answering: {why}"),
+                Ok(true) => "connected".to_owned(),
+                Ok(false) => "connected; its Dispatch runner is not answering".to_owned(),
+            };
         }
         let Some(live) = self.paired.live.get(&host.server_id) else {
             return "connecting".to_owned();
@@ -643,6 +665,7 @@ impl AppCore {
         self.paired.live.remove(&server_id);
         self.paired.results.retain(|(h, _), _| *h != server_id);
         self.paired.reading.retain(|(h, _)| *h != server_id);
+        self.ticket_panes.forget_host(server_id);
     }
 
     fn host_reported(&mut self, server_id: Uuid, report: HostReport, now: Clock, out: &mut Out) {
@@ -661,6 +684,7 @@ impl AppCore {
                     live.silent = None;
                     live.error = None;
                     self.paired.reading.retain(|(h, _)| *h != server_id);
+                    self.ticket_panes.host_too_old(server_id);
                 }
                 let name = name.trim();
                 if !name.is_empty() && name != host.name && !self.read_only {
@@ -685,6 +709,7 @@ impl AppCore {
                 }
             }
             HostReport::Silent(why) => {
+                self.ticket_panes.host_silent(server_id, &why);
                 let live = self.paired.live.entry(server_id).or_default();
                 live.reached = false;
                 live.silent.get_or_insert((now.mono, false));
@@ -692,6 +717,9 @@ impl AppCore {
                 self.paired.results.retain(|(h, _), _| *h != server_id);
                 self.paired.reading.retain(|(h, _)| *h != server_id);
             }
+            HostReport::Listing(listing) => self.pane_listing(server_id, *listing, out),
+            HostReport::Detail(detail) => self.pane_detail(server_id, *detail),
+            HostReport::PaneFailed(why) => self.pane_failed(server_id, why),
             HostReport::Broken(why) => {
                 if self.read_only {
                     return;
@@ -746,11 +774,17 @@ impl AppCore {
     }
 
     /// Hand the link the hosts to follow, when that changed: each usable
-    /// pairing with an armed wait, and the tickets watched on it. No
-    /// armed wait, no connection.
+    /// pairing with an armed wait or an open tickets pane, and the
+    /// tickets each of them reads there. Neither, no connection.
     pub(super) fn follow_hosts(&mut self, out: &mut Out) {
         let mut watches: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+        let mut panes = BTreeMap::new();
         if !self.read_only {
+            panes = self.pane_watches();
+            panes.retain(|id, _| self.usable_host(*id).is_some());
+            for id in panes.keys() {
+                watches.entry(*id).or_default();
+            }
             for wait in self.armed_waits() {
                 if let Some(h) = wait
                     .host
@@ -771,6 +805,8 @@ impl AppCore {
                 Some(HostWatch {
                     host: self.paired_host(id)?.clone(),
                     tickets: tickets.into_iter().collect(),
+                    listing: panes.contains_key(&id),
+                    details: panes.get(&id).into_iter().flatten().cloned().collect(),
                 })
             })
             .collect();
@@ -785,6 +821,7 @@ impl AppCore {
                     live.reached = false;
                     live.silent = None;
                 }
+                self.ticket_panes.host_let_go(gone.host.server_id);
             }
             self.paired.following.clone_from(&next);
             out.push(Effect::FollowHosts(next));

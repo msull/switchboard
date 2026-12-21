@@ -40,6 +40,7 @@ mod switchboard;
 mod switcher;
 pub mod theme;
 pub mod ticket;
+mod ticket_pane;
 pub mod updates;
 pub mod whats_new;
 pub mod workflow;
@@ -93,6 +94,8 @@ type EditedRead = (Option<SystemTime>, usize);
 // in disguise.
 #[allow(clippy::struct_excessive_bools)]
 pub struct UiState {
+    /// What the Dispatch tickets side panes keep between frames.
+    pub ticket_pane: ticket_pane::TicketPaneUi,
     /// Create real `egui_term` backends for shell sessions. Tests set
     /// this to `false` so nothing is spawned.
     pub embed_terminals: bool,
@@ -557,6 +560,7 @@ impl Default for UiState {
             cancel_rename: None,
             main_zoom: None,
             zoom_under_pointer: None,
+            ticket_pane: ticket_pane::TicketPaneUi::default(),
         }
     }
 }
@@ -628,6 +632,7 @@ pub fn draw(app: &mut SwitchboardApp, ui: &mut Ui) {
 
 fn draw_frame(cx: &mut DrawCtx<'_>, ui: &mut Ui) {
     cx.state.conversation_was = std::mem::take(&mut cx.state.conversation_now);
+    cx.state.ticket_pane.begin_frame(ui.ctx());
     let theme = cx.core.settings().theme;
     if cx.state.applied_theme != Some(theme) {
         ui.ctx().set_theme(match theme {
@@ -956,6 +961,7 @@ fn dialog_open(state: &UiState) -> bool {
         || state.message_links.is_some()
         || state.delete_set.is_some()
         || state.pane_dialog.is_some()
+        || state.ticket_pane.dialog_open()
 }
 
 /// Esc goes back, Cmd+1..9 switch project, Cmd+0 shows the switchboard,

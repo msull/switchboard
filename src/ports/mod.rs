@@ -8,6 +8,7 @@ pub mod control;
 pub mod controller;
 pub mod dispatch;
 pub mod events;
+pub mod evidence;
 pub mod host;
 pub mod items;
 pub mod opener;
