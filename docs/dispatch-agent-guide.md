@@ -52,6 +52,8 @@ dispatch health [--timeout <secs>] [--stale <secs>] [--verbose] [--json]   is th
 dispatch runner stop|start|restart                stop or start the runner the app runs; restart waits for the new pid
 dispatch show <ticket> [--json]                   one ticket: stage, lanes, attempts, rounds, decisions, files
 dispatch evidence <ticket> [<stage>]              each attempt's evidence files, by absolute path
+dispatch evidence add <ticket> [--lane <name>] <file>...
+                                                  copy files into the open human gate's evidence directory
 dispatch events [--since <seq>] [--follow [--timeout <secs>]] [--ticket <id>]... [--project <name>] [--json]
 dispatch brief <project>                          the project at a glance: tickets, what waits, recent events, the hand-off
 dispatch check <project>                          the project's pipeline files parsed and validated, every problem listed
@@ -855,6 +857,23 @@ total, are not listed), and shows the count on the `tried` question.
 reads the directory (`{inputs.<stage>.evidence}` is refused), a
 `codex` operator cannot keep one, and a gate-only command gets the
 same variable.
+
+A human gate may keep one too (`writes` with the directory alone), and
+its question names it. While the gate is open the runner lists the
+directory on every pass, so a file copied in by hand shows up on the
+ticket page a second or so later. `dispatch evidence add <ticket>
+[--lane <name>] <file>...` copies files into it and lists them at once;
+`--lane` is needed only when gates are open in more than one lane. It
+refuses a symlink, a directory, a secret artifact, a name already there
+and a file over a cap, and then copies nothing. It is for the owner and
+for a supervisor or shepherd keeping pictures of what was tried; a
+supervisor may add only to its own project's tickets. An agent on a
+ticket writes to its own `{evidence}` instead.
+
+A code review stage may keep one for its fix passes, each under
+`r<n>/`. A fix pass, a rebaser or a CI fixer is then told to retake the
+plan's pictures when its change touched anything they show, and to
+answer with a line starting `Pictures:` either way.
 
 What reaches the directory unasked, measured in spike 21:
 

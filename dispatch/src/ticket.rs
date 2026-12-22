@@ -593,8 +593,10 @@ pub struct TranscriptRef {
     pub seen_ms: u64,
 }
 
-/// The evidence directory a stage declared: made before the launch,
-/// listed once the writer finished, removed by the sweep.
+/// The evidence directory a stage declared: made before the launch, or
+/// as a human gate opens; listed once the writer finished, at each fix
+/// pass of a code review, and on every pass while a human gate is open;
+/// removed by the sweep.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Evidence {
@@ -602,13 +604,33 @@ pub struct Evidence {
     pub name: String,
     /// Under the attempt directory, made mode 0700.
     pub dir: PathBuf,
-    /// Sorted by `rel`; recorded, never re-read, so the page, `show`
-    /// and `report` agree after a sweep.
+    /// Sorted by `rel`; readers take this and never walk the directory,
+    /// so the page, `show` and `report` agree, after a sweep too.
     pub files: Vec<EvidenceFile>,
     /// Relative paths kept on disk but not listed: over a cap.
     pub over_cap: Vec<String>,
     /// When and why the directory was removed; the listing stays.
     pub swept: Option<Forgotten>,
+    /// The content the pictures in it show, by who took them: `""` for
+    /// the whole attempt, `r<n>` for a code review's fix pass, whose
+    /// pictures are in the subdirectory of that name. Absent when no
+    /// picture was kept, or by a record older than the field.
+    pub pictured: BTreeMap<String, Pictured>,
+}
+
+/// The content of the branch when an attempt's pictures were taken.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pictured {
+    /// The git tree of `head`: the same content under another commit (a
+    /// fold, a squash) has the same tree.
+    pub tree: String,
+    /// The merge base with what the lane starts from, so the branch's own
+    /// change can be compared after a rebase; `None` when unreadable.
+    pub base: Option<String>,
+    pub head: String,
+    /// The pictures as listed then, which a retake is told against.
+    pub files: Vec<EvidenceFile>,
 }
 
 /// One regular file in an evidence directory, as listed.

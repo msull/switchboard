@@ -30238,14 +30238,22 @@ fn pull_request_fixed(note: Option<&str>, lists: bool) -> (Env, String) {
 /// `pull_request_fixed` with the implementer answering `response`.
 fn pull_request_answered(note: Option<&str>, lists: bool, response: &str) -> (Env, String) {
     let (mut env, id) = pull_request_asked();
-    fix_noted(&mut env, &id, note);
-    env.steps_until(&id, "the implementer", |t, _| {
+    pull_request_answers(&mut env, &id, note, lists, response);
+    (env, id)
+}
+
+/// The asked round's fix, on a pull request: the implementer commits
+/// `fix00001`, `c.rs` outside the reviewed files, and stops with
+/// `response`.
+fn pull_request_answers(env: &mut Env, id: &str, note: Option<&str>, lists: bool, response: &str) {
+    fix_noted(env, id, note);
+    env.steps_until(id, "the implementer", |t, _| {
         review_attempt(t).rounds[0].implementer.is_some()
     });
-    let t = env.ticket(&id);
+    let t = env.ticket(id);
     let round = review_attempt(&t).rounds[0].clone();
     let tree = t.lanes[0].worktree.clone();
-    let prompt = last_prompt_of(&env, "implementer");
+    let prompt = last_prompt_of(env, "implementer");
     assert!(prompt.contains("someone else's branch"), "{prompt}");
     {
         let mut repo = env.repo.lock().unwrap();
@@ -30267,7 +30275,6 @@ fn pull_request_answered(note: Option<&str>, lists: bool, response: &str) -> (En
         &round.response.unwrap(),
         response,
     );
-    (env, id)
 }
 
 /// On a pull request, a fix commit that touches a file outside the
@@ -33732,4 +33739,989 @@ fn one_lanes_reading_keeps_the_other_lanes_deferred_fixer() {
             .any(|a| a.kind == AttemptKind::Agent && a.context == "docs")
     );
     assert_eq!(t.slot_wait, None);
+}
+
+// --- evidence at a human gate: files put in while it is open, what to
+// try, and which pictures show the content being tried
+
+const KEEPS: &str = "writes = [{ name = \"evidence\", dir = true }]\n";
+
+/// `KEEPS` on `stage`, which runs once per lane.
+fn keeps_evidence(env: &Env, stage: &str) {
+    let head = format!("[[stages]]\nname = \"{stage}\"\ncontext = \"each\"\n");
+    live_edit(env, &head, &format!("{head}{KEEPS}"));
+}
+
+/// The review pipeline with `implement`, `review-code` and the `inspect`
+/// gate each keeping evidence, and any finding fixed unasked.
+fn with_pictures(env: &Env) {
+    env.with_review_stage("auto");
+    live_edit(
+        env,
+        "operator = \"implementer\"\ncontext = \"each\"\nwrites = [\"notes\"]\n",
+        "operator = \"implementer\"\ncontext = \"each\"\nwrites = [\"notes\", { name = \"evidence\", dir = true }]\n",
+    );
+    keeps_evidence(env, "review-code");
+    keeps_evidence(env, "inspect");
+}
+
+fn evidence_of(t: &Ticket, stage: &str) -> dispatch::ticket::Evidence {
+    t.attempts_of(stage)
+        .last()
+        .and_then(|a| a.evidence.clone())
+        .unwrap_or_else(|| panic!("no evidence for {stage}: {t:#?}"))
+}
+
+fn listed_at(t: &Ticket, stage: &str) -> Vec<String> {
+    let files = evidence_of(t, stage).files;
+    files.into_iter().map(|f| f.rel).collect()
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// `head` in the lane's tree, whose content is `tree`.
+fn content(env: &Env, dir: &std::path::Path, head: &str, tree: &str) {
+    let mut repo = env.repo.lock().unwrap();
+    repo.heads.insert(dir.to_path_buf(), head.into());
+    repo.trees.insert(head.into(), tree.into());
+}
+
+/// `implement` stopped at `impl0001` (tree `treeimpl`) with `shots` in its
+/// evidence directory, and its checks running: what the pictures show is
+/// recorded. The ticket and the lane's tree.
+fn implemented_with(env: &mut Env, shots: &[&str]) -> (String, PathBuf) {
+    if !std::fs::read_to_string(env.data.pipeline(PROJECT))
+        .unwrap()
+        .contains(KEEPS)
+    {
+        with_pictures(env);
+    }
+    let (id, implementer) = before_review(env);
+    let t = env.ticket(&id);
+    let dir = t.lanes[0].worktree.clone();
+    content(env, &dir, "impl0001", "treeimpl");
+    let kept = evidence_of(&t, "implement").dir;
+    for shot in shots {
+        std::fs::write(kept.join(shot), "png").unwrap();
+    }
+    implementer_stops(env, &id, &implementer);
+    env.steps_until(&id, "the checks starting", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.gate.is_some())
+    });
+    (id, dir)
+}
+
+/// The base moves to `main0002` with `dir` one behind. `Some` is the head
+/// and tree a clean rebase leaves; `None`, a rebase that stops on a
+/// conflict.
+fn main_moves(env: &Env, dir: &std::path::Path, rebased: Option<(&str, &str)>) {
+    let mut repo = env.repo.lock().unwrap();
+    repo.bases
+        .insert(env.data.repo_dir(PROJECT), "main0002".into());
+    repo.bases.insert(dir.to_path_buf(), "main0002".into());
+    repo.behind.insert(dir.to_path_buf(), 1);
+    if let Some((head, tree)) = rebased {
+        repo.rebase_heads.insert(dir.to_path_buf(), head.into());
+        repo.trees.insert(head.into(), tree.into());
+    } else {
+        repo.rebase_conflicts.push(dir.to_path_buf());
+    }
+}
+
+/// What the change pictured at `impl0001` gives on `main0002`.
+fn replays_to(env: &Env, tree: Option<&str>) {
+    env.repo.lock().unwrap().replayed_trees.insert(
+        ("base0000".into(), "impl0001".into(), "main0002".into()),
+        tree.map(str::to_owned),
+    );
+}
+
+/// `implement`'s checks pass and `review-code` converges at once; the
+/// `inspect` question.
+fn reviewed_and_asked(env: &mut Env, id: &str) -> String {
+    exits(env, &format!("{id}/implement/1"), 0);
+    review_converges(env, id, 1);
+    inspect_asked(env, id).question
+}
+
+/// The plan `inspect` quotes, replaced by `text`.
+fn plan_is(env: &Env, id: &str, text: &str) -> PathBuf {
+    let plan = env.ticket(id).input("plan").cloned().unwrap();
+    std::fs::write(&plan, text).unwrap();
+    plan
+}
+
+/// A ticket at its `inspect` question, the implementation pictured.
+fn at_pictured_gate(env: &mut Env) -> (String, PathBuf) {
+    let (id, _) = implemented_with(env, &["home.png"]);
+    reviewed_and_asked(env, &id);
+    let dir = evidence_of(&env.ticket(&id), "inspect").dir;
+    (id, dir)
+}
+
+const NONE_CURRENT: &str = "There are no pictures of the content being tried.";
+const TAKEN_BEFORE: &str = "Pictures of this change, taken before the branch was brought up to";
+const CURRENT: &str = "Pictures of the content being tried:";
+
+#[test]
+fn a_human_gates_question_names_its_directory_and_quotes_what_to_try() {
+    let mut env = Env::new();
+    let (id, _) = implemented_with(&mut env, &[]);
+    let plan = plan_is(
+        &env,
+        &id,
+        "# Plan\n\n## To try\n\n1. Open {the page}.\n2. Press Escape.\n\n## Tests\n\nNone.\n",
+    );
+    let q = reviewed_and_asked(&mut env, &id);
+    let dir = evidence_of(&env.ticket(&id), "inspect").dir;
+    assert_eq!(mode_of(&dir), 0o700);
+    assert!(
+        q.contains(&format!(
+            "\n\nPictures for this try go in {}, or: dispatch evidence add {id} --lane repo <file>...\n\nTo try, from {}:\n1. Open {{the page}}.\n2. Press Escape.",
+            dir.display(),
+            plan.display()
+        )),
+        "{q}"
+    );
+    assert!(!q.contains("Tests"), "{q}");
+    // Nothing was pictured, so nothing is said of pictures.
+    assert!(!q.contains(CURRENT) && !q.contains(NONE_CURRENT), "{q}");
+}
+
+#[test]
+fn a_human_gate_says_when_the_plan_has_no_to_try_section() {
+    let mut env = Env::new();
+    let (id, _) = implemented_with(&mut env, &[]);
+    let plan = plan_is(&env, &id, "# Plan\n\nNothing else.\n");
+    let q = reviewed_and_asked(&mut env, &id);
+    assert!(
+        q.contains(&format!(
+            "The plan has no \"To try\" section: {}",
+            plan.display()
+        )),
+        "{q}"
+    );
+}
+
+/// A gate with no directory asks as it always did.
+#[test]
+fn a_human_gate_without_a_directory_adds_nothing_to_its_question() {
+    let mut env = Env::new();
+    let id = at_review(&mut env);
+    plan_is(&env, &id, "## To try\n\nPress Escape.\n");
+    review_converges(&mut env, &id, 1);
+    let q = inspect_asked(&mut env, &id).question;
+    assert!(
+        !q.contains("evidence add") && !q.contains("Press Escape"),
+        "{q}"
+    );
+}
+
+#[test]
+fn a_file_put_in_an_open_gates_directory_is_listed_on_the_next_pass_alone() {
+    let mut env = Env::new();
+    let (id, dir) = at_pictured_gate(&mut env);
+    env.step();
+    let before = env.ticket(&id).updated_ms;
+    std::fs::write(dir.join("dark.png"), "png").unwrap();
+    env.step();
+    let t = env.ticket(&id);
+    assert_eq!(listed_at(&t, "inspect"), ["dark.png"]);
+    assert!(t.updated_ms > before, "the readers are told");
+    env.step();
+    assert_eq!(env.ticket(&id).updated_ms, t.updated_ms, "nothing changed");
+}
+
+#[test]
+fn a_file_put_in_just_before_the_answer_is_recorded() {
+    for answer in ["proceed", "rerun", "park", "close", "drop"] {
+        let mut env = Env::new();
+        let (id, dir) = at_pictured_gate(&mut env);
+        let attempt = env.ticket(&id).attempts_of("inspect").last().unwrap().n;
+        std::fs::write(dir.join("dark.png"), "png").unwrap();
+        match answer {
+            "proceed" | "rerun" => env.inspect(&id, answer, None),
+            "park" => park_by_hand(&mut env, &id),
+            "close" => close_by_record(&env, &id),
+            _ => {
+                close_by_record(&env, &id);
+                let mut t = env.ticket(&id);
+                t.close.drop_evidence = true;
+                env.runner.save_ticket(&mut t, env.now).unwrap();
+            }
+        }
+        env.steps_until(&id, answer, |t, _| {
+            t.attempts_of("inspect")
+                .any(|a| a.n == attempt && !a.is_open())
+        });
+        let t = env.ticket(&id);
+        let a = t.attempts_of("inspect").find(|a| a.n == attempt).unwrap();
+        let ev = a.evidence.as_ref().unwrap();
+        assert_eq!(ev.files.len(), 1, "{answer}: {a:#?}");
+        assert_eq!(ev.files[0].rel, "dark.png", "{answer}");
+        if answer == "drop" {
+            env.steps_until(&id, "closed", |t, _| {
+                matches!(t.state, TicketState::Closed { .. })
+            });
+            let t = env.ticket(&id);
+            assert!(!dir.exists(), "dropped");
+            assert!(evidence_of(&t, "inspect").swept.is_some());
+            assert_eq!(listed_at(&t, "inspect"), ["dark.png"], "still listed");
+        }
+    }
+}
+
+/// A two-lane ticket at `feedback`, a human gate keeping evidence, open
+/// in both lanes.
+fn two_gates(env: &mut Env) -> (String, PathBuf, PathBuf) {
+    let keys = format!("{KEEPS}gate = {{ kind = \"human\", decision = \"tried\" }}\n");
+    let id = at_feedback(env, &keys);
+    env.steps_until(&id, "both questions", |t, _| {
+        t.pending_decisions().len() == 2
+    });
+    let t = env.ticket(&id);
+    let dir = |lane: &str| {
+        let a = t.attempts_of("feedback").find(|a| a.context == lane);
+        a.unwrap().evidence.clone().unwrap().dir
+    };
+    let (backend, frontend) = (dir("backend"), dir("frontend"));
+    (id, backend, frontend)
+}
+
+fn answer_lane(env: &mut Env, id: &str, lane: &str, answer: &str) {
+    let t = env.ticket(id);
+    let n = t
+        .attempts_of("feedback")
+        .filter(|a| a.context == lane)
+        .last()
+        .unwrap()
+        .n;
+    let d = t
+        .pending_decisions()
+        .into_iter()
+        .find(|d| d.attempt == Some(("feedback".into(), n)))
+        .unwrap()
+        .id
+        .clone();
+    let now = env.tick();
+    env.runner.decide(id, &d, answer, None, now).unwrap();
+}
+
+/// A rerun on one lane's gate moves the ticket back; the other lane's gate
+/// stays open and answerable, so its directory is still listed.
+#[test]
+fn the_other_lanes_open_gate_is_listed_while_the_ticket_stands_at_an_earlier_stage() {
+    let mut env = Env::new();
+    let (id, _, frontend) = two_gates(&mut env);
+    answer_lane(&mut env, &id, "backend", "rerun");
+    env.steps_until(&id, "the backend implementer", |t, _| {
+        t.attempts_of("implement").count() == 3
+    });
+    let t = env.ticket(&id);
+    assert_eq!(stage_name(&t), "implement");
+    std::fs::write(frontend.join("list.png"), "png").unwrap();
+    env.step();
+    let t = env.ticket(&id);
+    assert_eq!(stage_name(&t), "implement", "still at the earlier stage");
+    let gate = t.attempts_of("feedback").find(|a| a.context == "frontend");
+    let gate = gate.unwrap();
+    assert!(gate.is_open());
+    assert_eq!(gate.evidence.as_ref().unwrap().files[0].rel, "list.png");
+}
+
+/// `implemented_with` one picture, then a review whose first round finds a
+/// point: its fix pass running. The pass's directory.
+fn fix_running(env: &mut Env) -> (String, PathBuf, PathBuf) {
+    let (id, tree) = implemented_with(env, &["home.png"]);
+    exits(env, &format!("{id}/implement/1"), 0);
+    round_started(env, &id, 1);
+    lint_exits(env, &id, 1, 0, "");
+    style_says(env, &id, 1, "- src/x.rs: the button says nothing\n");
+    env.steps_until(&id, "the fixer", |t, _| {
+        review_attempt(t).rounds[0].implementer.is_some()
+    });
+    let pass = evidence_of(&env.ticket(&id), "review-code").dir.join("r1");
+    (id, tree, pass)
+}
+
+#[test]
+fn a_fix_pass_keeps_its_own_pictures_and_the_question_calls_them_current() {
+    let mut env = Env::new();
+    let (id, tree, pass) = fix_running(&mut env);
+    assert_eq!(mode_of(&pass), 0o700);
+    let response = review_attempt(&env.ticket(&id)).rounds[0].response.clone();
+    let response = response.unwrap();
+    let prompt = last_prompt_of(&env, "implementer");
+    assert!(
+        prompt.ends_with(&format!(
+            "retake all of them after your last commit and write them under {}. Put one line in {} starting `Pictures:`, saying what you retook, or why you retook none.",
+            pass.display(),
+            response.display()
+        )),
+        "{prompt}"
+    );
+    let (_, args) = launches(&env)
+        .into_iter()
+        .rfind(|(name, _)| name == "implementer")
+        .unwrap();
+    for file in [pass.join("x"), response.clone()] {
+        let rule = write_rule(&file);
+        assert!(args.windows(2).any(|w| w == rule), "{rule:?} in {args:?}");
+    }
+    std::fs::write(pass.join("home.png"), "png").unwrap();
+    env.repo
+        .lock()
+        .unwrap()
+        .trees
+        .insert("fix00001".into(), "treefix1".into());
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        "- r1/style-1: fixed\nPictures: retook home.png\n",
+        0,
+    );
+    let t = env.ticket(&id);
+    let ev = evidence_of(&t, "review-code");
+    assert_eq!(listed_at(&t, "review-code"), ["r1/home.png"]);
+    assert_eq!(ev.pictured["r1"].tree, "treefix1");
+    assert_eq!(ev.pictured["r1"].head, "fix00001");
+    review_converges(&mut env, &id, 2);
+    let q = inspect_asked(&mut env, &id).question;
+    assert!(
+        q.contains(&format!(
+            "{CURRENT} review-code #1 pass 1, {}",
+            pass.display()
+        )),
+        "{q}"
+    );
+    assert!(!q.contains("implement #1,"), "the older ones: {q}");
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "fix00001");
+}
+
+/// Case (c): the pass changed the content and kept no picture, and what it
+/// said of them is quoted.
+#[test]
+fn a_fix_pass_with_no_pictures_leaves_none_of_the_content_being_tried() {
+    let mut env = Env::new();
+    let (id, _, _) = fix_running(&mut env);
+    env.repo
+        .lock()
+        .unwrap()
+        .trees
+        .insert("fix00001".into(), "treefix1".into());
+    fix_pass(
+        &mut env,
+        &id,
+        1,
+        "fix00001",
+        "- r1/style-1: fixed\nPictures: none retaken, only a comment moved\n",
+        0,
+    );
+    let kept = evidence_of(&env.ticket(&id), "review-code");
+    assert!(kept.pictured.is_empty(), "{kept:?}");
+    review_converges(&mut env, &id, 2);
+    let q = inspect_asked(&mut env, &id).question;
+    let home = evidence_of(&env.ticket(&id), "implement").dir;
+    assert!(
+        q.contains(&format!(
+            "{NONE_CURRENT} The newest, from implement #1, were taken before it changed: {}\nPictures: none retaken, only a comment moved",
+            home.display()
+        )),
+        "{q}"
+    );
+}
+
+/// Case (a): a fold moves the head and leaves the tree alone.
+#[test]
+fn pictures_of_the_same_tree_under_another_head_are_current() {
+    let mut env = Env::new();
+    let (id, tree) = implemented_with(&mut env, &["home.png"]);
+    let ev = evidence_of(&env.ticket(&id), "implement");
+    let seen = &ev.pictured[""];
+    assert_eq!(
+        (seen.tree.as_str(), seen.head.as_str(), seen.base.as_deref()),
+        ("treeimpl", "impl0001", Some("base0000"))
+    );
+    exits(&env, &format!("{id}/implement/1"), 0);
+    round_started(&mut env, &id, 1);
+    review_converges(&mut env, &id, 1);
+    // The fold as the review completes, before the gate opens.
+    content(&env, &tree, "fold0001", "treeimpl");
+    let q = inspect_asked(&mut env, &id).question;
+    assert!(
+        q.contains(&format!("{CURRENT} implement #1, {}", ev.dir.display())),
+        "{q}"
+    );
+}
+
+/// `implement` pictured, its checks failed and a commit made by hand:
+/// the `check` answer's decision is pending.
+fn fixed_by_hand(env: &mut Env, shots: &[&str]) -> (String, PathBuf, PathBuf) {
+    let (id, tree) = implemented_with(env, shots);
+    exits(env, &format!("{id}/implement/1"), 1);
+    env.steps_until(&id, "rerun decision", |t, _| {
+        t.decisions.iter().any(dispatch::ticket::Decision::pending)
+    });
+    content(env, &tree, "hand0001", "treehand");
+    let kept = evidence_of(&env.ticket(&id), "implement").dir;
+    (id, tree, kept)
+}
+
+fn answer_check(env: &mut Env, id: &str) {
+    let d = env.ticket(id).decisions.last().cloned().unwrap();
+    answer(env, id, &d, "check");
+}
+
+/// The tree `implement`'s pictures are recorded at once its checks run
+/// again.
+fn pictured_as_checks_restart(env: &mut Env, id: &str) -> String {
+    env.steps_until(id, "the checks again", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.state == AttemptState::Running && a.gate.is_some())
+    });
+    let ev = evidence_of(&env.ticket(id), "implement");
+    ev.pictured[""].tree.clone()
+}
+
+/// Failed checks, a commit by hand, then `check`: the pictures were
+/// taken before it unless one was retaken. Removing one retakes nothing.
+#[test]
+fn a_check_answer_records_pictures_again_only_when_they_were_retaken() {
+    for (retaken, removed, want) in [
+        (false, false, "treeimpl"),
+        (false, true, "treeimpl"),
+        (true, false, "treehand"),
+        (true, true, "treehand"),
+    ] {
+        let mut env = Env::new();
+        let (id, _, kept) = fixed_by_hand(&mut env, &["home.png", "settings.png"]);
+        if retaken {
+            std::fs::write(kept.join("home.png"), "retaken").unwrap();
+        }
+        if removed {
+            std::fs::remove_file(kept.join("settings.png")).unwrap();
+        }
+        answer_check(&mut env, &id);
+        let seen = pictured_as_checks_restart(&mut env, &id);
+        assert_eq!(seen, want, "retaken: {retaken}, removed: {removed}");
+    }
+}
+
+/// The pass that first lists a retake can stop at the dirty tree, where
+/// nothing is recorded; the next one still takes it for a retake.
+#[test]
+fn a_retake_first_listed_on_a_dirty_tree_is_recorded_once_it_is_clean() {
+    let mut env = Env::new();
+    let (id, tree, kept) = fixed_by_hand(&mut env, &["home.png"]);
+    std::fs::write(kept.join("home.png"), "retaken").unwrap();
+    env.repo.lock().unwrap().dirty.push(tree.clone());
+    answer_check(&mut env, &id);
+    env.steps_until(&id, "the dirty tree's decision", |t, _| {
+        t.decisions.iter().any(dispatch::ticket::Decision::pending)
+    });
+    assert_eq!(listed_at(&env.ticket(&id), "implement"), ["home.png"]);
+    env.repo.lock().unwrap().dirty.clear();
+    answer_check(&mut env, &id);
+    assert_eq!(pictured_as_checks_restart(&mut env, &id), "treehand");
+}
+
+/// Case (b): the branch was brought up cleanly, and the pictured change
+/// replayed on the new base gives the tree being tried.
+#[test]
+fn pictures_of_the_same_change_on_an_older_base_are_said_to_be_that() {
+    let mut env = Env::new();
+    let (id, tree) = implemented_with(&mut env, &["home.png"]);
+    main_moves(&env, &tree, Some(("rebased1", "treereba")));
+    replays_to(&env, Some("treereba"));
+    let q = reviewed_and_asked(&mut env, &id);
+    let dir = evidence_of(&env.ticket(&id), "implement").dir;
+    assert_eq!(env.repo.lock().unwrap().heads[&tree], "rebased1");
+    assert!(
+        q.contains(&format!(
+            "{TAKEN_BEFORE} origin/main at main000: implement #1, {}",
+            dir.display()
+        )),
+        "{q}"
+    );
+    assert!(!q.contains(NONE_CURRENT) && !q.contains(CURRENT), "{q}");
+}
+
+/// Case (c), three ways: the resolution changed the change, its replay
+/// conflicts, and a pictured commit git no longer has.
+#[test]
+fn pictures_of_a_change_the_rebase_altered_or_lost_are_not_of_the_content() {
+    for replay in [Some(Some("treeothr")), Some(None), None] {
+        let mut env = Env::new();
+        let (id, tree) = implemented_with(&mut env, &["home.png"]);
+        main_moves(&env, &tree, Some(("rebased1", "treereba")));
+        if let Some(tree) = replay {
+            replays_to(&env, tree);
+        }
+        let q = reviewed_and_asked(&mut env, &id);
+        let dir = evidence_of(&env.ticket(&id), "implement").dir;
+        assert!(
+            q.contains(&format!(
+                "{NONE_CURRENT} The newest, from implement #1, were taken before it changed: {}",
+                dir.display()
+            )),
+            "{replay:?}: {q}"
+        );
+        assert!(!q.contains(TAKEN_BEFORE), "{replay:?}: {q}");
+    }
+}
+
+/// `implemented_with` one picture, then a base move that conflicts: the
+/// rebaser running at `review-code`.
+fn rebaser_running(env: &mut Env) -> (String, PathBuf, Attempt) {
+    let (id, tree) = implemented_with(env, &["home.png"]);
+    main_moves(env, &tree, None);
+    exits(env, &format!("{id}/implement/1"), 0);
+    let rebase = rebaser_started(env, &id);
+    (id, tree, rebase)
+}
+
+fn rebaser_stops(env: &mut Env, tree: &std::path::Path, rebase: &Attempt, notes: &str) {
+    {
+        let mut repo = env.repo.lock().unwrap();
+        repo.rebase_conflicts.clear();
+        repo.behind.clear();
+    }
+    content(env, tree, "resolv01", "treereso");
+    env.finish(
+        rebase.session.as_ref().unwrap(),
+        &rebase.artifacts["notes"],
+        notes,
+    );
+}
+
+/// The newest notes are the rebaser's, which hold no pictures; the
+/// implementer's are still found, and the rebaser's line is quoted.
+#[test]
+fn a_later_rebasers_notes_do_not_hide_the_pictures() {
+    let mut env = Env::new();
+    let (id, tree, rebase) = rebaser_running(&mut env);
+    rebaser_stops(
+        &mut env,
+        &tree,
+        &rebase,
+        "# rebased\nkept both sides\n\n- Pictures: none retaken, no screen changed\n",
+    );
+    review_converges(&mut env, &id, 1);
+    let q = inspect_asked(&mut env, &id).question;
+    assert!(
+        q.contains("The newest, from implement #1, were taken before it changed: "),
+        "{q}"
+    );
+    assert!(
+        q.contains("\nPictures: none retaken, no screen changed"),
+        "{q}"
+    );
+}
+
+/// The prompt of the newest clone named `name`.
+fn clone_prompt(env: &Env, name: &str) -> String {
+    let sb = env.sb();
+    let found = sb.calls.iter().rev().find_map(|r| match &r.body {
+        Body::SessionClone {
+            prompt, name: n, ..
+        } if n == name => Some(prompt.clone()),
+        _ => None,
+    });
+    found.unwrap_or_else(|| panic!("no clone named {name}"))
+}
+
+#[test]
+fn a_refresh_rebaser_keeps_pictures_when_the_review_stage_keeps_evidence() {
+    let mut env = Env::new();
+    let (id, tree, rebase) = rebaser_running(&mut env);
+    let dir = rebase.evidence.clone().unwrap().dir;
+    assert_eq!(mode_of(&dir), 0o700);
+    let prompt = clone_prompt(&env, "rebaser");
+    assert!(
+        prompt.contains(&format!("write them under {}.", dir.display())),
+        "{prompt}"
+    );
+    std::fs::write(dir.join("home.png"), "png").unwrap();
+    rebaser_stops(&mut env, &tree, &rebase, "# rebased\nPictures: home.png\n");
+    review_converges(&mut env, &id, 1);
+    let q = inspect_asked(&mut env, &id).question;
+    assert!(
+        q.contains(&format!("{CURRENT} refresh #1, {}", dir.display())),
+        "{q}"
+    );
+}
+
+#[test]
+fn a_refresh_rebaser_keeps_none_when_the_review_stage_does_not() {
+    let mut env = Env::new();
+    let (id, implementer) = base_moves_before_review(&mut env, "impl0001", true);
+    implementer_stops(&mut env, &id, &implementer);
+    exits(&env, &format!("{id}/implement/1"), 0);
+    let rebase = rebaser_started(&mut env, &id);
+    assert_eq!(rebase.evidence, None);
+    let prompt = clone_prompt(&env, "rebaser");
+    assert!(!prompt.contains("Pictures:"), "{prompt}");
+}
+
+#[test]
+fn a_ci_fixer_keeps_pictures_when_the_review_stage_keeps_evidence() {
+    for keeps in [true, false] {
+        let mut env = Env::new();
+        if keeps {
+            with_pictures(&env);
+        } else {
+            env.with_review_stage("auto");
+        }
+        with_fixer(&env, "");
+        let id = at_review(&mut env);
+        review_converges(&mut env, &id, 1);
+        env.inspect(&id, "proceed", None);
+        env.steps_until(&id, "the ready attempt", |t, _| {
+            t.attempts_of("ready").next().is_some()
+        });
+        env.pr_is(&id, "base0000", "open", Checks::Failed(vec!["test".into()]));
+        env.recheck(&id);
+        env.steps_until(&id, "the fixer", |t, _| {
+            t.attempts_of("ready")
+                .any(|a| a.kind == AttemptKind::Agent && a.session.is_some())
+        });
+        let t = env.ticket(&id);
+        let fix = t
+            .attempts_of("ready")
+            .find(|a| a.kind == AttemptKind::Agent)
+            .unwrap();
+        assert_eq!(fix.evidence.is_some(), keeps);
+        let prompt = clone_prompt(&env, "fixer");
+        assert_eq!(prompt.contains("starting `Pictures:`"), keeps, "{prompt}");
+    }
+}
+
+#[test]
+fn a_directory_holding_only_a_spike_is_never_named_as_pictures() {
+    let mut env = Env::new();
+    let (id, _) = implemented_with(&mut env, &["measure.log"]);
+    let ev = evidence_of(&env.ticket(&id), "implement");
+    assert_eq!(ev.files.len(), 1);
+    assert!(ev.pictured.is_empty(), "{ev:?}");
+    let q = reviewed_and_asked(&mut env, &id);
+    assert!(!q.contains(CURRENT) && !q.contains(NONE_CURRENT), "{q}");
+}
+
+/// An attempt that ends any other way still lists what it kept.
+#[test]
+fn a_failed_parked_or_sent_back_attempt_still_lists_its_pictures() {
+    // Failed: the agent goes with no notes written.
+    let mut env = Env::new();
+    with_pictures(&env);
+    let (id, implementer) = before_review(&mut env);
+    let dir = evidence_of(&env.ticket(&id), "implement").dir;
+    std::fs::write(dir.join("home.png"), "png").unwrap();
+    let now = env.now;
+    env.sb().stop(&implementer, now);
+    env.idle_past_grace();
+    env.steps_until(&id, "the failure", |t, _| {
+        matches!(
+            t.attempts_of("implement").next().unwrap().state,
+            AttemptState::Failed { .. }
+        )
+    });
+    assert_eq!(listed_at(&env.ticket(&id), "implement"), ["home.png"]);
+
+    // Parked with the agent at work.
+    let mut env = Env::new();
+    with_pictures(&env);
+    let (id, _) = before_review(&mut env);
+    let dir = evidence_of(&env.ticket(&id), "implement").dir;
+    std::fs::write(dir.join("home.png"), "png").unwrap();
+    park_by_hand(&mut env, &id);
+    env.steps_until(&id, "parked", |t, _| is_parked(t));
+    assert_eq!(listed_at(&env.ticket(&id), "implement"), ["home.png"]);
+
+    // Sent back from the gate: the listing and what it shows stay.
+    let mut env = Env::new();
+    let (id, _) = at_pictured_gate(&mut env);
+    env.inspect(&id, "rerun", Some("again"));
+    env.steps_until(&id, "a second implementer", |t, _| {
+        t.attempts_of("implement").count() == 2
+    });
+    let t = env.ticket(&id);
+    let first = t.attempts_of("implement").next().unwrap();
+    assert!(matches!(first.state, AttemptState::Cancelled { .. }));
+    let ev = first.evidence.as_ref().unwrap();
+    assert_eq!(ev.files[0].rel, "home.png");
+    assert_eq!(ev.pictured[""].tree, "treeimpl");
+}
+
+fn add(
+    env: &mut Env,
+    id: &str,
+    lane: Option<&str>,
+    files: &[&std::path::Path],
+) -> Result<Vec<PathBuf>, String> {
+    let now = env.tick();
+    cli_runner(env)
+        .add_evidence(id, lane, files, now)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Files under the test's own directory, outside Dispatch's.
+fn loose(env: &Env, name: &str, bytes: usize) -> PathBuf {
+    let dir = env.worktrees.parent().unwrap().join("loose");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    std::fs::write(&file, vec![b'x'; bytes]).unwrap();
+    file
+}
+
+#[test]
+fn evidence_add_copies_into_the_open_gate_and_lists_at_once() {
+    let mut env = Env::new();
+    let (id, dir) = at_pictured_gate(&mut env);
+    let (a, b) = (loose(&env, "a.png", 3), loose(&env, "b.log", 4));
+    let before = env.ticket(&id).updated_ms;
+    let made = add(&mut env, &id, None, &[&a, &b]).unwrap();
+    assert_eq!(made, [dir.join("a.png"), dir.join("b.log")]);
+    assert_eq!(std::fs::read(&made[0]).unwrap(), b"xxx");
+    let t = env.ticket(&id);
+    assert_eq!(listed_at(&t, "inspect"), ["a.png", "b.log"]);
+    assert!(t.updated_ms > before);
+    assert!(a.is_file(), "copied, not moved");
+    env.step();
+    assert_eq!(env.ticket(&id).updated_ms, t.updated_ms, "already listed");
+}
+
+/// Each refusal, with a good file before the bad one, leaves the directory
+/// as it was.
+#[test]
+fn evidence_add_refuses_and_leaves_nothing_behind() {
+    let mut env = Env::new();
+    with_pictures(&env);
+    live_edit(
+        &env,
+        "[policy]\n",
+        "[policy]\nevidence_file_mb = 1\nevidence_attempt_mb = 2\n",
+    );
+    let (id, dir) = at_pictured_gate(&mut env);
+    // A secret of this ticket, one of another's, and a file under a ticket
+    // whose record cannot be read.
+    let mut t = env.ticket(&id);
+    let own = env.data.ticket_dir(&id).join("own.md");
+    std::fs::write(&own, "s").unwrap();
+    t.attempts[0].secret.insert("own".into());
+    t.attempts[0].artifacts.insert("own".into(), own.clone());
+    env.runner.save_ticket(&mut t, env.now).unwrap();
+    let other = env.take(8).id;
+    let theirs = env.data.ticket_dir(&other).join("theirs.md");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "s").unwrap();
+    let mut t = env.ticket(&other);
+    let mut keeper = first_implement(&env, &id);
+    keeper.secret.insert("theirs".into());
+    keeper.artifacts.insert("theirs".into(), theirs.clone());
+    t.attempts.push(keeper);
+    env.runner.save_ticket(&mut t, env.now).unwrap();
+    let lost = env.data.ticket_dir("lost0000").join("x.md");
+    std::fs::create_dir_all(lost.parent().unwrap()).unwrap();
+    std::fs::write(&lost, "s").unwrap();
+    // The other's secret again, through a linked directory.
+    let good = loose(&env, "good.png", 3);
+    let linked = good.with_file_name("linked");
+    std::os::unix::fs::symlink(theirs.parent().unwrap(), &linked).unwrap();
+    let link = good.with_file_name("link.png");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    std::fs::write(dir.join("here.png"), "old").unwrap();
+    let kb = 1024;
+    let cases: Vec<(Vec<PathBuf>, &str)> = vec![
+        (vec![link], "not a regular file"),
+        (vec![good.parent().unwrap().into()], "not a regular file"),
+        (vec![own], "secret artifact own"),
+        (vec![theirs], "secret artifact theirs"),
+        (vec![linked.join("theirs.md")], "secret artifact theirs"),
+        (vec![lost], "cannot say whether it is secret"),
+        (vec![loose(&env, "here.png", 1)], "already there"),
+        (vec![good.clone()], "two files are named good.png"),
+        (
+            vec![loose(&env, "big.png", 1500 * kb)],
+            "evidence_file_mb of 1",
+        ),
+        (
+            ["1.png", "2.png", "3.png"]
+                .map(|n| loose(&env, n, 900 * kb))
+                .to_vec(),
+            "evidence_attempt_mb of 2",
+        ),
+        (vec![good.with_file_name("gone.png")], "gone.png"),
+    ];
+    for (bad, why) in cases {
+        let mut files = vec![good.as_path()];
+        files.extend(bad.iter().map(PathBuf::as_path));
+        let e = add(&mut env, &id, None, &files).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|f| f.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["here.png"], "{why}");
+    }
+    assert_eq!(std::fs::read(dir.join("here.png")).unwrap(), b"old");
+}
+
+#[test]
+fn evidence_add_needs_one_open_gate_and_takes_a_lane_to_choose() {
+    let mut env = Env::new();
+    let (id, _, frontend) = two_gates(&mut env);
+    let shot = loose(&env, "a.png", 3);
+    let e = add(&mut env, &id, None, &[&shot]).unwrap_err();
+    assert!(e.contains("name one with --lane: "), "{e}");
+    assert!(e.contains("backend") && e.contains("frontend"), "{e}");
+    let e = add(&mut env, &id, Some("docs"), &[&shot]).unwrap_err();
+    assert!(
+        e.contains("no open human gate that keeps evidence in lane docs"),
+        "{e}"
+    );
+    let made = add(&mut env, &id, Some("frontend"), &[&shot]).unwrap();
+    assert_eq!(made, [frontend.join("a.png")]);
+    // Answered, a gate takes no more; the other needs no name.
+    answer_lane(&mut env, &id, "frontend", "proceed");
+    env.step();
+    let e = add(&mut env, &id, Some("frontend"), &[&shot]).unwrap_err();
+    assert!(e.contains("no open human gate"), "{e}");
+    add(&mut env, &id, None, &[&shot]).unwrap();
+}
+
+/// A deploy between `implement` and the gate keeps a directory of its own:
+/// never `add`'s, whether it is the only one open or beside a gate.
+#[test]
+fn evidence_add_never_takes_a_running_deploys_directory() {
+    let mut env = Env::new();
+    let gate = "[[stages]]\nname = \"feedback\"\n";
+    let keys = format!("{KEEPS}gate = {{ kind = \"human\", decision = \"tried\" }}\n");
+    let text = like_pipeline(&env, &keys).replace(
+        gate,
+        &format!(
+            "[[stages]]\nname = \"deploy\"\ncontext = \"lane:backend\"\n{KEEPS}gate = {{ kind = \"command\", in = \"lane:backend\", argv = [\"sh\", \"-c\", \"inv deploy\"] }}\n\n{gate}"
+        ),
+    );
+    std::fs::write(env.data.pipeline("Orchard"), text).unwrap();
+    let id = take_orchard(&mut env, 42, BOTH);
+    env.steps_until(&id, "the planners", |t, _| {
+        t.attempts_of("plan")
+            .filter(|a| a.session.is_some() && a.is_open())
+            .count()
+            == 2
+    });
+    finish_all(&mut env, &id, "plan", "plan");
+    implementing(&mut env, &id);
+    finish_all(&mut env, &id, "implement", "notes");
+    checks_started(&mut env, &id, "implement");
+    checks_pass(&env, &id, "implement");
+    let running = |env: &Env, n| started(env, &deploy_key(&id, n)) > 0;
+    env.steps_until(&id, "the deploy", |t, _| {
+        t.attempts_of("deploy").count() == 1
+    });
+    env.step();
+    assert!(running(&env, 1));
+    let logs = evidence_of(&env.ticket(&id), "deploy").dir;
+    std::fs::write(logs.join("deploy.log"), "x").unwrap();
+    env.step();
+    assert!(
+        listed_at(&env.ticket(&id), "deploy").is_empty(),
+        "a command's directory is listed when it exits"
+    );
+    let shot = loose(&env, "a.png", 3);
+    let e = add(&mut env, &id, None, &[&shot]).unwrap_err();
+    assert!(e.contains("no open human gate"), "{e}");
+    exits(&env, &deploy_key(&id, 1), 0);
+    env.steps_until(&id, "both questions", |t, _| {
+        t.pending_decisions().len() == 2
+    });
+    assert_eq!(listed_at(&env.ticket(&id), "deploy"), ["deploy.log"]);
+    // The backend goes round again; the frontend's gate stays open.
+    answer_lane(&mut env, &id, "backend", "rerun");
+    env.steps_until(&id, "the backend implementer", |t, _| {
+        t.attempts_of("implement")
+            .last()
+            .is_some_and(|a| a.is_open() && a.session.is_some())
+    });
+    finish_all(&mut env, &id, "implement", "notes");
+    env.steps_until(&id, "the checks", |t, _| {
+        t.attempts_of("implement").last().unwrap().gate.is_some()
+    });
+    checks_pass(&env, &id, "implement");
+    env.steps_until(&id, "a second deploy", |t, _| {
+        t.attempts_of("deploy").count() == 2
+    });
+    env.step();
+    assert!(running(&env, 2));
+    let made = add(&mut env, &id, None, &[&shot]).unwrap();
+    let t = env.ticket(&id);
+    let open = t.attempts_of("feedback").find(|a| a.is_open()).unwrap();
+    assert_eq!(open.context, "frontend");
+    assert_eq!(made, [open.evidence.as_ref().unwrap().dir.join("a.png")]);
+}
+
+#[test]
+fn the_command_line_adds_evidence_and_reads_add_alone_as_a_mistake() {
+    let mut env = Env::new();
+    let (id, dir) = at_pictured_gate(&mut env);
+    let shot = loose(&env, "a.png", 3);
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+            .args(["evidence", "add"])
+            .args(args)
+            .env("DISPATCH_DATA_DIR", &env.data.root)
+            .env_remove("SWITCHBOARD_RECORD_ID")
+            .output()
+            .unwrap()
+    };
+    for args in [&[][..], &[id.as_str()]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
+    }
+    let shot = shot.display().to_string();
+    let out = run(&[&id, "--lane", "repo", &shot]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        dir.join("a.png").display().to_string()
+    );
+    assert_eq!(listed_at(&env.ticket(&id), "inspect"), ["a.png"]);
+}
+
+/// A fix the owner accepts from outside the reviewed files is what its
+/// pictures show only once accepted.
+#[test]
+fn an_accepted_fix_outside_the_reviewed_files_keeps_what_it_pictured() {
+    let (mut env, id) = pull_request_asked();
+    let dir = env.data.root.join("shots");
+    // Before the fix starts: the helper below runs it to its end.
+    std::fs::create_dir_all(dir.join("r1")).unwrap();
+    std::fs::write(dir.join("r1/home.png"), "png").unwrap();
+    let mut t = env.ticket(&id);
+    let a = t.attempts.iter_mut().find(|a| a.stage == "review-code");
+    a.unwrap().evidence = Some(dispatch::ticket::Evidence {
+        name: "evidence".into(),
+        dir: dir.clone(),
+        ..Default::default()
+    });
+    env.runner.save_ticket(&mut t, env.now).unwrap();
+    pull_request_answers(&mut env, &id, None, true, "- r1/lint-1: fixed it\n");
+    env.steps_until(&id, "the rerun question", |t, _| {
+        t.pending_decisions().iter().any(|d| d.name == "rerun")
+    });
+    let t = env.ticket(&id);
+    assert_eq!(listed_at(&t, "review-code"), ["r1/home.png"]);
+    assert!(evidence_of(&t, "review-code").pictured.is_empty());
+    answer_noted(&mut env, &id, "rerun", "accept", None);
+    env.steps_until(&id, "the checks", |t, _| review_attempt(t).gate.is_some());
+    let kept = evidence_of(&env.ticket(&id), "review-code");
+    assert_eq!(kept.pictured["r1"].head, "fix00001");
 }

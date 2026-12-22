@@ -20,6 +20,7 @@ use crate::clone::CloneState;
 use crate::git::{Adopted, Confine, Network, Push, Rebased, Repo, is_clean_beside, yyyymmdd};
 use crate::github::{CheckReading, Checks, Gh, PullRequests, github_repo};
 use crate::health::Health;
+use crate::pictures::{relist_open_gates, remedy_evidence, retaken};
 use crate::pipeline::{
     Context, DeployWait, Gate, Lane, NoteRoute, OnDirty, Pipeline, Rate, Stage, StageKind, Write,
     base_context, env_key, env_sets,
@@ -1250,6 +1251,11 @@ impl Runner {
     ) -> Result<()> {
         if !t.active() {
             return Ok(());
+        }
+        // A file put into an open gate's directory by hand moves nothing
+        // else on the record, and every reader waits for the record.
+        if relist_open_gates(t, p) {
+            self.save_ticket(t, now_ms)?;
         }
         self.recover_unanswered(t, ps, now_ms)?;
         self.fail_stranded(t, ps, now_ms)?;
@@ -2629,6 +2635,7 @@ impl Runner {
             cwd.display(),
             notes.display()
         );
+        let evidence = remedy_evidence(p, operator, &dir, &notes, &mut prompt)?;
         let clone_of = lane_clone_of(t, &name);
         log::info!(
             "ticket {} lane {name}: the branch conflicts with {onto}; {operator} starting{}",
@@ -2648,7 +2655,7 @@ impl Runner {
             rework: None,
             env: BTreeMap::new(),
             env_sets: env_sets(p.operators.get(operator), None),
-            evidence: None,
+            evidence,
             role: wire::DispatchRole::Unattended,
         };
         self.launch_agent(t, ps, p, REFRESH, &name, &cwd, n, spec, now_ms)
@@ -3762,6 +3769,7 @@ impl Runner {
             GateStop::OverLimit(s) => format!("{reason}; {s}"),
         };
         self.kill_review_commands(t, a);
+        self.list_at_end(t, &a.stage, a.n);
         if let Some(attempt) = find_attempt_mut(t, &a.stage, a.n) {
             attempt.state = AttemptState::Cancelled { reason };
             attempt.ended_ms = Some(now_ms);
@@ -3804,6 +3812,8 @@ impl Runner {
                 GateStop::OverLimit(s) => format!("the ticket closed: {reason}; {s}"),
             };
             self.kill_review_commands(t, a);
+            // Before the close can drop the directory.
+            self.list_at_end(t, &a.stage, a.n);
             if let Some(attempt) = find_attempt_mut(t, &a.stage, a.n) {
                 attempt.state = AttemptState::Cancelled {
                     reason: cancelled_reason,
@@ -4222,6 +4232,9 @@ impl Runner {
                 a.stage,
                 a.context
             );
+        }
+        if let Some(key) = attempt {
+            self.keep_accepted_pictures(t, key);
         }
         self.save_ticket(t, now_ms)?;
         self.unmark(t, ps, now_ms)
@@ -6330,15 +6343,19 @@ impl Runner {
             Some(a) if a.state == AttemptState::Complete => None,
             Some(a) if a.is_open() => Some(a),
             _ => {
-                let a = new_attempt(
+                let n = next_n(t, &stage.name);
+                let mut a = new_attempt(
                     &stage.name,
-                    next_n(t, &stage.name),
+                    n,
                     ctx,
                     AttemptKind::GateOnly,
                     AttemptState::Running,
                     BTreeMap::new(),
                     now_ms,
                 );
+                if stage.evidence_dir().is_some() {
+                    a.evidence = make_evidence(stage, &self.attempt_dir(t, &stage.name, n, ctx)?)?;
+                }
                 t.attempts.push(a.clone());
                 self.save_ticket(t, now_ms)?;
                 Some(a)
@@ -6431,8 +6448,9 @@ impl Runner {
         q
     }
 
-    /// A human gate's question: what `human_question` shows, then the
-    /// gate's own question rendered. One naming a decision this runner
+    /// A human gate's question: what `human_question` shows, for a gate
+    /// that keeps evidence what `try_blocks` adds, then the gate's own
+    /// question rendered. One naming a decision this runner
     /// did not set is left out rather than asked with the field as
     /// written; there is no attempt to fail before the decision exists.
     #[allow(clippy::too_many_arguments)]
@@ -6448,6 +6466,7 @@ impl Runner {
         back: &SendBack,
     ) -> String {
         let mut question = self.human_question(t, p, stage, a, cwd, lane, back);
+        question.push_str(&self.try_blocks(t, p, a, cwd, lane));
         if let Some(q) = own_question {
             match vars_for(t, p, lane).render_checked(q) {
                 Ok(q) => {
@@ -6479,6 +6498,7 @@ impl Runner {
             Some(cwd) => Some(self.git.head(&cwd)?),
             None => None,
         };
+        self.list_at_end(t, &a.stage, a.n);
         let record = record_of(t, &a.stage, a.n);
         record.head = head;
         record.state = AttemptState::Complete;
@@ -6524,6 +6544,7 @@ impl Runner {
         let target = p.stages[back_to].name.clone();
         let note = note.unwrap_or_else(|| format!("sent back from {from} without a note"));
         let reason = format!("{SENT_BACK_FROM}{from}: {note}");
+        self.list_at_end(t, &gate.stage, gate.n);
         let record = record_of(t, &gate.stage, gate.n);
         record.state = AttemptState::Cancelled {
             reason: reason.clone(),
@@ -8605,7 +8626,7 @@ impl Runner {
 
     /// The remedy's operator started in the lane, cloned from the lane's
     /// last finished agent, with the PR's head on its record.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn start_remedy(
         &mut self,
         t: &mut Ticket,
@@ -8672,6 +8693,7 @@ impl Runner {
             " Write what you did and why to {}.",
             notes.display()
         );
+        let evidence = remedy_evidence(p, &operator, &dir, &notes, &mut prompt)?;
         let clone_of = lane_clone_of(t, &a.context);
         let mut record = PullRequestRecord {
             provider: String::new(),
@@ -8715,7 +8737,7 @@ impl Runner {
             rework: None,
             env: BTreeMap::new(),
             env_sets,
-            evidence: None,
+            evidence,
             role: wire::DispatchRole::Unattended,
         };
         let (stage_name, ctx) = (a.stage.clone(), a.context.clone());
@@ -8724,7 +8746,7 @@ impl Runner {
 
     /// What Switchboard says about the attempt's session, and what that
     /// makes of the attempt.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn poll_agent(
         &mut self,
         t: &mut Ticket,
@@ -8808,7 +8830,10 @@ impl Runner {
         }
         // Listed again on every finish, so a nudged agent that stops a
         // second time is listed as it left the directory then.
-        list_attempt_evidence(attempt, p);
+        list_finished(attempt, p);
+        // A `check` answer finishes the same stop again. Pictures nobody
+        // touched since still show what they were recorded at.
+        let retaken = retaken(attempt);
         let gated = matches!(stage.gate, Some(Gate::Command { .. }));
         // Before the kill: a dirty tree may yet be committed by the
         // agent in the same session, once told. `t.lanes` is a field
@@ -8816,6 +8841,9 @@ impl Runner {
         // while that borrow lives; `tree_clean(t, ..)` could not.
         if gated && !is_clean_beside(&*self.git, cwd, &nested_lanes(&t.lanes, p, cwd, lane))? {
             return self.dirty_after_agent(t, ps, a, stage, idx, session, running, cwd, now_ms);
+        }
+        if retaken {
+            self.record_pictured(t, p, &(a.stage.clone(), a.n), None, cwd, lane);
         }
         if gated {
             log::info!(
@@ -8825,6 +8853,7 @@ impl Runner {
                 a.context
             );
         } else {
+            let attempt = &mut t.attempts[idx];
             attempt.state = AttemptState::Complete;
             attempt.ended_ms = Some(now_ms);
             let role = attempt.pr.as_ref().and_then(remedy_role);
@@ -9096,7 +9125,8 @@ impl Runner {
         record.head = Some(head.clone());
         record.state = AttemptState::Complete;
         record.ended_ms = Some(now_ms);
-        list_attempt_evidence(record, p);
+        list_finished(record, p);
+        self.record_pictured(t, p, &(a.stage.clone(), a.n), None, &cwd, lane.as_deref());
         log::info!(
             "ticket {} {}/{} proceeded by hand at {}",
             t.id,
@@ -9689,7 +9719,7 @@ impl Runner {
             attempt.state = AttemptState::Complete;
             attempt.ended_ms = Some(now_ms);
             if a.kind == AttemptKind::GateOnly {
-                list_attempt_evidence(attempt, p);
+                list_finished(attempt, p);
             }
         }
         log::info!(
@@ -9839,6 +9869,7 @@ impl Runner {
         options: &[&str],
         now_ms: u64,
     ) -> Result<()> {
+        self.list_at_end(t, stage, n);
         let Some(attempt) = find_attempt_mut(t, stage, n) else {
             return Ok(());
         };
@@ -14019,21 +14050,26 @@ fn fix_closed_ms(t: &mut Ticket) -> bool {
     true
 }
 
+/// `dir` made, closed to other users; one already there is left.
+pub(crate) fn make_private(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(e).with_context(|| format!("making {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The stage's evidence directory made under the attempt directory,
 /// closed to other users since a screenshot may show anything, and its
 /// record with nothing listed yet. `None` when the stage keeps none.
-fn make_evidence(stage: &Stage, attempt_dir: &Path) -> Result<Option<Evidence>> {
-    use std::os::unix::fs::DirBuilderExt;
+pub(crate) fn make_evidence(stage: &Stage, attempt_dir: &Path) -> Result<Option<Evidence>> {
     let Some(name) = stage.evidence_dir() else {
         return Ok(None);
     };
     let dir = attempt_dir.join(name);
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            return Err(e).with_context(|| format!("making {}", dir.display()));
-        }
-        _ => {}
-    }
+    make_private(&dir)?;
     Ok(Some(Evidence {
         name: name.to_owned(),
         dir,
@@ -14310,8 +14346,10 @@ pub(crate) fn walk_evidence(dir: &Path) -> Vec<(String, u64, u64)> {
 
 /// The evidence directory's listing replaced from disk: a file over
 /// `file_cap` bytes, and every file once the listed total would pass
-/// `attempt_cap`, is kept on disk but goes to `over_cap`.
-pub(crate) fn list_evidence(ev: &mut Evidence, file_cap: u64, attempt_cap: u64) {
+/// `attempt_cap`, is kept on disk but goes to `over_cap`. Says nothing:
+/// an open gate is listed on every pass, so the caller names those files
+/// with `warn_over_cap` when that is news.
+fn list_evidence(ev: &mut Evidence, file_cap: u64, attempt_cap: u64) {
     ev.files.clear();
     ev.over_cap.clear();
     let mut total = 0u64;
@@ -14319,10 +14357,6 @@ pub(crate) fn list_evidence(ev: &mut Evidence, file_cap: u64, attempt_cap: u64) 
     for (rel, bytes, modified_ms) in walk_evidence(&ev.dir) {
         full = full || total.saturating_add(bytes) > attempt_cap;
         if bytes > file_cap || full {
-            log::warn!(
-                "evidence {}: {rel} ({bytes} bytes) is over a cap; kept, not listed",
-                ev.dir.display()
-            );
             ev.over_cap.push(rel);
             continue;
         }
@@ -14335,16 +14369,41 @@ pub(crate) fn list_evidence(ev: &mut Evidence, file_cap: u64, attempt_cap: u64) 
     }
 }
 
+/// The files of a listing kept on disk but not listed, logged.
+pub(crate) fn warn_over_cap(ev: &Evidence) {
+    for rel in &ev.over_cap {
+        log::warn!(
+            "evidence {}: {rel} is over a cap; kept, not listed",
+            ev.dir.display()
+        );
+    }
+}
+
+/// `list_attempt_evidence` as an attempt finishes, naming the files over
+/// a cap.
+fn list_finished(attempt: &mut Attempt, p: &Pipeline) {
+    list_attempt_evidence(attempt, p);
+    if let Some(ev) = &attempt.evidence {
+        warn_over_cap(ev);
+    }
+}
+
+/// The policy's caps on one evidence file and on one attempt's, in
+/// bytes.
+pub(crate) fn evidence_caps(p: &Pipeline) -> (u64, u64) {
+    const MB: u64 = 1024 * 1024;
+    (
+        p.policy.evidence_file_mb.saturating_mul(MB),
+        p.policy.evidence_attempt_mb.saturating_mul(MB),
+    )
+}
+
 /// The attempt's evidence directory listed under the caps of `p`, the
 /// ticket's copy; nothing without one.
-fn list_attempt_evidence(attempt: &mut Attempt, p: &Pipeline) {
-    const MB: u64 = 1024 * 1024;
+pub(crate) fn list_attempt_evidence(attempt: &mut Attempt, p: &Pipeline) {
     if let Some(ev) = &mut attempt.evidence {
-        list_evidence(
-            ev,
-            p.policy.evidence_file_mb.saturating_mul(MB),
-            p.policy.evidence_attempt_mb.saturating_mul(MB),
-        );
+        let (file_cap, attempt_cap) = evidence_caps(p);
+        list_evidence(ev, file_cap, attempt_cap);
     }
 }
 
@@ -15345,7 +15404,7 @@ fn owner_notes_prelude(t: &Ticket, p: &Pipeline, stage: &Stage, lane: Option<&st
 /// its own lane's of a stage that runs per lane. An attempt of no stage
 /// of the pipeline (a refresh, a resolution) runs where it ran, so it is
 /// seen from the root, the join, and its own lane.
-fn visible(p: &Pipeline, lane: Option<&str>, a: &Attempt) -> bool {
+pub(crate) fn visible(p: &Pipeline, lane: Option<&str>, a: &Attempt) -> bool {
     let own = Some(a.context.as_str()) == lane;
     match p.stages.iter().find(|s| s.name == a.stage) {
         Some(s) => !s.runs_per_lane() || own,
@@ -15546,7 +15605,7 @@ fn notes_first_line(t: &Ticket, notes: &Path) -> Option<String> {
 /// The file a notes path names, resolved, when Dispatch may read or
 /// point an agent at it: `None` for a secret artifact or a path that
 /// does not resolve.
-fn readable_notes(t: &Ticket, notes: &Path) -> Option<PathBuf> {
+pub(crate) fn readable_notes(t: &Ticket, notes: &Path) -> Option<PathBuf> {
     let file = notes.canonicalize().ok()?;
     t.secret_at(&file).is_none().then_some(file)
 }
@@ -15559,7 +15618,7 @@ const NOTES_PEEK: u64 = 4096;
 /// made a space so nothing in the file drives the terminal, trimmed,
 /// and at most 200 characters. A multi-byte character cut by the read
 /// costs one replacement character, never the line.
-fn first_line(bytes: &[u8]) -> Option<String> {
+pub(crate) fn first_line(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let line = text.split('\n').find(|l| !l.trim().is_empty())?;
     let clean: String = line
@@ -15900,7 +15959,7 @@ fn pending_decision(t: &Ticket, stage: &str, name: &str, attempt: Option<&(Strin
 
 /// A read that failed becomes `None` and a warning naming what is left
 /// out of the question.
-fn left_out<T>(read: Result<T>, what: &str) -> Option<T> {
+pub(crate) fn left_out<T>(read: Result<T>, what: &str) -> Option<T> {
     read.map_err(|err| log::warn!("{what} is left out of the question: {err:#}"))
         .ok()
 }

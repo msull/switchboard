@@ -29,6 +29,8 @@
 //! - `scheduler`: one step of one ticket; decides from a probe of the
 //!   world, then acts through the traits.
 //! - `review`: the code review stage's rounds, stepped by the scheduler.
+//! - `pictures`: evidence at a human gate, and which pictures show the
+//!   content being tried; called by the scheduler and `review`.
 //! - `restart`: a ticket put at a stage under a fresh copy of the live
 //!   pipeline, applied by the park sequence.
 //! - `services`: a stage's resource holds and served lanes, stepped by
@@ -62,6 +64,7 @@ pub mod git;
 pub mod github;
 pub mod health;
 pub mod history;
+mod pictures;
 pub mod pipeline;
 pub mod port;
 pub mod recover;
@@ -234,6 +237,8 @@ Supervising (see docs/dispatch-agent-guide.md):
   dispatch subscriptions <project>         each subscription, what it has not delivered, and why it waits
   dispatch show <ticket> [--json]          one ticket: stage, lanes, attempts, decisions, files
   dispatch evidence <ticket> [<stage>]     the files each attempt kept in its evidence directory
+  dispatch evidence add <ticket> [--lane <name>] <file>...
+                                           copy files into the open human gate's evidence directory
   dispatch report <ticket> [--refresh] [--json]
                                            how a ticket went, tokens by model included;
                                            --refresh asks Switchboard for transcripts not yet recorded

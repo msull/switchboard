@@ -212,6 +212,11 @@ fn command(args: &[&str]) -> Result<()> {
             Some(flags) => close(ticket, &flags),
             None => usage(),
         },
+        // Before the listing, which would read `add` as the ticket.
+        ["evidence", "add", rest @ ..] => match evidence_add_args(rest) {
+            Some((ticket, lane, files)) => evidence_add(ticket, lane, &files),
+            None => usage(),
+        },
         ["evidence", ticket, stage @ ..] if stage.len() <= 1 => {
             evidence(ticket, stage.first().copied())
         }
@@ -1349,6 +1354,35 @@ fn evidence(ticket: &str, stage: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// What `evidence add` was given: the ticket, always the first word since
+/// the supervisor's permission is judged on it, the lane, and at least
+/// one file. `None` for anything else.
+fn evidence_add_args<'a>(rest: &[&'a str]) -> Option<(&'a str, Option<&'a str>, Vec<&'a Path>)> {
+    let (&ticket, mut rest) = rest.split_first()?;
+    let mut lane = None;
+    let mut files = Vec::new();
+    while let Some((&word, after)) = rest.split_first() {
+        rest = after;
+        if word == "--lane" && lane.is_none() {
+            let (&name, after) = rest.split_first()?;
+            lane = Some(name);
+            rest = after;
+        } else if word.starts_with('-') {
+            return None;
+        } else {
+            files.push(Path::new(word));
+        }
+    }
+    (!ticket.starts_with('-') && !files.is_empty()).then_some((ticket, lane, files))
+}
+
+fn evidence_add(ticket: &str, lane: Option<&str>, files: &[&Path]) -> Result<()> {
+    for path in offline_runner()?.add_evidence(ticket, lane, files, now_ms())? {
+        say!("{}", path.display());
+    }
+    Ok(())
+}
+
 /// The stages in order, an external gate's check after its name:
 /// `plan, implement, ready (pr-checks), merge (pr-merged)`.
 fn stages_line(view: &dispatch_control::TicketView) -> String {
@@ -2114,6 +2148,33 @@ impl dispatch::port::Port for NoPort {
 mod tests {
     use super::*;
     use dispatch::ticket::{Decision, DecisionKind};
+
+    #[test]
+    fn evidence_add_takes_a_ticket_first_then_files_and_a_lane() {
+        let (a, b) = (Path::new("a.png"), Path::new("b.png"));
+        assert_eq!(
+            evidence_add_args(&["t1", "a.png", "b.png"]),
+            Some(("t1", None, vec![a, b]))
+        );
+        for args in [
+            ["t1", "--lane", "web", "a.png"],
+            ["t1", "a.png", "--lane", "web"],
+        ] {
+            assert_eq!(evidence_add_args(&args), Some(("t1", Some("web"), vec![a])));
+        }
+        for bad in [
+            &[][..],
+            &["t1"],
+            &["t1", "--lane", "web"],
+            &["t1", "--lane"],
+            &["t1", "--lane", "web", "--lane", "docs", "a.png"],
+            &["t1", "--force", "a.png"],
+            // The supervisor's permission is judged on the first word.
+            &["--lane", "web", "t1", "a.png"],
+        ] {
+            assert_eq!(evidence_add_args(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn close_takes_its_flags_in_any_order_and_each_once() {

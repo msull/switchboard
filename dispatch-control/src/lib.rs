@@ -1174,8 +1174,9 @@ pub struct AttemptView {
     /// counted against them, because their last Stop listed background
     /// work or a wakeup the app still holds them for.
     pub held: Vec<HeldView>,
-    /// The files the stage's evidence directory held when its writer
-    /// finished, as recorded then; empty without one.
+    /// The files the stage's evidence directory held when Dispatch last
+    /// listed it: as its writer finished, or while a human gate is open
+    /// on every pass; empty without one.
     pub evidence: Vec<EvidenceView>,
     /// Paths under the evidence directory kept on disk but not listed,
     /// because they were over a cap.

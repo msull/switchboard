@@ -688,6 +688,11 @@ pub fn permit(actor: &Actor, args: &[&str], data: &DataDir) -> Result<()> {
     if verb == "close" && args.contains(&"--allow-untracked") {
         return Err(refused("close --allow-untracked"));
     }
+    // Reading evidence is open, adding to it is not. `main` takes the
+    // word after `add` as the ticket, never a flag.
+    if let ["evidence", "add", rest @ ..] = args {
+        return rest.first().map_or(Ok(()), |t| own_ticket(t));
+    }
     match rule(verb) {
         None | Some(Rule::Refused) => Err(refused(verb)),
         Some(Rule::Allowed) => Ok(()),
@@ -1392,6 +1397,29 @@ mod tests {
         }
         permit(&Actor::Owner, &flagged, &data).unwrap();
         permit(&Actor::Owner, &["close", "t1"], &data).unwrap();
+    }
+
+    #[test]
+    fn a_supervisor_adds_evidence_to_its_own_projects_tickets_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::new(dir.path());
+        std::fs::create_dir_all(data.root.join("tickets")).unwrap();
+        for (id, project) in [("mine", "orchard"), ("theirs", "pear")] {
+            let mut t = crate::ticket::blank();
+            t.id = id.into();
+            t.project = project.into();
+            crate::store::write_ticket(&data.ticket_file(id), &t).unwrap();
+        }
+        let sup = Actor::Supervisor("orchard".into());
+        permit(&sup, &["evidence", "add", "mine", "a.png"], &data).unwrap();
+        let e = permit(&sup, &["evidence", "add", "theirs", "a.png"], &data).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the supervisor of orchard may not act on pear's tickets"
+        );
+        for read in [&["evidence", "theirs"][..], &["evidence", "theirs", "try"]] {
+            permit(&sup, read, &data).unwrap();
+        }
     }
 
     #[test]

@@ -311,6 +311,18 @@ pub trait Repo: Send {
     fn commits(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<Commit>>;
     /// The tree `rev` names in `dir`.
     fn tree(&self, dir: &Path, rev: &str) -> Result<String>;
+    /// The change `base..head` replayed as one onto `onto`, read without
+    /// touching the tree or any ref: the tree that leaves, `None` when it
+    /// conflicts. Two changes are the same when their replays onto one
+    /// commit give one tree, which `git patch-id` cannot say: it hashes
+    /// context lines, and ignores whitespace.
+    fn replayed_tree(
+        &self,
+        dir: &Path,
+        base: &str,
+        head: &str,
+        onto: &str,
+    ) -> Result<Option<String>>;
     /// `groups` built as new commits on `onto`, in the object database
     /// only: the new head is returned and nothing moves. Each group's
     /// commit keeps the author and committer of its `author_of`. A pick
@@ -2121,6 +2133,16 @@ impl Repo for GitCli {
         output(git_in(dir).args(["rev-parse", "--verify", &format!("{rev}^{{tree}}")]))
     }
 
+    fn replayed_tree(
+        &self,
+        dir: &Path,
+        base: &str,
+        head: &str,
+        onto: &str,
+    ) -> Result<Option<String>> {
+        merge_from(dir, base, onto, head)
+    }
+
     fn replay(&mut self, dir: &Path, onto: &str, groups: &[Group]) -> Result<String> {
         let mut tip = onto.to_owned();
         for group in groups {
@@ -2307,18 +2329,29 @@ fn grep_occurs(dir: &Path, head: &str, name: &str, path: bool) -> Result<bool> {
 /// `pick` applied on `onto` as a cherry-pick would, by a three-way
 /// merge with its parent as the base: the resulting tree.
 fn merge_pick(dir: &Path, onto: &str, pick: &str, leader: &str) -> Result<String> {
+    if let Some(tree) = merge_from(dir, &format!("{pick}^"), onto, pick)? {
+        return Ok(tree);
+    }
+    let subject = output(git_in(dir).args(["show", "-s", "--format=%s", pick])).unwrap_or_default();
+    bail!("folding {pick} \"{subject}\" into {leader} conflicts");
+}
+
+/// `base..head` merged onto `onto` in the object database only: the
+/// resulting tree, `None` when it conflicts.
+fn merge_from(dir: &Path, base: &str, onto: &str, head: &str) -> Result<Option<String>> {
     let mut cmd = git_in(dir);
-    cmd.args(["merge-tree", "--write-tree", "--merge-base"])
-        .arg(format!("{pick}^"))
-        .args([onto, pick]);
+    cmd.args([
+        "merge-tree",
+        "--write-tree",
+        "--merge-base",
+        base,
+        onto,
+        head,
+    ]);
     let out = cmd.output().with_context(|| format!("run {cmd:?}"))?;
     match out.status.code() {
         Some(0) => {}
-        Some(1) => {
-            let subject =
-                output(git_in(dir).args(["show", "-s", "--format=%s", pick])).unwrap_or_default();
-            bail!("folding {pick} \"{subject}\" into {leader} conflicts");
-        }
+        Some(1) => return Ok(None),
         _ => bail!(
             "{cmd:?} exited {}: {}",
             out.status,
@@ -2331,6 +2364,7 @@ fn merge_pick(dir: &Path, onto: &str, pick: &str, leader: &str) -> Result<String
         .next()
         .map(|l| l.trim().to_owned())
         .filter(|l| !l.is_empty())
+        .map(Some)
         .with_context(|| format!("{cmd:?} printed no tree"))
 }
 
@@ -2952,6 +2986,10 @@ pub struct FakeRepo {
     /// A commit's tree by sha; an unlisted sha is `tree0000`, so a
     /// replay has the same tree unless a test says otherwise.
     pub trees: std::collections::BTreeMap<String, String>,
+    /// What `replayed_tree` answers by `(base, head, onto)`, `None` for a
+    /// conflict; any other range is an error, as git's would be for a
+    /// commit it has pruned.
+    pub replayed_trees: std::collections::BTreeMap<(String, String, String), Option<String>>,
     /// The head `replay` returns for a tree; absent, `fold0001`.
     pub replay_heads: std::collections::BTreeMap<PathBuf, String>,
     /// Trees whose replay stops on a conflict.
@@ -3683,6 +3721,18 @@ impl Repo for FakeRepo {
             .cloned()
             .unwrap_or_else(|| "tree0000".into()))
     }
+    fn replayed_tree(
+        &self,
+        dir: &Path,
+        base: &str,
+        head: &str,
+        onto: &str,
+    ) -> Result<Option<String>> {
+        self.replayed_trees
+            .get(&(base.to_owned(), head.to_owned(), onto.to_owned()))
+            .cloned()
+            .with_context(|| format!("no {base}..{head} in {}", dir.display()))
+    }
     fn replay(&mut self, dir: &Path, onto: &str, groups: &[Group]) -> Result<String> {
         self.replayed
             .push((dir.to_path_buf(), onto.to_owned(), groups.to_vec()));
@@ -4019,6 +4069,15 @@ impl Repo for std::sync::Arc<std::sync::Mutex<FakeRepo>> {
     }
     fn commits(&self, dir: &Path, base: &str, head: &str) -> Result<Vec<Commit>> {
         self.lock().unwrap().commits(dir, base, head)
+    }
+    fn replayed_tree(
+        &self,
+        dir: &Path,
+        base: &str,
+        head: &str,
+        onto: &str,
+    ) -> Result<Option<String>> {
+        self.lock().unwrap().replayed_tree(dir, base, head, onto)
     }
     fn tree(&self, dir: &Path, rev: &str) -> Result<String> {
         self.lock().unwrap().tree(dir, rev)
@@ -5641,6 +5700,61 @@ mod tests {
             sh(&wt, &["log", "-1", "--date=raw", "--format=%an <%ae> %ad"]).trim(),
             author
         );
+    }
+
+    /// The change replayed on a moved base is the tree a clean rebase
+    /// leaves, even with the base edited beside it, where `git patch-id`
+    /// gives another id.
+    #[test]
+    fn the_real_git_replays_a_change_to_the_tree_a_clean_rebase_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, _) = cut(dir.path());
+        let lines = |edits: &[(usize, &str)]| {
+            (1..=12)
+                .map(|n| {
+                    let edit = edits.iter().find(|(at, _)| *at == n);
+                    edit.map_or(format!("line {n}\n"), |e| format!("{}\n", e.1))
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        let base = commit(&wt, "f", &lines(&[]), &["-m", "file"]);
+        commit(&wt, "f", &lines(&[(6, "ours")]), &["-m", "one"]);
+        let head = commit(&wt, "g", "g\n", &["-m", "two"]);
+        sh(&wt, &["checkout", "-q", "--detach", &base]);
+        let onto = commit(&wt, "f", &lines(&[(9, "theirs")]), &["-m", "moved"]);
+        sh(&wt, &["checkout", "-q", "dispatch/1-x"]);
+        sh(&wt, &["rebase", "-q", "--merge", &onto]);
+        let cli = GitCli::default();
+        let replayed = cli.replayed_tree(&wt, &base, &head, &onto).unwrap();
+        assert_eq!(replayed, Some(cli.tree(&wt, "HEAD").unwrap()));
+        // A base that changed the same line conflicts.
+        sh(&wt, &["checkout", "-q", "--detach", &base]);
+        let clash = commit(&wt, "f", &lines(&[(6, "theirs")]), &["-m", "clash"]);
+        assert_eq!(cli.replayed_tree(&wt, &base, &head, &clash).unwrap(), None);
+        // A commit git does not have is an error, not a difference.
+        let gone = "0123456789012345678901234567890123456789";
+        assert!(cli.replayed_tree(&wt, &base, gone, &onto).is_err());
+    }
+
+    /// Two changes that differ only in whitespace, or only in a binary
+    /// file, replay to different trees.
+    #[test]
+    fn the_real_git_tells_a_whitespace_and_a_binary_change_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, base) = cut(dir.path());
+        let onto = commit(&wt, "m", "m\n", &["-m", "moved"]);
+        let cli = GitCli::default();
+        for (file, one, two) in [("a", "a b\n", "a  b\n"), ("x.bin", "\0\u{1}", "\0\u{2}")] {
+            let replay = |text: &str| {
+                sh(&wt, &["checkout", "-q", "--detach", &base]);
+                let head = commit(&wt, file, text, &["-m", "change"]);
+                cli.replayed_tree(&wt, &base, &head, &onto)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_ne!(replay(one), replay(two), "{file}");
+        }
     }
 
     /// The summary the inspect question shows names every commit's

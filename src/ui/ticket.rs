@@ -1336,8 +1336,8 @@ fn attempt_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, t: &TicketView, a: &AttemptVie
         });
 }
 
-/// The files the attempt kept in its evidence directory, as listed when
-/// its writer finished: Open for documents and images only, Reveal for
+/// The files the attempt kept in its evidence directory, as Dispatch
+/// last listed them: Open for documents and images only, Reveal for
 /// every file, and View for text shown inline. Once swept, when.
 fn evidence_section(cx: &mut DrawCtx<'_>, ui: &mut Ui, t: &TicketView, a: &AttemptView) {
     if a.evidence.is_empty() && a.evidence_swept_ms.is_none() && a.evidence_over_cap.is_empty() {
