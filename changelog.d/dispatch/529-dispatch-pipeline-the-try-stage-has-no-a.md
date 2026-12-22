@@ -1,1 +1,0 @@
-Added: A Dispatch try gate quotes the plan's "To try" section, says which pictures show the content being tried, and takes more with dispatch evidence add; code review fix passes and rebasers keep pictures too.
