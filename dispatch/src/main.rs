@@ -18,7 +18,7 @@ use dispatch::report::{self, TicketReport};
 use dispatch::scheduler::{BY_SUPERVISOR, Runner, attempt_label, kept_branches};
 use dispatch::serve::{Handler, ManualTicket, Server, take_issue, take_manual, take_pull_requests};
 use dispatch::serve::{ticket_paths, ticket_view};
-use dispatch::store::{DataDir, read_ticket};
+use dispatch::store::{DataDir, read_project, read_ticket};
 use dispatch::subscribe;
 use dispatch::supervisor::{self, Actor};
 use dispatch::ticket::{
@@ -99,16 +99,21 @@ fn with_actor(mut runner: Runner) -> Runner {
     runner
 }
 
-/// `dispatch <words>` as a printed line names it. A supervisor's
-/// permission matches only the full path, so its lines carry that path;
-/// the owner types `dispatch`.
+/// `dispatch <words>` as a printed line names it: as the supervisor
+/// whose session runs this command types it, else by name.
 fn printed_command(words: &str) -> String {
-    let typed = || format!("dispatch {words}");
-    match actor() {
-        Actor::Owner | Actor::Agent(_) => typed(),
-        Actor::Supervisor(_) => std::env::current_exe()
-            .map_or_else(|_| typed(), |exe| format!("{} {words}", exe.display())),
-    }
+    let typed = match (actor(), DataDir::from_env()) {
+        (Actor::Supervisor(project), Ok(data)) => {
+            let session = std::env::var("SWITCHBOARD_RECORD_ID").unwrap_or_default();
+            // An unreadable record names no session, so the full path.
+            let sup = read_project(&data.project_file(project))
+                .map(|p| p.supervisor)
+                .unwrap_or_default();
+            supervisor::dispatch_as_typed(&data, project, &sup, &session)
+        }
+        _ => "dispatch".to_owned(),
+    };
+    format!("{typed} {words}")
 }
 
 /// Whether this command's actor may restart the runner itself: the

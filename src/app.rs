@@ -291,6 +291,9 @@ pub struct SwitchboardApp {
     /// under an older value may not show that change, and a pane it omits
     /// would read as gone, so it is dropped rather than applied.
     host_gen: u64,
+    /// The helper commands' directory, put on every agent session's
+    /// `PATH`; `None` when it could not be written. Set once at startup.
+    pub helper_dir: Option<PathBuf>,
     /// Transcripts being read on threads of their own.
     conversation_reads: ConversationReads,
     /// What the update threads answer, each one an action for the
@@ -585,6 +588,7 @@ impl SwitchboardApp {
             diff_reads: DiffReads::default(),
             host_work,
             host_gen: 0,
+            helper_dir: None,
             conversation_reads: ConversationReads::default(),
             update_results: UpdateResults::default(),
             pending_update: None,
@@ -1717,7 +1721,9 @@ impl SwitchboardApp {
     /// token, whose hash is on disk before the pane exists: a surviving
     /// pane still resolves after a restart, and a dead pane's token
     /// stops working at the next spawn. The token and the secrets reach
-    /// the pane's process and are not left on the host.
+    /// the pane's process and are not left on the host. An agent of any
+    /// role finds the helper commands on its `PATH`; a shell, a command
+    /// and a service keep the user's own.
     fn spawn(&mut self, id: RecordId, mut spec: SpawnSpec) -> AppAction {
         spec.scrollback = Some(self.log_path(id, &spec.id));
         let (env, secrets) = self.spawn_env(id, spec.env);
@@ -1725,6 +1731,11 @@ impl SwitchboardApp {
         spec.hidden = std::iter::once(RECORD_TOKEN_ENV.to_owned())
             .chain(secrets)
             .collect();
+        spec.path_prefix = self
+            .core
+            .session(id)
+            .filter(|s| matches!(s.kind, SessionKind::Agent(_)))
+            .and_then(|_| self.helper_dir.clone());
         // Two v4 uuids: 244 random bits without another crate.
         let token = format!(
             "{}{}",
@@ -7456,7 +7467,7 @@ mod tests {
     use crate::core::model::{
         EnvSet, EnvVar, Project, ProjectEnv, ProjectId, SessionKind, SpaceId, Workspace,
     };
-    use crate::core::{AppAction, ControlAction, Launch};
+    use crate::core::{AgentKind, AppAction, ControlAction, DispatchRole, Launch};
     use crate::core::{RECORD_TOKEN_ENV, token_hash};
     use crate::ports::host::SpawnSpec;
 
@@ -8124,6 +8135,7 @@ mod tests {
             command: None,
             env: Vec::new(),
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
         app.spawn(second, spec);
@@ -8266,6 +8278,95 @@ mod tests {
         assert_ne!(second, token);
         let hash = app.core.session(id).unwrap().token_hash.clone();
         assert_eq!(hash, Some(token_hash(&second)));
+    }
+
+    /// Every agent session gets the helpers on its `PATH`, a restart as
+    /// much as the first launch; the user's own sessions never do.
+    #[test]
+    fn only_agent_sessions_get_the_helper_directory() {
+        let host = fakes::FakeHost::default();
+        let mut services = fakes::services();
+        services.host = std::sync::Arc::new(host.clone());
+        let mut app = SwitchboardApp::with_services(services);
+        let project = Project {
+            id: ProjectId::new(),
+            name: "p".into(),
+            root: PathBuf::from("/work/p"),
+            tags: Vec::new(),
+            notes: String::new(),
+            pinned: Vec::new(),
+            env: ProjectEnv::default(),
+            env_sets: Vec::new(),
+            shown: Vec::new(),
+            created: SystemTime::UNIX_EPOCH,
+            last_active: SystemTime::UNIX_EPOCH,
+            space: SpaceId::DEFAULT,
+            op: None,
+        };
+        let pid = project.id;
+        app.core_mut_for_seeding()
+            .seed(vec![Workspace::new(project)], Vec::new());
+        let dir = PathBuf::from("/data/bin/0123456789abcdef");
+        app.helper_dir = Some(dir.clone());
+        let command = || Launch::Command {
+            command: "make".into(),
+            shell: "/bin/sh".into(),
+        };
+        for (n, (kind, launch, role, prefix)) in [
+            (
+                SessionKind::Agent(AgentKind::ClaudeCode),
+                Launch::Argv(Vec::new()),
+                None,
+                true,
+            ),
+            // A supervisor.
+            (
+                SessionKind::Agent(AgentKind::ClaudeCode),
+                Launch::Argv(Vec::new()),
+                Some(DispatchRole::Attended),
+                true,
+            ),
+            (
+                SessionKind::Agent(AgentKind::Codex),
+                Launch::Argv(Vec::new()),
+                None,
+                true,
+            ),
+            (SessionKind::Shell, Launch::Shell, None, false),
+            (SessionKind::Command, command(), None, false),
+            (SessionKind::Service, command(), None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.dispatch(AppAction::Control {
+                op: format!("op-{n}"),
+                action: ControlAction::NewSession {
+                    project: pid,
+                    name: format!("s{n}"),
+                    kind,
+                    cwd: "/work/p".into(),
+                    launch,
+                    prompt: None,
+                    notes: String::new(),
+                    env: BTreeMap::new(),
+                    env_sets: Vec::new(),
+                    replaces: None,
+                    dispatch_role: role,
+                    proof: None,
+                },
+            });
+            let spawned = host.state().spawned.clone();
+            assert_eq!(spawned.len(), n + 1, "{kind:?} did not spawn");
+            let want = prefix.then(|| dir.clone());
+            assert_eq!(spawned[n].path_prefix, want, "{kind:?}");
+        }
+        // Without the directory an agent spawns as it always did.
+        app.helper_dir = None;
+        let id = app.core.workspace(pid).unwrap().sessions[0].id;
+        let spec = host.state().spawned[0].clone();
+        app.spawn(id, spec);
+        assert_eq!(host.state().spawned.last().unwrap().path_prefix, None);
     }
 
     /// The token and every secret name are hidden from the host at a

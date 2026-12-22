@@ -3237,11 +3237,12 @@ Schema v14.
     becomes a launch's first prompt sets no mark either: the spawn
     clears the ask.
 - **The supervisor.** Its seed gains one line telling it to run
-  `<abs>/switchboard-ask` before it stops on something the owner must
-  answer, and its launch flags an allow rule
-  `Bash(<abs>/switchboard-ask:*)`, both only when the binary sits
-  beside `dispatch`. The line is in `seed_hash`, so a running supervisor
-  reads "seed changed" until a Fresh.
+  `switchboard-ask` before it stops on something the owner must answer,
+  and its launch flags the allow rules `Bash(<abs>/switchboard-ask:*)`
+  and `Bash(switchboard-ask:*)`, all only when the binary sits beside
+  `dispatch` (by name since #695, "Helpers by bare name"). The line is
+  in `seed_hash`, so a running supervisor reads "seed changed" until a
+  Fresh.
 
 Known gaps:
 
@@ -5872,10 +5873,12 @@ edit it except through the helper.
   is always on disk. A failed save leaves memory as it was.
 - **The allow rule.** A standing Claude Code launch appends
   `--allowedTools "Bash(<abs>/switchboard-item:*)"` after the owner's
-  flags when the helper is installed, so the agent runs it without a
-  permission prompt; the base text teaches the absolute path and to run
-  it as a plain command (the rule covers nothing chained to it). Codex
-  gets the base text but no rule.
+  flags when the helper is installed, and `Bash(switchboard-item:*)`
+  after it when the session has the name on its `PATH`, so the agent runs
+  it without a permission prompt; the base text teaches the name (the
+  absolute path without the directory) and to run it as a plain command
+  (neither rule covers anything chained to it). Codex gets the base text
+  but no rule. See "Helpers by bare name".
 - **The card.** `PinTarget::StandingItems(name)` (views schema 9) puts
   the agent's items on a working set: Needs you, Answered (not yet
   carried out), Waiting (a passed due time marked `due`) and a count
@@ -8604,6 +8607,71 @@ Known gaps:
 - After a send-back the gate's directory starts empty; the earlier files
   stay on the earlier attempt.
 - Nothing is listed while no runner is going.
+
+## Helpers by bare name (2026-12-21)
+
+Every agent session has `switchboard-item`, `switchboard-ask`,
+`switchboard-env` and `dispatch` on its `PATH`, and standing agents and
+supervisors are taught and allowed the names (#695). Nothing is recorded:
+the directory is written at each app start and a pane gets its `PATH` at
+each spawn.
+
+- **The directory.** `adapters::helpers::write_helper_dir` writes
+  `<data dir>/bin/<hash of the install's directory>/` with one script per
+  helper. The directory the binaries are in is not used, since it also
+  holds `switchboard`, which starts the app. One directory per install
+  keeps a debug build on the same data directory from repointing the
+  other app's sessions. The entries are `exec` scripts because
+  `dispatch` finds its siblings through `current_exe`, which a symlink
+  would change.
+- **The `PATH`.** `SpawnSpec::path_prefix` is set for records of kind
+  `Agent` only. tmux gives a pane the `PATH` of the client that asked for
+  it, whatever `-e` says, so the prefix goes on that client. When that
+  client also starts the server, the same script sets the server's global
+  `PATH` without the prefix, so a window opened by hand never has it. The
+  server decides that, from a variable only its starter could have given
+  it: a server that was already running keeps its global `PATH`.
+- **Both rules.** The path rule and the name's rule do not cover each
+  other's form, so both are passed. Text that may reach a session from
+  before this stays absolute: a line Dispatch types or prints for a
+  supervisor has the name only when that is the project's current session
+  on the current seed (`supervisor::dispatch_as_typed`). The seed holds
+  each full path once, for a name that is not found, because the runner
+  cannot tell whether the app made the directory.
+
+**A name is weaker than a path, and the owner chose it knowing that.** In
+`spikes/20261221-2202-bare-name-allow`, once a folder was trusted, its
+`.claude/settings.json` (`env.PATH`, a `SessionStart` hook, or
+`env.CLAUDE_ENV_FILE`) made the allowed name run another binary or
+function with no prompt. So did a function or alias in `~/.zshrc` and a
+`PATH` line in `~/.zshenv`. The path rule ignores `PATH`, but a project
+file that defines a function named by the full path defeats it too, and
+the same trusted files can already run commands through hooks with no rule
+at all. A supervisor is exposed to this: its workspace is by default a
+clone of the project's repository, so settings merged there apply after a
+pull. A standing agent is less so: its directory is Switchboard's own,
+with no repository's files unless someone puts them there. The owner
+chose names for standing agents and supervisors only. The stage prompt's
+sentence on `switchboard-env` keeps the absolute path, and no rule allows
+`switchboard-env`, since `exec --` would allow any command with
+credentials.
+
+Known gaps:
+
+- A shell file can shadow the names or drop the directory from `PATH`.
+  Only zsh was measured.
+- Codex's login shell puts `/usr/local/bin` and the system directories
+  ahead of the directory. Only `codex exec` was run.
+- An agent pane started before the update has no directory. If its
+  instructions are saved and it reads them again, they give names it
+  cannot find; a Restart fixes it.
+- With a runner newer than the app, or after a failed directory write, a
+  supervisor has no directory and relies on the full path in its seed.
+  Another `dispatch` or `switchboard-ask` on its `PATH` is then found
+  first, and that fallback does not run.
+- When the install path holds a space, the seed gives the fallback
+  `dispatch` single-quoted while the path rule names it bare, so it may
+  prompt. Not run.
 
 ## Open questions
 

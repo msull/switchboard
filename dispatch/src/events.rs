@@ -1726,7 +1726,7 @@ pub fn line(e: &Event, json: bool) -> String {
 
 /// The `decide` line after a `decision` event, while that decision
 /// still waits on the user. `command` is how the reader runs it:
-/// `dispatch decide`, or the full path a supervisor's permission needs.
+/// `dispatch decide`, or its full path (`supervisor::dispatch_as_typed`).
 #[must_use]
 pub fn decide_hint(e: &Event, t: &Ticket, command: &str) -> Option<String> {
     let d = e.decision.as_ref()?;

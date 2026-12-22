@@ -20,6 +20,7 @@ pub mod fakes;
 pub mod files;
 pub mod ghostty;
 pub mod git;
+pub mod helpers;
 pub mod hooks;
 pub mod items;
 #[cfg(target_os = "macos")]

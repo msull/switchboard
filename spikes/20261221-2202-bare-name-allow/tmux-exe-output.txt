@@ -1,0 +1,8 @@
+$ ./run.sh tmux
+tmux 3.8
+client-path-only: /CLIENT:/usr/bin:/bin
+e-path-only: /usr/bin:/bin
+both: /CLIENT:/usr/bin:/bin
+$ ./run.sh exe
+symlink by bare name: $TMP/small/dispatch
+sh shim by bare name: $TMP/real/dispatch

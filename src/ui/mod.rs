@@ -99,8 +99,9 @@ pub struct UiState {
     /// Create real `egui_term` backends for shell sessions. Tests set
     /// this to `false` so nothing is spawned.
     pub embed_terminals: bool,
-    /// `switchboard-item`'s absolute path, when it is installed beside
-    /// the app; the instructions preview shows the base text with it.
+    /// `switchboard-item` as a standing agent types it, by name or by
+    /// absolute path, when it is installed beside the app; the
+    /// instructions preview shows the base text with it.
     /// Set once at startup.
     pub item_helper: Option<std::path::PathBuf>,
     /// The host's log file, when it opened; Settings offers to reveal

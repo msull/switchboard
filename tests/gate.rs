@@ -767,6 +767,7 @@ fn return_while_in_flight_spawns_once() {
     assert!(step(&mut core, &mut spawns, AppAction::ReturnToSession(id), 5).is_empty());
     let launch = AgentLaunch {
         item_allow: None,
+        item_allow_bare: None,
         argv: vec!["claude".into()],
         env: Vec::new(),
         resume: Some(ResumeHandle::ClaudeCode {
@@ -1696,6 +1697,7 @@ fn restarting_the_server_brings_back_only_autostart_services() {
                 command,
                 env: Vec::new(),
                 hidden: Vec::new(),
+                path_prefix: None,
                 scrollback: None,
             })
             .unwrap();
@@ -1756,6 +1758,7 @@ fn tmux_call_timings() {
                     command: Some(vec!["/bin/cat".into()]),
                     env: Vec::new(),
                     hidden: Vec::new(),
+                    path_prefix: None,
                     scrollback: None,
                 })
                 .expect("spawn a pane");

@@ -23,8 +23,8 @@ pub const BRIEF_EVENTS: usize = 20;
 pub const BRIEF_UNDELIVERED: usize = 10;
 
 /// The brief of `project`. `decide` is the command a printed `decide`
-/// line starts with: `dispatch decide` for the owner, the full path for
-/// a supervisor, whose only permission matches it.
+/// line starts with: `dispatch decide`, or its full path for a supervisor
+/// that does not have the name (`supervisor::dispatch_as_typed`).
 pub fn build(runner: &Runner, project: &str, decide: &str, now: u64) -> Result<BriefView> {
     let supervisor = match runner.supervisor_standing(project) {
         Ok(s) => supervisor_line(project, &s, now),

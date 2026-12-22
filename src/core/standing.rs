@@ -43,8 +43,9 @@ const CONVENTION: &str = "This directory is your memory, and nothing else carrie
 pub const SILENT_REPLY: &str = "NO_UPDATE";
 
 /// What Switchboard writes above the marker in the instructions file.
-/// `item_helper` is `switchboard-item`'s absolute path when it is
-/// installed; the items paragraph is written only then.
+/// `item_helper` is `switchboard-item` as the agent types it, by name or
+/// by absolute path, when it is installed; the items paragraph is
+/// written only then.
 #[must_use]
 pub fn base_instructions(agent: AgentKind, item_helper: Option<&Path>) -> String {
     // Only Claude Code reports general injected turns. Switchboard's

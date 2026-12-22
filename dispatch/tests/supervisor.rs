@@ -162,12 +162,28 @@ impl Env {
         self.runner.save_ticket(&mut t, now).unwrap();
     }
 
-    /// `session` recorded as the project's current supervisor.
+    /// `session` recorded as the project's current supervisor, started
+    /// from an older seed.
     fn seat(&self, project: &str, session: &str) {
+        self.seat_on(project, session, "seed".into());
+    }
+
+    /// `session` recorded as the project's current supervisor, on the
+    /// seed this build writes for the live table.
+    fn seat_current(&self, project: &str, session: &str) {
+        let table = dispatch::supervisor::live_pipeline(&self.data, project)
+            .unwrap()
+            .supervisor
+            .unwrap();
+        let hash = dispatch::supervisor::seed_hash(project, &table);
+        self.seat_on(project, session, hash);
+    }
+
+    fn seat_on(&self, project: &str, session: &str, seed_hash: String) {
         let mut ps = self.runner.load_project(project).unwrap();
         ps.supervisor.current = Some(SupervisorRecord {
             session: session.into(),
-            seed_hash: "seed".into(),
+            seed_hash,
             created_ms: 1,
             model: None,
         });
@@ -636,23 +652,48 @@ fn brief_shows_the_tickets_what_waits_the_events_and_the_handoff() {
     assert!(stdout(&env.cli(None, &["brief", ORCHARD])).contains("(no hand-off yet)"));
 }
 
+/// By name only to a session whose seed and rules have the name: the
+/// current one, on the current seed.
 #[test]
-fn a_supervisors_brief_and_show_print_decide_with_the_full_path() {
+fn a_supervisors_brief_and_show_print_decide_as_its_session_types_it() {
     let mut env = Env::new();
-    env.seat(ORCHARD, SUPERVISOR);
     let t = env.take(ORCHARD, 12);
     let d = env.ask(&t.id, "inspect");
-    let line = format!("/dispatch decide {} {d} <answer>", t.id);
-    for args in [["brief", ORCHARD], ["show", &t.id]] {
-        let text = stdout(&env.cli(Some(SUPERVISOR), &args));
-        assert!(text.contains(&line), "{args:?} lacks {line:?}:\n{text}");
-        assert!(!text.contains("    dispatch decide"), "{text}");
-        let owners = stdout(&env.cli(None, &args));
-        assert!(
-            owners.contains(&format!("    dispatch decide {}", t.id)),
-            "{owners}"
-        );
-    }
+    let line = |typed: &str| format!("    {typed} decide {} {d} <answer>", t.id);
+    let (name, path) = (line("dispatch"), line(env!("CARGO_BIN_EXE_dispatch")));
+    let shown = |env: &Env, who: Option<&str>, want: &str, not: &str| {
+        for args in [["brief", ORCHARD], ["show", &t.id]] {
+            let text = stdout(&env.cli(who, &args));
+            assert!(text.contains(want), "{args:?} lacks {want:?}:\n{text}");
+            assert!(!text.contains(not), "{args:?} has {not:?}:\n{text}");
+        }
+    };
+    // Started before the seed changed.
+    env.seat(ORCHARD, SUPERVISOR);
+    shown(&env, Some(SUPERVISOR), &path, &name);
+    env.seat_current(ORCHARD, SUPERVISOR);
+    shown(&env, Some(SUPERVISOR), &name, &path);
+    shown(&env, None, &name, &path);
+    // Replaced by another, whose seed says nothing of this one's.
+    env.seat_current(ORCHARD, "newer");
+    let mut ps = env.runner.load_project(ORCHARD).unwrap();
+    ps.supervisor.past.push(dispatch::ticket::PastSupervisor {
+        session: SUPERVISOR.into(),
+        seed_hash: ps.supervisor.current.as_ref().unwrap().seed_hash.clone(),
+        created_ms: 1,
+        replaced_ms: 2,
+        why: "fresh".into(),
+    });
+    env.runner.save_project(&ps).unwrap();
+    shown(&env, Some(SUPERVISOR), &path, &name);
+    // The table edited since: the seed reads "changed".
+    env.seat_current(ORCHARD, SUPERVISOR);
+    std::fs::write(env.data.pipeline(ORCHARD), pipeline(ORCHARD, &["pr"])).unwrap();
+    shown(&env, Some(SUPERVISOR), &path, &name);
+    // A table that cannot be read.
+    std::fs::write(env.data.pipeline(ORCHARD), "not toml [").unwrap();
+    let text = stdout(&env.cli(Some(SUPERVISOR), &["show", &t.id]));
+    assert!(text.contains(&path), "{text}");
 }
 
 #[test]
@@ -1494,7 +1535,32 @@ fn a_burst_is_held_until_it_settles_and_goes_in_as_one_prompt() {
     assert!(sent[0].1.contains("  decision  "), "{}", sent[0].1);
     assert!(
         sent[0].1.contains(&format!(
-            " decide {} {d} <answer> [--note <text> | --file <path>]",
+            "    dispatch decide {} {d} <answer> [--note <text> | --file <path>]",
+            t.id
+        )),
+        "{}",
+        sent[0].1
+    );
+}
+
+/// A supervisor from before its seed changed is typed the path its
+/// rules cover.
+#[test]
+fn a_stale_supervisor_is_typed_decide_with_the_full_path() {
+    let mut env = Env::new();
+    let sup = env.idle_supervisor();
+    env.seat(ORCHARD, &sup);
+    let t = env.take(ORCHARD, 1);
+    env.subscribe(&t.id);
+    let d = env.ask(&t.id, "inspect");
+    env.deliver();
+    let sent = env.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let exe = std::env::current_exe().unwrap();
+    assert!(
+        sent[0].1.contains(&format!(
+            "    {} decide {} {d} <answer>",
+            exe.display(),
             t.id
         )),
         "{}",
@@ -2568,4 +2634,8 @@ fn a_supervisor_is_told_who_restarts_the_runner() {
     std::fs::write(env.data.pipeline(ORCHARD), text).unwrap();
     let out = env.cli(Some(SUPERVISOR), &["decide", &t.id, &d, "inspect"]);
     refused(&out, &format!("; restart the runner: {path} ("));
+    // On the current seed it is told the name.
+    env.seat_current(ORCHARD, SUPERVISOR);
+    let out = env.cli(Some(SUPERVISOR), &["decide", &t.id, &d, "inspect"]);
+    refused(&out, "; restart the runner: dispatch runner restart (");
 }

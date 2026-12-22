@@ -991,16 +991,19 @@ impl AppCore {
                         out.touch(record.project);
                     }
                 }
-                // A standing agent may run its items helper unprompted:
-                // the rule is its own flag after the owner's, never
-                // merged into theirs, and repeated flags accumulate
-                // (spike `20261204-0135-item-helper-allow`).
+                // A standing agent may run its items helper unprompted,
+                // by its full path and by its name (neither rule covers
+                // the other form): each rule is its own flag after the
+                // owner's, never merged into theirs, and repeated flags
+                // accumulate (spike `20261204-0135-item-helper-allow`).
                 if record.standing.is_some()
                     && record.kind == SessionKind::Agent(AgentKind::ClaudeCode)
-                    && let Some(rule) = launch.item_allow.take()
                 {
-                    launch.argv.push("--allowedTools".into());
-                    launch.argv.push(rule);
+                    let rules = [launch.item_allow.take(), launch.item_allow_bare.take()];
+                    for rule in rules.into_iter().flatten() {
+                        launch.argv.push("--allowedTools".into());
+                        launch.argv.push(rule);
+                    }
                 }
                 // A prompt on the command line is submitted as soon as the
                 // agent is up, which no key sent into the pane could time.
@@ -1023,6 +1026,7 @@ impl AppCore {
                     command: Some(launch.argv),
                     env: env_with_record_id(launch.env, id),
                     hidden: Vec::new(),
+                    path_prefix: None,
                     scrollback: None,
                 };
                 out.push(Effect::Spawn { id, spec });

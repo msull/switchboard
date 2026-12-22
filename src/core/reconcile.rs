@@ -604,6 +604,7 @@ pub(super) fn spawn_spec(record: &SessionRecord) -> SpawnSpec {
         command,
         env: vec![(RECORD_ID_ENV.into(), record.id.0.to_string())],
         hidden: Vec::new(),
+        path_prefix: None,
         scrollback: None,
     }
 }

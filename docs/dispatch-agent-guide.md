@@ -16,7 +16,10 @@ pipeline files, the ticket records, or the worktrees.
 ~/Applications/Switchboard.app/Contents/MacOS/dispatch <subcommand>
 ```
 
-It is not on `PATH`. Use the full path, or define
+A session Switchboard launched as an agent has `dispatch` on its `PATH`,
+with `switchboard-item`, `switchboard-ask` and `switchboard-env`: type
+the name there. The owner's shells and an agent started any other way do
+not have it. There, use the full path, or define
 `alias dispatch=~/Applications/Switchboard.app/Contents/MacOS/dispatch`
 in the shell you run it from. Everything below writes `dispatch` for
 short.
@@ -470,9 +473,10 @@ supervisor's hand-off. It reads and changes nothing.
 A project whose pipeline has a `[supervisor]` table gets one
 long-lived Claude Code session that watches its tickets: the owner
 starts it with `dispatch supervisor <project> --fresh` or the Fresh
-button on the Dispatch page. Its seed names the `dispatch` executable
-by full path, the decisions it may answer (`decides`), and its
-hand-off file, which it keeps current for the next supervisor.
+button on the Dispatch page. Its seed has it type `dispatch` by name,
+with the full path once for when the name is not found, and gives the
+decisions it may answer (`decides`) and its hand-off file, which it
+keeps current for the next supervisor.
 
 A command run from a supervisor's session is the supervisor's: the
 session's `SWITCHBOARD_RECORD_ID` names it. It may run the read-only

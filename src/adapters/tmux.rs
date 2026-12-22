@@ -11,6 +11,7 @@
 //! (`spikes/20261217-2336-token-scrub`). The command mapping and the
 //! measured quirks come from spike 02.
 
+use std::fmt::Write as _;
 use std::io;
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -33,6 +34,12 @@ const MIN_VERSION: (u32, u32) = (3, 2);
 /// `source-file` cannot start one on its own. Everything taken from a
 /// `SpawnSpec` goes on stdin (`spawn_script`), never here.
 const SPAWN_ARGS: [&str; 4] = ["start-server", ";", "source-file", "-"];
+
+/// Set only in the environment of a spawning client that has a
+/// `path_prefix`. A server takes its global environment from the client
+/// that starts it, so the name is there exactly when this client did,
+/// and `GLOBAL_PATH_MARK`'s line takes it out again.
+const GLOBAL_PATH_MARK: &str = "SWITCHBOARD_STARTED_SERVER";
 
 /// The first line of every script that hands values over. tmux keeps
 /// each command it runs, `-e` values included, in a server message log
@@ -147,9 +154,10 @@ impl TmuxHost {
             command: None,
             env: Vec::new(),
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
-        let started = self.run_with_stdin(&SPAWN_ARGS, spawn_script(&smoke).as_bytes());
+        let started = self.run_spawn(&smoke);
         let _ = self.run(&["kill-session", "-t", "=smoke"]);
         // Killing the last session makes the server exit on its own
         // time; a `new-session` that reaches it first is answered
@@ -258,6 +266,7 @@ impl TmuxHost {
         // An app started from inside a pane has that pane's token, and a
         // server this command starts would hold it for every client.
         cmd.env_remove(RECORD_TOKEN_ENV);
+        cmd.env_remove(GLOBAL_PATH_MARK);
         cmd
     }
 
@@ -278,9 +287,26 @@ impl TmuxHost {
     /// go on a command line: there is no argument limit on stdin, and a
     /// message never shows in a process listing.
     fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> io::Result<String> {
-        let mut child = self
-            .command()
-            .args(args)
+        Self::feed(self.command().args(args), input)
+    }
+
+    /// The client that makes a session. tmux gives a new pane the `PATH`
+    /// of the client that asked for it, over any `-e PATH=`
+    /// (`spikes/20261221-2202-bare-name-allow`), so a session's own
+    /// directory goes here and nowhere else.
+    fn run_spawn(&self, spec: &SpawnSpec) -> io::Result<String> {
+        let mut cmd = self.command();
+        cmd.args(SPAWN_ARGS);
+        if let Some(prefix) = &spec.path_prefix {
+            cmd.env("PATH", prefixed_path(prefix)?);
+            cmd.env(GLOBAL_PATH_MARK, "1");
+        }
+        Self::feed(&mut cmd, spawn_script(spec).as_bytes())
+    }
+
+    /// Run `cmd` with `input` on its stdin.
+    fn feed(cmd: &mut Command, input: &[u8]) -> io::Result<String> {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -448,7 +474,7 @@ impl ProcessHost for TmuxHost {
         }
         // The environment values (secrets among them) and the pane
         // command go on stdin, so no process listing ever shows them.
-        if let Err(e) = self.run_with_stdin(&SPAWN_ARGS, spawn_script(spec).as_bytes()) {
+        if let Err(e) = self.run_spawn(spec) {
             // A failure after `new-session` would leave a pane holding
             // values the script did not get to remove. The id was free a
             // moment ago, so any session by that name is this one.
@@ -689,6 +715,13 @@ fn augmented_path() -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
 
+/// [`augmented_path`] behind `prefix`.
+fn prefixed_path(prefix: &Path) -> io::Result<std::ffi::OsString> {
+    let path = augmented_path();
+    let dirs = std::iter::once(prefix.to_path_buf()).chain(std::env::split_paths(&path));
+    std::env::join_paths(dirs).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
 /// The body of a paste: line breaks as LF and ESC removed. tmux passes
 /// CR through unchanged, where a TUI may read it as Enter, and an ESC in
 /// the text could start a sequence that closes the bracket early (tmux
@@ -889,6 +922,13 @@ fn tmux_quote(s: &str) -> String {
 /// command is `sh`-quoted per element, which keeps the argv boundaries
 /// through tmux's `sh -c`, and the joined string is then tmux-quoted as
 /// one argument.
+///
+/// With a `path_prefix`, a line before `new-session` gives a server this
+/// very client started the global `PATH` without the prefix, which the
+/// windows a user opens by hand see. The server decides, from
+/// `GLOBAL_PATH_MARK`, since asking beforehand whether one runs can be
+/// wrong by now: a server whose last session was just killed still
+/// answers. One that was running keeps its `PATH` as it is.
 fn spawn_script(spec: &SpawnSpec) -> String {
     let mut words = vec![
         "new-session".to_owned(),
@@ -916,6 +956,14 @@ fn spawn_script(spec: &SpawnSpec) -> String {
         words.push(tmux_quote(&quoted.join(" ")));
     }
     let mut script = NO_MESSAGE_LOG.to_owned();
+    if spec.path_prefix.is_some() {
+        let path = tmux_quote(&augmented_path().to_string_lossy());
+        let _ = writeln!(
+            script,
+            "if-shell -F \"#{{{GLOBAL_PATH_MARK}}}\" {{ set-environment -g PATH {path} ; \
+             set-environment -g -u {GLOBAL_PATH_MARK} }}"
+        );
+    }
     script.push_str(&words.join(" "));
     script.push('\n');
     script.push_str(&removals(&spec.id, &spec.hidden));
@@ -1102,6 +1150,7 @@ mod tests {
             command: Some(vec!["echo".into(), cmd_marker.clone()]),
             env: vec![("SWITCHBOARD_TEST_MARKER".into(), env_marker.clone())],
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
         // `SPAWN_ARGS` is a fixed `const`, so the argv cannot carry the
@@ -1131,6 +1180,7 @@ mod tests {
                 ("PLAIN".into(), "p".into()),
             ],
             hidden: vec!["TOKEN".into(), "API_KEY".into()],
+            path_prefix: None,
             scrollback: None,
         };
         let script = spawn_script(&spec);
@@ -1255,6 +1305,7 @@ unset me="3"; export unset me;
                 command: Some(vec!["sleep".into(), "30".into()]),
                 env: Vec::new(),
                 hidden: Vec::new(),
+                path_prefix: None,
                 scrollback: None,
             })
             .unwrap();
@@ -1419,6 +1470,7 @@ unset me="3"; export unset me;
             command: None,
             env: vec![("SWITCHBOARD_TEST".into(), "hello-from-tmux".into())],
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback,
         }
     }
@@ -1852,6 +1904,7 @@ unset me="3"; export unset me;
             ]),
             env: vec![("SWITCHBOARD_TEST_MARKER".into(), marker.clone())],
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
         s.host.spawn(&spec).unwrap();
@@ -1973,6 +2026,7 @@ unset me="3"; export unset me;
                     ("SB_TEST_PLAIN".into(), v.plain.clone()),
                 ],
                 hidden: vec![RECORD_TOKEN_ENV.into(), "SB_TEST_SECRET".into()],
+                path_prefix: None,
                 scrollback: None,
             })
             .unwrap();
@@ -2021,6 +2075,73 @@ unset me="3"; export unset me;
         s.host.kill(&id).unwrap();
     }
 
+    /// The user's own shell files may put directories ahead of any `PATH`
+    /// a pane is given, so these panes run under a shell that reads none.
+    const PLAIN_SHELL: &str = "set -g default-shell /bin/sh\n";
+
+    /// Spawn a session that writes its environment, and return its `PATH`.
+    fn pane_path(s: &Server, name: &str, prefix: Option<&Path>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env");
+        s.host
+            .spawn(&SpawnSpec {
+                command: Some(env_writer(&out, None)),
+                path_prefix: prefix.map(Path::to_path_buf),
+                ..shell_spec(name, dir.path(), None)
+            })
+            .unwrap();
+        let env = read_when_there(s, &out);
+        assert!(!env.contains(GLOBAL_PATH_MARK), "{env}");
+        env.lines()
+            .find_map(|l| l.strip_prefix("PATH="))
+            .expect("a PATH")
+            .to_owned()
+    }
+
+    fn global_path(s: &Server) -> String {
+        s.host
+            .run(&["show-environment", "-g", "PATH"])
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_spawn_that_starts_the_server_keeps_its_prefix_off_the_global_path() {
+        let Some(s) = server_with(PLAIN_SHELL) else {
+            return;
+        };
+        assert_eq!(s.host.server_pid().unwrap(), None, "a fresh socket");
+        let prefix = Path::new("/helpers of $HOME/bin");
+        let plain = augmented_path().into_string().unwrap();
+        let path = pane_path(&s, "agent", Some(prefix));
+        assert_eq!(path, format!("{}:{plain}", prefix.display()));
+        assert_eq!(global_path(&s), format!("PATH={plain}"));
+        let (_, global) = environments(&s, &HostId("agent".into()));
+        assert!(!global.contains(GLOBAL_PATH_MARK), "{global}");
+        assert_eq!(pane_path(&s, "shell", None), plain);
+    }
+
+    #[test]
+    fn a_spawn_on_a_running_server_leaves_the_global_path_alone() {
+        let Some(s) = server_with(PLAIN_SHELL) else {
+            return;
+        };
+        pane_path(&s, "first", None);
+        let pid = s.host.server_pid().unwrap();
+        assert!(pid.is_some());
+        // Not what a spawn would write, so a write would show.
+        let own = "/set/by/the/owner:/usr/bin:/bin";
+        s.host.run(&["set-environment", "-g", "PATH", own]).unwrap();
+        let prefix = Path::new("/helpers/bin");
+        let path = pane_path(&s, "agent", Some(prefix));
+        assert!(path.starts_with("/helpers/bin:"), "{path}");
+        assert_eq!(global_path(&s), format!("PATH={own}"));
+        let (_, global) = environments(&s, &HostId("agent".into()));
+        assert!(!global.contains(GLOBAL_PATH_MARK), "{global}");
+        assert_eq!(s.host.server_pid().unwrap(), pid, "the same server");
+    }
+
     #[test]
     fn a_shell_session_still_sees_its_hidden_values() {
         let Some(s) = server() else { return };
@@ -2038,6 +2159,7 @@ unset me="3"; export unset me;
                     ("SB_TEST_PLAIN".into(), v.plain.clone()),
                 ],
                 hidden: vec![RECORD_TOKEN_ENV.into(), "SB_TEST_SECRET".into()],
+                path_prefix: None,
                 scrollback: None,
             })
             .unwrap();
@@ -2072,6 +2194,7 @@ unset me="3"; export unset me;
                     .map(|n| ((*n).to_owned(), v.secret_mark.clone()))
                     .collect(),
                 hidden: names.iter().map(|n| (*n).to_owned()).collect(),
+                path_prefix: None,
                 scrollback: None,
             })
             .unwrap();
@@ -2096,6 +2219,7 @@ unset me="3"; export unset me;
                 command: Some(vec!["sleep".into(), "30".into()]),
                 env: vec![("SB_TEST_SECRET".into(), "x".into())],
                 hidden: vec!["SB_TEST_SECRET".into()],
+                path_prefix: None,
                 scrollback: None,
             })
             .unwrap_err();
@@ -2129,6 +2253,7 @@ unset me="3"; export unset me;
                 ("SB_TEST_REFRESHED".into(), "from-the-terminal".into()),
             ],
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         });
         let older = older.strip_prefix(NO_MESSAGE_LOG).unwrap();
@@ -2250,6 +2375,7 @@ unset me="3"; export unset me;
             ]),
             env: vec![("SWITCHBOARD_TEST_QUOTED".into(), value.into())],
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
         s.host.spawn(&spec).unwrap();
@@ -2288,6 +2414,7 @@ unset me="3"; export unset me;
             command: Some(command),
             env: Vec::new(),
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
         s.host.spawn(&spec).unwrap();
@@ -2310,6 +2437,7 @@ unset me="3"; export unset me;
             command: Some(vec!["sh".into(), "-c".into(), "sleep 0.3; exit 3".into()]),
             env: Vec::new(),
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         };
         s.host.spawn(&spec).unwrap();

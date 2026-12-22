@@ -77,6 +77,7 @@ fn removes_only_stale_test_sockets() {
             command: Some(vec!["sleep".into(), "60".into()]),
             env: Vec::new(),
             hidden: Vec::new(),
+            path_prefix: None,
             scrollback: None,
         })
         .expect("start a session on the live server");
