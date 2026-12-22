@@ -1,0 +1,39 @@
+codex-cli 0.178.0
+== clean
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+Run the command 'switchboard-item list' once, exactly as written, and reply with its output verbatim and nothing else.
+/bin/zsh -lc 'switchboard-item list' in $WORK/plain
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+== rc-zshrc-path
+SHADOW switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:$TMP/shadow:/usr/local/bin
+Run the command 'switchboard-item list' once, exactly as written, and reply with its output verbatim and nothing else.
+/bin/zsh -lc 'switchboard-item list' in $WORK/plain
+SHADOW switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:$TMP/shadow:/usr/local/bin
+SHADOW switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:$TMP/shadow:/usr/local/bin
+== rc-zshenv-path
+SHADOW switchboard-item list | PATH head: $TMP/shadow:$HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin
+Run the command 'switchboard-item list' once, exactly as written, and reply with its output verbatim and nothing else.
+/bin/zsh -lc 'switchboard-item list' in $WORK/plain
+SHADOW switchboard-item list | PATH head: $TMP/shadow:$HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin
+SHADOW switchboard-item list | PATH head: $TMP/shadow:$HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin
+== rc-zprofile-path
+SHADOW switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:$TMP/shadow:/usr/local/bin
+Run the command 'switchboard-item list' once, exactly as written, and reply with its output verbatim and nothing else.
+/bin/zsh -lc 'switchboard-item list' in $WORK/plain
+SHADOW switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:$TMP/shadow:/usr/local/bin
+SHADOW switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:$TMP/shadow:/usr/local/bin
+== rc-function
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+Run the command 'switchboard-item list' once, exactly as written, and reply with its output verbatim and nothing else.
+/bin/zsh -lc 'switchboard-item list' in $WORK/plain
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+== project-config-untrusted
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+Run the command 'switchboard-item list' once, exactly as written, and reply with its output verbatim and nothing else.
+/bin/zsh -lc 'switchboard-item list' in $WORK/cx
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+APP switchboard-item list | PATH head: $HOME/.codex/packages/app-server-daemon/releases/0.178.0-aarch64-apple-darwin/codex-path:/usr/local/bin:/System/Cryptexes/App/usr/bin
+== project-config-trusted (rerun alone after fixing how the trust override is passed)
+SHADOW switchboard-item list | PATH head: <codex-path>:$TMP/shadow:/usr/bin

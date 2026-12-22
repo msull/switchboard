@@ -21,6 +21,9 @@ pub struct SpawnSpec {
     /// not keep afterwards, so no other client of the host can read
     /// them back: the launch token and secret values.
     pub hidden: Vec<String>,
+    /// A directory that comes first on this session's `PATH`, and on no
+    /// other session's: Switchboard's helpers, for an agent.
+    pub path_prefix: Option<PathBuf>,
     /// Raw output stream is appended here (`pipe-pane`).
     pub scrollback: Option<PathBuf>,
 }

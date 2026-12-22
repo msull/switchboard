@@ -944,6 +944,7 @@ impl AgentLauncher for FakeAgents {
         };
         Ok(AgentLaunch {
             item_allow: None,
+            item_allow_bare: None,
             argv: vec!["fake-agent".into(), kind.label().into(), name.into()],
             env: vec![(RECORD_ID_ENV.into(), record.0.to_string())],
             resume,
@@ -958,6 +959,7 @@ impl AgentLauncher for FakeAgents {
     ) -> Result<AgentLaunch, String> {
         Ok(AgentLaunch {
             item_allow: None,
+            item_allow_bare: None,
             argv: vec!["fake-agent".into(), "resume".into(), handle.provider_id()],
             env: vec![(RECORD_ID_ENV.into(), record.0.to_string())],
             resume: Some(handle.clone()),

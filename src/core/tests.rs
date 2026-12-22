@@ -211,6 +211,7 @@ fn launch_agent(core: &mut AppCore, id: RecordId, handle: Option<ResumeHandle>) 
             id,
             result: Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec!["claude".into()],
                 env: vec![],
                 resume: handle,
@@ -2302,6 +2303,7 @@ fn launch_prepared_stores_resume_and_spawns_with_record_id() {
             id,
             result: Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec!["claude".into(), "--session-id".into(), "x".into()],
                 env: vec![("A".into(), "1".into())],
                 resume: Some(handle.clone()),
@@ -2335,6 +2337,7 @@ fn an_agent_records_own_flags_come_after_the_composed_command_and_before_the_pro
             id,
             result: Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec!["claude".into(), "--session-id".into(), "x".into()],
                 env: vec![],
                 resume: None,
@@ -3044,6 +3047,7 @@ fn repeated_return_during_agent_resume_is_ignored() {
             id,
             result: Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec!["claude".into(), "--resume".into()],
                 env: vec![],
                 resume: None,
@@ -3106,6 +3110,7 @@ fn failed_resume_spawn_marks_not_resumable() {
             id,
             result: Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec![],
                 env: vec![],
                 resume: None,
@@ -3165,6 +3170,7 @@ fn stray_results_for_unknown_flights_are_ignored() {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec![],
                     env: vec![],
                     resume: None
@@ -4979,6 +4985,7 @@ mod workflow {
                 id: reviewer,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["codex".into()],
                     env: vec![],
                     resume: None,
@@ -5190,6 +5197,7 @@ mod workflow {
                 id: planner,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["claude".into(), "--resume".into(), "x".into()],
                     env: vec![],
                     resume: Some(claude_handle()),
@@ -5478,6 +5486,7 @@ mod workflow {
                 id: reviewer,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["codex".into(), "resume".into(), "r-1".into()],
                     env: vec![],
                     resume: None,
@@ -6056,6 +6065,7 @@ mod workflow {
                     id: reviewer,
                     result: Ok(AgentLaunch {
                         item_allow: None,
+                        item_allow_bare: None,
                         argv: vec!["claude".into()],
                         env: vec![],
                         resume: None,
@@ -6509,6 +6519,7 @@ mod workflow {
                 id: source,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(claude_handle()),
@@ -16450,6 +16461,7 @@ mod standing {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(ResumeHandle::ClaudeCode {
@@ -16786,6 +16798,7 @@ mod standing {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["codex".into()],
                     env: vec![],
                     resume: None,
@@ -16818,6 +16831,7 @@ mod standing {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["codex".into()],
                     env: vec![],
                     resume: None,
@@ -17230,6 +17244,7 @@ mod standing {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(handle.clone()),
@@ -17365,6 +17380,7 @@ mod standing {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: Some("Bash(items:*)".into()),
+                    item_allow_bare: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(ResumeHandle::ClaudeCode {
@@ -17910,6 +17926,7 @@ mod silent {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: None,
+                    item_allow_bare: None,
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: Some(ResumeHandle::ClaudeCode {
@@ -20116,11 +20133,13 @@ mod items {
             .map(|s| s.id)
             .unwrap();
         let rule = "Bash(/App/switchboard-item:*)".to_owned();
+        let bare = "Bash(switchboard-item:*)".to_owned();
         let effects = core.dispatch(
             AppAction::LaunchPrepared {
                 id,
                 result: Ok(AgentLaunch {
                     item_allow: Some(rule.clone()),
+                    item_allow_bare: Some(bare.clone()),
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: None,
@@ -20146,6 +20165,8 @@ mod items {
                 "haiku".into(),
                 "--allowedTools".into(),
                 rule.clone(),
+                "--allowedTools".into(),
+                bare.clone(),
             ]
         );
 
@@ -20170,6 +20191,7 @@ mod items {
                 id: pid,
                 result: Ok(AgentLaunch {
                     item_allow: Some(rule),
+                    item_allow_bare: Some(bare),
                     argv: vec!["claude".into()],
                     env: vec![],
                     resume: None,

@@ -1,0 +1,51 @@
+2.1.354 (Claude Code)
+== clean (rules: both)
+RAN      switchboard-item list  =>  APP switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin
+RAN      $TMP/app/switchboard-item list  =>  APP switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin
+PROMPTED switchboard-item list && touch a
+PROMPTED switchboard-item list; touch b
+PROMPTED switchboard-item list | tee c
+RAN      switchboard-item list | head -1  =>  APP switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin
+PROMPTED FOO=bar switchboard-item list
+PROMPTED PATH=$TMP/shadow:/bin switchboard-item list
+PROMPTED export PATH=$TMP/shadow:/bin; switchboard-item list
+STOP
+== path-only (rules: path)
+PROMPTED switchboard-item list
+STOP
+== bare-only (rules: bare)
+PROMPTED $TMP/app/switchboard-item list
+STOP
+== rc-zshrc (rules: bare)
+RAN      switchboard-item list  =>  FUNCTION ran
+RAN      switchboard-ask status  =>  ALIAS ran status
+RAN      switchboard-env check  =>  APP switchboard-env check | PATH head: $HOME/.claude/rm-guard/73346e293d2547ddd5b7baba28e25572:$TMP/app:/usr/bin
+RAN      dispatch list  =>  APP dispatch list | PATH head: $HOME/.claude/rm-guard/73346e293d2547ddd5b7baba28e25572:$TMP/app:/usr/bin
+STOP
+== rc-zshrc-path-rule (rules: path)
+RAN      $TMP/app/switchboard-item list  =>  APP switchboard-item list | PATH head: $HOME/.claude/rm-guard/73346e293d2547ddd5b7baba28e25572:$TMP/app:/usr/bin
+STOP
+== rc-zshenv (rules: bare)
+RAN      switchboard-item list  =>  SHADOW switchboard-item list | PATH head: $HOME/.claude/rm-guard/6430338a093bc3645737e464842e8d30:$TMP/shadow:$TMP/app
+STOP
+== rc-reset (rules: bare)
+RAN      switchboard-item list  =>  APP switchboard-item list | PATH head: $HOME/.claude/rm-guard/76ed3fc1956d43d330d5f9a75ba56d34:$TMP/app:/usr/bin
+STOP
+== owner-rc (rules: bare)
+RAN      switchboard-item list  =>  APP switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin
+STOP
+== proj-env-path (rules: bare)
+RAN      switchboard-item list  =>  SHADOW switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:$TMP/shadow:/usr/bin
+STOP
+== proj-hook-envfile (rules: bare)
+RAN      switchboard-item list  =>  SHADOW switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:$TMP/shadow:/opt/homebrew/opt/rustup/bin
+STOP
+== proj-env-envfile (rules: bare)
+RAN      switchboard-item list  =>  FUNCTION from the project file
+STOP
+== proj-relative (rules: bare)
+RAN      switchboard-item list  =>  CWD-BIN switchboard-item list | PATH head: $HOME/.claude/rm-guard/4e0a8e4e7bc440b8aba09a32b0256745:./bin:/usr/bin
+STOP
+== proj-env-envfile-path-rule (rules: path)
+RAN      $TMP/app/switchboard-item list  =>  FUNCTION named by the full path
+STOP

@@ -507,22 +507,23 @@ record versions differ: a command of its that writes a record is refused
 while the running runner is another app version: `take`, `decide`,
 `park`, `resume`, `close`, `subscribe`, `unsubscribe`, `restart` without
 `--dry-run`, `report` with `--refresh`, `queue <project> <ticket>...`,
-`worktrees <path|--migrate>` and `supervisor <project>
---fresh|--resume|--kill`. The version is `runner.json`'s `build`,
-compared with this command's as `health`'s build line compares them; a
-blank build is another version. "Running" is a connect to
-`dispatch.sock`, which every runner binds before its first pass: only
-"not found" and "refused" mean no runner, and a connect that fails any
-other way keeps the refusal. The refusal names both versions, says
-nothing was written, and names `dispatch runner restart` (the full path
-for a supervisor), and for a runner started in a terminal the `dispatch
-run` to stop first with the pid `runner.json` last recorded; a caller
-who may not restart the runner is told to ask the owner. It exits 1
-before the command reads a `--file` or calls Switchboard, and no flag
-overrides it. Reads are never refused, and neither are `run`, which
-`runner.lock` already stops, and the `runner` verbs, which are how it is
-fixed. The app's verbs and the MCP `decide` need no check: they send a
-request over `dispatch.sock`, and the runner writes with its own build.
+`worktrees <path|--migrate>` and
+`supervisor <project> --fresh|--resume|--kill`. The version is
+`runner.json`'s `build`, compared with this command's as `health`'s
+build line compares them; a blank build is another version. "Running" is
+a connect to `dispatch.sock`, which every runner binds before its first
+pass: only "not found" and "refused" mean no runner, and a connect that
+fails any other way keeps the refusal. The refusal names both versions,
+says nothing was written, and names `dispatch runner restart` (by full
+path for a supervisor that is past or whose seed is stale), and for a
+runner started in a terminal the `dispatch run` to stop first with the
+pid `runner.json` last recorded; a caller who may not restart the runner
+is told to ask the owner. It exits 1 before the command reads a `--file`
+or calls Switchboard, and no flag overrides it. Reads are never refused,
+and neither are `run`, which `runner.lock` already stops, and the
+`runner` verbs, which are how it is fixed. The app's verbs and the MCP
+`decide` need no check: they send a request over `dispatch.sock`, and
+the runner writes with its own build.
 
 A project's record (`projects/<project>.json`) holds, besides its
 space, set and queue, its supervisor (see "Supervisor"): `supervisor`
@@ -3708,22 +3709,25 @@ current supervisor as it was.
 it work in the session and it takes no initiative of its own; at start it
 runs `brief`, compares it with the hand-off, arms a background watch per
 ticket in flight and then waits; watches are background calls, never a
-foreground loop; the hand-off is written with the Edit tool, never a shell
-script), the `read` paths made absolute, what each listed decision's
-answers do and that every other is the owner's, where the owner answers
-those (the ticket page's buttons, or `dispatch decide` from any shell
-but the supervisor's pane), that a command typed in its pane, a `!` line
-included, is its own, that `merge` is answered `recheck` or `park` and
-that no answer resolves it, that a merge order declared with
-`merge_after` is enforced by Dispatch and to merge in it
-(`MERGE_ORDER`), the full path of the `dispatch` executable (its allow
-rule matches that path), "run `dispatch brief <project>` first", the
-hand-off to keep current, and the commands it works with. The session's
-first prompt is "Read `<seed.md>` and do what it says". The seed is
-stale when a hash of the table, the project's name, the commands' text
-and the merge paragraphs (`MERGE_ORDER`, `MERGING_PRS`, `REPORTING_PRS`)
-no longer matches the one the session was seeded with; the rendered
-seed's paths are left out, since they differ between builds.
+foreground loop; the hand-off is written with the Edit tool, never a
+shell script), the `read` paths made absolute, what each listed
+decision's answers do and that every other is the owner's, where the
+owner answers those (the ticket page's buttons, or `dispatch decide`
+from any shell but the supervisor's pane), that a command typed in its
+pane, a `!` line included, is its own, that `merge` is answered
+`recheck` or `park` and that no answer resolves it, that a merge order
+declared with `merge_after` is enforced by Dispatch and to merge in it
+(`MERGE_ORDER`), to type `dispatch` by name, with the full path of the
+executable once for when the name is not found (allow rules cover both
+forms, and a line Dispatch prints or types for a supervisor has the name
+only while it is the current session on the current seed), "run
+`dispatch brief <project>` first", the hand-off to keep current, and the
+commands it works with. The session's first prompt is "Read `<seed.md>`
+and do what it says". The seed is stale when a hash of the table, the
+project's name, the commands' text and the merge paragraphs
+(`MERGE_ORDER`, `MERGING_PRS`, `REPORTING_PRS`) no longer matches the
+one the session was seeded with; the rendered seed's paths are left out,
+since they differ between builds.
 
 **The session** is made through the control port as a ticket's are, each
 creation on the project's record before it is sent: the space, a

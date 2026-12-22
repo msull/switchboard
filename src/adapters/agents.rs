@@ -33,6 +33,9 @@ pub struct Agents {
     pub codex_sessions: PathBuf,
     /// `switchboard-item`'s absolute path, when it is installed.
     pub item_helper: Option<PathBuf>,
+    /// Agent sessions have `switchboard-item` on their `PATH`, so it is
+    /// allowed by name too.
+    pub item_by_name: bool,
 }
 
 impl Agents {
@@ -53,6 +56,7 @@ impl Agents {
                 .map_or_else(|| home.join(".codex"), PathBuf::from)
                 .join("sessions"),
             item_helper: None,
+            item_by_name: false,
         }
     }
 
@@ -63,7 +67,15 @@ impl Agents {
         self
     }
 
-    /// The allow rule for the items helper (spike
+    /// The same launcher, allowing the items helper by its name as well
+    /// when `on`.
+    #[must_use]
+    pub fn with_item_by_name(mut self, on: bool) -> Self {
+        self.item_by_name = on;
+        self
+    }
+
+    /// The allow rule for the items helper's full path (spike
     /// `20261204-0135-item-helper-allow`).
     fn item_allow(&self, kind: AgentKind) -> Option<String> {
         if kind != AgentKind::ClaudeCode {
@@ -72,6 +84,13 @@ impl Agents {
         self.item_helper
             .as_ref()
             .map(|p| format!("Bash({}:*)", p.display()))
+    }
+
+    /// The allow rule for the items helper typed by its name. The path
+    /// rule does not match that form, nor this one the path.
+    fn item_allow_bare(&self, kind: AgentKind) -> Option<String> {
+        (kind == AgentKind::ClaudeCode && self.item_by_name)
+            .then(|| "Bash(switchboard-item:*)".to_owned())
     }
 
     fn env(&self, record: RecordId) -> Vec<(String, String)> {
@@ -143,6 +162,7 @@ impl AgentLauncher for Agents {
                 let session_id = Uuid::new_v4();
                 Ok(AgentLaunch {
                     item_allow: self.item_allow(kind),
+                    item_allow_bare: self.item_allow_bare(kind),
                     argv: vec![
                         bin,
                         "--session-id".into(),
@@ -161,6 +181,7 @@ impl AgentLauncher for Agents {
             }
             AgentKind::Codex => Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec![bin],
                 env,
                 resume: None,
@@ -179,6 +200,7 @@ impl AgentLauncher for Agents {
         match handle {
             ResumeHandle::ClaudeCode { session_id, .. } => Ok(AgentLaunch {
                 item_allow: self.item_allow(AgentKind::ClaudeCode),
+                item_allow_bare: self.item_allow_bare(AgentKind::ClaudeCode),
                 argv: vec![
                     self.binary(AgentKind::ClaudeCode)?,
                     "--resume".into(),
@@ -193,6 +215,7 @@ impl AgentLauncher for Agents {
             }),
             ResumeHandle::Codex { rollout_id, .. } => Ok(AgentLaunch {
                 item_allow: None,
+                item_allow_bare: None,
                 argv: vec![
                     self.binary(AgentKind::Codex)?,
                     "resume".into(),
@@ -368,6 +391,7 @@ mod tests {
             claude_projects: dir.join("claude-projects"),
             codex_sessions: dir.join("codex-sessions"),
             item_helper: None,
+            item_by_name: false,
         }
     }
 
@@ -380,6 +404,7 @@ mod tests {
             .prepare_launch(AgentKind::ClaudeCode, record, "ops", dir.path())
             .unwrap();
         assert_eq!(launch.item_allow, None);
+        assert_eq!(launch.item_allow_bare, None);
         let with =
             agents(dir.path()).with_item_helper(Some(PathBuf::from("/App/switchboard-item")));
         let launch = with
@@ -389,12 +414,39 @@ mod tests {
             launch.item_allow.as_deref(),
             Some("Bash(/App/switchboard-item:*)")
         );
+        assert_eq!(launch.item_allow_bare, None, "off until it is on PATH");
+        let with = with.with_item_by_name(true);
+        let launch = with
+            .prepare_launch(AgentKind::ClaudeCode, record, "ops", dir.path())
+            .unwrap();
+        let resumed = with
+            .prepare_resume(&launch.resume.clone().unwrap(), record, "ops", dir.path())
+            .unwrap();
+        for launch in [&launch, &resumed] {
+            assert_eq!(
+                launch.item_allow.as_deref(),
+                Some("Bash(/App/switchboard-item:*)")
+            );
+            assert_eq!(
+                launch.item_allow_bare.as_deref(),
+                Some("Bash(switchboard-item:*)")
+            );
+        }
         // The rule is the core's to place: the adapter's argv has none.
         assert!(!launch.argv.iter().any(|a| a == "--allowedTools"));
         let codex = with
             .prepare_launch(AgentKind::Codex, record, "ops", dir.path())
             .unwrap();
         assert_eq!(codex.item_allow, None);
+        assert_eq!(codex.item_allow_bare, None);
+        let handle = ResumeHandle::Codex {
+            rollout_id: "r".into(),
+            transcript: None,
+        };
+        let codex = with
+            .prepare_resume(&handle, record, "ops", dir.path())
+            .unwrap();
+        assert_eq!((codex.item_allow, codex.item_allow_bare), (None, None));
     }
 
     #[test]

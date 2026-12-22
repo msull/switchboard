@@ -1,0 +1,1 @@
+Changed: Standing agents and supervisors now run switchboard-item, switchboard-ask and dispatch by name instead of by full path, and every agent session has these and switchboard-env on its PATH; restart a standing agent or start a fresh supervisor to get the shorter instructions.

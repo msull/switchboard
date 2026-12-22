@@ -174,6 +174,44 @@ fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     }
 }
 
+/// The commands agent sessions run, as found at startup.
+struct Helpers {
+    /// The directory of them for an agent's `PATH`; `None` when it could
+    /// not be written.
+    dir: Option<PathBuf>,
+    /// `switchboard-item`'s path, only when it is there: a standing agent
+    /// is never told of, or allowed, one that does not exist.
+    item: Option<PathBuf>,
+    /// The directory has `switchboard-item`, so its name is allowed too.
+    item_by_name: bool,
+    /// `switchboard-item` as a standing agent is taught to type it: its
+    /// name when that works, else its path.
+    item_typed: Option<PathBuf>,
+}
+
+impl Helpers {
+    /// The helpers beside `hook_bin`, with their directory written.
+    fn beside(data_dir: &Path, hook_bin: &Path) -> Self {
+        let exe_dir = hook_bin.parent().unwrap_or(hook_bin);
+        let dir = switchboard::adapters::helpers::write_helper_dir(data_dir, exe_dir)
+            .inspect_err(|e| log::error!("could not write the helper directory: {e}"))
+            .ok();
+        let name = PathBuf::from("switchboard-item");
+        let item = Some(exe_dir.join(&name)).filter(|p| p.is_file());
+        let item_by_name = dir.as_ref().is_some_and(|d| d.join(&name).is_file());
+        Self {
+            item_typed: if item_by_name {
+                Some(name)
+            } else {
+                item.clone()
+            },
+            dir,
+            item,
+            item_by_name,
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     // stderr as before, and the same lines in a file, since a Finder or
     // Dock launch has stderr on /dev/null.
@@ -203,12 +241,7 @@ fn main() -> eframe::Result {
     if let Err(e) = write_hook_settings(&data_dir, &hook_bin) {
         log::error!("could not write hook settings: {e}");
     }
-    // The items helper too, but only when it is there: a standing agent
-    // is never told of, or allowed, a path that does not exist.
-    let item_helper = hook_bin
-        .parent()
-        .map(|d| d.join("switchboard-item"))
-        .filter(|p| p.is_file());
+    let helpers = Helpers::beside(&data_dir, &hook_bin);
 
     // The running process sets its own Dock icon; without this macOS shows
     // a generic one while the app is open. Raw RGBA from scripts/icon.sh.
@@ -250,7 +283,9 @@ fn main() -> eframe::Result {
                 host: std::sync::Arc::new(host),
                 events: Box::new(HookLog::new(data_dir.clone())),
                 agents: Box::new(
-                    Agents::detect(data_dir.clone()).with_item_helper(item_helper.clone()),
+                    Agents::detect(data_dir.clone())
+                        .with_item_helper(helpers.item)
+                        .with_item_by_name(helpers.item_by_name),
                 ),
                 opener: Box::new(MacOpener::detect()),
                 transcripts: std::sync::Arc::new(AgentTranscripts),
@@ -260,7 +295,7 @@ fn main() -> eframe::Result {
                 project_config: Box::new(FileConfigReader::new()),
                 standing: Box::new(
                     switchboard::adapters::standing::StandingDirs::new(data_dir.clone())
-                        .with_item_helper(item_helper.clone()),
+                        .with_item_helper(helpers.item_typed.clone()),
                 ),
                 items: Box::new(ItemFiles::new(data_dir.clone())),
                 owed: Box::new(OwedFiles::new(data_dir.clone())),
@@ -282,7 +317,8 @@ fn main() -> eframe::Result {
                 paired_hosts: Box::new(PairedHostFiles::new(data_dir.clone())),
             };
             let mut app = SwitchboardApp::with_services(services);
-            app.ui_state.item_helper = item_helper;
+            app.ui_state.item_helper = helpers.item_typed;
+            app.helper_dir = helpers.dir;
             app.ui_state.log_file = log_file;
             // Local Network privacy is macOS's; `cfg!` keeps the call
             // compiled everywhere, so the Linux job still checks it.

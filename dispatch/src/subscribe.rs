@@ -812,10 +812,6 @@ impl Runner {
     /// that cannot be read is skipped and logged; the others still go.
     fn due(&self, ps: &ProjectState, now_ms: u64) -> (Option<Due>, Vec<String>) {
         let project = &ps.name;
-        let decide = std::env::current_exe().map_or_else(
-            |_| "dispatch decide".to_owned(),
-            |exe| format!("{} decide", exe.display()),
-        );
         let mut unparked = Vec::new();
         let mut body: Vec<String> = Vec::new();
         let mut due = Due {
@@ -857,9 +853,15 @@ impl Runner {
             if let Some(last) = lines.last()
                 && last.kind == Kind::Decision
                 && let Ok(t) = read_ticket(&path)
-                && let Some(hint) = events::decide_hint(last, &t, &decide)
             {
-                body.push(hint);
+                let current = ps.supervisor.current.as_ref();
+                let typed = crate::supervisor::dispatch_as_typed(
+                    &self.data,
+                    project,
+                    &ps.supervisor,
+                    current.map_or("", |c| c.session.as_str()),
+                );
+                body.extend(events::decide_hint(last, &t, &format!("{typed} decide")));
             }
             let top = lines.iter().map(|e| e.seq).max().unwrap_or(0);
             due.through.push((sub.ticket.clone(), top.max(sub.since)));

@@ -311,7 +311,10 @@ locates next to its own executable; a standing agent is taught and
 allowed the latter only when it is there), `switchboard-env` and
 `switchboard-ask` (which Dispatch locates next to its own),
 `switchboard-mcp` (the MCP server an agent session runs) and
-`dispatch`. Raising a Ghostty
+`dispatch`. Every agent session has `switchboard-item`,
+`switchboard-ask`, `switchboard-env` and `dispatch` on its `PATH`,
+through the `bin/` directory below; your shells, commands and services
+do not. Raising a Ghostty
 window needs Accessibility, and macOS ties that grant to the code
 signature, and the Keychain ties its per-item "always allow" to the
 signer's Team ID. The script signs with `CODESIGN_IDENTITY`, else the
@@ -692,6 +695,10 @@ see below), `events.log` (the hook event log; a
 line carries `tasks` and `crons`, kinds and schedules only; a
 `SessionStart` line carries `source`, what began it; a tool call's line
 carries `shown`, the ids of the owed lines shown beside its result),
+`bin/<hash>/` (scripts that run `switchboard-item`, `switchboard-ask`,
+`switchboard-env` and `dispatch` from the install the hash names,
+rewritten at every start and put first on the `PATH` agent sessions are
+given),
 `owed/` (at most one file per Claude Code standing agent: the ticket
 event lines it has not been told yet, a wait's `--then` text among them
 and unmasked, for the hook helper to show at its next tool call; removed
@@ -825,6 +832,7 @@ src/adapters/
   store.rs               JSON store: atomic writes, .bak, flock
   updates.rs             GitHub Releases over `ureq`: the latest release parsed from the API by a conditional (`If-None-Match`), size-capped request that follows redirects only to two pinned hosts, the zip staged under `$TMPDIR/switchboard-update` and checked against its `.sha256` asset, unpacked with `ditto`, verified with `codesign` and pinned to the running app's Team ID; the swap helper that replaces the bundle after exit and relaunches, keeping the old one aside
   tmux.rs                tmux process host on the private socket; a multi-line send pasted, or typed with its line breaks as keys (`send_typed`, `typed_body`); the launch token and secrets removed from the session environment and kept out of the message log (`spawn_script`, `hide_env`)
+  helpers.rs             the directory of helper commands on an agent session's `PATH` (`write_helper_dir`): one per install under <data dir>/bin/, a script per helper that `exec`s the binary beside the app's own
   hooks.rs               append-first event log + socket wake-up + hook settings JSON
   control.rs             the control port: operations.log (append-only, synced) and control.sock (one thread per connection, requests handed to the frame)
   remote.rs              the remote port: identity.json and devices.json, the certificate and its P-256 key, named rather than left to the library's default (`rcgen`), the pinned client a device uses, and the TLS listener (`rustls` on `aws-lc-rs`, one thread per connection, pools of 4 unauthenticated (3 per peer address, counted by a drop guard that frees the slot however the connection ends) and 12 paired, absolute deadlines before pairing (5 s handshake, 5 s head, 10 s body, enforced on each socket read beneath TLS) and the 30 s idle timeout after, every reply before pairing saying `Connection: close` and closing, per-address `/pair` and `/info` rate windows and, for other `/api/v1/` paths (600 a minute, the event stream aside), one per paired device whose live token the request carries (looked up among the hashes the frame publishes with `set_devices`) or else per address, over at most 256 of each, and the page's window, each 429 sent with `Retry-After` and counted for the frame's minute summary, the peer address on each request, requests handed to the frame 8 per pass, the page's files answered on the connection thread and the connection closed after each; a browser's `Cookie`, `Origin` and `Host` kept on the request, extra reply headers such as `Set-Cookie`, and `no-store` and `nosniff` on every JSON reply); a connection the frame accepts an upgrade on becomes a WebSocket subscriber (`tungstenite`, non-blocking, fed from a queue of 256, `resync_required` then the close on overflow); a subscriber's own text frames (`watch`, `unwatch`) and its end go to the frame as `SubscriberFrame`s; the request head read under an 8 KiB bound, a subscriber's inbound frame under 16 KiB

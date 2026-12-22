@@ -14,10 +14,17 @@ pub struct AgentLaunch {
     /// Known before spawn for Claude Code; `None` for Codex until discovered.
     pub resume: Option<ResumeHandle>,
     /// The `--allowedTools` rule that lets a standing agent run
-    /// `switchboard-item` with no prompt, `Bash(<abs>/switchboard-item:*)`;
+    /// `switchboard-item` by its full path with no prompt,
+    /// `Bash(<abs>/switchboard-item:*)`;
     /// set for Claude Code when the helper is installed. The core adds it
     /// to a standing record's launch only.
     pub item_allow: Option<String>,
+    /// The rule for the same helper typed by its name,
+    /// `Bash(switchboard-item:*)`; set beside `item_allow` when the
+    /// session's `PATH` has the helper. Weaker than the path rule: a
+    /// project's settings and the user's shell files can make the name
+    /// run something else.
+    pub item_allow_bare: Option<String>,
 }
 
 pub trait AgentLauncher: Send + Sync {

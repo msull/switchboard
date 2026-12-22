@@ -25,8 +25,9 @@ const HANDOFF: &str = "handoff.md";
 #[derive(Debug, Clone)]
 pub struct StandingDirs {
     root: PathBuf,
-    /// `switchboard-item`'s absolute path, taught in the base text when
-    /// it is installed.
+    /// How an agent types `switchboard-item`, taught in the base text
+    /// when it is installed: its name, or its absolute path when agent
+    /// sessions do not have it on their `PATH`.
     item_helper: Option<PathBuf>,
 }
 
@@ -455,6 +456,10 @@ mod tests {
         assert!(!codex.contains("choosing options"));
         // The line of several is taught to every agent: the owner can type it.
         assert!(codex.contains("d5 file, d6 no, d7 file"));
+        // On the agent's `PATH`, it is taught by name alone.
+        let named = base_instructions(AgentKind::ClaudeCode, Some(Path::new("switchboard-item")));
+        assert!(named.contains("- switchboard-item open "), "{named}");
+        assert!(!named.contains("/switchboard-item"), "{named}");
         // No helper beside the app: no paragraph, and no path that is not there.
         assert!(!base_instructions(AgentKind::ClaudeCode, None).contains("switchboard-item"));
     }
