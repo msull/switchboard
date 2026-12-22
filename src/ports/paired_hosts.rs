@@ -154,6 +154,9 @@ pub struct HostWatch {
     /// The tickets side panes show, each reported in full when it
     /// changed.
     pub details: Vec<String>,
+    /// The projects agents subscribe to. While there are any, a pass
+    /// reports the waits' tickets inside the listing and not one by one.
+    pub projects: Vec<String>,
 }
 
 /// One ticket as a paired host reported it: whether the host's runner
@@ -164,6 +167,38 @@ pub struct HostTicket {
     pub connected: bool,
     /// Boxed: a ticket is large beside the other reports.
     pub view: Option<Box<TicketView>>,
+}
+
+/// One read of a host's ticket list, for whoever asked: the side panes,
+/// the subscriptions, or both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostListing {
+    pub listing: TicketListing,
+    /// A side pane or the pane chooser asked.
+    pub for_panes: bool,
+    /// The projects read for subscriptions, as they were asked for.
+    /// Empty for a listing no subscription asked for, which says nothing
+    /// to a wait or a subscription.
+    pub projects: Vec<String>,
+    /// With `projects`: every ticket a wait watches and every one of
+    /// those projects with a decision that waits. In one report with the
+    /// listing, so a wait and a subscription that meet on a decision are
+    /// judged together.
+    pub reads: Vec<(String, HostTicket)>,
+    /// The same tickets in full, for the files their attempts wrote.
+    pub details: Vec<TicketDetail>,
+}
+
+impl HostListing {
+    /// A listing read for the side panes alone.
+    #[must_use]
+    pub fn for_panes(listing: TicketListing) -> Self {
+        Self {
+            listing,
+            for_panes: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// What a follow or a one-shot read found out about one host.
@@ -178,10 +213,12 @@ pub enum HostReport {
     Silent(String),
     /// The pairing no longer works.
     Broken(Broken),
-    /// The host's tickets, for the side panes and the pane chooser. Like
-    /// the two after it, it says nothing to a ticket wait.
-    Listing(Box<TicketListing>),
-    /// A ticket a side pane shows, in full.
+    /// The host's tickets, for the side panes, the pane chooser and the
+    /// subscriptions. Only one read for a subscription says anything to
+    /// a ticket wait.
+    Listing(Box<HostListing>),
+    /// A ticket a side pane shows, in full. Like the one after it, it
+    /// says nothing to a wait or a subscription.
     Detail(Box<TicketDetail>),
     /// A read for a side pane was refused, or one asked for once did not
     /// get through: why. The link itself may be well.
@@ -220,6 +257,9 @@ pub trait HostLink: Send {
     fn read(&self, host: PairedHost, ticket: String);
     /// Read the host's ticket listing once.
     fn list(&self, host: PairedHost);
+    /// Read these projects of the host once, with each of their tickets
+    /// that has a decision waiting.
+    fn read_projects(&self, host: PairedHost, projects: Vec<String>);
     /// Read one file of a ticket, by its key in the ticket's listing.
     fn fetch(&self, host: PairedHost, ticket: String, key: String);
     /// Follow exactly these hosts: start the new, stop the gone, and

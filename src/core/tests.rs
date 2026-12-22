@@ -22624,11 +22624,591 @@ mod items {
             assert_eq!(waits_list(&core, id), "no armed waits");
         }
 
+        /// Decisions of a subscribed project, on this Mac.
+        mod decisions {
+            use super::*;
+            use crate::core::items::{DecisionNotice, Fired};
+            use crate::ports::dispatch::{AttemptView, ProjectView, SupervisorView};
+
+            pub(super) const PLAN: &str = "/data/Application Support/t/plan.md";
+
+            /// `t1` of Orchard, its plan written, at the stage after it.
+            pub(super) fn asks(decisions: Vec<DecisionView>) -> TicketView {
+                TicketView {
+                    project: "Orchard".into(),
+                    stage: 1,
+                    attempts: vec![AttemptView {
+                        stage: "plan".into(),
+                        n: 1,
+                        started_ms: 1,
+                        artifacts: vec![("plan".into(), PLAN.into())],
+                        ..AttemptView::default()
+                    }],
+                    ..asking("active", decisions)
+                }
+            }
+
+            /// A pending decision made at `made_ms`.
+            pub(super) fn gate(id: &str, name: &str, made_ms: u64) -> DecisionView {
+                DecisionView {
+                    stage: "review".into(),
+                    question: format!("Approve {id}?\nIt has a second line"),
+                    made_ms,
+                    ..pending(id, name, None)
+                }
+            }
+
+            /// Orchard with a supervisor that may answer `decides`.
+            fn orchard(decides: Option<&[&str]>) -> ProjectView {
+                ProjectView {
+                    name: "Orchard".into(),
+                    supervisor: Some(SupervisorView {
+                        decides: decides.map(|d| d.iter().map(|n| (*n).to_owned()).collect()),
+                        ..SupervisorView::default()
+                    }),
+                    ..ProjectView::default()
+                }
+            }
+
+            fn status(project: ProjectView, tickets: Vec<TicketView>) -> AppAction {
+                AppAction::DispatchStatus(Some(Status {
+                    projects: vec![project],
+                    tickets,
+                    ..Status::default()
+                }))
+            }
+
+            /// A poll of Orchard, whose supervisor may answer `rerun`.
+            fn see(core: &mut AppCore, decisions: Vec<DecisionView>, at: u64) -> Vec<Effect> {
+                see_as(core, orchard(Some(&["rerun"])), decisions, at)
+            }
+
+            fn see_as(
+                core: &mut AppCore,
+                project: ProjectView,
+                decisions: Vec<DecisionView>,
+                at: u64,
+            ) -> Vec<Effect> {
+                let effects = core.dispatch(status(project, vec![asks(decisions)]), Clock::at(at));
+                settle(core, effects, at)
+            }
+
+            pub(super) fn subscribe(filter: Option<&str>, host: Option<&str>) -> ItemCall {
+                ItemCall::Subscribe {
+                    project: "orchard".into(),
+                    host: host.map(Into::into),
+                    decisions: filter.map(Into::into),
+                }
+            }
+
+            fn unsubscribe() -> ItemCall {
+                ItemCall::Unsubscribe {
+                    project: "ORCHARD".into(),
+                    host: None,
+                }
+            }
+
+            /// A standing agent mid-turn with D1, subscribed to Orchard.
+            fn subscribed(kind: SessionKind, filter: Option<&str>) -> (AppCore, RecordId) {
+                let (mut core, id) = core_with(kind, true);
+                call_ok(&mut core, id, "q", question("Merge?"), 3);
+                see(&mut core, vec![], 4);
+                let reply = call_ok(&mut core, id, "sub", subscribe(filter, None), 5);
+                assert!(reply.starts_with("subscribed to Orchard ("), "{reply}");
+                (core, id)
+            }
+
+            fn notice(core: &AppCore, decision: &str) -> Option<DecisionNotice> {
+                store(core)
+                    .notices
+                    .iter()
+                    .find(|n| n.decision == decision)
+                    .cloned()
+            }
+
+            fn owed(core: &AppCore) -> Vec<String> {
+                crate::core::owed::owed_lines(&store(core))
+                    .into_iter()
+                    .map(|l| l.line)
+                    .collect()
+            }
+
+            fn list(core: &AppCore, id: RecordId) -> String {
+                core.subscriptions_text(id).unwrap_or_default()
+            }
+
+            /// Loads what `core` has on disk into a new app.
+            fn reloaded(core: &AppCore) -> (AppCore, RecordId) {
+                let text = serde_json::to_string(&store(core)).unwrap();
+                let (mut next, id) = core_with(agent(), true);
+                next.dispatch(
+                    AppAction::ItemsLoaded {
+                        agent: "ops".into(),
+                        result: Ok(Some(serde_json::from_str(&text).unwrap())),
+                    },
+                    Clock::at(3),
+                );
+                (next, id)
+            }
+
+            #[test]
+            fn owner_leaves_out_what_the_supervisor_may_answer_and_all_does_not() {
+                for (filter, want) in [(None, vec!["d2"]), (Some("all"), vec!["d1", "d2"])] {
+                    let (mut core, _) = subscribed(agent(), filter);
+                    see(
+                        &mut core,
+                        vec![gate("d2", "approve-plan", 20), gate("d1", "rerun", 10)],
+                        1_000,
+                    );
+                    let store = store(&core);
+                    let ids: Vec<&str> =
+                        store.notices.iter().map(|n| n.decision.as_str()).collect();
+                    assert_eq!(ids, want, "{filter:?}");
+                    let lines = owed(&core);
+                    assert!(
+                        lines
+                            .last()
+                            .unwrap()
+                            .contains("waits for the owner: \"Approve d2?\"."),
+                        "{lines:?}"
+                    );
+                    assert!(
+                        lines[0].contains(&format!("Read: plan of stage plan (file \"{PLAN}\").")),
+                        "{lines:?}"
+                    );
+                    if filter.is_some() {
+                        assert!(lines[0].contains("the project's supervisor may answer it"));
+                    }
+                }
+                // No supervisor: every decision is the owner's.
+                let (mut core, _) = subscribed(agent(), None);
+                let alone = ProjectView {
+                    supervisor: None,
+                    ..orchard(None)
+                };
+                see_as(&mut core, alone, vec![gate("d1", "rerun", 10)], 1_000);
+                assert_eq!(owed(&core).len(), 1);
+            }
+
+            #[test]
+            fn a_runner_that_does_not_say_refuses_owner_and_only_ends_what_it_has() {
+                let (mut core, id) = subscribed(agent(), None);
+                let d = |id: &str| gate(id, "approve-plan", 10);
+                see(&mut core, vec![d("d1"), d("d2"), d("d3")], 1_000);
+                assert_eq!(owed(&core).len(), 3);
+                // d1 is answered, d2 cancelled, d3 stands, d4 is new.
+                let mut answered = d("d1");
+                answered.state = "answered".into();
+                see_as(
+                    &mut core,
+                    orchard(None),
+                    vec![answered, d("d3"), d("d4")],
+                    2_000,
+                );
+                assert!(notice(&core, "d1").unwrap().over);
+                assert!(notice(&core, "d2").unwrap().over);
+                assert!(notice(&core, "d3").unwrap().owed());
+                assert_eq!(notice(&core, "d4"), None);
+                assert_eq!(owed(&core).len(), 1);
+                let text = list(&core, id);
+                assert!(
+                    text.contains("Orchard (owner): 1 pending (Dispatch's runner does not say"),
+                    "{text}"
+                );
+                let reply = call_ok(&mut core, id, "r", subscribe(None, None), 2_100);
+                assert!(
+                    reply.starts_with("refused") && reply.contains("--decisions all"),
+                    "{reply}"
+                );
+                // `all` needs no list, and claims no owner.
+                call_ok(&mut core, id, "a", subscribe(Some("all"), None), 2_200);
+                assert!(
+                    notice(&core, "d4")
+                        .unwrap()
+                        .line
+                        .contains("this runner does not say whether"),
+                );
+            }
+
+            #[test]
+            fn cancelling_waits_on_no_one_and_stuck_does() {
+                let (mut core, _) = subscribed(agent(), None);
+                let mut cancelling = gate("d1", "approve-plan", 10);
+                cancelling.state = "cancelling".into();
+                see(&mut core, vec![cancelling, gate("d2", "stuck", 11)], 1_000);
+                assert_eq!(notice(&core, "d1"), None);
+                assert!(notice(&core, "d2").unwrap().owed());
+            }
+
+            #[test]
+            fn decisions_already_waiting_arrive_once_each_oldest_first() {
+                let (mut core, id) = core_with(agent(), true);
+                let gates = || vec![gate("d2", "approve", 20), gate("d1", "approve", 10)];
+                see(&mut core, gates(), 4);
+                core.session_mut(id).unwrap().activity = Activity::Idle;
+                let reply = call_ok(&mut core, id, "sub", subscribe(None, None), 5);
+                assert!(reply.ends_with("2 pending now"), "{reply}");
+                let lines = typed(&listed(&mut core, id, 1_000));
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                let (a, b) = (lines[0].find("decision d1"), lines[0].find("decision d2"));
+                assert!(a.is_some() && a < b, "{lines:?}");
+                assert!(typed(&listed(&mut core, id, 30_000)).is_empty());
+
+                // A changed question is a new decision, so only it is told.
+                see(&mut core, vec![gate("d3", "approve", 30)], 40_000);
+                assert!(list(&core, id).contains("1 pending"));
+                // A ticket missing from one read, then back.
+                let gone = core.dispatch(status(orchard(Some(&[])), vec![]), Clock::at(41_000));
+                settle(&mut core, gone, 41_000);
+                assert!(!list(&core, id).contains("d1"));
+                see(&mut core, gates(), 42_000);
+                let text = list(&core, id);
+                assert!(
+                    text.contains("d1 on ticket t1: Approve d1? (told)"),
+                    "{text}"
+                );
+                assert!(owed(&core).is_empty(), "{:?}", owed(&core));
+
+                // Unsubscribed and subscribed again; then a restart.
+                call_ok(&mut core, id, "un", unsubscribe(), 43_000);
+                assert_eq!(core.subscriptions_text(id), None);
+                call_ok(&mut core, id, "sub2", subscribe(None, None), 44_000);
+                assert!(owed(&core).is_empty());
+                let (mut core, _) = reloaded(&core);
+                see(&mut core, gates(), 45_000);
+                assert!(owed(&core).is_empty());
+                assert_eq!(store(&core).notices.len(), 3);
+            }
+
+            #[test]
+            fn an_answered_decision_leaves_the_list_and_an_unsent_line_is_cancelled() {
+                let (mut core, id) = subscribed(agent(), None);
+                see(&mut core, vec![gate("d1", "approve", 10)], 1_000);
+                assert_eq!(
+                    list(&core, id),
+                    "subscriptions:\nOrchard (owner): 1 pending\n  d1 on ticket t1: Approve d1? (not told yet)"
+                );
+                let effects = core.dispatch(
+                    status(orchard(Some(&[])), vec![asks(vec![])]),
+                    Clock::at(2_000),
+                );
+                let effects = settle(&mut core, effects, 2_000);
+                assert!(
+                    effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::OfferOwed { offer: None, .. })),
+                    "{effects:?}"
+                );
+                assert_eq!(
+                    list(&core, id),
+                    "subscriptions:\nOrchard (owner): 0 pending"
+                );
+                assert!(typed(&stop(&mut core, id, 3_000)).is_empty());
+                // An unsubscribe cancels as well, and is told once more
+                // when subscribed to again.
+                submitted(&mut core, id, 13_500);
+                see(&mut core, vec![gate("d2", "approve", 20)], 14_000);
+                call_ok(&mut core, id, "un", unsubscribe(), 15_000);
+                assert!(owed(&core).is_empty());
+                call_ok(&mut core, id, "sub2", subscribe(None, None), 16_000);
+                assert_eq!(owed(&core).len(), 1);
+            }
+
+            #[test]
+            fn a_decision_is_offered_shown_typed_and_put_back_like_any_owed_line() {
+                let (mut core, id) = subscribed(agent(), None);
+                let effects = see(&mut core, vec![gate("d1", "approve", 10)], 1_000);
+                let offer = effects
+                    .iter()
+                    .find_map(|e| match e {
+                        Effect::OfferOwed { offer: Some(o), .. } => Some(o.clone()),
+                        _ => None,
+                    })
+                    .expect("an offer");
+                assert_eq!(offer.receipt, "decision:local/t1/d1:10");
+                let shown = AppAction::Events(shown_at(id, &offer.receipt, 2_000));
+                let effects = core.dispatch(shown, Clock::at(2_000));
+                settle(&mut core, effects, 2_000);
+                assert!(notice(&core, "d1").unwrap().sent.is_some());
+                assert!(typed(&stop(&mut core, id, 3_000)).is_empty(), "shown once");
+
+                // Typed at the stop, with a save that fails first.
+                submitted(&mut core, id, 13_500);
+                see(&mut core, vec![gate("d2", "approve", 20)], 14_000);
+                let refs = parse_receipt("decision:local/t1/d2:20");
+                let mut s = store(&core);
+                assert!(crate::core::owed::mark_owed(
+                    &mut s,
+                    &refs,
+                    Some(UNIX_EPOCH)
+                ));
+                assert!(!crate::core::owed::mark_owed(
+                    &mut s,
+                    &refs,
+                    Some(UNIX_EPOCH)
+                ));
+                core.install_items("ops", s);
+                assert!(owed(&core).is_empty());
+                core.owed_save_failed("ops", &refs);
+                assert_eq!(owed(&core).len(), 1);
+                let lines = typed(&stop(&mut core, id, 15_000));
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].contains("decision d2 (approve) of ticket t1, project Orchard"));
+            }
+
+            /// Subscribed, with a `--for decision` wait of D1 on `t1`.
+            fn both(first_wait: bool) -> (AppCore, RecordId) {
+                let (mut core, id) = core_with(agent(), true);
+                call_ok(&mut core, id, "q", question("Merge?"), 3);
+                see(&mut core, vec![], 4);
+                if first_wait {
+                    arm(&mut core, id, "D1", None, 5);
+                }
+                call_ok(&mut core, id, "sub", subscribe(None, None), 6);
+                if !first_wait {
+                    arm(&mut core, id, "D1", None, 7);
+                }
+                (core, id)
+            }
+
+            #[test]
+            fn a_wait_and_a_subscription_on_one_decision_are_one_save_and_one_line() {
+                for typed_route in [true, false] {
+                    let (mut core, id) = both(typed_route);
+                    let effects = core.dispatch(
+                        status(
+                            orchard(Some(&[])),
+                            vec![asks(vec![gate("d3", "approve", 10)])],
+                        ),
+                        Clock::at(1_000),
+                    );
+                    let saves = effects
+                        .iter()
+                        .filter(|e| matches!(e, Effect::SaveItems { .. }))
+                        .count();
+                    assert_eq!(saves, 1, "{effects:?}");
+                    let effects = settle(&mut core, effects, 1_000);
+                    let line = if typed_route {
+                        let lines = typed(&stop(&mut core, id, 2_000));
+                        assert_eq!(lines.len(), 1);
+                        lines[0].clone()
+                    } else {
+                        let offer = effects
+                            .iter()
+                            .rev()
+                            .find_map(|e| match e {
+                                Effect::OfferOwed { offer: Some(o), .. } => Some(o.clone()),
+                                _ => None,
+                            })
+                            .expect("an offer");
+                        assert!(offer.receipt.starts_with("ticket:D1:"), "{offer:?}");
+                        let shown = shown_at(id, &offer.receipt, 2_000);
+                        let effects = core.dispatch(AppAction::Events(shown), Clock::at(2_000));
+                        settle(&mut core, effects, 2_000);
+                        offer.text
+                    };
+                    assert_eq!(line.matches(EVENT_PREFIX).count(), 1, "{line}");
+                    assert!(
+                        line.contains(&format!(
+                            "Then: {NEXT} [decision d3 (approve) of ticket t1, project Orchard, waits for the owner: \"Approve d3?\". Read: plan of stage plan (file \"{PLAN}\"). This approves nothing"
+                        )),
+                        "{line}"
+                    );
+                    assert!(owed(&core).is_empty());
+                    let s = store(&core);
+                    assert!(s.notices[0].sent.is_some());
+                    assert_eq!(s.told.len(), 1);
+                }
+                // Marked together and put back together.
+                let (mut core, _) = both(true);
+                see(&mut core, vec![gate("d3", "approve", 10)], 1_000);
+                let before = store(&core);
+                let mut s = before.clone();
+                let refs = crate::core::owed::owed_lines(&before)
+                    .into_iter()
+                    .map(|l| l.r)
+                    .collect::<Vec<_>>();
+                assert!(crate::core::owed::mark_owed(
+                    &mut s,
+                    &refs,
+                    Some(UNIX_EPOCH)
+                ));
+                assert!(crate::core::owed::owed_lines(&s).is_empty());
+                assert!(crate::core::owed::mark_owed(&mut s, &refs, None));
+                assert_eq!(s, before);
+            }
+
+            #[test]
+            fn two_waits_and_a_subscription_send_two_lines() {
+                let (mut core, id) = both(true);
+                call_ok(&mut core, id, "q2", question("Again?"), 8);
+                arm(&mut core, id, "D2", None, 9);
+                see(&mut core, vec![gate("d3", "approve", 10)], 1_000);
+                let lines = owed(&core);
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                assert!(lines[0].contains("[decision d3") && !lines[1].contains('['));
+            }
+
+            #[test]
+            fn what_a_subscription_told_fires_no_later_wait() {
+                let (mut core, id) = subscribed(agent(), None);
+                see(&mut core, vec![gate("d3", "approve", 10)], 1_000);
+                assert_eq!(typed(&stop(&mut core, id, 2_000)).len(), 1);
+                arm(&mut core, id, "D1", None, 3_000);
+                see(&mut core, vec![gate("d3", "approve", 10)], 4_000);
+                assert_eq!(fired_line(&core, "D1"), None);
+                assert!(wait_of(&core, "D1").told.is_empty());
+                see(
+                    &mut core,
+                    vec![gate("d3", "approve", 10), gate("d4", "approve", 20)],
+                    5_000,
+                );
+                assert_eq!(wait_of(&core, "D1").fired.unwrap().mark, "d4");
+            }
+
+            #[test]
+            fn what_a_wait_told_is_filed_as_told() {
+                for old_build in [false, true] {
+                    let (mut core, id) = core_with(agent(), true);
+                    call_ok(&mut core, id, "q", question("Merge?"), 3);
+                    see(&mut core, vec![], 4);
+                    arm(&mut core, id, "D1", None, 5);
+                    see(&mut core, vec![gate("d3", "approve", 10)], 1_000);
+                    assert_eq!(typed(&stop(&mut core, id, 2_000)).len(), 1);
+                    if old_build {
+                        let mut s = store(&core);
+                        assert_eq!(s.told.len(), 1);
+                        s.told.clear();
+                        core.install_items("ops", s);
+                    } else {
+                        // The wait itself is gone; what it told is kept.
+                        let done = ItemCall::Wait {
+                            key: "D1".into(),
+                            due: Some("2030-01-01T00:00:00Z".into()),
+                            event: None,
+                            next: NEXT.into(),
+                            authorized: false,
+                            note: None,
+                            ticket: None,
+                            host: None,
+                            what: None,
+                        };
+                        call_ok(&mut core, id, "due", done, 2_500);
+                    }
+                    call_ok(&mut core, id, "sub", subscribe(None, None), 3_000);
+                    assert!(notice(&core, "d3").unwrap().sent.is_some());
+                    assert!(owed(&core).is_empty());
+                }
+            }
+
+            #[test]
+            fn a_wait_closed_or_replaced_before_its_line_was_told() {
+                let (mut core, id) = both(true);
+                see(&mut core, vec![gate("d3", "approve", 10)], 1_000);
+                let done = ItemCall::Done {
+                    key: "D1".into(),
+                    note: None,
+                };
+                call_ok(&mut core, id, "done", done, 1_100);
+                let lines = owed(&core);
+                assert_eq!(lines.len(), 1);
+                assert!(lines[0].starts_with(&format!("{EVENT_PREFIX}: decision d3")));
+
+                let (mut core, id) = both(true);
+                see(&mut core, vec![gate("d3", "approve", 10)], 1_000);
+                let reply = arm(&mut core, id, "D1", None, 1_100);
+                assert!(reply.contains("never told") && reply.contains("[decision d3"));
+                assert!(owed(&core).is_empty(), "the reply told it");
+                assert_eq!(store(&core).told.len(), 1);
+                see(&mut core, vec![gate("d3", "approve", 10)], 2_000);
+                assert!(owed(&core).is_empty());
+            }
+
+            #[test]
+            fn a_subscribe_judges_a_wait_not_fired_yet_with_it() {
+                let (mut core, id) = core_with(agent(), true);
+                call_ok(&mut core, id, "q", question("Merge?"), 3);
+                see(&mut core, vec![gate("d3", "approve", 10)], 4);
+                arm(&mut core, id, "D1", None, 5);
+                call_ok(&mut core, id, "sub", subscribe(None, None), 6);
+                let fired: Fired = wait_of(&core, "D1").fired.expect("fired with it");
+                assert_eq!(fired.mark, "d3");
+                assert_eq!(owed(&core).len(), 1);
+            }
+
+            #[test]
+            fn codex_gets_the_list_only() {
+                let (mut core, id) = subscribed(codex(), None);
+                core.session_mut(id).unwrap().activity = Activity::Idle;
+                let effects = see(&mut core, vec![gate("d1", "approve", 10)], 1_000);
+                assert!(typed(&effects).is_empty() && offers(&effects).is_empty());
+                assert!(typed(&listed(&mut core, id, 2_000)).is_empty());
+                let text = list(&core, id);
+                assert!(text.ends_with("(not typed into a Codex session)"), "{text}");
+            }
+
+            #[test]
+            fn a_subscribe_is_refused_with_nothing_changed() {
+                let (mut core, id) = core_with(agent(), true);
+                let none = store(&core);
+                let refused = |core: &mut AppCore, call: ItemCall, why: &str, at: u64| {
+                    let reply = call_ok(core, id, &format!("r{at}"), call, at);
+                    assert!(reply.starts_with("refused"), "{reply}");
+                    assert!(reply.contains(why), "{why}: {reply}");
+                    assert!(!reply.contains("no wait was armed"), "{reply}");
+                    assert_eq!(store(core), none);
+                };
+                refused(
+                    &mut core,
+                    subscribe(None, None),
+                    "runner is not answering",
+                    10,
+                );
+                see(&mut core, vec![], 20);
+                let other = ItemCall::Subscribe {
+                    project: "Meadow".into(),
+                    host: None,
+                    decisions: None,
+                };
+                refused(
+                    &mut core,
+                    other,
+                    "has no project Meadow; its projects are Orchard",
+                    21,
+                );
+                refused(
+                    &mut core,
+                    subscribe(Some("mine"), None),
+                    "takes owner or all",
+                    22,
+                );
+                refused(
+                    &mut core,
+                    subscribe(None, Some("studio")),
+                    "paired hosts",
+                    23,
+                );
+                refused(&mut core, unsubscribe(), "not subscribed to ORCHARD", 24);
+                core.seed_status(None, None, true);
+                refused(&mut core, subscribe(None, None), "owns the store", 25);
+            }
+
+            #[test]
+            fn a_silent_runner_is_told_of_with_only_a_subscription() {
+                let (mut core, _) = subscribed(agent(), None);
+                poll(&mut core, None, 1_000);
+                poll(&mut core, None, 40_000);
+                assert!(core.notices().iter().any(|n| n.text == RUNNER_SILENT));
+            }
+        }
+
         /// Waits on a ticket that runs on a paired host.
         mod paired {
             use super::*;
             use crate::core::paired_hosts::{HOST_DOWN_CHIP, HOST_RUNNER_DOWN_CHIP, HostsThen};
-            use crate::ports::paired_hosts::{Broken, HostReport, HostTicket, PairedHost};
+            use crate::ports::paired_hosts::{
+                Broken, HostListing, HostReport, HostTicket, PairedHost,
+            };
             use crate::ports::remote::Scope;
             use uuid::Uuid;
 
@@ -22837,7 +23417,7 @@ mod items {
             #[test]
             fn settings_says_connected_only_of_a_followed_host() {
                 let standing = |core: &AppCore| core.paired_host_standing(&studio());
-                let idle = "idle: no wait is armed on it";
+                let idle = "idle: no wait is armed on it and no agent subscribes to it";
                 let (mut core, _) = paired_core(vec![studio()]);
                 read(&mut core, None, true, 1_000);
                 assert_eq!(standing(&core), idle, "a one-shot read holds nothing");
@@ -23157,6 +23737,251 @@ mod items {
                 assert!(wait_of(&core, "D1").fired.is_none());
             }
 
+            /// A read of `studio` for a subscription to Orchard, whose
+            /// supervisor may answer nothing, with `t1` asking
+            /// `decisions`.
+            fn orchard_read(decisions: Vec<DecisionView>, connected: bool) -> HostReport {
+                use crate::core::tickets::{
+                    TicketDetail, TicketFile, TicketListing, TicketProject, TicketSummary,
+                };
+                let view = super::decisions::asks(decisions);
+                let summary = TicketSummary {
+                    id: "t1".into(),
+                    project: "Orchard".into(),
+                    state: "active".into(),
+                    stages: view.stages.clone(),
+                    decisions: view.decisions.iter().map(Into::into).collect(),
+                    ..TicketSummary::default()
+                };
+                let mut attempt = crate::core::tickets::TicketAttempt::from(&view.attempts[0]);
+                attempt.files = vec![TicketFile {
+                    key: "1a2b".into(),
+                    stage: "plan".into(),
+                    name: "plan".into(),
+                    kind: "artifact".into(),
+                    ..TicketFile::default()
+                }];
+                HostReport::Listing(Box::new(HostListing {
+                    listing: TicketListing {
+                        connected,
+                        projects: vec![TicketProject {
+                            name: "Orchard".into(),
+                            decides: Some(vec![]),
+                            ..TicketProject::default()
+                        }],
+                        tickets: vec![summary.clone()],
+                        ..TicketListing::default()
+                    },
+                    projects: vec!["Orchard".into()],
+                    reads: vec![(
+                        "t1".into(),
+                        HostTicket {
+                            connected,
+                            view: Some(Box::new(view)),
+                        },
+                    )],
+                    details: vec![TicketDetail {
+                        summary,
+                        attempts: vec![attempt],
+                        ..TicketDetail::default()
+                    }],
+                    ..HostListing::default()
+                }))
+            }
+
+            fn d3() -> Vec<DecisionView> {
+                vec![super::decisions::gate("d3", "approve", 10)]
+            }
+
+            /// One subscribe on `studio`: the reply and whether it asked
+            /// for a read.
+            fn try_subscribe(core: &mut AppCore, id: RecordId, at: u64) -> (String, bool) {
+                let op = format!("sub-{at}");
+                let call = super::decisions::subscribe(None, Some("Studio"));
+                let effects = control(core, id, &op, call, at);
+                let asked = effects.iter().any(
+                    |e| matches!(e, Effect::ReadHostProjects { projects, .. } if projects == &["orchard"]),
+                );
+                settle(core, effects, at);
+                let outcome = core.take_control_outcome(&op).expect("outcome");
+                let text = outcome
+                    .text
+                    .unwrap_or_else(|| format!("refused: {}", outcome.error.unwrap_or_default()));
+                (text, asked)
+            }
+
+            fn subscribed_remote() -> (AppCore, RecordId) {
+                let (mut core, id) = paired_core(vec![studio()]);
+                let (reply, asked) = try_subscribe(&mut core, id, 10);
+                assert!(
+                    asked && reply.contains(switchboard_control::ARM_STILL_READING),
+                    "{reply}"
+                );
+                let (_, asked) = try_subscribe(&mut core, id, 20);
+                assert!(!asked, "one read at a time");
+                report(&mut core, orchard_read(vec![], true), 1_000);
+                let (reply, _) = try_subscribe(&mut core, id, 1_100);
+                assert!(
+                    reply.starts_with("subscribed to Orchard on studio (owner)"),
+                    "{reply}"
+                );
+                (core, id)
+            }
+
+            #[test]
+            fn a_paired_projects_decision_arrives_with_its_key_and_is_followed() {
+                let (mut core, id) = subscribed_remote();
+                let watch = &core.host_follows()[0];
+                assert_eq!(watch.projects, ["Orchard"]);
+                assert!(watch.tickets.is_empty() && !watch.listing);
+                // A read whose runner is away judges nothing.
+                report(&mut core, orchard_read(d3(), false), 2_000);
+                assert!(store(&core).notices.is_empty());
+                report(&mut core, orchard_read(d3(), true), 3_000);
+                let lines = typed(&stop(&mut core, id, 4_000));
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(
+                    lines[0].contains("decision d3 (approve) of ticket t1 on studio, project Orchard, waits for the owner")
+                        && lines[0].contains("Read: plan of stage plan (file key 1a2b)."),
+                    "{lines:?}"
+                );
+                assert_eq!(
+                    core.subscriptions_text(id).unwrap(),
+                    "subscriptions:\nOrchard on studio (owner): 1 pending\n  d3 on ticket t1: Approve d3? (told)"
+                );
+            }
+
+            #[test]
+            fn a_wait_and_a_subscription_on_a_paired_host_are_one_save_and_one_line() {
+                let (mut core, id) = subscribed_remote();
+                report(&mut core, orchard_read(vec![], true), 2_000);
+                let (reply, _) = try_arm(&mut core, id, None, 2_100);
+                if !reply.starts_with("D1 waiting") {
+                    read(&mut core, Some(ticket("t1", "active", 0)), true, 2_200);
+                    try_arm(&mut core, id, None, 2_300);
+                }
+                let effects = core.dispatch(
+                    AppAction::HostReported {
+                        server_id: STUDIO,
+                        report: orchard_read(d3(), true),
+                    },
+                    Clock::at(3_000),
+                );
+                let saves = effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::SaveItems { .. }))
+                    .count();
+                assert_eq!(saves, 1);
+                settle(&mut core, effects, 3_000);
+                let lines = typed(&stop(&mut core, id, 4_000));
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].contains(&format!("Then: {NEXT} [decision d3")));
+            }
+
+            #[test]
+            fn a_removed_pairing_keeps_the_subscription_and_pairing_again_resumes_it() {
+                let (mut core, id) = subscribed_remote();
+                report(&mut core, orchard_read(d3(), true), 2_000);
+                assert_eq!(typed(&stop(&mut core, id, 3_000)).len(), 1);
+                let effects = core.dispatch(AppAction::RemoveHostPairing(STUDIO), Clock::at(4_000));
+                settle(&mut core, effects, 4_000);
+                let effects = core.dispatch(
+                    AppAction::PairedHostsSaved {
+                        hosts: vec![],
+                        result: Ok(()),
+                        then: HostsThen::Nothing,
+                    },
+                    Clock::at(4_100),
+                );
+                settle(&mut core, effects, 4_100);
+                assert!(core.host_follows().is_empty());
+                let text = core.subscriptions_text(id).unwrap();
+                assert!(
+                    text.contains("1 pending (the pairing was removed"),
+                    "{text}"
+                );
+                core.dispatch(
+                    AppAction::PairedHostsLoaded(Ok(vec![studio()])),
+                    Clock::at(5_000),
+                );
+                assert_eq!(core.host_follows()[0].projects, ["Orchard"]);
+                report(&mut core, orchard_read(d3(), true), 6_000);
+                assert!(crate::core::owed::owed_lines(&store(&core)).is_empty());
+
+                // Gone again, it is ended by the id that is stored.
+                core.dispatch(AppAction::PairedHostsLoaded(Ok(vec![])), Clock::at(7_000));
+                let call = ItemCall::Unsubscribe {
+                    project: "Orchard".into(),
+                    host: Some(STUDIO.to_string()),
+                };
+                call_ok(&mut core, id, "un", call, 8_000);
+                assert_eq!(core.subscriptions_text(id), None);
+            }
+
+            #[test]
+            fn a_subscribe_on_a_paired_host_says_why_it_is_refused() {
+                let (mut core, id) = paired_core(vec![studio()]);
+                report(&mut core, orchard_read(vec![], false), 1_000);
+                let (reply, asked) = try_subscribe(&mut core, id, 1_100);
+                assert!(
+                    reply.contains(
+                        "studio's Dispatch runner is not answering; nothing was subscribed"
+                    ),
+                    "{reply}"
+                );
+                assert!(asked, "the next call may find it back");
+                let HostReport::Listing(mut old) = orchard_read(vec![], true) else {
+                    unreachable!()
+                };
+                old.listing.projects[0].decides = None;
+                report(&mut core, HostReport::Listing(old.clone()), 2_000);
+                let (reply, _) = try_subscribe(&mut core, id, 2_100);
+                assert!(
+                    reply.contains("studio's Dispatch does not say which decisions")
+                        && reply.contains("--decisions all"),
+                    "{reply}"
+                );
+                old.listing.projects[0].name = "Meadow".into();
+                report(&mut core, HostReport::Listing(old), 3_000);
+                let (reply, _) = try_subscribe(&mut core, id, 3_100);
+                assert!(
+                    reply.contains("studio has no project orchard; its projects are Meadow"),
+                    "{reply}"
+                );
+                report(&mut core, HostReport::Silent("no route".into()), 4_000);
+                let (reply, _) = try_subscribe(&mut core, id, 4_100);
+                assert!(
+                    reply.contains("studio is not answering (no route)"),
+                    "{reply}"
+                );
+                let old = HostReport::Reached {
+                    name: "studio".into(),
+                    tickets: false,
+                };
+                report(&mut core, old, 5_000);
+                let (reply, _) = try_subscribe(&mut core, id, 5_100);
+                assert!(reply.contains("too old to serve tickets"), "{reply}");
+                assert!(store(&core).subscriptions.is_empty());
+            }
+
+            #[test]
+            fn a_silent_host_is_told_of_with_only_a_subscription() {
+                let (mut core, _) = subscribed_remote();
+                report(&mut core, HostReport::Silent("timed out".into()), 20_000);
+                tick(&mut core, 620_001);
+                assert!(
+                    core.notices()
+                        .iter()
+                        .any(|n| n.text.contains("studio has not answered for 10 minutes"))
+                );
+                assert_eq!(
+                    core.wait_host_chip(&STUDIO.to_string()),
+                    Some(HOST_DOWN_CHIP)
+                );
+                report(&mut core, orchard_read(vec![], true), 630_000);
+                assert_eq!(core.wait_host_chip(&STUDIO.to_string()), None);
+            }
+
             /// The paired project's tickets, for a pane.
             fn studio_tickets() -> crate::core::TicketsSource {
                 crate::core::TicketsSource {
@@ -23186,7 +24011,7 @@ mod items {
 
             fn listing(ids: &[&str], connected: bool) -> HostReport {
                 use crate::core::tickets::{TicketListing, TicketSummary};
-                HostReport::Listing(Box::new(TicketListing {
+                HostReport::Listing(Box::new(HostListing::for_panes(TicketListing {
                     connected,
                     tickets: ids
                         .iter()
@@ -23199,7 +24024,7 @@ mod items {
                         })
                         .collect(),
                     ..TicketListing::default()
-                }))
+                })))
             }
 
             #[test]
@@ -23210,6 +24035,7 @@ mod items {
                         tickets: tickets.iter().map(|t| (*t).to_owned()).collect(),
                         listing,
                         details: details.iter().map(|t| (*t).to_owned()).collect(),
+                        projects: Vec::new(),
                     }
                 };
                 let (mut core, id) = paired_core(vec![studio()]);

@@ -19,13 +19,15 @@ use serde::{Deserialize, Serialize};
 use switchboard_control as wire;
 
 use super::action::{AppAction, AppCore, Clock, Effect, HOST_RESTARTING, Out};
+use super::decision_subs::{decision_fire, tell};
 use super::model::{Activity, AgentKind, RecordId, SessionKind};
+use super::owed::owed_fire;
 use super::ticket_waits::unsent_line;
 use super::tickets::bytes;
 
 /// Schema of an items file. A reader takes older versions; the adapter
 /// refuses to write over a newer one.
-pub const ITEMS_SCHEMA_VERSION: u32 = 4;
+pub const ITEMS_SCHEMA_VERSION: u32 = 5;
 
 /// The data directory's folder that holds the items files.
 pub const ITEMS_DIR: &str = "standing-items";
@@ -350,6 +352,94 @@ pub struct ItemStore {
     pub next: u32,
     #[serde(default)]
     pub items: Vec<Item>,
+    /// The projects whose waiting decisions the agent is told of.
+    #[serde(default)]
+    pub subscriptions: Vec<Subscription>,
+    /// Every decision a subscription found. One is never removed, only
+    /// marked `over`, so nothing can tell the agent of it twice.
+    #[serde(default)]
+    pub notices: Vec<DecisionNotice>,
+    /// The decisions a ticket wait's line told the agent of.
+    #[serde(default)]
+    pub told: Vec<ToldDecision>,
+}
+
+/// Which decisions of a project a subscription is told of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionsFilter {
+    /// Those the project's supervisor may not answer.
+    #[default]
+    Owner,
+    /// Every pending one.
+    All,
+}
+
+impl DecisionsFilter {
+    /// The word `--decisions` takes and `list` shows.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::All => "all",
+        }
+    }
+
+    /// The filter `word` names, if any.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Owner, Self::All]
+            .into_iter()
+            .find(|f| f.word() == word.trim().to_ascii_lowercase())
+    }
+}
+
+/// A Dispatch project whose waiting decisions reach the agent
+/// (`core::decision_subs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    /// The project as its runner lists it.
+    pub project: String,
+    /// Where it runs, as [`TicketWait::host`] says it.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub decisions: DecisionsFilter,
+}
+
+/// One decision a subscription found. Host, ticket and decision are its
+/// key: decision ids count up per ticket and are never used again. Its
+/// line is owed while it is neither `sent` nor `over`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionNotice {
+    #[serde(default)]
+    pub host: Option<String>,
+    pub project: String,
+    pub ticket: String,
+    pub decision: String,
+    /// The question's first line, or the decision's name without one.
+    #[serde(default)]
+    pub asks: String,
+    /// When the decision was made, so those found late go oldest first.
+    pub at: SystemTime,
+    /// The line for the agent; empty while `over`.
+    #[serde(default)]
+    pub line: String,
+    #[serde(default)]
+    pub sent: Option<SystemTime>,
+    /// The decision no longer waits, or no subscription wants it.
+    #[serde(default)]
+    pub over: bool,
+}
+
+/// A decision told by a ticket wait's line, which a subscription, made
+/// before or after it, does not tell again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldDecision {
+    #[serde(default)]
+    pub host: Option<String>,
+    pub ticket: String,
+    pub decision: String,
 }
 
 impl Default for ItemStore {
@@ -358,6 +448,9 @@ impl Default for ItemStore {
             schema_version: ITEMS_SCHEMA_VERSION,
             next: 1,
             items: Vec::new(),
+            subscriptions: Vec::new(),
+            notices: Vec::new(),
+            told: Vec::new(),
         }
     }
 }
@@ -778,6 +871,9 @@ pub fn apply_armed(
             let item = next.item_mut(&key)?;
             item.note(now, HistoryKind::Note, text);
             format!("{} noted", item.key)
+        }
+        wire::ItemCall::Subscribe { .. } | wire::ItemCall::Unsubscribe { .. } => {
+            return Err("a subscription is made only through Switchboard".into());
         }
     };
     Ok((next, reply))
@@ -2726,6 +2822,22 @@ impl AppCore {
         let Some(op) = self.quiet_op.clone() else {
             return;
         };
+        if let Some(result) = self.subscription_call(id, store, &call, now) {
+            match result {
+                Ok((store, text)) => out.push(Effect::SaveItems {
+                    agent,
+                    store,
+                    then: ItemsThen::Reply { op, text },
+                }),
+                Err((e, read)) => {
+                    self.error(e);
+                    if let Some((host, project)) = read {
+                        self.start_project_read(host, project, out);
+                    }
+                }
+            }
+            return;
+        }
         let armed = match self.arm_ticket_wait(id, store, &call, now) {
             Ok(armed) => armed,
             Err((e, read)) => {
@@ -2742,17 +2854,35 @@ impl AppCore {
                 .map(|line| format!("; it replaces a fired line you were never told: {line}")),
             _ => None,
         };
+        // The reply below hands that line over.
+        let quoted = match &call {
+            wire::ItemCall::Wait { key, .. } => store
+                .item(key)
+                .filter(|i| owed_fire(i).is_some())
+                .and_then(decision_fire)
+                .map(|(host, ticket, decision)| ToldDecision {
+                    host: host.map(str::to_owned),
+                    ticket: ticket.to_owned(),
+                    decision: decision.to_owned(),
+                }),
+            _ => None,
+        };
         match apply_armed(store, call, now.wall, armed) {
-            Ok((next, text)) => out.push(Effect::SaveItems {
-                agent,
-                store: next,
-                then: ItemsThen::Reply {
-                    op,
-                    text: text
-                        + said.as_deref().unwrap_or_default()
-                        + replaced.as_deref().unwrap_or_default(),
-                },
-            }),
+            Ok((mut next, text)) => {
+                if let Some(told) = quoted {
+                    tell(&mut next, told, now.wall);
+                }
+                out.push(Effect::SaveItems {
+                    agent,
+                    store: next,
+                    then: ItemsThen::Reply {
+                        op,
+                        text: text
+                            + said.as_deref().unwrap_or_default()
+                            + replaced.as_deref().unwrap_or_default(),
+                    },
+                });
+            }
             Err(e) => self.error(e),
         }
     }

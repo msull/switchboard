@@ -232,6 +232,49 @@ mod tests {
     }
 
     #[test]
+    fn a_version_4_file_reads_with_no_subscriptions_and_they_round_trip() {
+        use crate::core::items::{DecisionNotice, DecisionsFilter, Subscription, ToldDecision};
+        let dir = tempfile::tempdir().unwrap();
+        let files = ItemFiles::new(dir.path());
+        let root = dir.path().join("standing-items");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("ops.json"),
+            r#"{"schema_version":4,"next":2,"items":[]}"#,
+        )
+        .unwrap();
+        let mut read = files.load("ops").unwrap().unwrap();
+        assert!(read.subscriptions.is_empty() && read.notices.is_empty() && read.told.is_empty());
+        read.subscriptions.push(Subscription {
+            project: "Orchard".into(),
+            host: Some("studio-id".into()),
+            decisions: DecisionsFilter::All,
+        });
+        read.notices.push(DecisionNotice {
+            host: None,
+            project: "Orchard".into(),
+            ticket: "8a0dd2c1".into(),
+            decision: "d3".into(),
+            asks: "Approve the plan?".into(),
+            at: UNIX_EPOCH + Duration::from_millis(1_234),
+            line: "a line".into(),
+            sent: Some(UNIX_EPOCH + Duration::from_secs(9)),
+            over: true,
+        });
+        read.told.push(ToldDecision {
+            host: None,
+            ticket: "8a0dd2c1".into(),
+            decision: "d2".into(),
+        });
+        files.save("ops", &read).unwrap();
+        read.schema_version = ITEMS_SCHEMA_VERSION;
+        assert_eq!(files.load("ops").unwrap(), Some(read));
+        // As written by hand, a subscription is to the owner's.
+        let bare: Subscription = serde_json::from_str(r#"{"project":"Orchard"}"#).unwrap();
+        assert_eq!(bare.decisions, DecisionsFilter::Owner);
+    }
+
+    #[test]
     fn an_unreadable_file_falls_back_to_its_backup() {
         let dir = tempfile::tempdir().unwrap();
         let files = ItemFiles::new(dir.path());

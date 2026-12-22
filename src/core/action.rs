@@ -1181,6 +1181,12 @@ pub enum Effect {
     },
     /// Follow exactly these hosts and tickets.
     FollowHosts(Vec<HostWatch>),
+    /// Read these projects of a paired host once, for a subscription
+    /// (reports `HostReported`).
+    ReadHostProjects {
+        host: PairedHost,
+        projects: Vec<String>,
+    },
     /// Read a paired host's ticket listing once (reports `HostReported`).
     ListHostTickets(PairedHost),
     /// Read a file of a ticket on a paired host (reports

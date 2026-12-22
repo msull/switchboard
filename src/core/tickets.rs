@@ -481,6 +481,11 @@ pub struct TicketProject {
     pub waiting_on_me: u32,
     pub queue: Vec<String>,
     pub supervisor_session: Option<String>,
+    /// The decisions, by name, the project's supervisor may answer:
+    /// empty with no supervisor, and left out when the runner does not
+    /// say, which a reader takes as unknown and never as empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decides: Option<Vec<String>>,
 }
 
 /// Every ticket in the last status, in an order that does not follow
@@ -506,6 +511,16 @@ fn is_zero(n: &usize) -> bool {
 }
 
 impl TicketListing {
+    /// The project called `name`, by its exact name before any other
+    /// case of it.
+    pub(super) fn project(&self, name: &str) -> Option<&TicketProject> {
+        self.projects.iter().find(|p| p.name == name).or_else(|| {
+            self.projects
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+        })
+    }
+
     /// Leave out closed tickets, the one untouched longest first, until
     /// the list serializes within `budget` bytes, and count them in
     /// `dropped`. A host keeps every ticket it ever closed, so without
@@ -780,7 +795,7 @@ impl AppCore {
     }
 }
 
-fn ticket_project(p: &ProjectView) -> TicketProject {
+pub(super) fn ticket_project(p: &ProjectView) -> TicketProject {
     TicketProject {
         name: p.name.clone(),
         slots: p.slots,
@@ -789,5 +804,9 @@ fn ticket_project(p: &ProjectView) -> TicketProject {
         waiting_on_me: p.waiting_on_me,
         queue: p.queue.clone(),
         supervisor_session: p.supervisor.as_ref().and_then(|s| s.session.clone()),
+        decides: match &p.supervisor {
+            None => Some(Vec::new()),
+            Some(s) => s.decides.clone(),
+        },
     }
 }

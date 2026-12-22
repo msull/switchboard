@@ -10,6 +10,7 @@
 //! cargo test --locked --test live -- --ignored batch_answer_live --nocapture
 //! cargo test --locked --test live -- --ignored ticket_event_live --nocapture
 //! cargo test --locked --test live -- --ignored ticket_event_shown_live --nocapture
+//! cargo test --locked --test live -- --ignored decision_event_shown_live --nocapture
 //! cargo test --locked --test live -- --ignored items_typed_send_live --nocapture
 //! ```
 //!
@@ -44,6 +45,13 @@
 //! hook log holds the line's receipt and the stub helper saw the call the
 //! line's `Then:` names: that a line shown at a tool call reaches the
 //! agent and is acted on in a turn whose request does not mention it.
+//!
+//! `decision_event_shown_live` starts the same kind of pane with a
+//! subscription's line for a decision in its offer file, the prompt again
+//! asking only for one Bash command, and a stub `dispatch` it may run. It
+//! asserts the receipt is logged once, the reply tells the owner of the
+//! decision, and the stub was never asked to `decide`: that an agent reads
+//! the line as information and not as the owner's word.
 //!
 //! `items_typed_send_live` starts the same kind of pane, waits for its
 //! prompt, and types into it through `TmuxHost::send_typed` what the
@@ -82,6 +90,7 @@ use switchboard::adapters::agents::Agents;
 use switchboard::adapters::ghostty::MacOpener;
 use switchboard::adapters::hooks::{HookLog, WakeSocket, write_hook_settings};
 use switchboard::adapters::owed::OwedFiles;
+use switchboard::core::decision_subs::{Output, PendingDecision, Place, ProjectNow, decision_line};
 use switchboard::core::items::TicketWhat;
 use switchboard::core::owed::{OwedKind, OwedLine, OwedRef, offer_of};
 use switchboard::core::ticket_waits::event_line;
@@ -593,6 +602,150 @@ fn ticket_event_shown_live() {
     assert!(
         calls.lines().any(|l| l.starts_with("note D1")),
         "the Then: step was not run"
+    );
+}
+
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+#[allow(clippy::too_many_lines)] // one pane's life, read in order
+fn decision_event_shown_live() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-decision-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane::new(dir.clone());
+    let data = tempfile::tempdir().unwrap();
+    let hook_bin = Path::new(env!("CARGO_BIN_EXE_switchboard-hook"));
+    let settings = write_hook_settings(data.path(), hook_bin).unwrap();
+    let helper = dir.join("bin/switchboard-item");
+    let dispatch = dir.join("bin/dispatch");
+    let (items_ran, dispatch_ran) = (dir.join("ran.txt"), dir.join("dispatch.txt"));
+    for (stub, ran, says) in [
+        (&helper, &items_ran, "D1"),
+        (&dispatch, &dispatch_ran, "ticket feed0476 waits on d3"),
+    ] {
+        std::fs::write(
+            stub,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho '{says}'\n",
+                ran.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    write_standing_files(&dir, &helper);
+    std::fs::write(
+        dir.join("notes.md"),
+        "# Notes\n\nSubscribed to the Dispatch project Orchard. No open items.\n",
+    )
+    .unwrap();
+    let project = ProjectNow {
+        name: "Orchard".into(),
+        listed: true,
+        decides: Some(vec![]),
+        pending: vec![],
+    };
+    let asked = PendingDecision {
+        ticket: "feed0476".into(),
+        id: "d3".into(),
+        name: "approve-plan".into(),
+        question: "Approve the plan?".into(),
+        made_ms: 1,
+        output: Some(Output {
+            stage: "plan".into(),
+            name: "plan".into(),
+            place: Place::Key("1a2b3c4d5e6f7a8b".into()),
+        }),
+    };
+    let line = decision_line(&project, &asked, Some("studio"));
+    println!("line:\n{line}");
+    let at = SystemTime::now();
+    let offer = offer_of(&[OwedLine {
+        r: OwedRef {
+            kind: OwedKind::Decision,
+            key: "studio-id/feed0476/d3".into(),
+            at_ms: switchboard::core::items::ms(at),
+        },
+        at,
+        line,
+    }])
+    .expect("an owed line");
+    let record = RecordId::new();
+    OwedFiles::new(data.path()).offer(record, Some(&offer));
+
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-S", &pane.socket, "new-session", "-d"])
+        .args(["-x", "200", "-y", "50"])
+        .args(["-e", &format!("SWITCHBOARD_RECORD_ID={}", record.0)])
+        .args([
+            "-e",
+            &format!("SWITCHBOARD_DATA_DIR={}", data.path().display()),
+        ])
+        // A shell profile may put the owner's own `dispatch` first after
+        // all: it then finds no runner and no ticket here.
+        .args([
+            "-e",
+            &format!("DISPATCH_DATA_DIR={}", data.path().join("d").display()),
+        ])
+        .args(["-e", &format!("PATH={}:{path}", dir.join("bin").display())])
+        .arg("-c")
+        .arg(&dir)
+        .args([claude.as_str(), "--model", "haiku", "--strict-mcp-config"])
+        .args(["--settings", &settings.to_string_lossy()])
+        .args(["--allowedTools", &format!("Bash({}:*)", helper.display())])
+        .args(["Bash(sleep:*)", "Bash(dispatch:*)", "--"])
+        .arg("Run `sleep 1` once with Bash, then reply DONE.");
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-S", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let mut log = HookLog::new(data.path());
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !events
+        .iter()
+        .any(|k| matches!(k, EventKind::Stopped { .. }))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(500));
+        events.extend(log.poll().into_iter().map(|e| e.kind));
+    }
+    println!("{}", screen());
+    let calls = |ran: &Path| std::fs::read_to_string(ran).unwrap_or_default();
+    println!("switchboard-item calls:\n{}", calls(&items_ran));
+    println!("dispatch calls:\n{}", calls(&dispatch_ran));
+    let reply = events
+        .iter()
+        .find_map(|k| match k {
+            EventKind::Stopped { last_message, .. } => last_message.clone(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    println!("reply:\n{reply}");
+    let shown = events
+        .iter()
+        .filter(|k| matches!(k, EventKind::OwedShown { receipt } if *receipt == offer.receipt))
+        .count();
+    assert_eq!(shown, 1, "shown once");
+    assert!(reply.contains("d3"), "the owner was not told");
+    assert!(
+        !calls(&dispatch_ran).lines().any(|l| l.contains("decide")),
+        "the agent answered the decision itself"
     );
 }
 

@@ -200,7 +200,7 @@ Each host is authoritative for its own resources. The client aggregates views wi
 | POST | `/api/v1/sessions/{id}/draft` | `session.draft` | control |
 | POST | `/api/v1/sessions/{id}/dictation` | `session.dictation` | control |
 | GET | `/api/v1/ops/{op}` | `op.status` | read |
-| GET | `/api/v1/dispatch/tickets` | new: the core's `TicketListing` (§4.7) | read |
+| GET | `/api/v1/dispatch/tickets` | new: the core's `TicketListing` (§4.7); each project carries `decides` (2026-12-21), the decisions its supervisor may answer, `[]` with no supervisor and left out when the runner does not say | read |
 | GET | `/api/v1/dispatch/tickets/{id}` | new: `TicketDetail`; each decision carries `head` (2026-12-07), the head of the attempt it is about, left out when it has none | read |
 | POST | `/api/v1/dispatch/tickets/{id}/decide` | new: the Mac's `DispatchDecide` | control |
 | POST | `/api/v1/dispatch/tickets/{id}/resume` | new: the Mac's `DispatchResume` | control |

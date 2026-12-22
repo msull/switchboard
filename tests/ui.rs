@@ -14294,7 +14294,7 @@ fn the_chooser_asks_a_paired_host_once_and_offers_its_projects() {
     use switchboard::adapters::fakes::FakeHostLink;
     use switchboard::core::tickets::{TicketListing, TicketProject, TicketSummary};
     use switchboard::core::{PaneContent, PaneSlot, TicketsSource};
-    use switchboard::ports::paired_hosts::{HostEvent, HostReport, PairedHost};
+    use switchboard::ports::paired_hosts::{HostEvent, HostListing, HostReport, PairedHost};
     let link = FakeHostLink::default();
     let services = Services {
         host_link: Box::new(link.clone()),
@@ -14337,7 +14337,7 @@ fn the_chooser_asks_a_paired_host_once_and_offers_its_projects() {
     };
     link.state().events.push(HostEvent::Report {
         server_id: studio,
-        report: HostReport::Listing(Box::new(listing)),
+        report: HostReport::Listing(Box::new(HostListing::for_panes(listing))),
     });
     harness.run_steps(3);
     click(&mut harness, "Tickets · Orchard");

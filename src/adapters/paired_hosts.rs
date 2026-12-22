@@ -12,7 +12,9 @@
 //! the bearer token, then a read of every watched ticket, and again on
 //! every `tickets` frame. A read pass is the ticket list first, since
 //! only the list says whether the host's runner answered, so a later
-//! 404 is a real absence; then the waits' tickets, then the tickets side
+//! 404 is a real absence; then the waits' tickets, and those of a
+//! subscribed project with a decision waiting, which go in one report with
+//! the list so both are judged together; then the tickets side
 //! panes show, those only when the list says they changed. A read a pane
 //! alone asked for never ends the link: refused, it is reported as the
 //! pane's and tried again after `PANE_RETRY`. The thread pings every
@@ -44,9 +46,9 @@ use crate::core::tickets::{TicketDetail, TicketListing};
 use crate::ports::dispatch::{DecisionView, TicketView};
 use crate::ports::evidence::FileBody;
 use crate::ports::paired_hosts::{
-    Broken, FoundHost, HostEvent, HostLink, HostReport, HostStore, HostTicket, HostWatch,
-    PAIRED_HOSTS_FILE, PAIRED_HOSTS_SCHEMA_VERSION, PairRequest, PairedHost, PairedHostsFile,
-    token_account,
+    Broken, FoundHost, HostEvent, HostLink, HostListing, HostReport, HostStore, HostTicket,
+    HostWatch, PAIRED_HOSTS_FILE, PAIRED_HOSTS_SCHEMA_VERSION, PairRequest, PairedHost,
+    PairedHostsFile, token_account,
 };
 use crate::ports::remote::Scope;
 use crate::ports::secrets::SecretStore;
@@ -273,6 +275,8 @@ pub fn view_of(detail: &serde_json::Value) -> TicketView {
                     id: text(&d["id"]).unwrap_or_default(),
                     stage: text(&d["stage"]).unwrap_or_default(),
                     name: text(&d["name"]).unwrap_or_default(),
+                    question: text(&d["question"]).unwrap_or_default(),
+                    made_ms: d["made_ms"].as_u64().unwrap_or_default(),
                     state: text(&d["state"]).unwrap_or_default(),
                     head: text(&d["head"]),
                     ..DecisionView::default()
@@ -304,6 +308,9 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(75);
 
 /// The longest wait between two tries to reach a host.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Why a host's ticket list could not be used.
+const UNREADABLE_LIST: &str = "it sent a ticket list this app cannot read";
 
 /// How long after a pane's read was refused the pass runs again.
 const PANE_RETRY: Duration = Duration::from_secs(30);
@@ -349,13 +356,31 @@ struct Watched {
     tickets: Vec<String>,
     listing: bool,
     details: Vec<String>,
+    projects: Vec<String>,
 }
 
 impl Watched {
+    /// The tickets a pass reads whatever the panes show: the waits', and
+    /// in `listing` those of a subscribed project with a decision waiting.
+    fn to_read(&self, listing: Option<&TicketListing>) -> Vec<String> {
+        let mut tickets = self.tickets.clone();
+        for t in listing.iter().flat_map(|l| &l.tickets) {
+            let mut projects = self.projects.iter();
+            if projects.any(|p| p.eq_ignore_ascii_case(&t.project))
+                && t.decisions.iter().any(|d| d.state == "pending")
+                && !tickets.contains(&t.id)
+            {
+                tickets.push(t.id.clone());
+            }
+        }
+        tickets
+    }
+
     /// Whether `next` reads anything this does not.
     fn lacks(&self, next: &Self) -> bool {
         next.tickets.iter().any(|t| !self.tickets.contains(t))
             || next.details.iter().any(|t| !self.details.contains(t))
+            || next.projects.iter().any(|p| !self.projects.contains(p))
             || (next.listing && !self.listing)
     }
 }
@@ -467,6 +492,21 @@ impl HostLink for HostThreads {
         });
     }
 
+    fn read_projects(&self, host: PairedHost, projects: Vec<String>) {
+        let reporter = self.reporter.clone();
+        let secrets = Arc::clone(&self.secrets);
+        std::thread::spawn(move || {
+            let server_id = host.server_id;
+            let watched = Watched {
+                projects,
+                ..Watched::default()
+            };
+            if let Err(report) = info_and_read(secrets.as_ref(), &host, &watched, &reporter) {
+                reporter.report(server_id, report);
+            }
+        });
+    }
+
     fn fetch(&self, host: PairedHost, ticket: String, key: String) {
         let reporter = self.reporter.clone();
         let secrets = Arc::clone(&self.secrets);
@@ -513,6 +553,7 @@ impl HostLink for HostThreads {
                 tickets: watch.tickets,
                 listing: watch.listing,
                 details: watch.details,
+                projects: watch.projects,
             };
             if let Some(f) = follows.get(&watch.host.server_id) {
                 let mut current = f.watched.lock().unwrap_or_else(PoisonError::into_inner);
@@ -698,10 +739,40 @@ impl Pinned<'_> {
         Ok(tickets)
     }
 
+    /// One ticket for a wait or a subscription: as a wait judges it, and
+    /// in full. `None` for an id no path can name, and for a refused read
+    /// no wait `needs`: a 401 aside, the list still says what a
+    /// subscription tells.
+    fn ticket(
+        &self,
+        ticket: &str,
+        connected: bool,
+        needs: bool,
+    ) -> Result<Option<(HostTicket, Option<TicketDetail>)>, HostReport> {
+        let Some(id) = segment(ticket) else {
+            return Ok(None);
+        };
+        let reply = self.get(&format!("/api/v1/dispatch/tickets/{id}"))?;
+        let (view, detail) = match reply.status {
+            200..=299 => (
+                Some(Box::new(view_of(reply.body()))),
+                TicketDetail::deserialize(reply.body()).ok(),
+            ),
+            404 => (None, None),
+            401 => return Err(refused(&reply)),
+            _ if needs => return Err(refused(&reply)),
+            _ => return Ok(None),
+        };
+        Ok(Some((HostTicket { connected, view }, detail)))
+    }
+
     /// The list, for whether the runner answers, then each ticket a wait
-    /// watches, then each a pane shows whose `updated_ms` in the list is
+    /// watches, with each of a subscribed project's that has a decision
+    /// waiting, then each a pane shows whose `updated_ms` in the list is
     /// not the one in `read`, where this connection's last reads are
-    /// kept. `true` when a pane's read was refused, to be tried again.
+    /// kept. With projects watched the list and the first of these go in
+    /// one report. `true` when a pane's read was refused, to be tried
+    /// again.
     fn read_pass(
         &self,
         watched: &Watched,
@@ -709,14 +780,15 @@ impl Pinned<'_> {
         reporter: &Reporter,
     ) -> Result<bool, HostReport> {
         read.retain(|id, _| watched.details.contains(id));
-        if watched.tickets.is_empty() && !watched.listing {
+        let subscribed = !watched.projects.is_empty();
+        if watched.tickets.is_empty() && !watched.listing && !subscribed {
             return Ok(false);
         }
         let server_id = self.host.server_id;
         let list = self.get("/api/v1/dispatch/tickets")?;
         if !list.ok() {
             let report = refused(&list);
-            if !watched.tickets.is_empty() {
+            if !watched.tickets.is_empty() || subscribed {
                 return Err(report);
             }
             return pane_refused(report, server_id, reporter);
@@ -724,45 +796,85 @@ impl Pinned<'_> {
         let connected = list.body()["connected"].as_bool().unwrap_or(false);
         let mut again = false;
         let mut updated: HashMap<String, u64> = HashMap::new();
-        if watched.listing {
+        // The list, held back while it still gathers what a subscription
+        // reads.
+        let mut gathering: Option<HostListing> = None;
+        let mut unreadable = false;
+        if watched.listing || subscribed {
             if let Ok(listing) = TicketListing::deserialize(list.body()) {
-                updated = listing
-                    .tickets
-                    .iter()
-                    .map(|t| (t.id.clone(), t.updated_ms))
-                    .collect();
-                reporter.report(server_id, HostReport::Listing(Box::new(listing)));
+                if watched.listing {
+                    updated = listing
+                        .tickets
+                        .iter()
+                        .map(|t| (t.id.clone(), t.updated_ms))
+                        .collect();
+                }
+                if subscribed {
+                    gathering = Some(HostListing {
+                        listing,
+                        for_panes: watched.listing,
+                        projects: watched.projects.clone(),
+                        ..HostListing::default()
+                    });
+                } else {
+                    let listing = HostListing::for_panes(listing);
+                    reporter.report(server_id, HostReport::Listing(Box::new(listing)));
+                }
             } else {
-                let why = "it sent a ticket list this app cannot read".to_owned();
-                reporter.report(server_id, HostReport::PaneFailed(why));
-                again = true;
+                unreadable = true;
+                if watched.listing {
+                    reporter.report(server_id, HostReport::PaneFailed(UNREADABLE_LIST.into()));
+                    again = true;
+                }
             }
         }
-        for ticket in &watched.tickets {
-            let Some(id) = segment(ticket) else {
+        // Without its runner the list is an old one, and nothing is
+        // judged from it.
+        let asked = gathering.as_ref().filter(|_| connected);
+        let tickets = watched.to_read(asked.map(|g| &g.listing));
+        let mut shown = Vec::new();
+        for ticket in tickets {
+            let needs = watched.tickets.contains(&ticket);
+            let Some((view, detail)) = self.ticket(&ticket, connected, needs)? else {
                 continue;
             };
-            let reply = self.get(&format!("/api/v1/dispatch/tickets/{id}"))?;
-            let view = match reply.status {
-                200..=299 => Some(Box::new(view_of(reply.body()))),
-                404 => None,
-                _ => return Err(refused(&reply)),
-            };
-            reporter.report(
-                server_id,
-                HostReport::Ticket {
-                    ticket: ticket.clone(),
-                    read: HostTicket { connected, view },
-                },
-            );
-            if reply.ok()
-                && watched.details.contains(ticket)
-                && let Ok(detail) = TicketDetail::deserialize(reply.body())
+            if let Some(detail) = &detail
+                && watched.details.contains(&ticket)
             {
                 read.insert(ticket.clone(), detail.summary.updated_ms);
-                reporter.report(server_id, HostReport::Detail(Box::new(detail)));
+                shown.push(detail.clone());
+            }
+            if let Some(gathering) = &mut gathering {
+                gathering.reads.push((ticket, view));
+                gathering.details.extend(detail);
+            } else {
+                reporter.report(server_id, HostReport::Ticket { ticket, read: view });
             }
         }
+        if let Some(gathered) = gathering {
+            reporter.report(server_id, HostReport::Listing(Box::new(gathered)));
+        }
+        for detail in shown {
+            reporter.report(server_id, HostReport::Detail(Box::new(detail)));
+        }
+        if unreadable && subscribed {
+            // Said after the waits' tickets, which were still read.
+            return Err(HostReport::Silent(UNREADABLE_LIST.into()));
+        }
+        Ok(self.pane_details(watched, &updated, read, reporter)? || again)
+    }
+
+    /// The tickets the panes show whose `updated` is not the one in
+    /// `read`. `true` when one was refused.
+    fn pane_details(
+        &self,
+        watched: &Watched,
+        updated: &HashMap<String, u64>,
+        read: &mut HashMap<String, u64>,
+        reporter: &Reporter,
+    ) -> Result<bool, HostReport> {
+        let server_id = self.host.server_id;
+        let mut again = false;
         for ticket in &watched.details {
             let Some(at) = updated.get(ticket) else {
                 continue;
@@ -1217,20 +1329,45 @@ mod tests {
         (addr, pin)
     }
 
-    /// A host whose events socket is never quiet: a session frame every
-    /// 50 ms, and one ticket to read.
-    fn busy(mut s: Served) {
-        use std::io::{Read as _, Write as _};
+    /// The head of the request on `s`, and its path.
+    fn request(s: &mut Served) -> Option<(String, String)> {
+        use std::io::Read as _;
         let mut head = Vec::new();
         let mut buf = [0u8; 1024];
         while !head.windows(4).any(|w| w == b"\r\n\r\n") {
             match s.read(&mut buf) {
                 Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
-                _ => return,
+                _ => return None,
             }
         }
         let head = String::from_utf8_lossy(&head).into_owned();
-        let path = head.split_whitespace().nth(1).unwrap_or_default();
+        let path = head
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        Some((head, path))
+    }
+
+    /// Answer `s` with `status` and the JSON `body`, and close it.
+    fn answer(mut s: Served, status: &str, body: &str) {
+        use std::io::Write as _;
+        let _ = write!(
+            s,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.conn.send_close_notify();
+        let _ = s.flush();
+    }
+
+    /// A host whose events socket is never quiet: a session frame every
+    /// 50 ms, and one ticket to read.
+    fn busy(mut s: Served) {
+        use std::io::Write as _;
+        let Some((head, path)) = request(&mut s) else {
+            return;
+        };
         if path == "/api/v1/events" {
             let key = head
                 .lines()
@@ -1255,18 +1392,12 @@ mod tests {
             }
             return;
         }
-        let body = match path {
+        let body = match path.as_str() {
             "/api/v1/info" => r#"{"body":{"server_name":"studio","capabilities":["tickets"]}}"#,
             "/api/v1/dispatch/tickets" => r#"{"body":{"connected":true}}"#,
             _ => r#"{"body":{"id":"t1"}}"#,
         };
-        let _ = write!(
-            s,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        s.conn.send_close_notify();
-        let _ = s.flush();
+        answer(s, "200 OK", body);
     }
 
     #[test]
@@ -1287,6 +1418,7 @@ mod tests {
             tickets: vec!["t1".into()],
             listing: false,
             details: Vec::new(),
+            projects: Vec::new(),
         }]);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !link.poll().iter().any(|e| {
@@ -1301,6 +1433,69 @@ mod tests {
             assert!(Instant::now() < deadline, "no read pass ran");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A host with two tickets of one project asking, that refuses to
+    /// show the first.
+    fn one_too_large(mut s: Served) {
+        let Some((_, path)) = request(&mut s) else {
+            return;
+        };
+        let (status, body) = match path.as_str() {
+            "/api/v1/dispatch/tickets" => (
+                "200 OK",
+                r#"{"body":{"connected":true,"tickets":[
+                    {"id":"t1","project":"Orchard","decisions":[{"id":"d1","state":"pending"}]},
+                    {"id":"t2","project":"Orchard","decisions":[{"id":"d2","state":"pending"}]}]}}"#,
+            ),
+            "/api/v1/dispatch/tickets/t1" => (
+                "500 Internal Server Error",
+                r#"{"error":{"code":"too_large","message":"over the body cap"}}"#,
+            ),
+            _ => ("200 OK", r#"{"body":{"id":"t2"}}"#),
+        };
+        answer(s, status, body);
+    }
+
+    #[test]
+    fn a_refused_ticket_ends_a_pass_only_when_a_wait_needs_it() {
+        let (addr, pin) = listener(one_too_large);
+        let secrets = FakeSecrets::default();
+        let mut h = host(Uuid::from_u128(5));
+        h.addresses = vec![addr];
+        secrets
+            .set(
+                &h.account(),
+                &format!(r#"{{"token":"t","spki_sha256":"{pin}"}}"#),
+            )
+            .unwrap();
+        let pinned = Pinned::open(&secrets, &h).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reporter = Reporter {
+            tx,
+            wake: Arc::new(|| {}),
+        };
+        let mut watched = Watched {
+            projects: vec!["Orchard".into()],
+            ..Watched::default()
+        };
+        pinned
+            .read_pass(&watched, &mut HashMap::new(), &reporter)
+            .unwrap();
+        let Ok(HostEvent::Report {
+            report: HostReport::Listing(read),
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(read.listing.tickets.len(), 2);
+        assert_eq!(read.reads.len(), 1);
+        assert_eq!(read.reads[0].0, "t2");
+
+        watched.tickets = vec!["t1".into()];
+        let ended = pinned.read_pass(&watched, &mut HashMap::new(), &reporter);
+        assert!(matches!(ended, Err(HostReport::Silent(_))), "{ended:?}");
     }
 
     #[test]

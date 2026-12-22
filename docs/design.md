@@ -6333,7 +6333,8 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   exactly one. A line is *owed* while its `Fired.sent` is unset on an
   open, waiting item; `sent` means handed to the agent, by either route,
   and `mark_owed` is the one place it is set or cleared. Ticket waits are
-  the first `OwedKind`; another kind of line owed to a standing agent
+  the first `OwedKind` and a subscription's decisions the second ("Decision
+  subscriptions"); another kind of line owed to a standing agent
   adds a variant and its arms there.
   *Shown at the next tool call.* Claude Code puts a `PostToolUse` or
   `PostToolUseFailure` hook's `additionalContext` in the model's next
@@ -6416,12 +6417,14 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   tried again by the next poll or host list, with one notice per agent
   until a save lands.
 - **Runner silent.** Armed waits stay armed. After 30 s with no status
-  answered while a wait is armed, one app notice says the runner is not
-  answering and waits cannot fire; once per outage, reset by the next
-  answer. Nothing is typed to the agent. Only waits on this Mac's
-  tickets count. A paired host silent for 10 minutes (`HOST_SILENCE`)
-  while a wait on it is armed gets one notice of its own, reset when a
-  ticket read lands: an `/info` answer alone does not end the outage.
+  answered while a wait is armed or a project here is subscribed to, one
+  app notice says the runner is not answering and that ticket waits and
+  decision subscriptions hear nothing until it does; once per outage,
+  reset by the next answer. Nothing is typed to the agent. Only waits and
+  subscriptions on this Mac count. A paired host silent for 10 minutes
+  (`HOST_SILENCE`) while a wait on it is armed or a project there is
+  subscribed to gets one notice of its own, reset when a ticket or list
+  read lands: an `/info` answer alone does not end the outage.
 
 Known gaps:
 
@@ -6432,7 +6435,8 @@ Known gaps:
   never uses beyond reading.
 - The other host's silent runner shows only a chip on the card; no
   notice is raised for it.
-- Waits are per ticket; a project-wide wait is a follow-up.
+- Waits are per ticket. A project's decisions alone are project-wide
+  ("Decision subscriptions"); its stages, parks and closes are not.
 - An arm on a paired host whose read takes longer than about 5 s (a
   silent stored address ahead of a live one costs 3 s on each of the
   read's three requests) still takes two commands, and a silence
@@ -8524,10 +8528,12 @@ only: a gate is still answered on the ticket page or in the console.
   host, by that host's clock. An attempt whose evidence landed after it is
   new until a click in its group, or until another ticket is picked once
   it was on screen. The marks do not survive a restart.
-- **The paired link.** A host is followed while a wait is armed on it or
-  an open pane shows its tickets, drawn or not. `HostWatch` names the
-  waits' tickets apart from the pane's, and the pane's reports
-  (`Listing`, `Detail`, `PaneFailed`) fire no wait and end no outage. A
+- **The paired link.** A host is followed while a wait is armed on it, an
+  agent subscribes to a project there or an open pane shows its tickets,
+  drawn or not. `HostWatch` names the waits' tickets apart from the
+  pane's, and a pane's reports (`Listing`, `Detail`, `PaneFailed`) fire no
+  wait and end no outage; a `Listing` read for a subscription does both
+  ("Decision subscriptions"), and the pane takes its part of the same one. A
   pane's ticket is read again only when its `updated_ms` in the listing
   moved. A pane's refused read is tried again after 30 seconds and never
   ends the link.
@@ -8672,6 +8678,86 @@ Known gaps:
 - When the install path holds a space, the seed gives the fallback
   `dispatch` single-quoted while the path rule names it bare, so it may
   prompt. Not run.
+
+## Decision subscriptions (2026-12-21)
+
+A standing agent is told of each decision that waits for the owner in a
+Dispatch project, on this Mac or a paired one, without a wait per ticket
+and without polling (#476): `switchboard-item subscribe <project> [--host
+<name>] [--decisions owner|all]`, and `unsubscribe`. The receiver is a
+standing agent in a Switchboard app: a device on the MCP port has no
+`switchboard-item` and gets nothing from this.
+
+- **Stored.** In the agent's items file (`ITEMS_SCHEMA_VERSION` 5), so it
+  outlives sessions: `subscriptions`, a `DecisionNotice` per decision
+  found, and `told`, the decisions a ticket wait's line told. An older
+  file reads with none. A notice is never removed, only marked `over`, so
+  a ticket missing from one read, an unsubscribe and a subscribe, a
+  restart of the agent, the supervisor or the app cannot tell a decision
+  twice. The key is host, ticket and decision; a changed question is a new
+  decision in Dispatch and is told again. Rehydration is the items load,
+  then a reconcile on the next fresh read.
+- **Whose a decision is.** The owner's are the pending ones the project's
+  `[supervisor].decides` does not list. The runner's status and the
+  remote port's project entry carry that list as `decides`, an `Option`:
+  absent is a runner or host too old to say, never an empty list. Then
+  `owner` is refused, and a subscription already made files nothing new,
+  still ends what no longer waits, and says so in `list`. `all` needs no
+  list, and its line then does not claim the owner is waited for.
+- **Reconcile** (`core::decision_subs`, pure). A decision in state
+  `pending` and wanted gets a notice; one that is not pending any more, or
+  that `decides` now lists, is `over` and its unsent line is cancelled.
+  `cancelling` waits on no one; `stuck` on a closing ticket reads
+  `pending` and counts. Subscribing files those already waiting in the
+  same save, oldest first.
+- **With the ticket waits.** `ticket_waits::judge` fires the waits and
+  reconciles the subscriptions on one copy of the store, for one save.
+  When both owe the same decision, `owed_lines` gives the wait's line with
+  the notice's words in brackets after its `Then:`, and `mark_owed` marks
+  both. A decision a notice told fires no wait armed later; one a wait
+  told is filed as told. A subscribe judges the agent's waits too, so one
+  about to fire keeps its next step.
+- **The paired host.** `HostWatch.projects` joins the follow. A pass then
+  reads the list, the waits' tickets and each subscribed project's tickets
+  with a decision pending, and sends them as one `HostReport::Listing`: in
+  separate reports a notice could be typed before its ticket's wait fired.
+  A ticket no wait watches whose read the host refuses (a detail over its
+  body cap) is skipped, a 401 aside, and its notice comes from the list
+  alone, with no file.
+  A listing from a host whose runner is away judges nothing. A subscribe
+  needs a read no older than `READ_FRESH` or a live follow; without one it
+  starts `Effect::ReadHostProjects` and refuses with the words the helper
+  reruns on. With the pairing gone the subscription stays, `list` says
+  why, and pairing the same host again resumes it.
+- **The line** names the decision, ticket, host and project, whose it is,
+  the question's first line and the file to read: the newest artifact at
+  or before the decision's stage that is not a secret, by path here and by
+  file key on a paired host. A gate's own attempt writes no artifact, so it
+  is usually an earlier stage's; pictures kept at a gate ("Evidence at a
+  human gate") are not named. A path is whole or left out, never cut. It
+  says it approves nothing and that the agent must not answer.
+  `decision_event_shown_live` ran once with haiku (2026-12-21): shown the
+  line in a turn that asked for something else, it did that, told the owner
+  of the decision, and ran no `dispatch`.
+- **`list`**, `list --open` and `list --waits` end with the subscriptions,
+  each pending decision and whether the agent was told, masked like the
+  items. Codex, never typed into, reads them there.
+
+Known gaps:
+
+- The status is state, not history: a decision asked and answered while
+  the app was shut is not told.
+- A decision the supervisor may answer is hidden from `owner` even when
+  the supervisor leaves it to the owner; subscribe with `all` there.
+- A live pipeline that cannot be read reads as one with no supervisor, so
+  every decision is told.
+- A file key in a line may stop resolving once that host updates; the
+  stage and file name still say which file.
+- A paired host is named by its id once its pairing is gone, in `list` and
+  for `unsubscribe --host`.
+- A line can be lost where any typed line can (see "Ticket waits"): it is
+  marked before it is typed.
+- A running agent learns the verbs at its next Restart.
 
 ## Open questions
 

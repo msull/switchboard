@@ -177,6 +177,8 @@ pub struct FakeHostLinkState {
     pub reads: Vec<(uuid::Uuid, String)>,
     /// The hosts whose listing was asked for once.
     pub lists: Vec<uuid::Uuid>,
+    /// The projects asked for once, by host.
+    pub projects: Vec<(uuid::Uuid, Vec<String>)>,
     /// The files asked for: host, ticket and key.
     pub fetches: Vec<(uuid::Uuid, String, String)>,
     /// Every follow set it was given, oldest first.
@@ -215,6 +217,9 @@ impl crate::ports::paired_hosts::HostLink for FakeHostLink {
     }
     fn list(&self, host: crate::ports::paired_hosts::PairedHost) {
         self.state().lists.push(host.server_id);
+    }
+    fn read_projects(&self, host: crate::ports::paired_hosts::PairedHost, projects: Vec<String>) {
+        self.state().projects.push((host.server_id, projects));
     }
     fn fetch(&self, host: crate::ports::paired_hosts::PairedHost, ticket: String, key: String) {
         self.state().fetches.push((host.server_id, ticket, key));

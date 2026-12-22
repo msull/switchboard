@@ -116,11 +116,11 @@ pub const CARD_IDLE: &str = "idle";
 /// not a refusal.
 pub const NO_ANSWER: &str = "the app did not answer in time";
 
-/// Part of `Reply::Failed`'s reason when an arm on a paired host found
-/// no fresh read of the ticket and one is under way, started by that arm
-/// or an earlier one. `switchboard-item` matches on it to send the same
-/// call again while the read runs.
-pub const ARM_STILL_READING: &str = "no wait was armed yet, run the same command again";
+/// Part of `Reply::Failed`'s reason when an arm or a subscription on a
+/// paired host found no fresh read of the ticket or project and one is
+/// under way, started by that call or an earlier one. `switchboard-item`
+/// matches on it to send the same call again while the read runs.
+pub const ARM_STILL_READING: &str = "run the same command again";
 
 /// The Dispatch runner's proof of who it is, sent on `session.new` and
 /// `session.clone` when they name environment sets: its own record id
@@ -917,6 +917,23 @@ pub enum ItemCall {
     Note {
         key: String,
         text: String,
+    },
+    /// The agent is told of each decision of `project` that waits,
+    /// those there now included. `host` is where the project runs
+    /// (absent for this machine); `decisions` is `owner`, the default,
+    /// for those its supervisor may not answer, or `all`.
+    Subscribe {
+        project: String,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        decisions: Option<String>,
+    },
+    /// Ends `Subscribe`; what was not told yet is not told any more.
+    Unsubscribe {
+        project: String,
+        #[serde(default)]
+        host: Option<String>,
     },
 }
 
@@ -1803,6 +1820,23 @@ mod tests {
                 call: ItemCall::Note {
                     key: "D1".into(),
                     text: "t".into(),
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Subscribe {
+                    project: "Orchard".into(),
+                    host: Some("studio".into()),
+                    decisions: Some("all".into()),
+                },
+            },
+            Body::SessionItem {
+                session: "s".into(),
+                token: "t".into(),
+                call: ItemCall::Unsubscribe {
+                    project: "Orchard".into(),
+                    host: None,
                 },
             },
             Body::EnvSetUpsert {

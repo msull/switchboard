@@ -11,19 +11,20 @@
 //! and records what fired it, so the agent arms it again for the next
 //! gate and the gate already told never fires twice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use switchboard_control as wire;
 
 use super::action::{AppCore, Clock, Effect, Out};
+use super::decision_subs::{ProjectNow, noticed, reconcile};
 use super::items::{
     Fired, HistoryKind, Item, ItemState, ItemStore, ItemsThen, TicketWait, TicketWhat, cut,
     one_line,
 };
 use super::model::{AgentKind, RecordId, SessionKind};
-use super::owed::owed_fire;
+use super::owed::{owed_fire, with_notice};
 use super::paired_hosts::Refusal;
 use crate::ports::dispatch::{DONE_REASON, TicketView};
 
@@ -50,26 +51,26 @@ pub fn is_event_line(text: &str) -> bool {
 /// it fires once, so the agent arms it again or closes the item.
 const SPENT: &str = "This wait has fired and is no longer armed: arm it again or close";
 
-/// How long no status may answer, while a wait is armed, before the
-/// owner is told: a runner restart takes less.
+/// How long no status may answer, while a wait is armed or an agent
+/// subscribes to a project here, before the owner is told: a runner
+/// restart takes less.
 pub const RUNNER_SILENCE: Duration = Duration::from_secs(30);
 
 /// The notice raised once per outage of the runner.
-pub const RUNNER_SILENT: &str =
-    "Dispatch's runner is not answering; ticket waits cannot fire until it does";
+pub const RUNNER_SILENT: &str = "Dispatch's runner is not answering; ticket waits and decision subscriptions hear nothing until it does";
 
 /// The longest a reason from the runner is carried in a line.
 const REASON_MAX: usize = 200;
 
 /// The longest any other piece from the runner is carried.
-const PIECE_MAX: usize = 80;
+pub(super) const PIECE_MAX: usize = 80;
 
 /// The characters of a head a line names.
 const HEAD_CHARS: usize = 12;
 
 /// A piece of the runner's text as one line: control characters
 /// removed, runs of space joined, and cut to `max`.
-fn clean(text: &str, max: usize) -> String {
+pub(super) fn clean(text: &str, max: usize) -> String {
     let spaced: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -209,7 +210,73 @@ fn armed(item: &Item) -> Option<&TicketWait> {
 /// The line `key`'s wait fired with and the agent was never told, which a
 /// new wait on the item would drop without the agent having seen it.
 pub(super) fn unsent_line(store: &ItemStore, key: &str) -> Option<String> {
-    store.item(key).and_then(owed_fire).map(|f| f.line.clone())
+    let item = store.item(key)?;
+    owed_fire(item).map(|f| with_notice(store, item, f))
+}
+
+/// Judge `store`'s armed waits on `host` against `views`, and its
+/// subscriptions there against `projects`; `on` is the host's name for
+/// the lines when it is another. `None` in `views` is a ticket gone.
+/// Whether anything changed. Both on one copy, for one save: two saves
+/// from the same store would overwrite each other.
+pub(super) fn judge(
+    store: &mut ItemStore,
+    host: Option<&str>,
+    on: Option<&str>,
+    views: &HashMap<String, Option<TicketView>>,
+    projects: &[ProjectNow],
+    now: Clock,
+) -> bool {
+    let mut changed = false;
+    let mut items = std::mem::take(&mut store.items);
+    for item in &mut items {
+        let Some(wait) = armed(item).filter(|w| w.host.as_deref() == host) else {
+            continue;
+        };
+        let Some(view) = views.get(&wait.ticket) else {
+            continue;
+        };
+        let view = view.as_ref();
+        let mut wait = wait.clone();
+        if let Some(view) = view {
+            forget_left_ends(&mut wait.told, &view.state);
+        }
+        let then = item.waits_on.as_ref().map_or("", |w| w.next.as_str());
+        // A decision a subscription already told is not this wait's
+        // next gate.
+        let mut judged = wait.clone();
+        judged.told.extend(noticed(store, host, &wait.ticket));
+        if let Some((mark, event, met)) = fires(&judged, view, on) {
+            wait.fired = Some(Fired {
+                at: now.wall,
+                mark,
+                line: event_line(&item.key, &event, wait.what, met, then),
+                sent: None,
+            });
+            item.note(
+                now.wall,
+                HistoryKind::Note,
+                format!("{event}; the wait fired"),
+            );
+        }
+        if let Some(held) = item.waits_on.as_mut().and_then(|w| w.ticket.as_mut())
+            && *held != wait
+        {
+            *held = wait;
+            changed = true;
+        }
+    }
+    store.items = items;
+    for sub in store.subscriptions.clone() {
+        if sub.host.as_deref() == host
+            && let Some(project) = projects
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&sub.project))
+        {
+            changed |= reconcile(store, &sub, project, on, now.wall);
+        }
+    }
+    changed
 }
 
 /// What arming a wait adds to the helper's reply: what fires it and how
@@ -276,7 +343,9 @@ impl AppCore {
             return Err(("--on-ticket takes one ticket id".into(), None));
         }
         let paired = match host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-            Some(name) => self.resolve_wait_host(name).map_err(|e| (e, None))?,
+            Some(name) => self
+                .resolve_wait_host(name)
+                .map_err(|e| (format!("{e}; no wait was armed"), None))?,
             None => None,
         };
         let what = match what.as_deref() {
@@ -352,13 +421,10 @@ impl AppCore {
         Ok(Some((wait, reply)))
     }
 
-    /// After a fresh status: fire every armed wait on this Mac it ends
-    /// and forget the park of a ticket brought back, one save per agent.
-    /// Never on the stale status kept while the runner is away, whose
-    /// absences are not real.
-    pub(super) fn check_ticket_waits(&mut self, now: Clock, out: &mut Out) {
-        let views: HashMap<String, Option<TicketView>> = self
-            .items
+    /// The ticket of every armed wait on this Mac as the last status has
+    /// it, `None` when it is gone.
+    pub(super) fn local_views(&self) -> HashMap<String, Option<TicketView>> {
+        self.items
             .values()
             .flat_map(|s| &s.items)
             .filter_map(armed)
@@ -373,18 +439,33 @@ impl AppCore {
                     .cloned();
                 (w.ticket.clone(), view)
             })
+            .collect()
+    }
+
+    /// After a fresh status: fire every armed wait on this Mac it ends,
+    /// forget the park of a ticket brought back, and reconcile the
+    /// subscriptions here, one save per agent. Never on the stale status
+    /// kept while the runner is away, whose absences are not real.
+    pub(super) fn check_ticket_waits(&mut self, now: Clock, out: &mut Out) {
+        let views = self.local_views();
+        let names: BTreeSet<&str> = self
+            .subscribed()
+            .filter(|s| s.host.is_none())
+            .map(|s| s.project.as_str())
             .collect();
-        self.fire_ticket_waits(None, None, &views, now, out);
+        let projects: Vec<ProjectNow> = names.into_iter().map(|n| self.local_project(n)).collect();
+        self.fire_ticket_waits(None, None, &views, &projects, now, out);
     }
 
     /// Fire every armed wait on `host` (`None` is this Mac) whose ticket
-    /// `views` has, `None` there being a ticket gone; `on` is the host's
-    /// name for the line. One save per agent.
+    /// `views` has, and reconcile its subscriptions with `projects`; `on`
+    /// is the host's name for the lines. One save per agent.
     pub(super) fn fire_ticket_waits(
         &mut self,
         host: Option<&str>,
         on: Option<&str>,
         views: &HashMap<String, Option<TicketView>>,
+        projects: &[ProjectNow],
         now: Clock,
         out: &mut Out,
     ) {
@@ -399,41 +480,7 @@ impl AppCore {
             let Some(mut next) = self.items.get(&agent).cloned() else {
                 continue;
             };
-            let mut changed = false;
-            for item in &mut next.items {
-                let Some(wait) = armed(item).filter(|w| w.host.as_deref() == host) else {
-                    continue;
-                };
-                let Some(view) = views.get(&wait.ticket) else {
-                    continue;
-                };
-                let view = view.as_ref();
-                let mut wait = wait.clone();
-                if let Some(view) = view {
-                    forget_left_ends(&mut wait.told, &view.state);
-                }
-                let then = item.waits_on.as_ref().map_or("", |w| w.next.as_str());
-                if let Some((mark, event, met)) = fires(&wait, view, on) {
-                    wait.fired = Some(Fired {
-                        at: now.wall,
-                        mark,
-                        line: event_line(&item.key, &event, wait.what, met, then),
-                        sent: None,
-                    });
-                    item.note(
-                        now.wall,
-                        HistoryKind::Note,
-                        format!("{event}; the wait fired"),
-                    );
-                }
-                if let Some(held) = item.waits_on.as_mut().and_then(|w| w.ticket.as_mut())
-                    && *held != wait
-                {
-                    *held = wait;
-                    changed = true;
-                }
-            }
-            if changed {
+            if judge(&mut next, host, on, views, projects, now) {
                 out.push(Effect::SaveItems {
                     agent,
                     store: next,
@@ -501,8 +548,9 @@ impl AppCore {
     }
 
     /// A status poll's outcome for the owner's notice: after
-    /// [`RUNNER_SILENCE`] with no answer while a wait is armed, one
-    /// notice per outage; an answer ends the outage.
+    /// [`RUNNER_SILENCE`] with no answer while a wait is armed or a
+    /// project here is subscribed to, one notice per outage; an answer
+    /// ends the outage.
     pub(super) fn track_runner_silence(&mut self, answered: bool, now: Clock) {
         if answered {
             self.runner_silence = None;
@@ -517,7 +565,8 @@ impl AppCore {
             .items
             .values()
             .flat_map(|s| &s.items)
-            .any(|i| armed(i).is_some_and(|w| w.host.is_none()));
+            .any(|i| armed(i).is_some_and(|w| w.host.is_none()))
+            || self.subscribed().any(|s| s.host.is_none());
         if any_armed {
             self.runner_silence = Some((since, true));
             self.error(RUNNER_SILENT);
