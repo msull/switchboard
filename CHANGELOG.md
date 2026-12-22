@@ -10,6 +10,27 @@ publishes that section as the release notes. The format follows
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-21
+
+### Added
+
+- A standing agent is told once when a waiting item's due time passes; a stopped agent is not started and hears it in its next session, and due times already past at the update stay quiet.
+- `[supervisor] relays` lists the paired devices that carry the owner's word; their messages to the supervisor are headed as relayed for the owner, and `dispatch check` warns when the list and the guidance disagree. This changes the heading, not what Claude Code's permission check allows.
+- A standing agent can subscribe to a project with `switchboard-item subscribe`, on this Mac or a paired one, and is told of each decision waiting for the owner.
+- A Dispatch try gate quotes the plan's "To try" section, says which pictures show the content being tried, and takes more with dispatch evidence add; code review fix passes and rebasers keep pictures too.
+- a pipeline stage may set counts = false so a ticket waiting there holds no slot; a ticket moved back to agent work without a slot (a gate's rerun, a fixer at ready) now waits for a free one instead of starting over the limit.
+- a side pane with a Dispatch project's tickets, from this Mac or a paired one, showing each attempt's pictures and texts; larger pictures and attempt heads need the paired Mac updated.
+
+### Changed
+
+- A new supervisor's seed tells it to run each `dispatch` call as its own plain command.
+- Standing agents and supervisors now run switchboard-item, switchboard-ask and dispatch by name instead of by full path, and every agent session has these and switchboard-env on its PATH; restart a standing agent or start a fresh supervisor to get the shorter instructions.
+
+### Fixed
+
+- A standing agent now sees a fired ticket wait at its next tool call instead of only when its turn ends, and several that fired arrive together as one line.
+- A paired device is refused a dot-env file whatever the case of its name, in file reads, diffs and ticket files; a diff covers one file only.
+
 ## [0.32.0] - 2026-12-18
 
 ### Added
