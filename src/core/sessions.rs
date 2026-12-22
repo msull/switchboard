@@ -7,11 +7,12 @@ use std::time::SystemTime;
 
 use crate::core::action::{AppCore, Clock, Effect, Flight, FlightKind, HOST_RESTARTING, Out, View};
 use crate::core::dialog::AUTO_MODE_DIALOG_TITLE;
-use crate::core::items::{HeldSend, ItemsThen};
+use crate::core::items::HeldSend;
 use crate::core::model::{
     Activity, AgentKind, Ask, AskKind, CardLayout, CardState, Discarded, DispatchRole, Launch,
     ProjectId, RecordId, ResumeHandle, SessionKind, SessionRecord, Workspace,
 };
+use crate::core::owed::OwedRef;
 use crate::core::reconcile::env_with_record_id;
 use crate::ports::agent::AgentLaunch;
 use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
@@ -24,9 +25,8 @@ pub(super) enum Unsent {
     Answer(Ask),
     /// The owner's held item answers and messages.
     Held(HeldSend),
-    /// A fired ticket wait's line, by the standing agent's items key and
-    /// the item's key.
-    TicketLine { agent: String, key: String },
+    /// A standing agent's owed lines, by its items key and which they are.
+    Owed { agent: String, lines: Vec<OwedRef> },
 }
 
 /// `launch` without its Remote Control flag, for a copy Dispatch makes:
@@ -1353,7 +1353,7 @@ impl AppCore {
                 }
                 self.held_items.push((id, held));
             }
-            Some(Unsent::TicketLine { agent, key }) => self.ticket_line_unsent(agent, &key, out),
+            Some(Unsent::Owed { agent, lines }) => self.owed_unsent(agent, &lines, out),
             None => {}
         }
         let name = self.session_name(id);
@@ -1369,29 +1369,5 @@ impl AppCore {
                 "{name} is {reason}, so nothing was typed; cancel it in the pane (Esc); {then}"
             ),
         );
-    }
-
-    /// A fired ticket line was not typed after all: mark it unsent so
-    /// the host list types it again.
-    fn ticket_line_unsent(&mut self, agent: String, key: &str, out: &mut Out) {
-        let Some(mut store) = self.items.get(&agent).cloned() else {
-            return;
-        };
-        let Some(fired) = store
-            .items
-            .iter_mut()
-            .find(|i| i.key == key)
-            .and_then(|i| i.waits_on.as_mut())
-            .and_then(|w| w.ticket.as_mut())
-            .and_then(|t| t.fired.as_mut())
-        else {
-            return;
-        };
-        fired.sent = None;
-        out.push(Effect::SaveItems {
-            agent,
-            store,
-            then: ItemsThen::Nothing,
-        });
     }
 }

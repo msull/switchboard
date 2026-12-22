@@ -38,6 +38,12 @@ pub enum EventKind {
     SessionEnded {
         reason: Option<String>,
     },
+    /// The hook helper showed the agent its owed lines beside a tool
+    /// result; `receipt` names them (`core::owed::parse_receipt`). Comes
+    /// from the same log line as a `ToolFinished`, and at the same `at`.
+    OwedShown {
+        receipt: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

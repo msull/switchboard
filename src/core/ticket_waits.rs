@@ -2,8 +2,9 @@
 //! ticket on this machine or on a paired host. The wait is kept on the
 //! item, checked against the runner's status the app already polls (or,
 //! for a paired host, the reads its follow makes, `paired_hosts`), and,
-//! when the ticket asks a decision, moves, parks or closes, typed into
-//! the agent's session as one line between its turns.
+//! when the ticket asks a decision, moves, parks or closes, handed to the
+//! agent as one line, at its next tool call or between its turns
+//! (`owed`).
 //!
 //! The status is state, not history: a stage passed or a gate opened and
 //! answered while the app was shut is not reported. A wait fires once
@@ -12,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use switchboard_control as wire;
 
@@ -22,6 +23,7 @@ use super::items::{
     one_line,
 };
 use super::model::{AgentKind, RecordId, SessionKind};
+use super::owed::owed_fire;
 use super::paired_hosts::Refusal;
 use crate::ports::dispatch::{DONE_REASON, TicketView};
 
@@ -192,15 +194,6 @@ fn forget_left_ends(told: &mut Vec<String>, state: &str) {
     told.retain(|m| !matches!(m.as_str(), "parked" | "closed") || m == state);
 }
 
-/// An open, waiting item's ticket wait whose line is not typed yet.
-fn owed(item: &Item) -> Option<&Fired> {
-    if item.state != ItemState::Waiting {
-        return None;
-    }
-    let fired = item.waits_on.as_ref()?.ticket.as_ref()?.fired.as_ref()?;
-    fired.sent.is_none().then_some(fired)
-}
-
 /// An open, waiting item's ticket wait that has not fired.
 fn armed(item: &Item) -> Option<&TicketWait> {
     if item.state != ItemState::Waiting {
@@ -213,10 +206,10 @@ fn armed(item: &Item) -> Option<&TicketWait> {
         .filter(|t| t.fired.is_none())
 }
 
-/// The line `key`'s wait fired with and never typed, which a new wait on
-/// the item would drop without the agent having seen it.
+/// The line `key`'s wait fired with and the agent was never told, which a
+/// new wait on the item would drop without the agent having seen it.
 pub(super) fn unsent_line(store: &ItemStore, key: &str) -> Option<String> {
-    store.item(key).and_then(owed).map(|f| f.line.clone())
+    store.item(key).and_then(owed_fire).map(|f| f.line.clone())
 }
 
 /// What arming a wait adds to the helper's reply: what fires it and how
@@ -236,7 +229,7 @@ fn armed_reply(wait: &TicketWait, on: Option<&str>, codex: bool) -> String {
     if codex {
         text.push_str("; nothing is typed into a Codex session, so find it with list --waits");
     } else {
-        text.push_str("; Switchboard types one line into this session then");
+        text.push_str("; Switchboard hands this session one line then");
     }
     text
 }
@@ -531,61 +524,6 @@ impl AppCore {
         }
     }
 
-    /// Types the oldest owed line of `id`'s ticket waits, when nothing
-    /// else is owed first and a line typed now would arrive as its own
-    /// prompt. Marked sent and saved first, so a crash loses a line
-    /// rather than repeating it; the line is typed when the save lands
-    /// (`type_ticket_line`).
-    pub(super) fn deliver_ticket_line(&mut self, id: RecordId, now: SystemTime, out: &mut Out) {
-        if self.read_only
-            || self.held_items.iter().any(|(h, _)| *h == id)
-            || self.answer_typed.contains(&id)
-            || self.claude_brief_pending(id)
-            || self.ready_for_prompt(id, now).is_err()
-        {
-            return;
-        }
-        let Some(agent) = self.standing_agent_name(id) else {
-            return;
-        };
-        let Some(mut next) = self.items.get(&agent).cloned() else {
-            return;
-        };
-        let Some(item) = next
-            .items
-            .iter_mut()
-            .filter(|i| owed(i).is_some())
-            .min_by_key(|i| (owed(i).map(|f| f.at), i.key.clone()))
-        else {
-            return;
-        };
-        let key = item.key.clone();
-        let Some(fired) = item
-            .waits_on
-            .as_mut()
-            .and_then(|w| w.ticket.as_mut())
-            .and_then(|t| t.fired.as_mut())
-        else {
-            return;
-        };
-        fired.sent = Some(now);
-        let text = fired.line.clone();
-        self.hold_in_hand(
-            id,
-            &text,
-            super::sessions::Unsent::TicketLine {
-                agent: agent.clone(),
-                key,
-            },
-        );
-        self.answer_typed.push(id);
-        out.push(Effect::SaveItems {
-            agent,
-            store: next,
-            then: ItemsThen::TicketType { id, text },
-        });
-    }
-
     /// The line is on disk as sent: type it. It is not the owner's, so
     /// a question the agent has open for them stands, and the pane reads
     /// as busy until Claude Code reports the prompt. The hook reports it
@@ -600,16 +538,6 @@ impl AppCore {
     ) {
         self.mark_injected_write(id, now.wall);
         self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
-    }
-
-    /// The standing records with a fired line not typed yet, for the
-    /// host list to try again.
-    pub(super) fn owed_ticket_records(&self) -> Vec<RecordId> {
-        self.items
-            .iter()
-            .filter(|(_, s)| s.items.iter().any(|i| owed(i).is_some()))
-            .filter_map(|(agent, _)| self.standing_record_named(agent))
-            .collect()
     }
 
     /// What `list --waits` says beside the items: whether `id` is a
@@ -662,8 +590,8 @@ pub fn waits_text(
                 Some(fired) => {
                     let how = match (codex, t.sent_ms) {
                         (true, _) => "not typed into a Codex session",
-                        (false, None) => "not typed yet",
-                        (false, Some(_)) => "typed",
+                        (false, None) => "not told yet",
+                        (false, Some(_)) => "told",
                     };
                     let _ = write!(line, "FIRED ({how}): {}", one_line(fired));
                 }

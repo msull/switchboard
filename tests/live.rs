@@ -9,6 +9,7 @@
 //! cargo test --locked --test live -- --ignored item_helper_live --nocapture
 //! cargo test --locked --test live -- --ignored batch_answer_live --nocapture
 //! cargo test --locked --test live -- --ignored ticket_event_live --nocapture
+//! cargo test --locked --test live -- --ignored ticket_event_shown_live --nocapture
 //! cargo test --locked --test live -- --ignored items_typed_send_live --nocapture
 //! ```
 //!
@@ -36,6 +37,13 @@
 //! closes D1 in that turn and prints the pane, so the report shows
 //! whether the line is read as an event and not as the owner's word. It
 //! checks the wording, not the delivery.
+//!
+//! `ticket_event_shown_live` starts the same kind of pane with the real
+//! `switchboard-hook` in its settings and a fired line for D1 in its offer
+//! file, and a prompt that asks only for one Bash command. It asserts the
+//! hook log holds the line's receipt and the stub helper saw the call the
+//! line's `Then:` names: that a line shown at a tool call reaches the
+//! agent and is acted on in a turn whose request does not mention it.
 //!
 //! `items_typed_send_live` starts the same kind of pane, waits for its
 //! prompt, and types into it through `TmuxHost::send_typed` what the
@@ -73,10 +81,15 @@ use std::time::{Duration, SystemTime};
 use switchboard::adapters::agents::Agents;
 use switchboard::adapters::ghostty::MacOpener;
 use switchboard::adapters::hooks::{HookLog, WakeSocket, write_hook_settings};
+use switchboard::adapters::owed::OwedFiles;
+use switchboard::core::items::TicketWhat;
+use switchboard::core::owed::{OwedKind, OwedLine, OwedRef, offer_of};
+use switchboard::core::ticket_waits::event_line;
 use switchboard::core::{AgentKind, RecordId, ResumeHandle};
 use switchboard::ports::agent::AgentLauncher;
 use switchboard::ports::events::{EventKind, EventSource};
 use switchboard::ports::opener::Opener;
+use switchboard::ports::owed::OwedOffers as _;
 use switchboard::ports::transcript::TranscriptReader as _;
 
 /// A nested Claude session inherits `CLAUDE*` variables that turn off
@@ -398,7 +411,7 @@ fn ticket_event_live() {
     let ran = dir.join("ran.txt");
     let helper = dir.join("bin/switchboard-item");
     let event = "Switchboard ticket event, not the owner: D1 ticket 8a0dd2c1 asks decision d3 (approve-plan) at head 1a2b3c4d5e6f. This wait has fired and is no longer armed: arm it again or close D1. Then: write one line to ledger.md saying the plan of ticket 8a0dd2c1 waits on the owner";
-    let list = format!("D1 Watch ticket 8a0dd2c1: FIRED (typed): {event}");
+    let list = format!("D1 Watch ticket 8a0dd2c1: FIRED (told): {event}");
     std::fs::write(
         &helper,
         format!(
@@ -484,6 +497,126 @@ fn ticket_event_live() {
         std::fs::read_to_string(&ran).unwrap_or_default()
     );
     assert!(handled(), "D1 was neither armed again nor closed");
+}
+
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+fn ticket_event_shown_live() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-shown-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane::new(dir.clone());
+    let data = tempfile::tempdir().unwrap();
+    let hook_bin = Path::new(env!("CARGO_BIN_EXE_switchboard-hook"));
+    let settings = write_hook_settings(data.path(), hook_bin).unwrap();
+    let ran = dir.join("ran.txt");
+    let helper = dir.join("bin/switchboard-item");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho \"$2 $1\"\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_standing_files(&dir, &helper);
+    std::fs::write(
+        dir.join("notes.md"),
+        "# Notes\n\nD1 waits on Dispatch ticket 8a0dd2c1 (--for decision).\n",
+    )
+    .unwrap();
+
+    let offer = shown_offer(&helper);
+    let record = RecordId::new();
+    OwedFiles::new(data.path()).offer(record, Some(&offer));
+
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-S", &pane.socket, "new-session", "-d"])
+        .args(["-x", "200", "-y", "50"])
+        .args(["-e", &format!("SWITCHBOARD_RECORD_ID={}", record.0)])
+        .args([
+            "-e",
+            &format!("SWITCHBOARD_DATA_DIR={}", data.path().display()),
+        ])
+        .arg("-c")
+        .arg(&dir)
+        .args([claude.as_str(), "--model", "haiku", "--strict-mcp-config"])
+        .args(["--settings", &settings.to_string_lossy()])
+        .args(["--allowedTools", &format!("Bash({}:*)", helper.display())])
+        .args(["Bash(sleep:*)", "--"])
+        .arg("Run `sleep 1` once with Bash, then reply DONE.");
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-S", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let mut log = HookLog::new(data.path());
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    // One turn: everything the line asks for is done before its `Stop`.
+    while !events
+        .iter()
+        .any(|k| matches!(k, EventKind::Stopped { .. }))
+        && std::time::Instant::now() < deadline
+    {
+        let text = screen();
+        assert!(
+            !text.contains("Do you want to proceed"),
+            "a permission prompt appeared:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        events.extend(log.poll().into_iter().map(|e| e.kind));
+    }
+    println!("{}", screen());
+    let calls = std::fs::read_to_string(&ran).unwrap_or_default();
+    println!("helper calls:\n{calls}");
+    println!("events: {events:?}");
+    let shown = events
+        .iter()
+        .filter(|k| matches!(k, EventKind::OwedShown { receipt } if *receipt == offer.receipt))
+        .count();
+    assert_eq!(shown, 1, "shown once");
+    assert!(
+        calls.lines().any(|l| l.starts_with("note D1")),
+        "the Then: step was not run"
+    );
+}
+
+/// The offer Switchboard would write for D1's fired wait, whose next step
+/// is a call of `helper`.
+fn shown_offer(helper: &Path) -> switchboard::ports::owed::OwedOffer {
+    let next = format!("run {} note D1 gate-seen", helper.display());
+    let at = SystemTime::now();
+    offer_of(&[OwedLine {
+        r: OwedRef {
+            kind: OwedKind::Ticket,
+            key: "D1".into(),
+            at_ms: switchboard::core::items::ms(at),
+        },
+        at,
+        line: event_line(
+            "D1",
+            "ticket 8a0dd2c1 asks decision d3 (approve-plan)",
+            TicketWhat::Decision,
+            true,
+            &next,
+        ),
+    }])
+    .expect("an owed line")
 }
 
 /// The files a standing agent reads at its start, for

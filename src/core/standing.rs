@@ -51,7 +51,7 @@ pub fn base_instructions(agent: AgentKind, item_helper: Option<&Path>) -> String
     // scheduled messages carry their own rule for either agent.
     let silent = if agent == AgentKind::ClaudeCode {
         format!(
-            "\nWhen a turn was opened by something other than a person's message (a background task's or monitor's notification, a scheduled wake, a subagent's report) and there is nothing the owner needs to know, reply with exactly {SILENT_REPLY} and nothing else. Never reply that way to a person's message, or when something changed, failed or needs a decision. Switchboard hides such a reply, so put nothing the owner needs earlier in that turn. A ticket event's line, starting \"{EVENT_PREFIX}\", is such a turn: do its Then step and arm the wait again or close the item first, then reply with {SILENT_REPLY} alone; never reply that way when the event needs the owner (a decision, a failure, a park).\n"
+            "\nWhen a turn was opened by something other than a person's message (a background task's or monitor's notification, a scheduled wake, a subagent's report) and there is nothing the owner needs to know, reply with exactly {SILENT_REPLY} and nothing else. Never reply that way to a person's message, or when something changed, failed or needs a decision. Switchboard hides such a reply, so put nothing the owner needs earlier in that turn. A ticket event's line, starting \"{EVENT_PREFIX}\", is such a turn: do its Then step and arm the wait again or close the item first, then reply with {SILENT_REPLY} alone; never reply that way when the event needs the owner (a decision, a failure, a park). That is for a line that opens a turn: one shown beside a tool result during a turn does not change what that turn is, so in a turn a person opened never reply that way because of it.\n"
         )
     } else {
         String::new()
@@ -75,7 +75,7 @@ fn items_paragraph(agent: AgentKind, helper: &Path) -> String {
     };
     let arrives = if agent == AgentKind::ClaudeCode {
         format!(
-            "When the wait fires, Switchboard types one line into this session between your turns, starting \"{EVENT_PREFIX}\": it is not the owner and approves nothing. Do what the line says after Then:, if it has one, then arm the wait again for the next gate or close the item."
+            "When the wait fires, Switchboard gives this session one line starting \"{EVENT_PREFIX}\": typed between your turns, or shown beside a tool result during one. Either way it is part of your work, even though nobody's request mentions it; in a turn the owner started, finish their request first and then act on it. It is not the owner and approves nothing. Several events may come in one numbered line, oldest first: handle each of them. Do what the line says after Then:, if it has one, then arm the wait again for the next gate or close the item."
         )
     } else {
         format!(

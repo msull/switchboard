@@ -76,6 +76,7 @@ pub fn services() -> Services {
         project_config: Box::new(FakeProjectConfig),
         standing: Box::new(FakeStanding::default()),
         items: Box::new(FakeItems::default()),
+        owed: Box::new(FakeOwed::default()),
         round_files: Box::new(FakeRoundFiles),
         changes: Arc::new(FakeChanges::default()),
         working: Arc::new(FakeWorking::default()),
@@ -1386,6 +1387,61 @@ impl Advertiser for FakeAdvertiser {
     }
     fn withdraw(&mut self) {
         self.log().push(None);
+    }
+}
+
+/// Offer files in memory: what is offered, what a helper claimed, and
+/// every offer written, in order. Shared handles, so a test plays the
+/// hook helper beside a running app or core.
+#[derive(Debug, Default, Clone)]
+pub struct FakeOwed(pub Arc<Mutex<FakeOwedState>>);
+
+/// What a `FakeOwed` holds.
+#[derive(Debug, Default)]
+pub struct FakeOwedState {
+    /// The unclaimed offer standing for each record.
+    pub offers: HashMap<RecordId, crate::ports::owed::OwedOffer>,
+    /// The offer the helper claimed; none is written over it.
+    pub taken: HashMap<RecordId, crate::ports::owed::OwedOffer>,
+    /// Every offer that was put in `offers`, in order, kept after it goes.
+    pub written: Vec<crate::ports::owed::OwedOffer>,
+}
+
+impl FakeOwed {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, FakeOwedState> {
+        self.0.lock().expect("fake owed lock")
+    }
+
+    /// Claim `id`'s offer as the hook helper does.
+    #[must_use = "`None` when there was nothing to claim"]
+    pub fn claim(&self, id: RecordId) -> Option<crate::ports::owed::OwedOffer> {
+        let mut state = self.state();
+        let offer = state.offers.remove(&id)?;
+        state.taken.insert(id, offer.clone());
+        Some(offer)
+    }
+}
+
+impl crate::ports::owed::OwedOffers for FakeOwed {
+    fn offer(&self, id: RecordId, offer: Option<&crate::ports::owed::OwedOffer>) {
+        let mut state = self.state();
+        state.offers.remove(&id);
+        if let Some(offer) = offer
+            && !state.taken.contains_key(&id)
+        {
+            state.offers.insert(id, offer.clone());
+            state.written.push(offer.clone());
+        }
+    }
+
+    fn take_back(&self, id: RecordId) -> bool {
+        let mut state = self.state();
+        state.offers.remove(&id);
+        state.taken.contains_key(&id)
+    }
+
+    fn drop_claim(&self, id: RecordId) {
+        self.state().taken.remove(&id);
     }
 }
 

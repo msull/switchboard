@@ -1,0 +1,3 @@
+open of a missing file: 0.8 us (includes Python overhead)
+switchboard-hook through /bin/sh -c: median 4.3 ms, p95 4.7 ms
+/usr/bin/true through /bin/sh -c: median 3.5 ms, p95 4.0 ms
