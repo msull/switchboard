@@ -4697,8 +4697,9 @@ impl SwitchboardApp {
     /// One file of a ticket's attempt by its key (`TicketFile`): an
     /// image straight from the disk, text through the Mac's own read of
     /// Dispatch's port, from its cache while the ticket has not changed
-    /// since. Dispatch refuses a secret artifact and a file outside the
-    /// ticket's directory, and that refusal is the device's answer.
+    /// since. A dotenv file is refused here. Dispatch refuses a secret
+    /// artifact and a file outside the ticket's directory, and that
+    /// refusal is the device's answer.
     fn remote_ticket_file(
         &mut self,
         request: &RemoteRequest,
@@ -4714,6 +4715,14 @@ impl SwitchboardApp {
         let Some((file, path)) = self.core.ticket_file(ticket, key, &rounds) else {
             return Served::Now(self.refuse(request, 404, "not_found", "no such file", true));
         };
+        // By the path and not `file.name`, which is an artifact's label,
+        // and by what it resolves to, since a read can go through a link.
+        let dotenv = crate::core::file_refs::is_dotenv(&path)
+            || std::fs::canonicalize(&path).is_ok_and(|p| crate::core::file_refs::is_dotenv(&p));
+        if dotenv {
+            let why = crate::adapters::files::FileError::Dotenv.to_string();
+            return Served::Now(self.refuse(request, 400, "failed", &why, true));
+        }
         if file.image {
             // No mask reads pixels; the attempt's `env` tells the
             // device it ran with grants, and the owner accepted that

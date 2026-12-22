@@ -77,14 +77,30 @@ pub fn prose_texts(c: &Conversation) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether `path` names a dotenv file (`.env` or `.env.<anything>`),
-/// which a link never opens: it holds secrets. The remote file path
-/// refuses by the same rule.
+/// Whether `path` names a dotenv file, which holds secrets: a link
+/// never opens one and the remote port never serves one. The last name
+/// is `.env` or `.env.<anything>`, compared ignoring ASCII case and the
+/// characters some Mac file systems ignore in a name. A name that is
+/// not UTF-8 is compared by its lossy form.
 #[must_use]
 pub fn is_dotenv(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == ".env" || n.starts_with(".env."))
+    path.file_name().is_some_and(|n| {
+        let mut name = n.to_string_lossy().into_owned();
+        name.retain(|c| !ignored_in_name(c));
+        name.make_ascii_lowercase();
+        name == ".env" || name.starts_with(".env.")
+    })
+}
+
+/// The invisible characters some Mac file systems ignore in a name.
+fn ignored_in_name(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{feff}'
+    )
 }
 
 /// The cache key of a message text.

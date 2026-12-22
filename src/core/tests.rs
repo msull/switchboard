@@ -24520,6 +24520,35 @@ mod active_document {
         assert!(!is_dotenv(Path::new("/a/env")));
         assert!(!is_dotenv(Path::new("/a/.env/notes.md")));
         assert!(!is_dotenv(Path::new("/a/x.env")));
+        // Case is ignored, in the whole name.
+        for name in [".ENV", ".Env", "/a/.eNv.Local"] {
+            assert!(is_dotenv(Path::new(name)), "{name}");
+        }
+        for name in [".ENVRC", "X.ENV", ".ENV/notes.md"] {
+            assert!(!is_dotenv(Path::new(name)), "{name}");
+        }
+        // So is each character some Mac file systems ignore in a name.
+        let ignored: Vec<char> = ('\u{200c}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{206a}'..='\u{206f}')
+            .chain(['\u{feff}'])
+            .collect();
+        assert_eq!(ignored.len(), 16);
+        for c in ignored {
+            for name in [format!(".e{c}nv"), format!("{c}.env")] {
+                assert!(is_dotenv(Path::new(&name)), "{}", name.escape_unicode());
+            }
+        }
+    }
+
+    /// A name that is not UTF-8 is tested too.
+    #[cfg(unix)]
+    #[test]
+    fn a_dotenv_name_that_is_not_utf8() {
+        use crate::core::file_refs::is_dotenv;
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::Path};
+        assert!(is_dotenv(Path::new(OsStr::from_bytes(b".env.\xff"))));
+        assert!(!is_dotenv(Path::new(OsStr::from_bytes(b"\xff.env"))));
     }
 
     #[test]
