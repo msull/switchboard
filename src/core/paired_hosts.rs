@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use super::action::{AppAction, AppCore, Clock, Effect, Out};
 use super::decision_subs::{HostProject, Place, ProjectNow};
-use super::items::{ItemState, TicketWait};
+use super::items::TicketWait;
+use super::ticket_waits::armed;
 use super::tickets::TicketDetail;
 use crate::ports::dispatch::TicketView;
 use crate::ports::paired_hosts::{
@@ -938,9 +939,7 @@ impl AppCore {
             .iter()
             .filter(|(agent, _)| self.standing_record_named(agent).is_some())
             .flat_map(|(_, s)| &s.items)
-            .filter(|i| i.state == ItemState::Waiting)
-            .filter_map(|i| i.waits_on.as_ref()?.ticket.as_ref())
-            .filter(|t| t.fired.is_none())
+            .filter_map(armed)
             .collect()
     }
 

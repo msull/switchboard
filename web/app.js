@@ -1577,7 +1577,8 @@ function waitLine(item) {
   const on = [];
   if (w.due_ms != null) on.push(`until ${itemTime(w.due_ms)}`);
   const t = w.ticket;
-  if (t && !t.fired) on.push(t.host ? `on ticket ${t.ticket} on ${t.host} (${t.what})` : `on ticket ${t.ticket} (${t.what})`);
+  // A due time that fired ended the ticket wait too.
+  if (t && !t.fired && w.due_fired_ms == null) on.push(t.host ? `on ticket ${t.ticket} on ${t.host} (${t.what})` : `on ticket ${t.ticket} (${t.what})`);
   if (w.event) on.push(`on ${w.event} (a note; does not fire)`);
   return on.join(' or ');
 }

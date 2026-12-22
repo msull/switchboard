@@ -45,6 +45,8 @@ pub enum OwedKind {
     /// A decision a subscription found; the key is its notice's
     /// (`<server_id or local>/<ticket>/<decision>`).
     Decision,
+    /// A due time that fired; the key is its item's.
+    Due,
 }
 
 impl OwedKind {
@@ -54,11 +56,12 @@ impl OwedKind {
         match self {
             Self::Ticket => "ticket",
             Self::Decision => "decision",
+            Self::Due => "due",
         }
     }
 
     fn parse(word: &str) -> Option<Self> {
-        [Self::Ticket, Self::Decision]
+        [Self::Ticket, Self::Decision, Self::Due]
             .into_iter()
             .find(|k| k.word() == word)
     }
@@ -80,6 +83,9 @@ pub struct OwedLine {
     pub at: SystemTime,
     /// The whole line, its prefix included.
     pub line: String,
+    /// The decision notices a due line carries in brackets, which are
+    /// handed over, and owed again, with it.
+    pub also: Vec<OwedRef>,
 }
 
 /// What the core knows of a record's offer file. A record with no entry
@@ -103,6 +109,24 @@ pub(super) fn owed_fire(item: &Item) -> Option<&Fired> {
     fired.sent.is_none().then_some(fired)
 }
 
+/// An open, waiting item's due time that fired and whose line the agent
+/// was not told.
+fn owed_due(item: &Item) -> Option<&Fired> {
+    if item.state != ItemState::Waiting {
+        return None;
+    }
+    let fired = item.waits_on.as_ref()?.due_fired.as_ref()?;
+    fired.sent.is_none().then_some(fired)
+}
+
+/// `key`'s due line while it is owed, with the notices it carries.
+pub(super) fn owed_due_line(store: &ItemStore, key: &str) -> Option<OwedLine> {
+    let key = &store.item(key)?.key;
+    owed_lines(store)
+        .into_iter()
+        .find(|l| l.r.kind == OwedKind::Due && l.r.key == *key)
+}
+
 /// The notice of the decision `item`'s wait fired on, while it is owed.
 fn owed_notice<'a>(store: &'a ItemStore, item: &Item) -> Option<&'a DecisionNotice> {
     let (host, ticket, decision) = decision_fire(item)?;
@@ -122,19 +146,75 @@ pub(super) fn with_notice(store: &ItemStore, item: &Item, fired: &Fired) -> Stri
     }
 }
 
-/// Every line `store`'s agent is owed, oldest first. A decision a wait
-/// fired on has no line of its own: the first such wait's line has it.
-#[must_use]
-pub fn owed_lines(store: &ItemStore) -> Vec<OwedLine> {
+/// `item`'s due line, `fired`, with every owed notice of the ticket it
+/// also waited on that no line in `carried` has: the due time ended that
+/// wait, so what the ticket asks is told in the same line.
+fn due_line(store: &ItemStore, item: &Item, fired: &Fired, carried: &mut Vec<String>) -> OwedLine {
+    let mut line = fired.line.clone();
+    let mut also = Vec::new();
+    if let Some(wait) = item.waits_on.as_ref().and_then(|w| w.ticket.as_ref()) {
+        for n in store
+            .notices
+            .iter()
+            .filter(|n| n.owed() && n.host == wait.host && n.ticket == wait.ticket)
+        {
+            let key = n.key();
+            if carried.contains(&key) {
+                continue;
+            }
+            let _ = write!(line, " [{}]", body(&n.line));
+            carried.push(key);
+            also.push(notice_ref(n));
+        }
+    }
+    OwedLine {
+        line,
+        also,
+        ..bare_due_line(item, fired)
+    }
+}
+
+/// `item`'s due line, `fired`, without the notices [`due_line`] adds.
+fn bare_due_line(item: &Item, fired: &Fired) -> OwedLine {
+    OwedLine {
+        r: OwedRef {
+            kind: OwedKind::Due,
+            key: item.key.clone(),
+            at_ms: ms(fired.at),
+        },
+        at: fired.at,
+        line: fired.line.clone(),
+        also: Vec::new(),
+    }
+}
+
+fn notice_ref(n: &DecisionNotice) -> OwedRef {
+    OwedRef {
+        kind: OwedKind::Decision,
+        key: n.key(),
+        at_ms: ms(n.at),
+    }
+}
+
+/// `store`'s items `owed` finds a fire on, oldest fire first.
+fn fires_by(store: &ItemStore, owed: fn(&Item) -> Option<&Fired>) -> Vec<(&Item, &Fired)> {
     let mut fires: Vec<(&Item, &Fired)> = store
         .items
         .iter()
-        .filter_map(|item| Some((item, owed_fire(item)?)))
+        .filter_map(|item| Some((item, owed(item)?)))
         .collect();
     fires.sort_by(|(a, f), (b, g)| (f.at, &a.key).cmp(&(g.at, &b.key)));
+    fires
+}
+
+/// Every line `store`'s agent is owed, oldest first. A decision a wait
+/// fired on has no line of its own: the first such wait's line has it,
+/// else the first due line of an item that waited on its ticket.
+#[must_use]
+pub fn owed_lines(store: &ItemStore) -> Vec<OwedLine> {
     let mut carried: Vec<String> = Vec::new();
     let mut lines: Vec<OwedLine> = Vec::new();
-    for (item, fired) in fires {
+    for (item, fired) in fires_by(store, owed_fire) {
         let notice = owed_notice(store, item)
             .map(DecisionNotice::key)
             .filter(|k| !carried.contains(k));
@@ -152,19 +232,19 @@ pub fn owed_lines(store: &ItemStore) -> Vec<OwedLine> {
             },
             at: fired.at,
             line,
+            also: Vec::new(),
         });
     }
+    for (item, fired) in fires_by(store, owed_due) {
+        lines.push(due_line(store, item, fired, &mut carried));
+    }
     for n in store.notices.iter().filter(|n| n.owed()) {
-        let key = n.key();
-        if !carried.contains(&key) {
+        if !carried.contains(&n.key()) {
             lines.push(OwedLine {
-                r: OwedRef {
-                    kind: OwedKind::Decision,
-                    key,
-                    at_ms: ms(n.at),
-                },
+                r: notice_ref(n),
                 at: n.at,
                 line: n.line.clone(),
+                also: Vec::new(),
             });
         }
     }
@@ -181,6 +261,16 @@ pub fn mark_owed(store: &mut ItemStore, refs: &[OwedRef], sent: Option<SystemTim
     for r in refs {
         changed |= match r.kind {
             OwedKind::Ticket => mark_fire(store, r, sent),
+            OwedKind::Due => {
+                let fired = store
+                    .items
+                    .iter_mut()
+                    .find(|i| i.key == r.key)
+                    .and_then(|i| i.waits_on.as_mut())
+                    .and_then(|w| w.due_fired.as_mut())
+                    .filter(|f| ms(f.at) == r.at_ms && f.sent.is_some() != sent.is_some());
+                fired.map(|f| f.sent = sent).is_some()
+            }
             OwedKind::Decision => {
                 let notice = store.notices.iter_mut().find(|n| {
                     ms(n.at) == r.at_ms && n.sent.is_some() != sent.is_some() && n.key() == r.key
@@ -228,8 +318,9 @@ fn body(line: &str) -> &str {
         .trim()
 }
 
-/// The oldest of `lines` as one line, with which they are: as many as
-/// fit `BATCH_BYTES`, and always the first. One is returned as stored.
+/// The oldest of `lines` as one line, with which they are, and the
+/// notices they carry: as many as fit `BATCH_BYTES`, and always the first.
+/// One is returned as stored.
 #[must_use]
 pub fn batch(lines: &[OwedLine]) -> (String, Vec<OwedRef>) {
     let mut text = joined(&lines[..lines.len().min(1)]);
@@ -241,7 +332,12 @@ pub fn batch(lines: &[OwedLine]) -> (String, Vec<OwedRef>) {
         }
         (text, taken) = (longer, n);
     }
-    (text, lines[..taken].iter().map(|l| l.r.clone()).collect())
+    let refs = lines[..taken]
+        .iter()
+        .flat_map(|l| std::iter::once(&l.r).chain(&l.also))
+        .cloned()
+        .collect();
+    (text, refs)
 }
 
 fn joined(lines: &[OwedLine]) -> String {
@@ -413,6 +509,10 @@ impl AppCore {
     /// saved before it is typed, so a crash loses a line rather than
     /// repeating it; the save's landing types it (`type_ticket_line`).
     pub(super) fn deliver_owed_lines(&mut self, id: RecordId, now: SystemTime, out: &mut Out) {
+        if self.is_codex(id) {
+            self.deliver_codex_due(id, now, out);
+            return;
+        }
         if self.read_only
             || self.held_items.iter().any(|(h, _)| *h == id)
             || self.answer_typed.contains(&id)
@@ -452,6 +552,73 @@ impl AppCore {
             store,
             then: ItemsThen::TicketType { id, text, lines },
         });
+    }
+
+    /// Types the due lines a Codex agent is owed, as one line and without
+    /// the notices beside them: a ticket's and a decision's lines are found
+    /// in its lists, never typed. Codex runs no hooks, so there is no offer
+    /// to take back, and no `Stop` to clear `answer_typed`: the typed mark
+    /// alone holds the next line off. The pane is read before the write
+    /// (`Effect::SendDue`), and a refused one is owed again
+    /// (`owed_refused`).
+    fn deliver_codex_due(&mut self, id: RecordId, now: SystemTime, out: &mut Out) {
+        if self.read_only
+            || self.scheduled_writes.iter().any(|w| w.id == id)
+            || !self.schedule_ready(id, now)
+        {
+            return;
+        }
+        let Some(agent) = self.standing_agent_name(id) else {
+            return;
+        };
+        let Some(mut store) = self.items.get(&agent).cloned() else {
+            return;
+        };
+        let owed: Vec<OwedLine> = fires_by(&store, owed_due)
+            .into_iter()
+            .map(|(item, fired)| bare_due_line(item, fired))
+            .collect();
+        if owed.is_empty() {
+            return;
+        }
+        let (text, lines) = batch(&owed);
+        mark_owed(&mut store, &lines, Some(now));
+        self.install_items(&agent, store.clone());
+        self.hold_in_hand(
+            id,
+            &text,
+            Unsent::Owed {
+                agent: agent.clone(),
+                lines: lines.clone(),
+            },
+        );
+        self.mark_typed(id, now, true);
+        out.push(Effect::SaveItems {
+            agent,
+            store,
+            then: ItemsThen::TicketType { id, text, lines },
+        });
+    }
+
+    /// The write lane read a Codex pane and found no composer for `text`,
+    /// so nothing was typed and its lines are owed again. The typed mark
+    /// stays, so the next try waits out `TYPED_HOLD`.
+    pub(super) fn owed_refused(&mut self, id: RecordId, text: &str, out: &mut Out) {
+        let Some(at) = self
+            .in_hand
+            .iter()
+            .position(|(r, t, u)| *r == id && t == text && matches!(u, Unsent::Owed { .. }))
+        else {
+            return;
+        };
+        if let (.., Unsent::Owed { agent, lines }) = self.in_hand.remove(at) {
+            self.owed_unsent(agent, &lines, out);
+        }
+    }
+
+    pub(super) fn is_codex(&self, id: RecordId) -> bool {
+        self.session(id)
+            .is_some_and(|s| s.kind == SessionKind::Agent(AgentKind::Codex))
     }
 
     /// The offer was removed so its lines could be typed. `claimed` says
@@ -521,7 +688,28 @@ mod tests {
             },
             at: UNIX_EPOCH + Duration::from_millis(at_ms),
             line: format!("{EVENT_PREFIX}: {body}"),
+            also: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_due_lines_receipt_names_the_notices_it_carries() {
+        let notice = OwedRef {
+            kind: OwedKind::Decision,
+            key: "local/t1/d3".into(),
+            at_ms: 4,
+        };
+        let mut due = owed("D1", 5, "D1 is due. Then: x [decision d3]");
+        due.r.kind = OwedKind::Due;
+        due.also = vec![notice.clone()];
+        let (_, refs) = batch(&[due.clone(), owed("D2", 6, "D2 b. Then: y")]);
+        assert_eq!(
+            receipt(&refs),
+            "due:D1:5 decision:local/t1/d3:4 ticket:D2:6"
+        );
+        assert_eq!(parse_receipt(&receipt(&refs)), refs);
+        assert_eq!(parse_receipt("due:D1:5"), [due.r]);
+        assert_eq!(refs[1], notice);
     }
 
     #[test]

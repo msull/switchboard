@@ -52,16 +52,26 @@ public struct ItemWaitView: Decodable, Sendable, Equatable {
     public let event: String?
     public let next: String
     public let ticket: ItemTicketWaitView?
+    /// When the due time fired, which ends the ticket wait too.
+    public let dueFiredMs: UInt64?
 
-    public init(dueMs: UInt64? = nil, event: String? = nil, next: String, ticket: ItemTicketWaitView? = nil) {
+    /// The ticket wait to show: none once the due time ended it.
+    public var shownTicket: ItemTicketWaitView? { dueFiredMs == nil ? ticket : nil }
+
+    public init(
+        dueMs: UInt64? = nil, event: String? = nil, next: String, ticket: ItemTicketWaitView? = nil,
+        dueFiredMs: UInt64? = nil
+    ) {
         self.dueMs = dueMs
         self.event = event
         self.next = next
         self.ticket = ticket
+        self.dueFiredMs = dueFiredMs
     }
 
     enum CodingKeys: String, CodingKey {
         case dueMs = "due_ms"
+        case dueFiredMs = "due_fired_ms"
         case event, next, ticket
     }
 }

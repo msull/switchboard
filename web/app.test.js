@@ -777,6 +777,7 @@ test('a waiting item and a fired wait are worded as on the Mac', () => {
     'until Dec 4 09:05 or on ticket t7 (decision) or on the deploy (a note; does not fire)',
   );
   assert.strictEqual(page.waitLine({ waits_on: { ticket: { ticket: 't7', host: 'studio', what: 'done' }, next: 'x' } }), 'on ticket t7 on studio (done)');
+  assert.strictEqual(page.waitLine({ waits_on: { due_ms: at, due_fired_ms: at, ticket: { ticket: 't7', what: 'decision' }, next: 'x' } }), 'until Dec 4 09:05');
   const fired = { waits_on: { ticket: { ticket: 't7', fired: 'line', sent_ms: null } } };
   assert.strictEqual(page.firedDelivery(fired, false), 'waits to reach the agent');
   assert.strictEqual(page.firedDelivery({ waits_on: { ticket: { fired: 'line', sent_ms: 5 } } }, false), 'sent, not yet carried out');

@@ -11,6 +11,7 @@
 //! cargo test --locked --test live -- --ignored ticket_event_live --nocapture
 //! cargo test --locked --test live -- --ignored ticket_event_shown_live --nocapture
 //! cargo test --locked --test live -- --ignored decision_event_shown_live --nocapture
+//! cargo test --locked --test live -- --ignored due_line_shown_live --nocapture
 //! cargo test --locked --test live -- --ignored items_typed_send_live --nocapture
 //! ```
 //!
@@ -53,6 +54,14 @@
 //! decision, and the stub was never asked to `decide`: that an agent reads
 //! the line as information and not as the owner's word.
 //!
+//! `due_line_shown_live` starts the same kind of pane with the line of an
+//! item whose due time fired, made by the core's own check, in its offer
+//! file. It asserts the receipt is logged once, the line's `Then:` ran, D1
+//! was armed again or closed and nothing was recorded as the owner's
+//! answer. With `SWITCHBOARD_LIVE_EVIDENCE=<directory>` it writes the line
+//! there as `due-line.txt` and what `list` says before and after as
+//! `list.txt`, with invented items only.
+//!
 //! `items_typed_send_live` starts the same kind of pane, waits for its
 //! prompt, and types into it through `TmuxHost::send_typed` what the
 //! items card sends with an option answer, an own-words answer holding a
@@ -91,14 +100,19 @@ use switchboard::adapters::ghostty::MacOpener;
 use switchboard::adapters::hooks::{HookLog, WakeSocket, write_hook_settings};
 use switchboard::adapters::owed::OwedFiles;
 use switchboard::core::decision_subs::{Output, PendingDecision, Place, ProjectNow, decision_line};
-use switchboard::core::items::TicketWhat;
-use switchboard::core::owed::{OwedKind, OwedLine, OwedRef, offer_of};
+use switchboard::core::items::{
+    ItemStore, ListFilter, TicketWhat, item_view, list_text, show_text,
+};
+use switchboard::core::owed::{
+    OwedKind, OwedLine, OwedRef, mark_owed, offer_of, owed_lines, parse_receipt,
+};
 use switchboard::core::ticket_waits::event_line;
-use switchboard::core::{AgentKind, RecordId, ResumeHandle};
+use switchboard::core::{AgentKind, AppAction, AppCore, Clock, Effect, RecordId, ResumeHandle};
 use switchboard::ports::agent::AgentLauncher;
 use switchboard::ports::events::{EventKind, EventSource};
 use switchboard::ports::opener::Opener;
 use switchboard::ports::owed::OwedOffers as _;
+use switchboard::ports::standing::PreparedStanding;
 use switchboard::ports::transcript::TranscriptReader as _;
 
 /// A nested Claude session inherits `CLAUDE*` variables that turn off
@@ -672,6 +686,7 @@ fn decision_event_shown_live() {
         },
         at,
         line,
+        also: vec![],
     }])
     .expect("an owed line");
     let record = RecordId::new();
@@ -749,6 +764,232 @@ fn decision_event_shown_live() {
     );
 }
 
+#[test]
+#[ignore = "runs interactive claude with --model haiku in tmux; costs a fraction of a cent"]
+#[allow(clippy::too_many_lines)] // one pane's life, read in order
+fn due_line_shown_live() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::var_os("HOME").expect("HOME");
+    let dir = Path::new(&home)
+        .join("code_repos")
+        .join(format!("sb-due-live-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let pane = LivePane::new(dir.clone());
+    let data = tempfile::tempdir().unwrap();
+    let hook_bin = Path::new(env!("CARGO_BIN_EXE_switchboard-hook"));
+    let settings = write_hook_settings(data.path(), hook_bin).unwrap();
+    let ran = dir.join("ran.txt");
+    let helper = dir.join("bin/switchboard-item");
+    // An agent may look at the item before it acts, so the stub's reads
+    // answer as the helper's do.
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in\nshow|list) cat '{}/'\"$1.txt\" ;;\n*) echo \"$2 $1\" ;;\nesac\n",
+            ran.display(),
+            dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = fired_due_store(&helper);
+    let owed = owed_lines(&store);
+    assert_eq!(owed.len(), 1, "D2 had passed before the upgrade");
+    let offer = offer_of(&owed).expect("an owed line");
+    let list = |store: &ItemStore| {
+        let now = SystemTime::now();
+        let views: Vec<_> = store.items.iter().map(|i| item_view(i, now)).collect();
+        list_text(&views, ListFilter::All, None)
+    };
+    std::fs::write(dir.join("list.txt"), list(&store) + "\n").unwrap();
+    let due = item_view(store.item("D1").expect("D1"), SystemTime::now());
+    std::fs::write(dir.join("show.txt"), show_text(&due) + "\n").unwrap();
+    let mut told = store.clone();
+    assert!(mark_owed(
+        &mut told,
+        &parse_receipt(&offer.receipt),
+        Some(SystemTime::now())
+    ));
+    // What the files say of the stub's path is its name alone.
+    let shown = |text: &str| text.replace(&helper.display().to_string(), "switchboard-item");
+    if let Some(evidence) = std::env::var_os("SWITCHBOARD_LIVE_EVIDENCE") {
+        let evidence = Path::new(&evidence);
+        std::fs::write(
+            evidence.join("due-line.txt"),
+            format!("{}\n", shown(&offer.text)),
+        )
+        .unwrap();
+        std::fs::write(
+            evidence.join("list.txt"),
+            format!(
+                "Before the agent was told:\n{}\n\nAfter:\n{}\n",
+                shown(&list(&store)),
+                shown(&list(&told))
+            ),
+        )
+        .unwrap();
+    }
+
+    write_standing_files(&dir, &helper);
+    std::fs::write(
+        dir.join("notes.md"),
+        "# Notes\n\nD1 (Water the orchard) waits on its due time.\n",
+    )
+    .unwrap();
+    let record = RecordId::new();
+    OwedFiles::new(data.path()).offer(record, Some(&offer));
+
+    let claude = Agents::detect(&dir)
+        .claude_bin
+        .expect("claude not found")
+        .to_string_lossy()
+        .into_owned();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-S", &pane.socket, "new-session", "-d"])
+        .args(["-x", "200", "-y", "50"])
+        .args(["-e", &format!("SWITCHBOARD_RECORD_ID={}", record.0)])
+        .args([
+            "-e",
+            &format!("SWITCHBOARD_DATA_DIR={}", data.path().display()),
+        ])
+        .arg("-c")
+        .arg(&dir)
+        .args([claude.as_str(), "--model", "haiku", "--strict-mcp-config"])
+        .args(["--settings", &settings.to_string_lossy()])
+        .args(["--allowedTools", &format!("Bash({}:*)", helper.display())])
+        .args(["Bash(sleep:*)", "--"])
+        .arg("Run `sleep 1` once with Bash, then reply DONE.");
+    scrub_claude_env(&mut cmd);
+    assert!(cmd.status().expect("tmux").success());
+    let screen = || {
+        let out = Command::new("tmux")
+            .args(["-S", &pane.socket, "capture-pane", "-p", "-S", "-200"])
+            .output()
+            .expect("capture");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let mut log = HookLog::new(data.path());
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    // One turn: everything the line asks for is done before its `Stop`.
+    while !events
+        .iter()
+        .any(|k| matches!(k, EventKind::Stopped { .. }))
+        && std::time::Instant::now() < deadline
+    {
+        let text = screen();
+        assert!(
+            !text.contains("Do you want to proceed"),
+            "a permission prompt appeared:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        events.extend(log.poll().into_iter().map(|e| e.kind));
+    }
+    println!("{}", screen());
+    let calls = std::fs::read_to_string(&ran).unwrap_or_default();
+    println!("helper calls:\n{calls}");
+    let shown = events
+        .iter()
+        .filter(|k| matches!(k, EventKind::OwedShown { receipt } if *receipt == offer.receipt))
+        .count();
+    assert_eq!(shown, 1, "shown once");
+    assert!(
+        calls.lines().any(|l| l.starts_with("note D1")),
+        "the Then: step was not run"
+    );
+    assert!(
+        calls.lines().any(|l| ["wait D1", "done D1", "drop D1"]
+            .iter()
+            .any(|c| l.starts_with(c))),
+        "D1 was neither armed again nor closed"
+    );
+    assert!(
+        !calls.lines().any(|l| l.starts_with("answer")),
+        "the line was taken for the owner's answer"
+    );
+}
+
+/// The items file of an agent updated to this build two hours ago, as the
+/// core makes it: D1's due time passed since and has just fired, D2's had
+/// passed before the update. D1's next step is a call of `helper`.
+fn fired_due_store(helper: &Path) -> ItemStore {
+    use switchboard::core::items::apply;
+    use switchboard_control::ItemCall;
+
+    let now = SystemTime::now();
+    let hours = |n: u64| Duration::from_secs(n * 3600);
+    let watered = format!("run {} note D1 watered", helper.display());
+    let mut store = ItemStore::default();
+    for (key, title, due, next) in [
+        ("D1", "Water the orchard", now - hours(1), watered.as_str()),
+        ("D2", "Prune the hedge", now - hours(3), "tell the owner"),
+    ] {
+        let open = ItemCall::Open {
+            parent: None,
+            title: title.into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+            detail: String::new(),
+        };
+        let wait = ItemCall::Wait {
+            key: key.into(),
+            due: Some(switchboard::core::items::rfc3339(due)),
+            event: None,
+            next: next.into(),
+            authorized: true,
+            note: None,
+            ticket: None,
+            host: None,
+            what: None,
+        };
+        for call in [open, wait] {
+            store = apply(&store, call, now - hours(5)).expect("a valid call").0;
+        }
+    }
+    store.schema_version = 5;
+
+    let clock = |wall| Clock {
+        mono: Duration::from_secs(1),
+        wall,
+    };
+    let mut core = AppCore::new();
+    let root = std::path::PathBuf::from("/standing");
+    core.dispatch(
+        AppAction::StandingPrepared {
+            name: "ops".into(),
+            agent: AgentKind::ClaudeCode,
+            launch_flags: vec![],
+            remote_control: false,
+            result: Ok(PreparedStanding {
+                dir: root.join("ops"),
+                root,
+                hash: "h".into(),
+            }),
+        },
+        clock(now - hours(5)),
+    );
+    core.dispatch(
+        AppAction::ItemsLoaded {
+            agent: "ops".into(),
+            result: Ok(Some(store)),
+        },
+        clock(now - hours(2)),
+    );
+    core.dispatch(
+        AppAction::CheckSchedules(chrono::NaiveDateTime::default()),
+        clock(now),
+    )
+    .into_iter()
+    .find_map(|e| match e {
+        Effect::SaveItems { store, .. } => Some(store),
+        _ => None,
+    })
+    .expect("D1 fired")
+}
+
 /// The offer Switchboard would write for D1's fired wait, whose next step
 /// is a call of `helper`.
 fn shown_offer(helper: &Path) -> switchboard::ports::owed::OwedOffer {
@@ -768,6 +1009,7 @@ fn shown_offer(helper: &Path) -> switchboard::ports::owed::OwedOffer {
             true,
             &next,
         ),
+        also: vec![],
     }])
     .expect("an owed line")
 }

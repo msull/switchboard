@@ -575,7 +575,7 @@ impl AppCore {
             .is_some_and(|s| s.kind == SessionKind::Agent(AgentKind::Codex));
         let on = on.map(|h| format!(" on {h}")).unwrap_or_default();
         let how = if codex {
-            "nothing is typed into a Codex session, so find them with list --waits"
+            "no decision line is typed into a Codex session, so find them with list --waits"
         } else {
             "Switchboard hands this session one line for each decision"
         };

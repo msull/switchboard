@@ -869,6 +869,12 @@ pub enum AppAction {
         id: RecordId,
         claimed: bool,
     },
+    /// The pane `Effect::SendDue` aimed `text` at showed no composer, so
+    /// nothing was typed.
+    OwedRefused {
+        id: RecordId,
+        text: String,
+    },
     /// The write of `store` for `agent` finished; on `Ok` it becomes the
     /// store in memory and `then` runs, on `Err` memory stays as it was.
     ItemsSaved {
@@ -904,7 +910,8 @@ pub enum AppAction {
     },
     /// An edit from the desktop schedules board.
     Schedule(RecordId, super::schedules::Change),
-    /// Local calendar time after a successful host poll.
+    /// Local calendar time after a successful host poll; items whose due
+    /// time has passed are fired first.
     CheckSchedules(chrono::NaiveDateTime),
     /// The writer has finished the claimed occurrence.
     ScheduleResult(RecordId, uuid::Uuid, super::schedules::Outcome),
@@ -1145,6 +1152,14 @@ pub enum Effect {
         key: uuid::Uuid,
         text: String,
         agent: AgentKind,
+    },
+    /// Type an unattended line, due items, into a Codex pane that shows
+    /// its composer; one that does not reports `OwedRefused`.
+    SendDue {
+        id: RecordId,
+        host: HostId,
+        agent: AgentKind,
+        text: String,
     },
     Delete(ProjectId),
     SaveSettings(Settings),
@@ -1930,7 +1945,10 @@ impl AppCore {
                 }
             }
             AppAction::Schedule(id, change) => self.change_schedule(id, change, &mut out),
-            AppAction::CheckSchedules(local) => self.check_schedules(local, now, &mut out),
+            AppAction::CheckSchedules(local) => {
+                let fired = self.fire_due(now, &mut out);
+                self.check_schedules(local, &fired, now, &mut out);
+            }
             AppAction::ScheduleResult(id, key, result) => {
                 self.schedule_result(id, key, result, &mut out);
             }
@@ -2038,6 +2056,7 @@ impl AppCore {
             | AppAction::ItemAnswer { .. }
             | AppAction::ItemsSend { .. }
             | AppAction::ItemSeen { .. } => self.items_action(action, now, &mut out),
+            AppAction::OwedRefused { id, text } => self.owed_refused(id, &text, &mut out),
             AppAction::OwedTakenBack { id, claimed } => {
                 self.owed_taken_back(id, claimed, now, &mut out);
             }

@@ -988,6 +988,18 @@ pub struct ItemWaitView {
     /// The Dispatch ticket the item waits on, when it does.
     #[serde(default)]
     pub ticket: Option<ItemTicketWaitView>,
+    /// The line the due time fired with, once it fired; a ticket wait
+    /// beside it ended with it.
+    #[serde(default)]
+    pub due_fired: Option<String>,
+    #[serde(default)]
+    pub due_fired_ms: Option<u64>,
+    /// When the agent was handed the due line.
+    #[serde(default)]
+    pub due_sent_ms: Option<u64>,
+    /// The due time had passed before due times fired, so it never does.
+    #[serde(default)]
+    pub due_off: bool,
 }
 
 /// A wait on a Dispatch ticket, armed or fired.
@@ -2397,6 +2409,10 @@ mod tests {
                             fired_ms: Some(6),
                             sent_ms: None,
                         }),
+                        due_fired: Some("due line".into()),
+                        due_fired_ms: Some(7),
+                        due_sent_ms: Some(8),
+                        due_off: false,
                     }),
                     due: true,
                     answer: Some(ItemAnswerView {
@@ -2514,5 +2530,20 @@ mod tests {
         assert_eq!(answer.kind(), "standing.answer");
         assert_eq!(answer.class(), Class::NonReplayable);
         round_trip_request(answer);
+    }
+
+    #[test]
+    fn a_wait_view_from_before_due_times_fired_still_reads() {
+        let old: ItemWaitView = serde_json::from_str(r#"{"due_ms":5,"next":"renew"}"#).unwrap();
+        assert_eq!(old.due_ms, Some(5));
+        assert_eq!(
+            (
+                old.due_fired,
+                old.due_fired_ms,
+                old.due_sent_ms,
+                old.due_off
+            ),
+            (None, None, None, false)
+        );
     }
 }
