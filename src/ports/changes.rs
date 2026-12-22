@@ -148,6 +148,8 @@ pub trait WorkingChanges: Send + Sync {
     /// path that did not change is left out.
     fn work_stats(&self, top: &Path, base: &str, paths: &[String])
     -> Result<Vec<FileStat>, String>;
-    /// One file's diff between `base` and the file on disk.
+    /// One file's diff between `base` and the file on disk. `path` names
+    /// one file; a path that covers more, on disk or at the base, is an
+    /// error.
     fn work_diff(&self, top: &Path, base: &str, path: &str) -> Result<FileDiff, String>;
 }

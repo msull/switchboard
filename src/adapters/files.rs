@@ -662,8 +662,7 @@ pub fn open_pinned(root: &Path, relative: &Path) -> Result<PinnedFile, FileError
     let Some((leaf, dirs)) = components.split_last() else {
         return Err(FileError::BadPath);
     };
-    let leaf_name = leaf.to_string_lossy();
-    if crate::core::file_refs::is_dotenv(std::path::Path::new(leaf_name.as_ref())) {
+    if crate::core::file_refs::is_dotenv(Path::new(leaf)) {
         return Err(FileError::Dotenv);
     }
     let io = |e: rustix::io::Errno| FileError::Io(e.to_string());

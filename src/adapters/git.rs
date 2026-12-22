@@ -261,6 +261,32 @@ fn untracked(top: &Path, paths: &[String]) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// An error unless `path` is one file's. A git pathspec also matches
+/// everything under a directory of that name, on disk or at `base`.
+fn one_file(top: &Path, base: &str, path: &str) -> Result<(), String> {
+    let names = git_or_why(
+        top,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            base,
+            "--",
+            path,
+        ],
+    )?;
+    // Depth and not the bytes: git may spell an accented name in another
+    // Unicode form than the path does.
+    let depth = |p: &str| p.split('/').count();
+    let under = names.split('\0').any(|name| depth(name) > depth(path));
+    if under || top.join(path).is_dir() {
+        return Err("not a single file".to_owned());
+    }
+    Ok(())
+}
+
 impl WorkingChanges for GitChanges {
     fn work_base(
         &self,
@@ -352,6 +378,7 @@ impl WorkingChanges for GitChanges {
     }
 
     fn work_diff(&self, top: &Path, base: &str, path: &str) -> Result<FileDiff, String> {
+        one_file(top, base, path)?;
         let unified = format!("--unified={DIFF_LINE_CAP}");
         let new = !untracked(top, &[path.to_owned()])?.is_empty();
         let out = if new {
@@ -721,6 +748,15 @@ mod tests {
         let a = GitChanges.work_diff(root, &base.sha, "a.txt").unwrap();
         assert_eq!(a.status, FileStatus::Modified);
         assert!(matches!(a.body, DiffBody::Hunks(_)));
+
+        // A path with files under it, on disk or at the base, is refused.
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/c.txt"), "c\n").unwrap();
+        assert_eq!(
+            GitChanges.work_diff(root, &base.sha, "dir").err(),
+            Some("not a single file".to_owned())
+        );
+        assert!(GitChanges.work_diff(root, &base.sha, "dir/c.txt").is_ok());
 
         // On the default branch itself the session's start is the base.
         sh(root, "git stash -q -u && git checkout -q main");

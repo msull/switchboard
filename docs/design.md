@@ -264,7 +264,15 @@ never run anything on its own.
   leaks. The match is literal: a value in an encoded form, or one a
   `set -x` trace writes differently (a value holding `'`, `\` or a
   newline), can pass, and a value the app never held is not found. The
-  port's key and tokens never reach a record or a log.
+  port's key and tokens never reach a record or a log. The port refuses
+  a dotenv file by its name on every route that reads a file by name
+  (`file.read` and its watch, a session's diff, a ticket's text and
+  image files): `.env` and `.env.*`, compared ignoring ASCII case and
+  the characters some Mac file systems ignore in a name, with a diff
+  and a ticket file refused by the resolved path too, and a diff
+  answering one file only. Transcripts, pane text and run output are
+  not read by file name: the mask alone covers them, so they can show
+  what an agent or a command printed.
   The writes (`env.set.upsert`, `env.secret.store`, `env.grant`) are
   accepted only inside a five-minute setup window the owner opens from
   the app's Settings window. A session is given sets over the control
@@ -3437,8 +3445,8 @@ the rule of "File links in the conversation". A session's relative path
 is tried under its project root, then its working directory; an items
 card's under the standing agents' project root, then the agent's own
 directory, and only while the agent has a live record. A dotenv file
-(`.env`, `.env.*`, `file_refs::is_dotenv`) is never linked there, and
-the core refuses one. The plain activity line, a shell's tail, the
+(`.env`, `.env.*`, `file_refs::is_dotenv`, which compares names as the
+remote port does) is never linked there, and the core refuses one. The plain activity line, a shell's tail, the
 prompt, the item titles and the reason line do not link. The cards keep
 their own cache, `UiState.card_links`, by card and text hash, started
 over past 400 texts; the session view's `file_links` is pruned against

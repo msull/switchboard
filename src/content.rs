@@ -1060,6 +1060,8 @@ impl Cache {
 
     /// One file's diff against `base`, masked line by line. A masked
     /// line loses its word marks, which name bytes of the unmasked text.
+    /// A dotenv file is refused by the name asked for, before anything
+    /// touches the disk, and by the name that path resolves to.
     fn diff(
         &mut self,
         root: &std::path::Path,
@@ -1067,6 +1069,9 @@ impl Cache {
         relative: &std::path::Path,
         policy: &Policy,
     ) -> Result<(u64, serde_json::Value), ContentError> {
+        if file_refs::is_dotenv(relative) {
+            return Err(file_error(FileError::Dotenv));
+        }
         let path = root.join(relative);
         let dir = path
             .parent()
@@ -1082,6 +1087,9 @@ impl Cache {
             .strip_prefix(canonical(&top))
             .map(std::path::Path::to_path_buf)
             .map_err(|_| ContentError::Failed("the file is not in a repository".to_owned()))?;
+        if file_refs::is_dotenv(&in_repo) {
+            return Err(file_error(FileError::Dotenv));
+        }
         let diff = self
             .working
             .work_diff(&top, base, &in_repo.to_string_lossy())

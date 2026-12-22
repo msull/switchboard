@@ -28,6 +28,7 @@ use switchboard::adapters::remote::{
 use switchboard::app::Services;
 use switchboard::content::ContentKey;
 use switchboard::core::{AppAction, Ask, RecordId, RemoteKeyProblem, SpaceId};
+use switchboard::ports::changes::WorkingChanges;
 use switchboard::ports::events::{EventKind, SessionEvent};
 use switchboard::ports::host::{HostId, HostStatus, Liveness as HostLiveness};
 use switchboard::ports::remote::{Identity, Listen, PairedDevice, Scope};
@@ -109,7 +110,13 @@ fn port_built(
     remote: FakeRemoteStore,
     dispatch: FakeDispatch,
 ) -> Port {
-    port_working(host, secrets, remote, dispatch, FakeWorking::default())
+    port_working(
+        host,
+        secrets,
+        remote,
+        dispatch,
+        Arc::new(FakeWorking::default()),
+    )
 }
 
 /// A port whose working copy reads as `working` says.
@@ -118,7 +125,7 @@ fn port_working(
     secrets: FakeSecrets,
     remote: FakeRemoteStore,
     dispatch: FakeDispatch,
-    working: FakeWorking,
+    working: Arc<dyn WorkingChanges>,
 ) -> Port {
     port_full(
         host,
@@ -137,7 +144,7 @@ fn port_full(
     secrets: FakeSecrets,
     remote: FakeRemoteStore,
     dispatch: FakeDispatch,
-    working: FakeWorking,
+    working: Arc<dyn WorkingChanges>,
     round_files: Box<dyn switchboard::ports::round_files::RoundFiles>,
 ) -> Port {
     let advertiser = FakeAdvertiser::default();
@@ -150,7 +157,7 @@ fn port_full(
         operations: Box::new(FakeOperations::default()),
         transcripts: Arc::new(transcripts.clone()),
         dispatch: Some(Box::new(dispatch)),
-        working: Arc::new(working),
+        working,
         round_files,
         ..fakes::services()
     };
@@ -525,6 +532,11 @@ fn made_id(reply: &Reply, kind: RecordKind) -> String {
 
 /// A space, a project in it, and a session in that, with `notes`.
 fn seed(port: &mut Port, notes: &str) -> (String, String, String) {
+    seed_at(port, notes, std::path::Path::new("/tmp"))
+}
+
+/// [`seed`], with the project and the session at `root`.
+fn seed_at(port: &mut Port, notes: &str, root: &std::path::Path) -> (String, String, String) {
     let reply = control(
         port,
         Request::new("sp", Body::SpaceNew { name: "D".into() }),
@@ -537,7 +549,7 @@ fn seed(port: &mut Port, notes: &str) -> (String, String, String) {
             Body::ProjectAdd {
                 space: space.clone(),
                 name: "#1".into(),
-                root: PathBuf::from("/tmp"),
+                root: root.to_path_buf(),
             },
         ),
     );
@@ -550,7 +562,7 @@ fn seed(port: &mut Port, notes: &str) -> (String, String, String) {
                 project: project.clone(),
                 name: "investigator".into(),
                 session_kind: SessionKind::Claude,
-                cwd: PathBuf::from("/tmp"),
+                cwd: root.to_path_buf(),
                 launch: Launch::Shell,
                 prompt: None,
                 notes: notes.into(),
@@ -1637,6 +1649,70 @@ fn a_files_path_is_percent_decoded_once_per_segment() {
             );
         }
     }
+}
+
+/// The message a refused dotenv file answers, on every route.
+const DOTENV_REFUSED: &str = "dotenv files are never served";
+
+/// A dotenv name is refused on `file.read` whatever its case, with an
+/// ignored character in it and in an encoded spelling, and a watch of
+/// one sends nothing of it. An ordinary file beside it is served.
+#[test]
+fn a_dotenv_file_is_refused_by_name_whatever_its_case_and_its_watch_sends_nothing() {
+    let mut port = port();
+    let (space, _, _) = seed(&mut port, "");
+    let dir = tempfile::Builder::new()
+        .prefix("sbdot")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::write(dir.path().join(".env"), "MADE_UP=orange-boat\n").unwrap();
+    std::fs::write(dir.path().join(".env.local"), "MADE_UP=orange-boat\n").unwrap();
+    std::fs::write(dir.path().join("plan.md"), "the plan\n").unwrap();
+    let project = project_with_root(&mut port, &space, dir.path());
+    port.app.set_watch_poll(Duration::from_millis(50));
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let t = Some(token.as_str());
+
+    for name in [
+        ".env",
+        ".ENV",
+        ".Env",
+        ".env.local",
+        ".ENV.LOCAL",
+        "%2Eenv",
+        ".e%E2%80%8Cnv",
+    ] {
+        let (status, reply) = get(
+            &mut port,
+            &format!("/api/v1/projects/{project}/files/{name}"),
+            t,
+        );
+        assert_eq!((status, code(&reply)), (400, "failed"), "{name}: {reply}");
+        assert_eq!(reply["error"]["message"], DOTENV_REFUSED, "{name}");
+        assert!(!reply.to_string().contains("orange-boat"), "{reply}");
+    }
+    let plan = format!("/api/v1/projects/{project}/files/plan.md");
+    let (status, reply) = get(&mut port, &plan, t);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["text"], "the plan\n");
+
+    // The watched name is written itself, so that there is a file to
+    // report on a disk that tells case apart too.
+    std::fs::write(dir.path().join(".ENV"), "MADE_UP=orange-boat\n").unwrap();
+    let sub = subscribe(&mut port, &token);
+    sub.send("watch", "file", &format!("{project}/.ENV"));
+    let mut got = events(&mut port, &sub);
+    std::fs::write(dir.path().join(".ENV"), "MADE_UP=orange-boat-2\n").unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    got.extend(events(&mut port, &sub));
+    assert!(
+        !resources(&got).iter().any(|(what, ..)| what == "changed"),
+        "{got:?}"
+    );
+    assert!(
+        got.iter().all(|e| !e.to_string().contains("orange-boat")),
+        "{got:?}"
+    );
 }
 
 /// `file.read` (§4.3): a file some working set pins is read whole,
@@ -5399,7 +5475,7 @@ fn a_sessions_edited_files_list_with_counts_and_each_reads_as_a_masked_diff() {
         FakeSecrets::default(),
         FakeRemoteStore::default(),
         FakeDispatch::default(),
-        working,
+        Arc::new(working),
     );
     port.transcripts.set(Some(edited_conversation()));
     let (_, project, session) = seed(&mut port, "");
@@ -5502,7 +5578,7 @@ fn a_diffs_path_is_percent_decoded_once_per_segment() {
         FakeSecrets::default(),
         FakeRemoteStore::default(),
         FakeDispatch::default(),
-        working,
+        Arc::new(working),
     );
     port.transcripts.set(Some(edited_conversation()));
     let (_, _, session) = seed(&mut port, "");
@@ -5530,6 +5606,145 @@ fn a_diffs_path_is_percent_decoded_once_per_segment() {
             (400, "bad_request"),
             "{sent}: {reply}"
         );
+    }
+}
+
+/// A repository with dotenv files and ordinary ones edited since its
+/// one commit, which is the base answered: `gone` is a directory
+/// deleted since, `was-dir` one that is a file now, and `notes.md` a
+/// link to `.env`.
+#[cfg(unix)]
+fn repo_with_dotenv_files() -> (tempfile::TempDir, String) {
+    let repo = tempfile::Builder::new()
+        .prefix("sbdiff")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "core.hooksPath=/nonexistent"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            // Set when the suite runs from a git hook, and they would
+            // point git at the checkout the hook runs in.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let dotenv = [".env", "sub/.env", "gone/.env", "was-dir/.env"];
+    let plain = [
+        "a.txt",
+        "sub/a.txt",
+        "gone/a.txt",
+        "was-dir/a.txt",
+        "deleted.txt",
+        ".envrc",
+        "x.env",
+    ];
+    git(&["init", "-q", "-b", "main"]);
+    for name in dotenv {
+        write(name, "MADE_UP=orange-boat\n");
+    }
+    for name in plain {
+        write(name, "plain before\n");
+    }
+    std::os::unix::fs::symlink(".env", root.join("notes.md")).unwrap();
+    // Dotenv names that reach an ordinary file, so that only the name
+    // asked for can refuse them.
+    std::os::unix::fs::symlink("a.txt", root.join(".env.link")).unwrap();
+    std::os::unix::fs::symlink("../a.txt", root.join("sub/.env.link")).unwrap();
+    git(&["add", "-A", "-f"]);
+    git(&["commit", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    for name in dotenv {
+        write(name, "MADE_UP=orange-boat-2\n");
+    }
+    for name in plain {
+        write(name, "plain after\n");
+    }
+    write(".env.local", "MADE_UP=orange-boat-3\n");
+    std::fs::remove_file(root.join("deleted.txt")).unwrap();
+    std::fs::remove_dir_all(root.join("gone")).unwrap();
+    std::fs::remove_dir_all(root.join("was-dir")).unwrap();
+    write("was-dir", "a file\n");
+    (repo, base)
+}
+
+/// `session.diff` against a real repository answers one file: a dotenv
+/// file is refused by the name asked for and by the name it resolves
+/// to, a path with several files under it, on disk or at the base, is
+/// refused, and an ordinary file is served, a deleted one included.
+#[cfg(unix)]
+#[test]
+fn a_diff_is_one_file_and_never_a_dotenv_one() {
+    let (repo, base) = repo_with_dotenv_files();
+    let root = repo.path().canonicalize().unwrap();
+    let mut port = port_working(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        FakeDispatch::default(),
+        Arc::new(switchboard::adapters::git::GitChanges),
+    );
+    port.transcripts.set(Some(edited_conversation()));
+    let (_, _, session) = seed_at(&mut port, "", &root);
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    launched(&mut port, &session);
+    let mut read = |name: &str| {
+        get(
+            &mut port,
+            &format!("/api/v1/sessions/{session}/diff/{base}/{name}"),
+            Some(&token),
+        )
+    };
+
+    let by_name = [
+        ".env",
+        ".ENV",
+        ".env.local",
+        ".ENV.LOCAL",
+        "sub/.Env",
+        "gone/.env",
+        "notes.md",
+        ".env.link",
+        "sub/.env.link",
+    ]
+    .map(|name| (name, DOTENV_REFUSED));
+    let by_reach = ["sub", "gone", "was-dir"].map(|name| (name, "not a single file"));
+    for (name, why) in by_name.into_iter().chain(by_reach) {
+        let (status, reply) = read(name);
+        assert_eq!((status, code(&reply)), (400, "failed"), "{name}: {reply}");
+        assert_eq!(reply["error"]["message"], why, "{name}");
+        assert!(!reply.to_string().contains("orange-boat"), "{reply}");
+    }
+    for (name, change) in [
+        ("a.txt", "modified"),
+        ("deleted.txt", "deleted"),
+        ("gone/a.txt", "deleted"),
+        (".envrc", "modified"),
+        ("x.env", "modified"),
+    ] {
+        let (status, reply) = read(name);
+        assert_eq!(status, 200, "{name}: {reply}");
+        assert_eq!(reply["body"]["status"], change, "{name}");
+        let lines = &reply["body"]["body"]["hunks"][0]["lines"];
+        assert_eq!(lines[0]["text"], "plain before", "{name}");
     }
 }
 
@@ -7123,6 +7338,92 @@ fn an_image_of_an_attempt_that_ran_with_grants_is_served_and_the_attempt_says_so
     assert_eq!(ticket["body"]["attempts"][0]["env"], false, "{ticket}");
 }
 
+/// A ticket file is refused when its path, or the file a link at that
+/// path leads to, has a dotenv name, as text and as an image, and
+/// Dispatch is not asked for one. Its name stays in the listing, and
+/// the ordinary files beside it are served.
+#[cfg(unix)]
+#[test]
+fn a_tickets_dotenv_files_are_listed_and_never_served() {
+    let dir = tempfile::Builder::new()
+        .prefix("sbtick")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let at = |name: &str| dir.path().join(name);
+    for name in [".env", ".Env.md", ".env.txt", ".ENV.PNG"] {
+        std::fs::write(at(name), "MADE_UP=orange-boat\n").unwrap();
+    }
+    std::os::unix::fs::symlink(".env", at("linked.png")).unwrap();
+    std::fs::write(at("plain.png"), SHOT_BYTES).unwrap();
+    // A dotenv name that reaches an ordinary file.
+    std::os::unix::fs::symlink("plain.png", at(".env.json")).unwrap();
+
+    let mut status = tickets_status();
+    let attempt = &mut status.tickets[1].attempts[0];
+    attempt.artifacts.push(("report".into(), at(".Env.md")));
+    let on_disk = [
+        ".env.txt",
+        ".ENV.PNG",
+        "linked.png",
+        ".env.json",
+        "plain.png",
+    ];
+    for name in on_disk {
+        let mut e = attempt.evidence[0].clone();
+        e.rel = name.into();
+        e.path = at(name);
+        attempt.evidence.push(e);
+    }
+    let texts = [at(".Env.md"), at(".env.txt")].map(|p| (p, "MADE_UP=orange-boat\n".to_owned()));
+    let dispatch = FakeDispatch {
+        status: Some(status.clone()),
+        artifacts: texts
+            .into_iter()
+            .chain([(NOTES_PATH.into(), "Found it.\n".to_owned())])
+            .collect(),
+        ..FakeDispatch::default()
+    };
+    let calls = Arc::clone(&dispatch.calls);
+    let mut port = port_built(
+        FakeHost::default(),
+        FakeSecrets::default(),
+        FakeRemoteStore::default(),
+        dispatch,
+    );
+    port.app.dispatch(AppAction::DispatchStatus(Some(status)));
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Vision Pro");
+    let asked = || {
+        let calls = calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|c| matches!(c, dispatch_control::Body::Artifact { .. }))
+            .count()
+    };
+    let mut read = |name: &str| {
+        // The key is from the listing, which names every one of them.
+        let key = file_key_named(&mut port, &token, name);
+        get(
+            &mut port,
+            &format!("/api/v1/dispatch/tickets/t1/files/{key}"),
+            Some(&token),
+        )
+    };
+
+    for name in ["report", ".env.txt", ".ENV.PNG", "linked.png", ".env.json"] {
+        let (status, reply) = read(name);
+        assert_eq!((status, code(&reply)), (400, "failed"), "{name}: {reply}");
+        assert_eq!(reply["error"]["message"], DOTENV_REFUSED, "{name}");
+    }
+    assert_eq!(asked(), 0, "a refused text is not asked for");
+
+    let (status, reply) = read("notes");
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["body"]["text"], "Found it.\n");
+    assert_eq!(asked(), 1);
+    let (status, reply) = read("plain.png");
+    assert_shot_whole(SHOT_BYTES, status, &reply);
+}
+
 /// A port whose `shot.png` evidence is `bytes` at a path of its own,
 /// so tests running in parallel never share the file.
 fn port_with_a_shot_of(bytes: &[u8], name: &str) -> Port {
@@ -7955,7 +8256,7 @@ fn a_file_in_another_project_is_listed_linked_found_and_read_there() {
         FakeSecrets::default(),
         FakeRemoteStore::default(),
         FakeDispatch::default(),
-        edited_working(),
+        Arc::new(edited_working()),
     );
     let (space, _, session) = seed(&mut port, "");
     let reply = control(
@@ -8602,7 +8903,7 @@ fn port_with_every_gate(dir: &std::path::Path) -> (Port, Vec<(String, String)>) 
         FakeSecrets::default(),
         FakeRemoteStore::default(),
         dispatch,
-        FakeWorking::default(),
+        Arc::new(FakeWorking::default()),
         Box::new(switchboard::adapters::round_files::DiskRoundFiles),
     );
     port.app.dispatch(AppAction::DispatchStatus(Some(status)));
