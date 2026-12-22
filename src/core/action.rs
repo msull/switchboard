@@ -29,13 +29,14 @@ use crate::core::model::{
     Activity, AgentKind, CardState, Dismissal, DispatchRole, EnvVar, FileRoot, GridRect,
     HandoffMode, KindGroup, Launch, MonitorZoom, PinTarget, PinnedItem, Popout, Project,
     ProjectEnv, ProjectId, RecordId, ResumeHandle, SavedView, SessionKind, SessionRecord, SetId,
-    SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, VOICE_KEY_ACCOUNT, Views, VoiceSettings,
-    WindowFrame, WorkflowDefinition, WorkflowId, WorkingSet, Workspace,
+    SetRule, Settings, SideTab, Space, SpaceId, ThemeMode, TicketsSource, VOICE_KEY_ACCOUNT, Views,
+    VoiceSettings, WindowFrame, WorkflowDefinition, WorkflowId, WorkingSet, Workspace,
 };
 use crate::core::remote::RemoteKeyProblem;
 use crate::ports::agent::AgentLaunch;
 use crate::ports::controller::{ControllerEvent, Direction};
 use crate::ports::events::SessionEvent;
+use crate::ports::evidence::{EvidenceRequest, FileBody};
 use crate::ports::host::{HostId, HostStatus, Liveness, SpawnSpec};
 use crate::ports::paired_hosts::{FoundHost, HostReport, HostWatch, PairRequest, PairedHost};
 use crate::ports::project_config::ProjectConfig;
@@ -1091,6 +1092,41 @@ pub enum AppAction {
         server_id: uuid::Uuid,
         report: HostReport,
     },
+    /// Show this ticket in the tickets panes of `source` until told
+    /// otherwise; `None` follows again. `on_screen` is the attempts, by
+    /// stage and number, the pane drew of the ticket it shows: picking
+    /// another one marks them looked at.
+    PickPaneTicket {
+        source: TicketsSource,
+        ticket: Option<String>,
+        on_screen: Vec<(String, u32)>,
+    },
+    /// Read a file of a ticket a tickets pane shows, unless its current
+    /// content is held or on its way.
+    PaneFileWanted {
+        source: TicketsSource,
+        ticket: String,
+        key: String,
+    },
+    /// A file read for a tickets pane; `host` is the paired host it came
+    /// from, `None` this Mac.
+    PaneFileLanded {
+        host: Option<uuid::Uuid>,
+        ticket: String,
+        key: String,
+        result: Result<FileBody, String>,
+    },
+    /// The owner looked at an attempt's evidence: it is no longer new.
+    PaneGroupSeen {
+        source: TicketsSource,
+        ticket: String,
+        stage: String,
+        n: u32,
+    },
+    /// Read a paired host's projects once, for the pane chooser.
+    ListHostTickets {
+        host: uuid::Uuid,
+    },
 }
 
 /// Work the shell performs on the core's behalf.
@@ -1145,6 +1181,17 @@ pub enum Effect {
     },
     /// Follow exactly these hosts and tickets.
     FollowHosts(Vec<HostWatch>),
+    /// Read a paired host's ticket listing once (reports `HostReported`).
+    ListHostTickets(PairedHost),
+    /// Read a file of a ticket on a paired host (reports
+    /// `PaneFileLanded`).
+    ReadHostFile {
+        host: PairedHost,
+        ticket: String,
+        key: String,
+    },
+    /// Read a picture off this Mac's disk (reports `PaneFileLanded`).
+    ReadEvidenceFile(EvidenceRequest),
     /// Compose a fresh launch for an agent record (worker; reports `LaunchPrepared`).
     PrepareLaunch {
         id: RecordId,
@@ -1843,6 +1890,8 @@ pub struct AppCore {
     pub(super) ticket_saves_failing: std::collections::BTreeSet<String>,
     /// The hosts this Mac paired with, and what each last said.
     pub(super) paired: crate::core::paired_hosts::PairedState,
+    /// What the Dispatch tickets side panes hold. Transient.
+    pub(super) ticket_panes: crate::core::ticket_pane::TicketPanes,
 }
 
 impl AppCore {
@@ -2042,6 +2091,11 @@ impl AppCore {
             | AppAction::RemoveHostPairing(_)
             | AppAction::PairedHostsSaved { .. }
             | AppAction::HostReported { .. } => self.paired_action(action, now, &mut out),
+            AppAction::PickPaneTicket { .. }
+            | AppAction::PaneFileWanted { .. }
+            | AppAction::PaneFileLanded { .. }
+            | AppAction::PaneGroupSeen { .. }
+            | AppAction::ListHostTickets { .. } => self.ticket_pane_action(action, &mut out),
 
             AppAction::StartWorkflow { .. }
             | AppAction::ShowWorkflow(_)
@@ -2939,6 +2993,7 @@ impl AppCore {
             self.finish_removal(id, project, out);
         }
         self.workflow_tick(now, out);
+        self.ticket_pane_tick();
         self.paired_tick(now, out);
     }
 

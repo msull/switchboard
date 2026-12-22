@@ -12,9 +12,13 @@
 //! the bearer token, then a read of every watched ticket, and again on
 //! every `tickets` frame. A read pass is the ticket list first, since
 //! only the list says whether the host's runner answered, so a later
-//! 404 is a real absence. The thread pings every [`PING_EVERY`] and
-//! drops a socket that sent nothing for [`DEAD_AFTER`], since a host
-//! sends no heartbeat and a dead link reads like an idle one.
+//! 404 is a real absence; then the waits' tickets, then the tickets side
+//! panes show, those only when the list says they changed. A read a pane
+//! alone asked for never ends the link: refused, it is reported as the
+//! pane's and tried again after `PANE_RETRY`. The thread pings every
+//! [`PING_EVERY`] and drops a socket that sent nothing for
+//! [`DEAD_AFTER`], since a host sends no heartbeat and a dead link reads
+//! like an idle one.
 
 use std::collections::HashMap;
 use std::io;
@@ -24,6 +28,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -35,7 +40,9 @@ use tungstenite::client::IntoClientRequest as _;
 use uuid::Uuid;
 
 use crate::adapters::store::JsonStore;
+use crate::core::tickets::{TicketDetail, TicketListing};
 use crate::ports::dispatch::{DecisionView, TicketView};
+use crate::ports::evidence::FileBody;
 use crate::ports::paired_hosts::{
     Broken, FoundHost, HostEvent, HostLink, HostReport, HostStore, HostTicket, HostWatch,
     PAIRED_HOSTS_FILE, PAIRED_HOSTS_SCHEMA_VERSION, PairRequest, PairedHost, PairedHostsFile,
@@ -298,6 +305,20 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(75);
 /// The longest wait between two tries to reach a host.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// How long after a pane's read was refused the pass runs again.
+const PANE_RETRY: Duration = Duration::from_secs(30);
+
+/// The most a fetched file's reply may be: over the port's own cap on a
+/// large picture, so the port's refusal is what a reader sees.
+const FILE_REPLY_CAP: usize = 45 * 1024 * 1024;
+
+/// The waits before a fetch the host was too busy for is tried again.
+const BUSY_PAUSES: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
 /// How long a reader blocks before it looks up.
 const TICK: Duration = Duration::from_millis(500);
 
@@ -321,12 +342,30 @@ pub fn next_backoff(last: Duration) -> Duration {
 
 // --- the link
 
+/// What a follow reads: the parts of a `HostWatch` that change while it
+/// runs.
+#[derive(Clone, Default)]
+struct Watched {
+    tickets: Vec<String>,
+    listing: bool,
+    details: Vec<String>,
+}
+
+impl Watched {
+    /// Whether `next` reads anything this does not.
+    fn lacks(&self, next: &Self) -> bool {
+        next.tickets.iter().any(|t| !self.tickets.contains(t))
+            || next.details.iter().any(|t| !self.details.contains(t))
+            || (next.listing && !self.listing)
+    }
+}
+
 /// One host's thread as the link holds it.
 struct Follow {
     token_id: Uuid,
     addresses: Vec<String>,
-    tickets: Arc<Mutex<Vec<String>>>,
-    /// Set when a ticket is newly watched, so the thread reads it.
+    watched: Arc<Mutex<Watched>>,
+    /// Set when something is newly watched, so the thread reads it.
     nudge: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
@@ -403,10 +442,56 @@ impl HostLink for HostThreads {
         let secrets = Arc::clone(&self.secrets);
         std::thread::spawn(move || {
             let server_id = host.server_id;
-            let tickets = [ticket];
-            if let Err(report) = info_and_read(secrets.as_ref(), &host, &tickets, &reporter) {
+            let watched = Watched {
+                tickets: vec![ticket],
+                ..Watched::default()
+            };
+            if let Err(report) = info_and_read(secrets.as_ref(), &host, &watched, &reporter) {
                 reporter.report(server_id, report);
             }
+        });
+    }
+
+    fn list(&self, host: PairedHost) {
+        let reporter = self.reporter.clone();
+        let secrets = Arc::clone(&self.secrets);
+        std::thread::spawn(move || {
+            let server_id = host.server_id;
+            let watched = Watched {
+                listing: true,
+                ..Watched::default()
+            };
+            if let Err(report) = info_and_read(secrets.as_ref(), &host, &watched, &reporter) {
+                reporter.report(server_id, pane_report(report));
+            }
+        });
+    }
+
+    fn fetch(&self, host: PairedHost, ticket: String, key: String) {
+        let reporter = self.reporter.clone();
+        let secrets = Arc::clone(&self.secrets);
+        std::thread::spawn(move || {
+            let server_id = host.server_id;
+            // A panic still answers, or the core would count this fetch
+            // as under way for good.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch(secrets.as_ref(), &host, &ticket, &key)
+            }))
+            .unwrap_or_else(|_| Err(HostReport::PaneFailed("the read panicked".into())));
+            let result = result.map_err(|report| match report {
+                HostReport::Broken(why) => {
+                    reporter.report(server_id, HostReport::Broken(why));
+                    why.why().to_owned()
+                }
+                HostReport::Silent(why) | HostReport::PaneFailed(why) => why,
+                _ => "the read failed".to_owned(),
+            });
+            reporter.send(HostEvent::File {
+                server_id,
+                ticket,
+                key,
+                result,
+            });
         });
     }
 
@@ -424,24 +509,31 @@ impl HostLink for HostThreads {
             kept
         });
         for watch in watches {
+            let next = Watched {
+                tickets: watch.tickets,
+                listing: watch.listing,
+                details: watch.details,
+            };
             if let Some(f) = follows.get(&watch.host.server_id) {
-                let mut tickets = f.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-                if watch.tickets.iter().any(|t| !tickets.contains(t)) {
+                let mut current = f.watched.lock().unwrap_or_else(PoisonError::into_inner);
+                let more = current.lacks(&next);
+                *current = next;
+                // After the write, so the pass it starts reads the new set.
+                if more {
                     f.nudge.store(true, Ordering::SeqCst);
                 }
-                *tickets = watch.tickets;
                 continue;
             }
             let follow = Follow {
                 token_id: watch.host.token_id,
                 addresses: watch.host.addresses.clone(),
-                tickets: Arc::new(Mutex::new(watch.tickets)),
+                watched: Arc::new(Mutex::new(next)),
                 nudge: Arc::new(AtomicBool::new(false)),
                 stop: Arc::new(AtomicBool::new(false)),
             };
             let run = Run {
                 host: watch.host.clone(),
-                tickets: Arc::clone(&follow.tickets),
+                watched: Arc::clone(&follow.watched),
                 nudge: Arc::clone(&follow.nudge),
                 stop: Arc::clone(&follow.stop),
                 secrets: Arc::clone(&self.secrets),
@@ -606,17 +698,47 @@ impl Pinned<'_> {
         Ok(tickets)
     }
 
-    /// The list, for whether the runner answers, then each ticket.
-    fn read_pass(&self, tickets: &[String], reporter: &Reporter) -> Result<(), HostReport> {
-        if tickets.is_empty() {
-            return Ok(());
+    /// The list, for whether the runner answers, then each ticket a wait
+    /// watches, then each a pane shows whose `updated_ms` in the list is
+    /// not the one in `read`, where this connection's last reads are
+    /// kept. `true` when a pane's read was refused, to be tried again.
+    fn read_pass(
+        &self,
+        watched: &Watched,
+        read: &mut HashMap<String, u64>,
+        reporter: &Reporter,
+    ) -> Result<bool, HostReport> {
+        read.retain(|id, _| watched.details.contains(id));
+        if watched.tickets.is_empty() && !watched.listing {
+            return Ok(false);
         }
+        let server_id = self.host.server_id;
         let list = self.get("/api/v1/dispatch/tickets")?;
         if !list.ok() {
-            return Err(refused(&list));
+            let report = refused(&list);
+            if !watched.tickets.is_empty() {
+                return Err(report);
+            }
+            return pane_refused(report, server_id, reporter);
         }
         let connected = list.body()["connected"].as_bool().unwrap_or(false);
-        for ticket in tickets {
+        let mut again = false;
+        let mut updated: HashMap<String, u64> = HashMap::new();
+        if watched.listing {
+            if let Ok(listing) = TicketListing::deserialize(list.body()) {
+                updated = listing
+                    .tickets
+                    .iter()
+                    .map(|t| (t.id.clone(), t.updated_ms))
+                    .collect();
+                reporter.report(server_id, HostReport::Listing(Box::new(listing)));
+            } else {
+                let why = "it sent a ticket list this app cannot read".to_owned();
+                reporter.report(server_id, HostReport::PaneFailed(why));
+                again = true;
+            }
+        }
+        for ticket in &watched.tickets {
             let Some(id) = segment(ticket) else {
                 continue;
             };
@@ -627,14 +749,45 @@ impl Pinned<'_> {
                 _ => return Err(refused(&reply)),
             };
             reporter.report(
-                self.host.server_id,
+                server_id,
                 HostReport::Ticket {
                     ticket: ticket.clone(),
                     read: HostTicket { connected, view },
                 },
             );
+            if reply.ok()
+                && watched.details.contains(ticket)
+                && let Ok(detail) = TicketDetail::deserialize(reply.body())
+            {
+                read.insert(ticket.clone(), detail.summary.updated_ms);
+                reporter.report(server_id, HostReport::Detail(Box::new(detail)));
+            }
         }
-        Ok(())
+        for ticket in &watched.details {
+            let Some(at) = updated.get(ticket) else {
+                continue;
+            };
+            if read.get(ticket) == Some(at) {
+                continue;
+            }
+            let Some(id) = segment(ticket) else {
+                continue;
+            };
+            let reply = self.get(&format!("/api/v1/dispatch/tickets/{id}"))?;
+            if !reply.ok() {
+                again |= pane_refused(refused(&reply), server_id, reporter)?;
+                continue;
+            }
+            if let Ok(detail) = TicketDetail::deserialize(reply.body()) {
+                read.insert(ticket.clone(), *at);
+                reporter.report(server_id, HostReport::Detail(Box::new(detail)));
+            } else {
+                let why = "it sent a ticket this app cannot read".to_owned();
+                reporter.report(server_id, HostReport::PaneFailed(why));
+                again = true;
+            }
+        }
+        Ok(again)
     }
 
     /// The events socket, with the token.
@@ -664,16 +817,103 @@ impl Pinned<'_> {
     }
 }
 
-/// A one-shot read: `/info`, then the tickets.
+/// A report about a read a pane alone asked for: what would mark the
+/// host silent is the pane's own failure instead, since a ticket wait's
+/// link is not judged by it.
+fn pane_report(report: HostReport) -> HostReport {
+    match report {
+        HostReport::Silent(why) => HostReport::PaneFailed(why),
+        other => other,
+    }
+}
+
+/// What a refusal of a pane's read means: a broken pairing ends the
+/// link, anything else is reported as the pane's and tried again.
+fn pane_refused(
+    report: HostReport,
+    server_id: Uuid,
+    reporter: &Reporter,
+) -> Result<bool, HostReport> {
+    match pane_report(report) {
+        HostReport::PaneFailed(why) => {
+            reporter.report(server_id, HostReport::PaneFailed(why));
+            Ok(true)
+        }
+        other => Err(other),
+    }
+}
+
+/// One file of a ticket: a picture up to the host's large cap, or a
+/// text. An older host ignores `large` and refuses at its own cap.
+fn fetch(
+    secrets: &dyn SecretStore,
+    host: &PairedHost,
+    ticket: &str,
+    key: &str,
+) -> Result<FileBody, HostReport> {
+    let failed = |why: &str| HostReport::PaneFailed(why.to_owned());
+    let (Some(ticket), Some(key)) = (segment(ticket), segment(key)) else {
+        return Err(failed("no such file"));
+    };
+    let pinned = Pinned::open(secrets, host)?;
+    let path = format!("/api/v1/dispatch/tickets/{ticket}/files/{key}?large=1");
+    let get = || {
+        http::request_config_capped(
+            &host.addresses,
+            &pinned.config,
+            "GET",
+            &path,
+            Some(&pinned.token),
+            FILE_REPLY_CAP,
+        )
+        .map_err(|e| report_of(&e))
+    };
+    let mut reply = get()?;
+    for pause in BUSY_PAUSES {
+        if reply.status != 429 {
+            break;
+        }
+        std::thread::sleep(pause);
+        reply = get()?;
+    }
+    match reply.status {
+        200..=299 => {}
+        413 => {
+            return Err(failed(
+                "too large for that Mac to send; update it or open it there",
+            ));
+        }
+        404 => return Err(failed("the file is gone")),
+        _ => return Err(refused(&reply)),
+    }
+    let body = reply.body();
+    if let Some(data) = body["data"].as_str() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| failed(&format!("the picture did not arrive whole ({e})")))?;
+        return crate::adapters::evidence::picture(bytes)
+            .map(FileBody::Picture)
+            .map_err(HostReport::PaneFailed);
+    }
+    let text = body["text"]
+        .as_str()
+        .ok_or_else(|| failed("it sent neither a picture nor a text"))?;
+    Ok(FileBody::Text {
+        text: text.to_owned(),
+        cut: !body["truncated"].is_null(),
+    })
+}
+
+/// A one-shot read: `/info`, then what is watched.
 fn info_and_read(
     secrets: &dyn SecretStore,
     host: &PairedHost,
-    tickets: &[String],
+    watched: &Watched,
     reporter: &Reporter,
 ) -> Result<(), HostReport> {
     let pinned = Pinned::open(secrets, host)?;
     if pinned.info(reporter)? {
-        pinned.read_pass(tickets, reporter)?;
+        pinned.read_pass(watched, &mut HashMap::new(), reporter)?;
     }
     Ok(())
 }
@@ -681,7 +921,7 @@ fn info_and_read(
 /// One follow's thread.
 struct Run {
     host: PairedHost,
-    tickets: Arc<Mutex<Vec<String>>>,
+    watched: Arc<Mutex<Watched>>,
     nudge: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     secrets: Arc<dyn SecretStore>,
@@ -701,8 +941,8 @@ impl Run {
         self.stop.load(Ordering::SeqCst)
     }
 
-    fn watched(&self) -> Vec<String> {
-        self.tickets
+    fn watched(&self) -> Watched {
+        self.watched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -766,12 +1006,18 @@ impl Run {
         let mut heard = Instant::now();
         let mut last_ping = Instant::now();
         let mut draining: Option<Instant> = None;
+        // Kept with the connection: a new one reads everything again.
+        let mut read = HashMap::new();
+        let mut retry_at: Option<Instant> = None;
         loop {
             if self.stopped() {
                 let _ = ws.close(None);
                 return Ended::Stopped;
             }
             if self.nudge.swap(false, Ordering::SeqCst) {
+                dirty = true;
+            }
+            if retry_at.is_some_and(|at| Instant::now() >= at) {
                 dirty = true;
             }
             match ws.read() {
@@ -817,8 +1063,9 @@ impl Run {
             draining = None;
             if dirty {
                 dirty = false;
-                if let Err(r) = pinned.read_pass(&self.watched(), &self.reporter) {
-                    return Ended::Failed(r);
+                match pinned.read_pass(&self.watched(), &mut read, &self.reporter) {
+                    Ok(again) => retry_at = again.then(|| Instant::now() + PANE_RETRY),
+                    Err(r) => return Ended::Failed(r),
                 }
             }
         }
@@ -1038,6 +1285,8 @@ mod tests {
         link.follow(vec![HostWatch {
             host: h,
             tickets: vec!["t1".into()],
+            listing: false,
+            details: Vec::new(),
         }]);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !link.poll().iter().any(|e| {
@@ -1082,7 +1331,11 @@ mod tests {
             tx,
             wake: Arc::new(|| {}),
         };
-        let result = info_and_read(&secrets, &h, &["t1".into()], &reporter);
+        let watched = Watched {
+            tickets: vec!["t1".into()],
+            ..Watched::default()
+        };
+        let result = info_and_read(&secrets, &h, &watched, &reporter);
         assert_eq!(result, Err(HostReport::Broken(Broken::KeyChanged)));
         std::thread::sleep(Duration::from_millis(100));
         assert!(

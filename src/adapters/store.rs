@@ -969,6 +969,55 @@ mod tests {
     }
 
     #[test]
+    fn a_v12_views_file_reads_and_a_tickets_pane_saves_only_its_source() {
+        use crate::core::{CardPanes, Pane, PaneContent, PinTarget, RecordId, TicketsSource};
+        let dir = tempfile::tempdir().unwrap();
+        let store = locked_store(dir.path());
+        let path = dir.path().join("views.json");
+        let mut old = Views::default();
+        old.session_panes.push(CardPanes {
+            card: PinTarget::Session(RecordId::new()),
+            left: Pane {
+                open: true,
+                content: Some(PaneContent::Items("ops".into())),
+                line: None,
+            },
+            right: Pane::default(),
+        });
+        let mut old = serde_json::to_value(&old).unwrap();
+        old["schema_version"] = 12.into();
+        std::fs::write(&path, old.to_string()).unwrap();
+        let mut views = store.load_all().unwrap().views;
+        assert_eq!(views.schema_version, VIEWS_SCHEMA_VERSION);
+        assert_eq!(
+            views.session_panes[0].left.content,
+            Some(PaneContent::Items("ops".into()))
+        );
+        let host = uuid::Uuid::from_u128(5);
+        views.session_panes.push(CardPanes {
+            card: PinTarget::Session(RecordId::new()),
+            left: Pane {
+                open: true,
+                content: Some(PaneContent::Tickets(TicketsSource {
+                    host: Some(host),
+                    project: "Orchard".into(),
+                })),
+                line: None,
+            },
+            right: Pane::default(),
+        });
+        store.save_views(&views).unwrap();
+        assert_eq!(store.load_all().unwrap().views, views);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            written["session_panes"][1]["left"]["content"],
+            serde_json::json!({ "tickets": { "host": host, "project": "Orchard" } }),
+            "a host and a project, and no ticket"
+        );
+    }
+
+    #[test]
     fn session_panes_their_bars_and_a_line_round_trip() {
         use crate::core::{
             ActiveDocument, CardPanes, Pane, PaneContent, PinTarget, ProjectId, RecordId,

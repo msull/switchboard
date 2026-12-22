@@ -198,6 +198,28 @@ pub fn request_config(
     request_on(s, address, method, path, bearer, body)
 }
 
+/// [`request_config`] for a reply that may run to `cap` bytes: a caller
+/// that asks for something larger than the port's usual replies.
+pub fn request_config_capped(
+    addresses: &[String],
+    config: &Arc<ClientConfig>,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    cap: usize,
+) -> Result<Reply, Failure> {
+    let (s, address) = connect_config(addresses, config, TIMEOUT)?;
+    exchange(s, address, method, path, bearer, None, cap).map_err(unanswered)
+}
+
+/// Once connected, any failure leaves the request's fate unknown.
+fn unanswered(e: Failure) -> Failure {
+    match e {
+        Failure::Io(e) => Failure::Unanswered(e),
+        other @ (Failure::Pin | Failure::Unanswered(_)) => other,
+    }
+}
+
 /// One request on a stream already connected to `address`: a caller
 /// that looked at the connection first (the certificate it showed)
 /// sends its request on the same one.
@@ -209,11 +231,7 @@ pub fn request_on(
     bearer: Option<&str>,
     body: Option<&serde_json::Value>,
 ) -> Result<Reply, Failure> {
-    // Once connected, any failure leaves the request's fate unknown.
-    exchange(s, address, method, path, bearer, body).map_err(|e| match e {
-        Failure::Io(e) => Failure::Unanswered(e),
-        other => other,
-    })
+    exchange(s, address, method, path, bearer, body, REPLY_CAP).map_err(unanswered)
 }
 
 /// Every address is tried before a key other than the pinned one is
@@ -287,7 +305,8 @@ pub fn request(
     request_on(s, address, method, path, bearer, body)
 }
 
-/// The request written on a connected stream and its reply read.
+/// The request written on a connected stream and its reply read, at most
+/// `cap` bytes of it.
 fn exchange(
     mut s: Tls,
     address: String,
@@ -295,6 +314,7 @@ fn exchange(
     path: &str,
     bearer: Option<&str>,
     body: Option<&serde_json::Value>,
+    cap: usize,
 ) -> Result<Reply, Failure> {
     let text = body.map(serde_json::Value::to_string).unwrap_or_default();
     let auth = bearer
@@ -333,16 +353,13 @@ fn exchange(
     }
     let mut out = Vec::new();
     match length {
-        Some(n) if n > REPLY_CAP => return Err(Failure::Io(format!("a reply of {n} bytes"))),
+        Some(n) if n > cap => return Err(Failure::Io(format!("a reply of {n} bytes"))),
         Some(n) => {
             out.resize(n, 0);
             reader.read_exact(&mut out).map_err(io)?;
         }
         None => {
-            reader
-                .take(REPLY_CAP as u64)
-                .read_to_end(&mut out)
-                .map_err(io)?;
+            reader.take(cap as u64).read_to_end(&mut out).map_err(io)?;
         }
     }
     let json = serde_json::from_slice(&out).unwrap_or(serde_json::Value::Null);

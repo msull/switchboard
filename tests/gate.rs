@@ -149,6 +149,7 @@ impl Gate {
                 self.data_dir.clone(),
             )),
             host_link: Box::new(switchboard::adapters::fakes::FakeHostLink::default()),
+            evidence: Box::new(switchboard::adapters::fakes::FakeEvidence::default()),
         })
     }
 

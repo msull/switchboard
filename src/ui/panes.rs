@@ -528,7 +528,52 @@ fn content_label(content: Option<&PaneContent>) -> &'static str {
         Some(PaneContent::Session(_)) => "Session",
         Some(PaneContent::Edited) => "Edited files",
         Some(PaneContent::Items(_)) => "Items",
+        Some(PaneContent::Tickets(_)) => "Tickets",
     }
+}
+
+/// A pane's header: what it shows, Change and Close.
+fn header(
+    cx: &mut DrawCtx<'_>,
+    ui: &mut Ui,
+    holder: PaneHolder,
+    shown: &PinTarget,
+    slot: PaneSlot,
+    this: &Pane,
+) {
+    let p = theme::palette(ui);
+    let toggle = toggle_action(holder, slot);
+    ui.horizontal(|ui| {
+        let named = match &this.content {
+            Some(PaneContent::Items(name)) => Some(format!("Items · {name}")),
+            Some(PaneContent::Tickets(source)) => Some(super::ticket_pane::label(cx.core, source)),
+            _ => None,
+        };
+        if let Some(name) = named {
+            ui.scope(|ui| {
+                ui.set_max_width((ui.available_width() - 146.0).max(48.0));
+                ui.add(egui::Label::new(theme::strong_text(name)).truncate());
+            });
+        } else {
+            theme::kicker(ui, content_label(this.content.as_ref()), p.n600);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if theme::ghost_muted(ui, "Close")
+                .on_hover_text("Close the pane; what it shows is kept")
+                .clicked()
+            {
+                cx.dispatch(toggle);
+            }
+            if this.content.is_some()
+                && theme::ghost_muted(ui, "Change")
+                    .on_hover_text("Choose what the pane shows")
+                    .clicked()
+            {
+                cx.dispatch(content_action(holder, shown, slot, None));
+            }
+        });
+    });
 }
 
 /// One side pane: a header with its kind, Change and Close, over what
@@ -548,33 +593,7 @@ fn pane(
     // shrinks to its content and would leave the column unfilled.
     ui.painter().rect_filled(ui.max_rect(), 0.0, p.pane);
     theme::on_pane(ui);
-    let toggle = toggle_action(holder, slot);
-    ui.horizontal(|ui| {
-        if let Some(PaneContent::Items(name)) = &this.content {
-            ui.scope(|ui| {
-                ui.set_max_width((ui.available_width() - 146.0).max(48.0));
-                ui.add(egui::Label::new(theme::strong_text(format!("Items · {name}"))).truncate());
-            });
-        } else {
-            theme::kicker(ui, content_label(this.content.as_ref()), p.n600);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if theme::ghost_muted(ui, "Close")
-                .on_hover_text("Close the pane; what it shows is kept")
-                .clicked()
-            {
-                cx.dispatch(toggle.clone());
-            }
-            if this.content.is_some()
-                && theme::ghost_muted(ui, "Change")
-                    .on_hover_text("Choose what the pane shows")
-                    .clicked()
-            {
-                cx.dispatch(content_action(holder, shown, slot, None));
-            }
-        });
-    });
+    header(cx, ui, holder, shown, slot, this);
     match &this.content {
         Some(PaneContent::Document(doc)) => {
             let found = cx
@@ -607,7 +626,7 @@ fn pane(
                             path: doc.path.clone(),
                             menu: None,
                             open_button: true,
-                            close: Some(toggle),
+                            close: Some(toggle_action(holder, slot)),
                             line: this.line.map(|l| (l, scroll)),
                         },
                     );
@@ -645,6 +664,9 @@ fn pane(
                 super::items::items_view(cx, ui, holder, name, false);
             }
         }
+        Some(PaneContent::Tickets(source)) => {
+            super::ticket_pane::show(cx, ui, holder, slot, source);
+        }
         None => chooser(cx, ui, holder, shown, slot),
     }
 }
@@ -661,8 +683,8 @@ fn agent_of(core: &AppCore, shown: &PinTarget) -> Option<SessionRecord> {
 
 /// What an empty pane offers: a document (a file on the holder, or one
 /// the shown session edited), another session of the holder, the shown
-/// session's edited files, or a standing agent's items. The lists come
-/// from the core.
+/// session's edited files, a standing agent's items, or a Dispatch
+/// project's tickets. The lists come from the core.
 fn chooser(
     cx: &mut DrawCtx<'_>,
     ui: &mut Ui,
@@ -745,6 +767,9 @@ fn chooser(
                         picked = Some(PaneContent::Items(name));
                     }
                 }
+            }
+            if let Some(tickets) = super::ticket_pane::choices(cx, ui, holder, shown, slot) {
+                picked = Some(tickets);
             }
         });
     if let Some(content) = picked {

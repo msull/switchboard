@@ -256,6 +256,7 @@ fn main() -> eframe::Result {
                 transcripts: std::sync::Arc::new(AgentTranscripts),
                 secrets: secrets.clone(),
                 host_link: Box::new(host_link(secrets, &cc.egui_ctx)),
+                evidence: Box::new(evidence(&cc.egui_ctx)),
                 project_config: Box::new(FileConfigReader::new()),
                 standing: Box::new(
                     switchboard::adapters::standing::StandingDirs::new(data_dir.clone())
@@ -291,16 +292,21 @@ fn main() -> eframe::Result {
             app.start();
             listen(&mut app, &cc.egui_ctx);
             listen_remote(&mut app, &cc.egui_ctx);
-            // Dev aid: a script of actions to run at startup.
-            if let Some(path) = std::env::var_os("SWITCHBOARD_SCRIPT") {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => switchboard::script::run(&mut app, &text),
-                    Err(e) => log::error!("script {}: {e}", path.to_string_lossy()),
-                }
-            }
+            run_script(&mut app);
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Dev aid: a script of actions to run at startup.
+fn run_script(app: &mut SwitchboardApp) {
+    let Some(path) = std::env::var_os("SWITCHBOARD_SCRIPT") else {
+        return;
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => switchboard::script::run(app, &text),
+        Err(e) => log::error!("script {}: {e}", path.to_string_lossy()),
+    }
 }
 
 /// The paired hosts' link: its pairings' tokens in `secrets`, and a
@@ -314,6 +320,14 @@ fn host_link(
         secrets,
         std::sync::Arc::new(move || ctx.request_repaint()),
     )
+}
+
+/// The tickets pane's picture reader, with a repaint for each picture.
+fn evidence(ctx: &egui::Context) -> switchboard::adapters::evidence::DiskEvidence {
+    let ctx = ctx.clone();
+    switchboard::adapters::evidence::DiskEvidence::new(std::sync::Arc::new(move || {
+        ctx.request_repaint();
+    }))
 }
 
 /// The Keychain on macOS. Elsewhere the app only has to build (CI runs

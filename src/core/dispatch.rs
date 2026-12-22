@@ -1476,6 +1476,7 @@ impl AppCore {
             self.dispatch.seen = true;
             self.check_ticket_waits(now, out);
         }
+        self.pane_status();
         self.restart_stale_runner(now, out);
     }
 
@@ -1558,7 +1559,7 @@ impl AppCore {
     /// A read of an artifact's text, asked unless it is already read
     /// since the ticket last changed or on its way; a page's click asks
     /// again after a failure.
-    fn read_artifact(&mut self, ticket: String, path: PathBuf, out: &mut Out) {
+    pub(super) fn read_artifact(&mut self, ticket: String, path: PathBuf, out: &mut Out) {
         let updated_ms = self.ticket(&ticket).map(|t| t.updated_ms);
         if self.artifact_current(&path, updated_ms) {
             return;

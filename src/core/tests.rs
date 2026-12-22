@@ -15931,6 +15931,29 @@ mod tickets {
     }
 
     #[test]
+    fn a_ticket_reads_back_and_an_older_hosts_lacks_only_what_it_did_not_send() {
+        use crate::core::tickets::TicketDetail;
+        let (mut core, _) = loaded(vec![], vec![]);
+        core.dispatch(AppAction::DispatchStatus(Some(status())), Clock::at(2));
+        let detail = core.ticket_detail("t1", &[]).unwrap();
+        // Bound to nothing of its own, it goes by what its checks ran at.
+        assert_eq!(detail.attempts[0].head.as_deref(), Some("abc"));
+        let mut wire = serde_json::to_value(&detail).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TicketDetail>(wire.clone()).unwrap(),
+            detail
+        );
+        let attempt = wire["attempts"][0].as_object_mut().unwrap();
+        attempt.remove("head");
+        attempt.remove("evidence_swept_ms");
+        attempt.insert("later_field".into(), 1.into());
+        let old: TicketDetail = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.attempts[0].head, None);
+        assert_eq!(old.attempts[0].files, detail.attempts[0].files);
+        assert_eq!(old.summary, detail.summary);
+    }
+
+    #[test]
     fn a_file_is_found_by_the_key_that_stands_for_its_path() {
         let (mut core, _) = loaded(vec![], vec![]);
         core.dispatch(AppAction::DispatchStatus(Some(status())), Clock::at(2));
@@ -23112,6 +23135,183 @@ mod items {
                 assert!(wait_of(&core, "D1").fired.is_none());
             }
 
+            /// The paired project's tickets, for a pane.
+            fn studio_tickets() -> crate::core::TicketsSource {
+                crate::core::TicketsSource {
+                    host: Some(STUDIO),
+                    project: "Orchard".into(),
+                }
+            }
+
+            /// Open a pane of `studio`'s tickets on the agent's own view.
+            fn open_pane(core: &mut AppCore, id: RecordId, at: u64) -> Vec<Effect> {
+                core.dispatch(
+                    AppAction::SetSessionPaneContent {
+                        record: id,
+                        slot: crate::core::PaneSlot::Left,
+                        content: Some(crate::core::PaneContent::Tickets(studio_tickets())),
+                    },
+                    Clock::at(at),
+                )
+            }
+
+            fn follows(effects: &[Effect]) -> Option<Vec<crate::ports::paired_hosts::HostWatch>> {
+                effects.iter().rev().find_map(|e| match e {
+                    Effect::FollowHosts(w) => Some(w.clone()),
+                    _ => None,
+                })
+            }
+
+            fn listing(ids: &[&str], connected: bool) -> HostReport {
+                use crate::core::tickets::{TicketListing, TicketSummary};
+                HostReport::Listing(Box::new(TicketListing {
+                    connected,
+                    tickets: ids
+                        .iter()
+                        .map(|id| TicketSummary {
+                            id: (*id).into(),
+                            project: "Orchard".into(),
+                            state: "active".into(),
+                            updated_ms: 100,
+                            ..TicketSummary::default()
+                        })
+                        .collect(),
+                    ..TicketListing::default()
+                }))
+            }
+
+            #[test]
+            fn a_pane_alone_a_wait_alone_and_both_follow_the_host() {
+                let watch = |tickets: &[&str], listing, details: &[&str]| {
+                    crate::ports::paired_hosts::HostWatch {
+                        host: studio(),
+                        tickets: tickets.iter().map(|t| (*t).to_owned()).collect(),
+                        listing,
+                        details: details.iter().map(|t| (*t).to_owned()).collect(),
+                    }
+                };
+                let (mut core, id) = paired_core(vec![studio()]);
+                let effects = open_pane(&mut core, id, 10);
+                assert_eq!(follows(&effects), Some(vec![watch(&[], true, &[])]));
+                let effects = report(&mut core, listing(&["t9"], true), 20);
+                assert_eq!(follows(&effects), Some(vec![watch(&[], true, &["t9"])]));
+                // Closed, the pane holds no connection.
+                core.dispatch(
+                    AppAction::ToggleSessionPane {
+                        record: id,
+                        slot: crate::core::PaneSlot::Left,
+                    },
+                    Clock::at(30),
+                );
+                let effects = core.dispatch(AppAction::Tick, Clock::at(1_030));
+                assert_eq!(follows(&effects), Some(vec![]));
+
+                let (mut core, id) = armed_remote(None);
+                tick(&mut core, 14_000);
+                assert_eq!(core.host_follows(), [watch(&["t1"], false, &[])]);
+                open_pane(&mut core, id, 15_000);
+                report(&mut core, listing(&["t9"], true), 16_000);
+                assert_eq!(core.host_follows(), [watch(&["t1"], true, &["t9"])]);
+            }
+
+            #[test]
+            fn what_a_pane_hears_fires_no_wait_and_ends_no_outage() {
+                let (mut core, id) = armed_remote(None);
+                open_pane(&mut core, id, 14_000);
+                report(&mut core, HostReport::Silent("timed out".into()), 20_000);
+                let down = Some(HOST_DOWN_CHIP);
+                let chip = |core: &AppCore| core.wait_host_chip(&STUDIO.to_string());
+                assert_eq!(chip(&core), down);
+                // The pane's tickets, one of them the wait's and asking.
+                report(&mut core, listing(&["t1"], true), 21_000);
+                let detail = crate::core::tickets::TicketDetail {
+                    summary: crate::core::tickets::TicketSummary {
+                        id: "t1".into(),
+                        project: "Orchard".into(),
+                        state: "active".into(),
+                        decisions: vec![crate::core::tickets::TicketDecision {
+                            state: "pending".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                report(&mut core, HostReport::Detail(Box::new(detail)), 22_000);
+                report(&mut core, HostReport::PaneFailed("busy".into()), 23_000);
+                assert!(core.pane_tickets(&studio_tickets()).detail.is_some());
+                assert_eq!(fired_line(&core, "D1"), None);
+                assert_eq!(chip(&core), down, "only a wait's read ends it");
+                tick(&mut core, 620_000);
+                assert!(
+                    core.notices()
+                        .iter()
+                        .any(|n| n.text.contains("studio has not answered for 10 minutes")),
+                    "the outage is still counted from its start"
+                );
+            }
+
+            #[test]
+            fn a_pane_reopened_on_a_paired_host_chooses_again_from_a_fresh_list() {
+                let source = studio_tickets();
+                let (mut core, id) = paired_core(vec![studio()]);
+                open_pane(&mut core, id, 10);
+                report(&mut core, listing(&["t1"], true), 20);
+                core.dispatch(
+                    AppAction::ToggleSessionPane {
+                        record: id,
+                        slot: crate::core::PaneSlot::Left,
+                    },
+                    Clock::at(30),
+                );
+                core.dispatch(AppAction::Tick, Clock::at(1_030));
+                core.dispatch(
+                    AppAction::ToggleSessionPane {
+                        record: id,
+                        slot: crate::core::PaneSlot::Left,
+                    },
+                    Clock::at(2_000),
+                );
+                core.dispatch(AppAction::Tick, Clock::at(3_000));
+                assert_eq!(core.pane_tickets(&source).shown, Some("t1"));
+                // Both written at one moment: the later listed is chosen.
+                report(&mut core, listing(&["t1", "t9"], true), 4_000);
+                assert_eq!(core.pane_tickets(&source).shown, Some("t9"));
+                report(&mut core, listing(&["t1", "t9", "t10"], true), 5_000);
+                assert_eq!(core.pane_tickets(&source).shown, Some("t9"), "and stays");
+            }
+
+            #[test]
+            fn a_silent_host_keeps_the_last_read_and_an_unpaired_one_none() {
+                let source = studio_tickets();
+                let (mut core, id) = paired_core(vec![studio()]);
+                open_pane(&mut core, id, 10);
+                assert_eq!(
+                    core.pane_tickets_note(&source).as_deref(),
+                    Some("Reading studio's tickets…")
+                );
+                report(&mut core, listing(&["t9"], true), 20);
+                assert_eq!(core.pane_tickets_note(&source), None);
+                assert_eq!(core.paired_host_standing(&studio()), "connected");
+                report(&mut core, HostReport::Silent("no route".into()), 30);
+                let note = core.pane_tickets_note(&source).unwrap();
+                assert!(note.contains("this is the last read"), "{note}");
+                assert_eq!(core.pane_tickets(&source).shown, Some("t9"));
+                assert_eq!(
+                    core.paired_host_standing(&studio()),
+                    "not answering: no route"
+                );
+                report(&mut core, listing(&["t9"], true), 40);
+                assert_eq!(core.paired_host_standing(&studio()), "connected");
+                // A runner away lists nothing; the tickets stay, marked.
+                report(&mut core, listing(&[], false), 50);
+                assert_eq!(core.pane_tickets(&source).shown, Some("t9"));
+                assert!(core.pane_tickets_note(&source).unwrap().contains("runner"));
+                let effects = core.dispatch(AppAction::RemoveHostPairing(STUDIO), Clock::at(60));
+                settle(&mut core, effects, 60);
+                assert!(core.pane_tickets(&source).listing.is_none());
+            }
+
             #[test]
             fn a_silent_host_is_told_once_after_ten_minutes_and_raises_no_runner_notice() {
                 let said = |core: &AppCore| {
@@ -26155,5 +26355,442 @@ mod schedules {
             Repeat::Weekdays.after(fri, fri),
             Some(local("2026-03-09 09:00"))
         );
+    }
+}
+
+mod ticket_panes {
+    //! The Dispatch tickets side pane on this Mac's own tickets.
+
+    use super::*;
+    use crate::core::carousel::pane_for_link;
+    use crate::core::ticket_pane::{FILES_IN_FLIGHT, PaneFile};
+    use crate::core::{Pane, PaneContent, PaneSlot, TicketsSource};
+    use crate::ports::dispatch::{
+        AttemptView, Body, DecisionView, EvidenceView, ProjectView, Status, TicketView,
+    };
+    use crate::ports::evidence::{EvidenceRequest, FileBody, Picture};
+
+    fn orchard() -> TicketsSource {
+        TicketsSource {
+            host: None,
+            project: "Orchard".into(),
+        }
+    }
+
+    fn ticket(id: &str, updated_ms: u64) -> TicketView {
+        TicketView {
+            id: id.into(),
+            project: "Orchard".into(),
+            state: "active".into(),
+            updated_ms,
+            ..TicketView::default()
+        }
+    }
+
+    fn asking(id: &str, updated_ms: u64, made_ms: u64) -> TicketView {
+        TicketView {
+            decisions: vec![DecisionView {
+                id: format!("{id}-d"),
+                ticket: id.into(),
+                state: "pending".into(),
+                made_ms,
+                ..DecisionView::default()
+            }],
+            ..ticket(id, updated_ms)
+        }
+    }
+
+    fn evidence(dir: &str, rel: &str, modified_ms: u64) -> EvidenceView {
+        EvidenceView {
+            path: format!("/d/{dir}/{rel}").into(),
+            rel: rel.into(),
+            bytes: 9,
+            modified_ms,
+        }
+    }
+
+    fn attempt(stage: &str, n: u32, ended_ms: u64, evidence: Vec<EvidenceView>) -> AttemptView {
+        AttemptView {
+            stage: stage.into(),
+            n,
+            state: "complete".into(),
+            started_ms: ended_ms.saturating_sub(5),
+            ended_ms: Some(ended_ms),
+            evidence,
+            ..AttemptView::default()
+        }
+    }
+
+    fn poll(core: &mut AppCore, tickets: Vec<TicketView>, at: u64) {
+        let status = Status {
+            projects: vec![ProjectView {
+                name: "Orchard".into(),
+                ..ProjectView::default()
+            }],
+            tickets,
+            ..Status::default()
+        };
+        core.dispatch(AppAction::DispatchStatus(Some(status)), Clock::at(at));
+    }
+
+    fn fill(core: &mut AppCore, id: RecordId, slot: PaneSlot, content: Option<PaneContent>) {
+        core.dispatch(
+            AppAction::SetSessionPaneContent {
+                record: id,
+                slot,
+                content,
+            },
+            Clock::at(10),
+        );
+    }
+
+    /// An agent's view with Orchard's tickets in its left pane.
+    fn opened() -> (AppCore, RecordId) {
+        let p = project("p");
+        let mut w = Workspace::new(p.clone());
+        w.sessions.push(record(p.id, agent(), 0));
+        let id = w.sessions[0].id;
+        let (mut core, _) = loaded(vec![w], vec![]);
+        let content = Some(PaneContent::Tickets(orchard()));
+        fill(&mut core, id, PaneSlot::Left, content);
+        (core, id)
+    }
+
+    fn shown(core: &AppCore) -> Option<&str> {
+        core.pane_tickets(&orchard()).shown
+    }
+
+    fn pick(core: &mut AppCore, ticket: Option<&str>) {
+        core.dispatch(
+            AppAction::PickPaneTicket {
+                source: orchard(),
+                ticket: ticket.map(str::to_owned),
+                on_screen: Vec::new(),
+            },
+            Clock::at(50),
+        );
+    }
+
+    #[test]
+    fn the_pane_follows_what_waits_and_a_pick_holds_against_a_new_gate() {
+        let (mut core, _) = opened();
+        poll(&mut core, vec![ticket("a", 10), ticket("b", 20)], 1);
+        assert_eq!(shown(&core), Some("b"), "the last written");
+        poll(&mut core, vec![ticket("a", 30), ticket("b", 20)], 2);
+        assert_eq!(shown(&core), Some("b"), "a write elsewhere moves nothing");
+        poll(&mut core, vec![asking("a", 40, 40), ticket("b", 20)], 3);
+        assert_eq!(shown(&core), Some("a"), "a gate does");
+        poll(&mut core, vec![asking("a", 60, 40), asking("b", 50, 50)], 4);
+        assert_eq!(shown(&core), Some("b"), "the one asked about last");
+        pick(&mut core, Some("a"));
+        poll(&mut core, vec![ticket("a", 70), asking("b", 80, 80)], 5);
+        assert_eq!(shown(&core), Some("a"));
+        assert!(core.pane_tickets(&orchard()).picked);
+        let closed = TicketView {
+            state: "closed".into(),
+            ..ticket("a", 90)
+        };
+        poll(&mut core, vec![closed, asking("b", 80, 80)], 6);
+        assert_eq!(shown(&core), Some("a"), "kept once closed");
+        pick(&mut core, None);
+        assert_eq!(shown(&core), Some("b"));
+    }
+
+    #[test]
+    fn every_attempt_is_a_group_newest_first_and_a_secret_is_left_out() {
+        let (mut core, _) = opened();
+        let mut build = attempt("build", 1, 20, vec![evidence("b1", "log.txt", 19)]);
+        build.evidence.push(evidence("b1", "shot.png", 18));
+        build.artifacts = vec![
+            ("extra".into(), "/d/b1/extra.md".into()),
+            ("summary".into(), "/d/b1/summary.md".into()),
+            ("token".into(), "/d/b1/token".into()),
+            ("notes".into(), "/d/b1/notes.md".into()),
+        ];
+        build.secret = vec!["token".into()];
+        let t = TicketView {
+            attempts: vec![
+                attempt("plan", 1, 10, vec![evidence("p1", "a.png", 9)]),
+                build,
+                attempt("gate", 1, 40, vec![]),
+                attempt("build", 2, 30, vec![evidence("b2", "b.png", 29)]),
+            ],
+            ..ticket("a", 50)
+        };
+        poll(&mut core, vec![t], 1);
+        let groups = core.pane_groups(&orchard());
+        let named: Vec<(&str, u32)> = groups
+            .iter()
+            .map(|g| (g.attempt.stage.as_str(), g.attempt.n))
+            .collect();
+        assert_eq!(named, [("build", 2), ("build", 1), ("plan", 1)]);
+        let list = |files: &[&crate::core::tickets::TicketFile]| {
+            files.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(list(&groups[1].pictures), ["shot.png"]);
+        assert_eq!(
+            list(&groups[1].texts),
+            ["log.txt", "notes", "summary", "extra"]
+        );
+        assert!(groups[1].others.is_empty());
+        // Nor is one read when asked for by its key.
+        let key = crate::core::tickets::file_key(std::path::Path::new("/d/b1/token"));
+        assert!(!core.pane_file_due(&orchard(), "a", &key));
+        let effects = want(&mut core, "a", &key);
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    #[test]
+    fn an_attempt_is_new_once_it_ends_after_the_first_status_until_looked_at() {
+        let (mut core, id) = opened();
+        fill(&mut core, id, PaneSlot::Left, None);
+        let first = attempt("build", 1, 90, vec![evidence("b1", "a.png", 80)]);
+        let with = |attempts: Vec<AttemptView>, updated| TicketView {
+            attempts,
+            ..ticket("a", updated)
+        };
+        // A runner not up yet sets no baseline.
+        core.dispatch(AppAction::DispatchStatus(None), Clock::at(1));
+        poll(&mut core, vec![with(vec![first.clone()], 100)], 2);
+        let second = attempt("build", 2, 150, vec![evidence("b2", "b.png", 140)]);
+        poll(
+            &mut core,
+            vec![with(vec![first.clone(), second.clone()], 160)],
+            3,
+        );
+        // First opened only now: what landed since the start is marked.
+        let content = Some(PaneContent::Tickets(orchard()));
+        fill(&mut core, id, PaneSlot::Left, content);
+        let new = |core: &AppCore| -> Vec<bool> {
+            core.pane_groups(&orchard()).iter().map(|g| g.new).collect()
+        };
+        assert_eq!(new(&core), [true, false]);
+        assert!(core.pane_ticket_new(&orchard(), "a"));
+        core.dispatch(
+            AppAction::PaneGroupSeen {
+                source: orchard(),
+                ticket: "a".into(),
+                stage: "build".into(),
+                n: 2,
+            },
+            Clock::at(60),
+        );
+        assert_eq!(new(&core), [false, false]);
+        poll(&mut core, vec![with(vec![first, second], 170)], 4);
+        assert_eq!(new(&core), [false, false], "and stays so");
+    }
+
+    #[test]
+    fn a_pane_opened_between_polls_follows_the_last_written_ticket() {
+        let (mut core, id) = opened();
+        fill(&mut core, id, PaneSlot::Left, None);
+        poll(&mut core, vec![ticket("a", 10)], 1);
+        poll(&mut core, vec![ticket("a", 10), ticket("b", 20)], 2);
+        let content = Some(PaneContent::Tickets(orchard()));
+        fill(&mut core, id, PaneSlot::Left, content);
+        assert_eq!(shown(&core), Some("b"));
+        assert_eq!(core.pane_ticket_rows(&orchard()).len(), 2);
+    }
+
+    #[test]
+    fn a_ticket_shown_before_is_marked_new_when_another_is_shown() {
+        let (mut core, _) = opened();
+        let of = |id: &str, attempts: Vec<AttemptView>, updated| TicketView {
+            attempts,
+            ..ticket(id, updated)
+        };
+        poll(&mut core, vec![of("a", vec![], 100), ticket("b", 20)], 1);
+        pick(&mut core, Some("b"));
+        let build = attempt("build", 1, 150, vec![evidence("b1", "a.png", 140)]);
+        poll(
+            &mut core,
+            vec![of("a", vec![build], 160), ticket("b", 20)],
+            2,
+        );
+        assert!(core.pane_ticket_new(&orchard(), "a"));
+    }
+
+    #[test]
+    fn picking_another_ticket_marks_what_was_on_screen_of_the_one_left() {
+        let (mut core, _) = opened();
+        poll(&mut core, vec![ticket("a", 100)], 1);
+        let attempts = vec![
+            attempt("build", 1, 150, vec![evidence("b1", "a.png", 140)]),
+            attempt("build", 2, 170, vec![evidence("b2", "b.png", 160)]),
+        ];
+        let a = TicketView {
+            attempts,
+            ..ticket("a", 180)
+        };
+        poll(&mut core, vec![a, ticket("b", 20)], 2);
+        let leave = |core: &mut AppCore, to: Option<&str>| {
+            core.dispatch(
+                AppAction::PickPaneTicket {
+                    source: orchard(),
+                    ticket: to.map(str::to_owned),
+                    on_screen: vec![("build".into(), 2)],
+                },
+                Clock::at(50),
+            );
+        };
+        let new = |core: &AppCore| -> Vec<bool> {
+            core.pane_groups(&orchard()).iter().map(|g| g.new).collect()
+        };
+        // Holding the shown ticket, or following again, leaves none.
+        leave(&mut core, Some("a"));
+        leave(&mut core, None);
+        assert_eq!(new(&core), [true, true]);
+        leave(&mut core, Some("b"));
+        pick(&mut core, Some("a"));
+        assert_eq!(new(&core), [false, true]);
+    }
+
+    fn want(core: &mut AppCore, ticket: &str, key: &str) -> Vec<Effect> {
+        core.dispatch(
+            AppAction::PaneFileWanted {
+                source: orchard(),
+                ticket: ticket.into(),
+                key: key.into(),
+            },
+            Clock::at(70),
+        )
+    }
+
+    fn land(core: &mut AppCore, key: &str, result: Result<FileBody, String>) {
+        core.dispatch(
+            AppAction::PaneFileLanded {
+                host: None,
+                ticket: "a".into(),
+                key: key.into(),
+                result,
+            },
+            Clock::at(71),
+        );
+    }
+
+    fn body() -> FileBody {
+        FileBody::Picture(Picture {
+            bytes: vec![1, 2, 3].into(),
+            width: 4,
+            height: 5,
+        })
+    }
+
+    /// Ticket `a` with five pictures; their keys, in order.
+    fn five(core: &mut AppCore, modified: u64, at: u64) -> Vec<String> {
+        let files = (0..5)
+            .map(|i| evidence("b1", &format!("{i}.png"), modified))
+            .collect();
+        let t = TicketView {
+            attempts: vec![attempt("build", 1, 20, files)],
+            ..ticket("a", modified)
+        };
+        poll(core, vec![t], at);
+        core.pane_groups(&orchard())[0]
+            .pictures
+            .iter()
+            .map(|f| f.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn pictures_are_read_a_few_at_a_time_once_per_version_and_dropped_when_not_shown() {
+        let (mut core, _) = opened();
+        let keys = five(&mut core, 30, 1);
+        let asked = want(&mut core, "a", &keys[0]);
+        let [
+            Effect::ReadEvidenceFile(EvidenceRequest {
+                ticket: of, path, ..
+            }),
+        ] = &asked[..]
+        else {
+            panic!("{asked:?}")
+        };
+        assert_eq!((of.as_str(), path.to_str()), ("a", Some("/d/b1/0.png")));
+        assert!(want(&mut core, "a", &keys[0]).is_empty(), "on its way");
+        for key in &keys[1..FILES_IN_FLIGHT] {
+            assert_eq!(want(&mut core, "a", key).len(), 1);
+        }
+        assert!(!core.pane_file_due(&orchard(), "a", &keys[FILES_IN_FLIGHT]));
+        assert!(want(&mut core, "a", &keys[FILES_IN_FLIGHT]).is_empty());
+        land(&mut core, &keys[0], Ok(body()));
+        assert!(matches!(
+            core.pane_file(&orchard(), "a", &keys[0]),
+            PaneFile::Picture(_)
+        ));
+        assert!(core.pane_file_due(&orchard(), "a", &keys[FILES_IN_FLIGHT]));
+        assert!(want(&mut core, "a", &keys[0]).is_empty(), "held");
+
+        // A failure is not asked again by drawing, only by a click.
+        land(&mut core, &keys[1], Err("the file is gone".into()));
+        assert_eq!(
+            core.pane_file(&orchard(), "a", &keys[1]),
+            PaneFile::Failed("the file is gone".into())
+        );
+        assert!(!core.pane_file_due(&orchard(), "a", &keys[1]));
+        assert_eq!(want(&mut core, "a", &keys[1]).len(), 1);
+        land(&mut core, &keys[1], Ok(body()));
+        land(&mut core, &keys[2], Ok(body()));
+
+        // Rewritten in place: due again, the old one drawn meanwhile.
+        five(&mut core, 31, 2);
+        assert!(core.pane_file_due(&orchard(), "a", &keys[0]));
+        assert!(matches!(
+            core.pane_file(&orchard(), "a", &keys[0]),
+            PaneFile::Picture(_)
+        ));
+
+        // Another ticket shown: the tick lets the pictures go.
+        poll(&mut core, vec![ticket("a", 31), ticket("b", 40)], 3);
+        pick(&mut core, Some("b"));
+        core.dispatch(AppAction::Tick, Clock::at(5_000));
+        five(&mut core, 31, 4);
+        pick(&mut core, Some("a"));
+        assert_eq!(core.pane_file(&orchard(), "a", &keys[0]), PaneFile::Reading);
+    }
+
+    #[test]
+    fn a_text_is_read_through_dispatch() {
+        let (mut core, _) = opened();
+        let mut a = attempt("build", 1, 20, vec![]);
+        a.artifacts = vec![("notes".into(), "/d/b1/notes.md".into())];
+        let t = TicketView {
+            attempts: vec![a],
+            ..ticket("a", 30)
+        };
+        poll(&mut core, vec![t], 1);
+        let key = core.pane_groups(&orchard())[0].texts[0].key.clone();
+        assert!(core.pane_file_due(&orchard(), "a", &key));
+        assert_eq!(
+            want(&mut core, "a", &key),
+            [Effect::DispatchCall(Body::Artifact {
+                ticket: "a".into(),
+                path: "/d/b1/notes.md".into(),
+            })]
+        );
+        assert!(!core.pane_file_due(&orchard(), "a", &key));
+    }
+
+    #[test]
+    fn one_source_fills_one_pane_and_a_file_link_never_replaces_a_closed_one() {
+        let (mut core, id) = opened();
+        let content = Some(PaneContent::Tickets(orchard()));
+        fill(&mut core, id, PaneSlot::Right, content.clone());
+        let panes = core.views().session_panes_of(id).unwrap();
+        assert_eq!(panes.right.content, None, "drawn beside it already");
+        let other = Some(PaneContent::Tickets(TicketsSource {
+            host: None,
+            project: "Elsewhere".into(),
+        }));
+        fill(&mut core, id, PaneSlot::Right, other.clone());
+        let panes = core.views().session_panes_of(id).unwrap();
+        assert_eq!(panes.right.content, other);
+
+        let closed = Pane {
+            open: false,
+            content,
+            line: None,
+        };
+        assert_eq!(pane_for_link(&closed, &closed, 250, 250, None), None);
     }
 }

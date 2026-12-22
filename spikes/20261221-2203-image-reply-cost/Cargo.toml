@@ -1,0 +1,11 @@
+[package]
+name = "image-reply-cost"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[workspace]

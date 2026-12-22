@@ -15,6 +15,7 @@ pub mod displays;
 mod dnssd;
 pub mod dock;
 pub mod dotenv;
+pub mod evidence;
 pub mod fakes;
 pub mod files;
 pub mod ghostty;

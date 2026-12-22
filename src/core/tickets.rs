@@ -4,12 +4,15 @@
 //! single-ticket view the body, attempts and lanes, each attempt with
 //! the files it wrote or kept, named by a key that stands for the path.
 //! Shaped here, in the core, so the port's fingerprint and its replies
-//! are one value.
+//! are one value. A side pane that shows a paired Mac's tickets reads
+//! the same shapes back, so every field has a default and one an older
+//! host does not send reads as that.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{AppCore, RecordId};
 use crate::ports::dispatch::{
@@ -17,7 +20,8 @@ use crate::ports::dispatch::{
 };
 
 /// A decision as a device answers it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketDecision {
     pub id: String,
     pub stage: String,
@@ -47,7 +51,8 @@ pub struct TicketDecision {
 
 /// Where a note given with `answer` goes: the stages that read it, or
 /// why it is refused. Neither is a note no agent reads (a `park`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketNoteRoute {
     pub answer: String,
     pub goes_to: Vec<String>,
@@ -110,7 +115,8 @@ impl From<&DecisionView> for TicketDecision {
 }
 
 /// A pull request an attempt is bound to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketPullRequest {
     pub number: u64,
     pub url: String,
@@ -122,7 +128,8 @@ pub struct TicketPullRequest {
 /// the stage's checks, or a file of its evidence directory. A device
 /// reads one by its `key`, which stands for the path; the path stays
 /// on the Mac.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketFile {
     pub key: String,
     pub stage: String,
@@ -144,7 +151,8 @@ pub struct TicketFile {
 }
 
 /// The stage's checks of an attempt, once they ran.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketChecks {
     pub head: String,
     /// None while they run.
@@ -152,7 +160,8 @@ pub struct TicketChecks {
 }
 
 /// One round of a code review attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketRound {
     pub n: u32,
     pub state: String,
@@ -160,7 +169,8 @@ pub struct TicketRound {
 }
 
 /// One attempt of a stage, with the session it ran in and its files.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketAttempt {
     pub stage: String,
     pub n: u32,
@@ -182,6 +192,11 @@ pub struct TicketAttempt {
     pub evidence_swept_ms: Option<u64>,
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
+    /// The commit the attempt's work is bound to: the one it was made
+    /// at when its lane has moved since, else its own, else the one its
+    /// checks ran at. Left out when none, and by an older host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 impl From<&AttemptView> for TicketAttempt {
@@ -217,6 +232,12 @@ impl From<&AttemptView> for TicketAttempt {
             evidence_swept_ms: a.evidence_swept_ms,
             started_ms: a.started_ms,
             ended_ms: a.ended_ms,
+            head: a
+                .made_at_head
+                .clone()
+                .or_else(|| a.head.clone())
+                .or_else(|| a.checks.as_ref().map(|c| c.head.clone()))
+                .filter(|h| !h.is_empty()),
         }
     }
 }
@@ -386,7 +407,8 @@ fn attempt_files(a: &AttemptView, plan: &[PlanRound]) -> Vec<(TicketFile, PathBu
 }
 
 /// A lane by its branch; paths stay on the Mac.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketLane {
     pub name: String,
     pub branch: String,
@@ -406,7 +428,8 @@ impl From<&LaneView> for TicketLane {
 }
 
 /// A ticket as the list shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketSummary {
     pub id: String,
     pub project: String,
@@ -436,7 +459,8 @@ pub struct TicketSummary {
 }
 
 /// A ticket read alone: the summary with what the list leaves out.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketDetail {
     #[serde(flatten)]
     pub summary: TicketSummary,
@@ -447,7 +471,8 @@ pub struct TicketDetail {
 }
 
 /// A project with a pipeline, and its supervisor's session.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketProject {
     pub name: String,
     pub slots: u32,
@@ -461,7 +486,8 @@ pub struct TicketProject {
 /// Every ticket in the last status, in an order that does not follow
 /// the runner's (which lists by last write): by project, then oldest
 /// first, so a list a device is about to tap in does not move.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TicketListing {
     /// A runner answered the last poll; without one the tickets are
     /// the last seen, if any.
@@ -678,6 +704,17 @@ impl AppCore {
             .iter()
             .flat_map(|a| attempt_files(a, rounds))
             .find(|(f, _)| f.key == key)
+    }
+
+    /// Where this Mac reads each file of ticket `id`, by its key, the
+    /// plan review rounds left out.
+    pub(super) fn ticket_file_paths(&self, id: &str) -> HashMap<String, PathBuf> {
+        self.ticket(id)
+            .iter()
+            .flat_map(|t| &t.attempts)
+            .flat_map(|a| attempt_files(a, &[]))
+            .map(|(f, path)| (f.key, path))
+            .collect()
     }
 
     /// Every plan review attempt of ticket `id` as `(stage, n, copy)`:

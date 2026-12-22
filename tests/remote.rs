@@ -7193,6 +7193,52 @@ fn an_evidence_image_at_the_limit_is_served_and_one_byte_over_is_refused() {
     assert_eq!((status, code(&reply)), (413, "too_large"), "{reply}");
 }
 
+/// `shot_read` with `large=1`, as a paired Mac's side pane asks.
+fn large_shot_read(port: &mut Port) -> (u16, serde_json::Value) {
+    let token = pair(port, "ABCD2345", Scope::Read, "Laptop");
+    let shot = file_key_named(port, &token, "shot.png");
+    get(
+        port,
+        &format!("/api/v1/dispatch/tickets/t1/files/{shot}?large=1"),
+        Some(&token),
+    )
+}
+
+#[test]
+fn a_large_image_is_served_whole_only_to_a_reader_that_asks_for_it() {
+    let bytes = shot_bytes(12 * 1024 * 1024);
+    let mut port = port_with_a_shot_of(&bytes, "shot-large");
+    let (status, reply) = large_shot_read(&mut port);
+    assert_shot_whole(&bytes, status, &reply);
+
+    // Over the larger cap; a sparse file, so nothing that size is written.
+    let mut port = port_with_a_shot_of(b"\x89PNG", "shot-huge");
+    std::fs::File::options()
+        .write(true)
+        .open("/tmp/switchboard-remote-tests/shot-huge.png")
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    let (status, reply) = large_shot_read(&mut port);
+    assert_eq!((status, code(&reply)), (413, "too_large"), "{reply}");
+}
+
+#[test]
+fn an_image_swapped_for_a_link_is_not_followed() {
+    let mut port = port_with_a_shot_of(b"\x89PNG", "shot-link");
+    let path = "/tmp/switchboard-remote-tests/shot-link.png";
+    std::fs::remove_file(path).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", path).unwrap();
+    let (status, reply) = large_shot_read(&mut port);
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+    let token = pair(&mut port, "ABCD2345", Scope::Read, "Headset");
+    let shot = file_key_named(&mut port, &token, "shot.png");
+    let read = format!("/api/v1/dispatch/tickets/t1/files/{shot}");
+    let (status, reply) = get(&mut port, &read, Some(&token));
+    assert_eq!((status, code(&reply)), (404, "not_found"), "{reply}");
+    std::fs::remove_file(path).unwrap();
+}
+
 // --- the agent routes: brief, owner channel, runs, new projects
 
 /// A port whose Dispatch answers `tickets_status` and a brief of

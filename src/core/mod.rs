@@ -24,6 +24,7 @@ pub mod revision;
 pub mod schedules;
 mod sessions;
 pub mod standing;
+pub mod ticket_pane;
 pub mod ticket_waits;
 pub mod tickets;
 pub mod updates;

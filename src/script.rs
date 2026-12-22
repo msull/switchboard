@@ -206,8 +206,11 @@ const EXTRA_LINES: &[&str] = &[
     "set-layout",
     "carousel-pane-document",
     "carousel-pane-edited",
+    "carousel-pane-tickets",
     "session-pane-document",
     "session-pane-edited",
+    "session-pane-tickets",
+    "pane-ticket",
     "activate-card",
     "place-file-card",
     "set-pane-widths",
@@ -629,8 +632,11 @@ const CARD_LINES: &[&str] = &[
     "set-layout",
     "carousel-pane-document",
     "carousel-pane-edited",
+    "carousel-pane-tickets",
     "session-pane-document",
     "session-pane-edited",
+    "session-pane-tickets",
+    "pane-ticket",
     "activate-card",
     "place-file-card",
     "set-pane-widths",
@@ -767,11 +773,6 @@ fn working_set_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> 
 /// `set-pane-widths`, which takes a named set; the session lines work on
 /// the named session's own view.
 fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
-    let slot = |word: &str| match word {
-        "left" => Ok(crate::core::PaneSlot::Left),
-        "right" => Ok(crate::core::PaneSlot::Right),
-        other => Err(format!("left or right, got {other}")),
-    };
     match w {
         ["set-layout", layout, name @ ..] => {
             let layout = match *layout {
@@ -856,6 +857,65 @@ fn carousel_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// The tickets side panes: one opened on the shown card or on a named
+/// session's own view, and the ticket a project's panes show.
+fn tickets_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
+    match w {
+        // A Dispatch project's tickets on this Mac. The script runs before
+        // any frame asked Dispatch for its status, so it is fetched first.
+        ["carousel-pane-tickets", side, project @ ..] if !project.is_empty() => {
+            let content = tickets_of(app, &project.join(" "))?;
+            pane_content(app, slot(side)?, content)?;
+        }
+        ["session-pane-tickets", name, side, project @ ..] if !project.is_empty() => {
+            let record = session(app, name)?;
+            let content = tickets_of(app, &project.join(" "))?;
+            app.dispatch(AppAction::SetSessionPaneContent {
+                record,
+                slot: slot(side)?,
+                content: Some(content),
+            });
+        }
+        // The ticket the project's panes show, as a click in the list.
+        ["pane-ticket", project @ .., ticket] if !project.is_empty() => {
+            app.dispatch(AppAction::PickPaneTicket {
+                source: crate::core::TicketsSource {
+                    host: None,
+                    project: project.join(" "),
+                },
+                ticket: Some((*ticket).to_owned()),
+                on_screen: Vec::new(),
+            });
+        }
+        _ => return Err(format!("unknown line: {}", w.join(" "))),
+    }
+    Ok(())
+}
+
+/// The pane content for this Mac's Dispatch project called `project`.
+fn tickets_of(app: &mut SwitchboardApp, project: &str) -> Result<crate::core::PaneContent, String> {
+    if !app.await_dispatch_status(std::time::Duration::from_secs(10)) {
+        return Err("no status from Dispatch".into());
+    }
+    if !app.core().pane_projects().iter().any(|p| p == project) {
+        return Err(format!("no Dispatch project {project}"));
+    }
+    Ok(crate::core::PaneContent::Tickets(
+        crate::core::TicketsSource {
+            host: None,
+            project: project.to_owned(),
+        },
+    ))
+}
+
+fn slot(word: &str) -> Result<crate::core::PaneSlot, String> {
+    match word {
+        "left" => Ok(crate::core::PaneSlot::Left),
+        "right" => Ok(crate::core::PaneSlot::Right),
+        other => Err(format!("left or right, got {other}")),
+    }
+}
+
 /// The working set on screen, else the first.
 fn shown_set(app: &SwitchboardApp) -> Result<SetId, String> {
     if let crate::core::View::WorkingSet(set) = app.core().view() {
@@ -903,6 +963,10 @@ fn card_step(app: &mut SwitchboardApp, w: &[&str]) -> Result<(), String> {
             | "set-pane-widths",
             ..,
         ] => carousel_step(app, w),
+        [
+            "carousel-pane-tickets" | "session-pane-tickets" | "pane-ticket",
+            ..,
+        ] => tickets_step(app, w),
         ["place-file-card", set, p, rel, rect @ ..] => place_file_card(app, set, p, rel, rect),
         ["add-items-to-working-set", agent, set @ ..] => {
             let name = crate::core::items::agent_key(agent);
