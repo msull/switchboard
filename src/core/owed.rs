@@ -13,7 +13,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
 use super::action::{AppCore, Clock, Effect, Out};
-use super::items::{Fired, Item, ItemState, ItemStore, ItemsThen, ms};
+use super::decision_subs::{decision_fire, tell, untell};
+use super::items::{
+    DecisionNotice, Fired, Item, ItemState, ItemStore, ItemsThen, ToldDecision, ms,
+};
 use super::model::{AgentKind, RecordId, SessionKind};
 use super::sessions::Unsent;
 use super::ticket_waits::EVENT_PREFIX;
@@ -39,6 +42,9 @@ const SHOWN: &str = "Shown to you during a turn, not typed. This is part of your
 pub enum OwedKind {
     /// A ticket wait that fired; the key is its item's.
     Ticket,
+    /// A decision a subscription found; the key is its notice's
+    /// (`<server_id or local>/<ticket>/<decision>`).
+    Decision,
 }
 
 impl OwedKind {
@@ -47,16 +53,19 @@ impl OwedKind {
     pub fn word(self) -> &'static str {
         match self {
             Self::Ticket => "ticket",
+            Self::Decision => "decision",
         }
     }
 
     fn parse(word: &str) -> Option<Self> {
-        (word == Self::Ticket.word()).then_some(Self::Ticket)
+        [Self::Ticket, Self::Decision]
+            .into_iter()
+            .find(|k| k.word() == word)
     }
 }
 
-/// Which line: `at_ms` is when it fired, so a stale receipt never marks
-/// a later fire of the same item.
+/// Which line: `at_ms` is when it fired, or when the decision was made,
+/// so a stale receipt never marks a later fire of the same item.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwedRef {
     pub kind: OwedKind,
@@ -94,50 +103,129 @@ pub(super) fn owed_fire(item: &Item) -> Option<&Fired> {
     fired.sent.is_none().then_some(fired)
 }
 
-/// Every line `store`'s agent is owed, oldest first.
+/// The notice of the decision `item`'s wait fired on, while it is owed.
+fn owed_notice<'a>(store: &'a ItemStore, item: &Item) -> Option<&'a DecisionNotice> {
+    let (host, ticket, decision) = decision_fire(item)?;
+    store
+        .notices
+        .iter()
+        .find(|n| n.owed() && n.is(host, ticket, decision))
+}
+
+/// `fired`'s line, and in brackets what the owed notice of the same
+/// decision says, so the two are told as one and the notice never reads
+/// as part of the line's `Then:`.
+pub(super) fn with_notice(store: &ItemStore, item: &Item, fired: &Fired) -> String {
+    match owed_notice(store, item) {
+        Some(n) => format!("{} [{}]", fired.line, body(&n.line)),
+        None => fired.line.clone(),
+    }
+}
+
+/// Every line `store`'s agent is owed, oldest first. A decision a wait
+/// fired on has no line of its own: the first such wait's line has it.
 #[must_use]
 pub fn owed_lines(store: &ItemStore) -> Vec<OwedLine> {
-    let mut lines: Vec<OwedLine> = store
+    let mut fires: Vec<(&Item, &Fired)> = store
         .items
         .iter()
-        .filter_map(|item| {
-            let fired = owed_fire(item)?;
-            Some(OwedLine {
-                r: OwedRef {
-                    kind: OwedKind::Ticket,
-                    key: item.key.clone(),
-                    at_ms: ms(fired.at),
-                },
-                at: fired.at,
-                line: fired.line.clone(),
-            })
-        })
+        .filter_map(|item| Some((item, owed_fire(item)?)))
         .collect();
+    fires.sort_by(|(a, f), (b, g)| (f.at, &a.key).cmp(&(g.at, &b.key)));
+    let mut carried: Vec<String> = Vec::new();
+    let mut lines: Vec<OwedLine> = Vec::new();
+    for (item, fired) in fires {
+        let notice = owed_notice(store, item)
+            .map(DecisionNotice::key)
+            .filter(|k| !carried.contains(k));
+        let line = if notice.is_some() {
+            with_notice(store, item, fired)
+        } else {
+            fired.line.clone()
+        };
+        carried.extend(notice);
+        lines.push(OwedLine {
+            r: OwedRef {
+                kind: OwedKind::Ticket,
+                key: item.key.clone(),
+                at_ms: ms(fired.at),
+            },
+            at: fired.at,
+            line,
+        });
+    }
+    for n in store.notices.iter().filter(|n| n.owed()) {
+        let key = n.key();
+        if !carried.contains(&key) {
+            lines.push(OwedLine {
+                r: OwedRef {
+                    kind: OwedKind::Decision,
+                    key,
+                    at_ms: ms(n.at),
+                },
+                at: n.at,
+                line: n.line.clone(),
+            });
+        }
+    }
     lines.sort_by(|a, b| (a.at, a.r.kind, &a.r.key).cmp(&(b.at, b.r.kind, &b.r.key)));
     lines
 }
 
 /// Marks the lines `refs` name handed over at `sent`, or owed again with
 /// `None`. A line whose fire is not the one named, or that already stands
-/// so, is left alone. Whether anything changed.
+/// so, is left alone. A wait's line on a decision marks the decision's
+/// notice with it. Whether anything changed.
 pub fn mark_owed(store: &mut ItemStore, refs: &[OwedRef], sent: Option<SystemTime>) -> bool {
     let mut changed = false;
     for r in refs {
-        let OwedKind::Ticket = r.kind;
-        let fired = store
-            .items
-            .iter_mut()
-            .find(|i| i.key == r.key)
-            .and_then(|i| i.waits_on.as_mut())
-            .and_then(|w| w.ticket.as_mut())
-            .and_then(|t| t.fired.as_mut())
-            .filter(|f| ms(f.at) == r.at_ms && f.sent.is_some() != sent.is_some());
-        if let Some(fired) = fired {
-            fired.sent = sent;
-            changed = true;
-        }
+        changed |= match r.kind {
+            OwedKind::Ticket => mark_fire(store, r, sent),
+            OwedKind::Decision => {
+                let notice = store.notices.iter_mut().find(|n| {
+                    ms(n.at) == r.at_ms && n.sent.is_some() != sent.is_some() && n.key() == r.key
+                });
+                notice.map(|n| n.sent = sent).is_some()
+            }
+        };
     }
     changed
+}
+
+fn mark_fire(store: &mut ItemStore, r: &OwedRef, sent: Option<SystemTime>) -> bool {
+    let Some(item) = store.items.iter_mut().find(|i| i.key == r.key) else {
+        return false;
+    };
+    let fired = item
+        .waits_on
+        .as_mut()
+        .and_then(|w| w.ticket.as_mut())
+        .and_then(|t| t.fired.as_mut())
+        .filter(|f| ms(f.at) == r.at_ms && f.sent.is_some() != sent.is_some());
+    let Some(fired) = fired else {
+        return false;
+    };
+    fired.sent = sent;
+    let told = decision_fire(item).map(|(host, ticket, decision)| ToldDecision {
+        host: host.map(str::to_owned),
+        ticket: ticket.to_owned(),
+        decision: decision.to_owned(),
+    });
+    if let Some(told) = told {
+        match sent {
+            Some(at) => tell(store, told, at),
+            None => untell(store, &told),
+        }
+    }
+    true
+}
+
+/// A line without the prefix every one starts with.
+fn body(line: &str) -> &str {
+    line.strip_prefix(EVENT_PREFIX)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .unwrap_or(line)
+        .trim()
 }
 
 /// The oldest of `lines` as one line, with which they are: as many as
@@ -165,13 +253,7 @@ fn joined(lines: &[OwedLine]) -> String {
     let total = lines.len();
     let mut text = format!("{EVENT_PREFIX}: {total} events, oldest first.");
     for (n, line) in lines.iter().enumerate() {
-        let body = line
-            .line
-            .strip_prefix(EVENT_PREFIX)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .unwrap_or(&line.line)
-            .trim();
-        let _ = write!(text, " [{}/{total}] {body}", n + 1);
+        let _ = write!(text, " [{}/{total}] {}", n + 1, body(&line.line));
     }
     text
 }

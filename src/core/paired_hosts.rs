@@ -18,10 +18,12 @@ use switchboard_control as wire;
 use uuid::Uuid;
 
 use super::action::{AppAction, AppCore, Clock, Effect, Out};
+use super::decision_subs::{HostProject, Place, ProjectNow};
 use super::items::{ItemState, TicketWait};
+use super::tickets::TicketDetail;
 use crate::ports::dispatch::TicketView;
 use crate::ports::paired_hosts::{
-    FoundHost, HostReport, HostTicket, HostWatch, PairRequest, PairedHost,
+    FoundHost, HostListing, HostReport, HostTicket, HostWatch, PairRequest, PairedHost,
 };
 use crate::ports::remote::{DEFAULT_REMOTE_PORT, Scope};
 
@@ -30,8 +32,9 @@ use crate::ports::remote::{DEFAULT_REMOTE_PORT, Scope};
 pub const READ_FRESH: Duration = Duration::from_secs(30);
 
 /// How long a paired host may go unanswered, while a wait is armed on
-/// it, before the owner is told. Counted on the monotonic clock, which
-/// stops in sleep, so waking raises nothing before the first reconnect.
+/// it or a project there is subscribed to, before the owner is told.
+/// Counted on the monotonic clock, which stops in sleep, so waking raises
+/// nothing before the first reconnect.
 pub const HOST_SILENCE: Duration = Duration::from_mins(10);
 
 /// The chip of a remote wait whose host does not answer.
@@ -121,12 +124,18 @@ pub struct PairedState {
     pub(super) results: BTreeMap<(Uuid, String), (SystemTime, HostTicket)>,
     /// The reads under way.
     pub(super) reading: BTreeSet<(Uuid, String)>,
+    /// The last read of each project a subscription asked about, by its
+    /// lower-case name, with when it came.
+    pub(super) projects: BTreeMap<(Uuid, String), (SystemTime, HostProject)>,
+    /// The project reads under way, by the same key.
+    pub(super) reading_projects: BTreeSet<(Uuid, String)>,
     /// The follow set last handed to the link.
     pub(super) following: Vec<HostWatch>,
     pub(super) flow: PairFlow,
 }
 
-/// A refused arm: why, and the read it wants started.
+/// A refused arm or subscription: why, and the read it wants started, of
+/// a ticket or a project.
 pub(super) type Refusal = (String, Option<(Uuid, String)>);
 
 /// The addresses typed in the form: comma separated, each given the
@@ -237,11 +246,13 @@ impl AppCore {
             .iter()
             .find(|w| w.host.server_id == host.server_id)
         else {
-            return "idle: no wait is armed on it".to_owned();
+            return "idle: no wait is armed on it and no agent subscribes to it".to_owned();
         };
-        // `live` counts a host silent until a wait's ticket is read, so
-        // one followed for a pane alone goes by what the pane heard.
+        // `live` counts a host silent until a read for a wait or a
+        // subscription, so one followed for a pane alone goes by what the
+        // pane heard.
         if watch.tickets.is_empty()
+            && watch.projects.is_empty()
             && self.host_serves_tickets(host.server_id) != Some(false)
             && let Some(link) = self.pane_link(host.server_id)
         {
@@ -324,10 +335,7 @@ impl AppCore {
             if here.is_some() {
                 return Ok(None);
             }
-            return Err(
-                "the paired hosts could not be read, so no other host can be named; no wait was armed"
-                    .into(),
-            );
+            return Err("the paired hosts could not be read, so no other host can be named".into());
         };
         let by_id = Uuid::parse_str(name)
             .ok()
@@ -345,11 +353,11 @@ impl AppCore {
                     let known: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
                     return Err(if known.is_empty() {
                         format!(
-                            "no host is paired, so none is called {name}; the owner pairs one in Settings > Paired hosts; no wait was armed"
+                            "no host is paired, so none is called {name}; the owner pairs one in Settings > Paired hosts"
                         )
                     } else {
                         format!(
-                            "no paired host is called {name}; the paired hosts are {}; no wait was armed",
+                            "no paired host is called {name}; the paired hosts are {}",
                             known.join(", ")
                         )
                     });
@@ -362,7 +370,7 @@ impl AppCore {
                         ids.insert(0, "local".into());
                     }
                     return Err(format!(
-                        "{name} names more than one host; give --host one of {}; no wait was armed",
+                        "{name} names more than one host; give --host one of {}",
                         ids.join(", ")
                     ));
                 }
@@ -370,7 +378,7 @@ impl AppCore {
         };
         if let Some(why) = host.broken {
             return Err(format!(
-                "the pairing with {} is broken ({}); the owner pairs it again in Settings > Paired hosts; no wait was armed",
+                "the pairing with {} is broken ({}); the owner pairs it again in Settings > Paired hosts",
                 host.name,
                 why.why()
             ));
@@ -454,12 +462,157 @@ impl AppCore {
                 )),
                 _ => Err((
                     format!(
-                        "reading ticket {ticket} on {name}; {} in a few seconds",
+                        "reading ticket {ticket} on {name}; no wait was armed yet, {} in a few seconds",
                         wire::ARM_STILL_READING
                     ),
                     read,
                 )),
             },
+        }
+    }
+
+    /// `project` of a paired host for a new subscription, from the last
+    /// read of it, or why not. Current as [`Self::remote_ticket`] has it:
+    /// while a live follow reads the project, else for [`READ_FRESH`].
+    ///
+    /// # Errors
+    /// Why nothing is subscribed, and the read to start.
+    pub(super) fn remote_project(
+        &self,
+        host: &PairedHost,
+        project: &str,
+        now: Clock,
+    ) -> Result<&HostProject, Refusal> {
+        let name = &host.name;
+        let key = (host.server_id, project.to_ascii_lowercase());
+        let read = self.project_read_due(host.server_id, project);
+        let live = self.paired.live.get(&host.server_id);
+        if live.and_then(|l| l.tickets) == Some(false) {
+            return Err((
+                format!("{name} runs a Switchboard too old to serve tickets; update it"),
+                read,
+            ));
+        }
+        let followed = live.is_some_and(|l| l.reached)
+            && self.paired.following.iter().any(|w| {
+                w.host.server_id == host.server_id
+                    && w.projects.iter().any(|p| p.eq_ignore_ascii_case(project))
+            });
+        let recent = |at: SystemTime| now.wall.duration_since(at).unwrap_or_default() <= READ_FRESH;
+        match self.paired.projects.get(&key) {
+            // An answer that refuses is never held on to: the next call
+            // reads again.
+            Some((at, held)) if followed || recent(*at) => {
+                if held.connected {
+                    Ok(held)
+                } else {
+                    Err((format!("{name}'s Dispatch runner is not answering"), read))
+                }
+            }
+            _ => match live.and_then(|l| l.error.as_ref()) {
+                Some((at, why)) if recent(*at) && live.is_some_and(|l| l.silent.is_some()) => {
+                    Err((format!("{name} is not answering ({why})"), read))
+                }
+                _ => Err((
+                    format!(
+                        "reading {project} on {name}; nothing was subscribed yet, {} in a few seconds",
+                        wire::ARM_STILL_READING
+                    ),
+                    read,
+                )),
+            },
+        }
+    }
+
+    /// The read of `project` a refusal starts, unless one is under way.
+    pub(super) fn project_read_due(
+        &self,
+        server_id: Uuid,
+        project: &str,
+    ) -> Option<(Uuid, String)> {
+        (!self
+            .paired
+            .reading_projects
+            .contains(&(server_id, project.to_ascii_lowercase())))
+        .then(|| (server_id, project.to_owned()))
+    }
+
+    /// Start a read a subscription asked for.
+    pub(super) fn start_project_read(&mut self, server_id: Uuid, project: String, out: &mut Out) {
+        let Some(host) = self.paired_host(server_id).cloned() else {
+            return;
+        };
+        let key = (server_id, project.to_ascii_lowercase());
+        if self.paired.reading_projects.insert(key) {
+            out.push(Effect::ReadHostProjects {
+                host,
+                projects: vec![project],
+            });
+        }
+    }
+
+    /// A read of a paired host's list for subscriptions: the waits there
+    /// and the subscriptions are judged on it together, in one save.
+    fn project_listing(
+        &mut self,
+        host: &PairedHost,
+        read: &HostListing,
+        now: Clock,
+        out: &mut Out,
+    ) {
+        let server_id = host.server_id;
+        let listing = &read.listing;
+        let live = self.paired.live.entry(server_id).or_default();
+        live.silent = None;
+        live.error = None;
+        live.runner_down = !listing.connected;
+        let mut views = HashMap::new();
+        for (ticket, read) in &read.reads {
+            let key = (server_id, ticket.clone());
+            self.paired.reading.remove(&key);
+            self.paired.results.insert(key, (now.wall, read.clone()));
+            views.insert(ticket.clone(), read.view.as_deref().cloned());
+        }
+        let mut projects = Vec::new();
+        for asked in &read.projects {
+            let project = listing.project(asked);
+            let name = project.map_or(asked.as_str(), |p| p.name.as_str());
+            let tickets: Vec<TicketDetail> = listing
+                .tickets
+                .iter()
+                .filter(|t| t.project == name)
+                .filter_map(|t| {
+                    // The ticket read in full came after the list.
+                    let full = read.details.iter().find(|d| d.summary.id == t.id);
+                    full.cloned().or_else(|| {
+                        t.decisions
+                            .iter()
+                            .any(|d| d.state == "pending")
+                            .then(|| TicketDetail {
+                                summary: t.clone(),
+                                ..TicketDetail::default()
+                            })
+                    })
+                })
+                .collect();
+            let current = ProjectNow::of(asked, project, &tickets, |_, file| {
+                Some(Place::Key(file.key.clone()))
+            });
+            let key = (server_id, asked.to_ascii_lowercase());
+            self.paired.reading_projects.remove(&key);
+            let held = HostProject {
+                connected: listing.connected,
+                now: current.clone(),
+                known: listing.projects.iter().map(|p| p.name.clone()).collect(),
+            };
+            self.paired.projects.insert(key, (now.wall, held));
+            projects.push(current);
+        }
+        // Nothing is judged from a read whose runner is away: its
+        // tickets are stale and its absences not real.
+        if listing.connected {
+            let stored = server_id.to_string();
+            self.fire_ticket_waits(Some(&stored), Some(&host.name), &views, &projects, now, out);
         }
     }
 
@@ -665,6 +818,10 @@ impl AppCore {
         self.paired.live.remove(&server_id);
         self.paired.results.retain(|(h, _), _| *h != server_id);
         self.paired.reading.retain(|(h, _)| *h != server_id);
+        self.paired.projects.retain(|(h, _), _| *h != server_id);
+        self.paired
+            .reading_projects
+            .retain(|(h, _)| *h != server_id);
         self.ticket_panes.forget_host(server_id);
     }
 
@@ -684,6 +841,9 @@ impl AppCore {
                     live.silent = None;
                     live.error = None;
                     self.paired.reading.retain(|(h, _)| *h != server_id);
+                    self.paired
+                        .reading_projects
+                        .retain(|(h, _)| *h != server_id);
                     self.ticket_panes.host_too_old(server_id);
                 }
                 let name = name.trim();
@@ -705,7 +865,7 @@ impl AppCore {
                 if read.connected {
                     let views = HashMap::from([(ticket, read.view.map(|v| *v))]);
                     let stored = server_id.to_string();
-                    self.fire_ticket_waits(Some(&stored), Some(&host.name), &views, now, out);
+                    self.fire_ticket_waits(Some(&stored), Some(&host.name), &views, &[], now, out);
                 }
             }
             HostReport::Silent(why) => {
@@ -716,8 +876,19 @@ impl AppCore {
                 live.error = Some((now.wall, why));
                 self.paired.results.retain(|(h, _), _| *h != server_id);
                 self.paired.reading.retain(|(h, _)| *h != server_id);
+                self.paired.projects.retain(|(h, _), _| *h != server_id);
+                self.paired
+                    .reading_projects
+                    .retain(|(h, _)| *h != server_id);
             }
-            HostReport::Listing(listing) => self.pane_listing(server_id, *listing, out),
+            HostReport::Listing(read) => {
+                if !read.projects.is_empty() {
+                    self.project_listing(&host, &read, now, out);
+                }
+                if read.for_panes {
+                    self.pane_listing(server_id, read.listing, out);
+                }
+            }
             HostReport::Detail(detail) => self.pane_detail(server_id, *detail),
             HostReport::PaneFailed(why) => self.pane_failed(server_id, why),
             HostReport::Broken(why) => {
@@ -774,10 +945,11 @@ impl AppCore {
     }
 
     /// Hand the link the hosts to follow, when that changed: each usable
-    /// pairing with an armed wait or an open tickets pane, and the
-    /// tickets each of them reads there. Neither, no connection.
+    /// pairing with an armed wait, a subscription or an open tickets
+    /// pane, and what each of them reads there. None, no connection.
     pub(super) fn follow_hosts(&mut self, out: &mut Out) {
         let mut watches: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+        let mut projects: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
         let mut panes = BTreeMap::new();
         if !self.read_only {
             panes = self.pane_watches();
@@ -798,6 +970,20 @@ impl AppCore {
                         .insert(wait.ticket.clone());
                 }
             }
+            for sub in self.subscribed() {
+                if let Some(h) = sub
+                    .host
+                    .as_deref()
+                    .and_then(|s| self.pairing_named(s))
+                    .filter(|h| usable(h))
+                {
+                    watches.entry(h.server_id).or_default();
+                    projects
+                        .entry(h.server_id)
+                        .or_default()
+                        .insert(sub.project.clone());
+                }
+            }
         }
         let next: Vec<HostWatch> = watches
             .into_iter()
@@ -807,6 +993,7 @@ impl AppCore {
                     tickets: tickets.into_iter().collect(),
                     listing: panes.contains_key(&id),
                     details: panes.get(&id).into_iter().flatten().cloned().collect(),
+                    projects: projects.remove(&id).into_iter().flatten().collect(),
                 })
             })
             .collect();
@@ -866,6 +1053,7 @@ impl AppCore {
             .armed_waits()
             .into_iter()
             .filter_map(|w| w.host.clone())
+            .chain(self.subscribed().filter_map(|s| s.host.clone()))
             .collect();
         let mut said = Vec::new();
         for (id, live) in &mut self.paired.live {
@@ -881,7 +1069,7 @@ impl AppCore {
         for id in said {
             let name = self.wait_host_name(&id.to_string());
             self.error(format!(
-                "{name} has not answered for 10 minutes; ticket waits on it cannot fire until it does"
+                "{name} has not answered for 10 minutes; ticket waits and decision subscriptions there hear nothing until it does"
             ));
         }
         self.follow_hosts(out);

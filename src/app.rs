@@ -953,6 +953,7 @@ impl SwitchboardApp {
             | Effect::ReadHostTicket { .. }
             | Effect::FollowHosts(_)
             | Effect::ListHostTickets(_)
+            | Effect::ReadHostProjects { .. }
             | Effect::ReadHostFile { .. }
             | Effect::ReadEvidenceFile(_) => self.run_host_effect(effect),
             Effect::CheckForUpdate | Effect::DownloadUpdate(_) | Effect::InstallUpdate(_) => {
@@ -2257,6 +2258,10 @@ impl SwitchboardApp {
             }
             Effect::ListHostTickets(host) => {
                 s.host_link.list(host);
+                None
+            }
+            Effect::ReadHostProjects { host, projects } => {
+                s.host_link.read_projects(host, projects);
                 None
             }
             Effect::ReadHostFile { host, ticket, key } => {
@@ -6732,8 +6737,23 @@ impl SwitchboardApp {
         Ok((agent, items))
     }
 
+    /// The token holder's subscriptions as a list ends with them, on a
+    /// line of their own and masked like the items above them; empty
+    /// without any.
+    fn subscriptions_masked(&self, session: &str) -> Result<String, String> {
+        let id = RecordId(parse_uuid("session", session)?);
+        let Some(text) = self.core.subscriptions_text(id) else {
+            return Ok(String::new());
+        };
+        let policy = self.resolve_policy(id).map_err(|reason| {
+            format!("the secret set could not be resolved ({reason}); nothing is sent unredacted")
+        })?;
+        Ok(format!("\n{}", redact(&text, &policy.secrets)))
+    }
+
     /// The helper's plain `list`; `filter` is `open`, `due`, `waits`
-    /// (the ticket waits), or every item.
+    /// (the ticket waits), or every item. All but `due` end with the
+    /// subscriptions, which Codex, never typed into, reads there.
     fn items_list(
         &self,
         session: &str,
@@ -6742,31 +6762,25 @@ impl SwitchboardApp {
         now: SystemTime,
     ) -> wire::Reply {
         use crate::core::items::{ListFilter, list_text};
-        if filter == Some("waits") {
-            return self.agent_items_masked(session, token, now).map_or_else(
-                wire::Reply::failed,
-                |(_, items)| {
-                    let (codex, down) = parse_uuid("session", session)
-                        .map_or((false, Vec::new()), |id| {
-                            self.core.waits_context(RecordId(id))
-                        });
-                    wire::Reply::Text {
-                        text: crate::core::ticket_waits::waits_text(&items, codex, &down),
-                    }
-                },
-            );
-        }
-        let filter = match filter {
-            Some("open") => ListFilter::Open,
-            Some("due") => ListFilter::Due,
-            _ => ListFilter::All,
+        let listed = || -> Result<String, String> {
+            let (_, items) = self.agent_items_masked(session, token, now)?;
+            let mut text = match filter {
+                Some("waits") => {
+                    let id = RecordId(parse_uuid("session", session)?);
+                    let (codex, down) = self.core.waits_context(id);
+                    crate::core::ticket_waits::waits_text(&items, codex, &down)
+                }
+                Some("open") => list_text(&items, ListFilter::Open, None),
+                Some("due") => return Ok(list_text(&items, ListFilter::Due, None)),
+                _ => list_text(&items, ListFilter::All, None),
+            };
+            text.push_str(&self.subscriptions_masked(session)?);
+            Ok(text)
         };
-        self.agent_items_masked(session, token, now).map_or_else(
-            wire::Reply::failed,
-            |(_, items)| wire::Reply::Text {
-                text: list_text(&items, filter, None),
-            },
-        )
+        match listed() {
+            Ok(text) => wire::Reply::Text { text },
+            Err(reason) => wire::Reply::failed(reason),
+        }
     }
 
     /// `show`, the closed or searched `list`, and `export`, rendered from

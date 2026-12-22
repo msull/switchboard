@@ -730,6 +730,7 @@ fn supervisor_view(
         replaced: u32::try_from(s.past.len()).unwrap_or(u32::MAX),
         fresh_pending: s.intent.is_some(),
         error: s.error.clone(),
+        decides: Some(table.decides.clone()),
     }
 }
 
@@ -1849,6 +1850,26 @@ slots = 1
             ),
             2_000,
         )
+    }
+
+    #[test]
+    fn a_projects_view_lists_what_its_supervisor_decides() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = handler(dir.path());
+        let ps = h.runner.load_project("P").unwrap();
+        let decides = || {
+            project_view(&h.runner, &ps, std::iter::empty())
+                .supervisor
+                .map(|s| s.decides)
+        };
+        assert_eq!(decides(), None, "no supervisor");
+        for (list, want) in [("[]", vec![]), ("[\"rerun\"]", vec!["rerun".to_owned()])] {
+            let table = format!(
+                "{PIPELINE}[supervisor]\nguidance = \"Keep it moving.\"\ndecides = {list}\n"
+            );
+            fs::write(h.runner.data.pipeline("P"), table).unwrap();
+            assert_eq!(decides(), Some(Some(want)));
+        }
     }
 
     #[test]

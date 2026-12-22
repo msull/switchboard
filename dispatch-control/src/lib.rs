@@ -745,6 +745,10 @@ pub struct SupervisorView {
     pub fresh_pending: bool,
     /// Why the last fresh, resume or kill failed.
     pub error: Option<String>,
+    /// The decisions, by name, the supervisor may answer; every other
+    /// one is the owner's. `None` is a runner too old to say, which is
+    /// never the same as an empty list.
+    pub decides: Option<Vec<String>>,
 }
 
 impl ProjectView {

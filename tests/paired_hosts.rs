@@ -18,7 +18,7 @@ use switchboard::core::paired_hosts::{HOST_DOWN_CHIP, PairFlow};
 use switchboard::core::ticket_pane::PaneFile;
 use switchboard::core::{AppAction, PaneContent, PaneSlot, RecordId, TicketsSource};
 use switchboard::ports::dispatch::{
-    AttemptView, DecisionView, EvidenceView, ProjectView, Status, TicketView,
+    AttemptView, DecisionView, EvidenceView, ProjectView, Status, SupervisorView, TicketView,
 };
 use switchboard::ports::paired_hosts::Broken;
 use switchboard::ports::remote::Scope;
@@ -591,4 +591,186 @@ fn a_wait_on_a_paired_host_arms_fires_survives_a_restart_and_ends_on_revocation(
         line.contains(&format!("the pairing with {name} was removed")),
         "{line}"
     );
+}
+
+/// Orchard on the other Mac, whose supervisor may answer nothing, with
+/// `t1` past its plan and asking `ids`.
+fn orchard(ids: &[&str]) -> Status {
+    let gates = ids
+        .iter()
+        .zip(1..)
+        .map(|(id, n)| DecisionView {
+            id: (*id).into(),
+            ticket: "t1".into(),
+            stage: "build".into(),
+            name: "approve-plan".into(),
+            question: "Approve the plan?".into(),
+            state: "pending".into(),
+            made_ms: n * 1_000,
+            ..DecisionView::default()
+        })
+        .collect();
+    let mut status = ticket(gates);
+    status.projects = vec![ProjectView {
+        name: "Orchard".into(),
+        supervisor: Some(SupervisorView {
+            decides: Some(vec![]),
+            ..SupervisorView::default()
+        }),
+        ..ProjectView::default()
+    }];
+    let t = &mut status.tickets[0];
+    t.stage = 1;
+    t.updated_ms = ids.len() as u64;
+    t.attempts = vec![AttemptView {
+        stage: "plan".into(),
+        n: 1,
+        state: "complete".into(),
+        artifacts: vec![("plan".into(), "/there/plan.md".into())],
+        started_ms: 1,
+        ended_ms: Some(2),
+        ..AttemptView::default()
+    }];
+    status
+}
+
+/// The lines `ops` is owed.
+fn owed(h: &Here) -> Vec<String> {
+    h.app
+        .core()
+        .standing_items("ops")
+        .map(switchboard::core::owed::owed_lines)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| l.line)
+        .collect()
+}
+
+/// `ops` was told all it is owed, as the hook helper's receipt says it.
+fn shown(h: &mut Here, session: &str) {
+    use switchboard::ports::events::{EventKind, SessionEvent};
+    let owed = switchboard::core::owed::owed_lines(h.app.core().standing_items("ops").unwrap());
+    let refs: Vec<_> = owed.into_iter().map(|l| l.r).collect();
+    let record = RecordId(uuid::Uuid::parse_str(session).unwrap());
+    h.app.dispatch(AppAction::Events(vec![SessionEvent {
+        record_id: Some(record),
+        kind: EventKind::OwedShown {
+            receipt: switchboard::core::owed::receipt(&refs),
+        },
+        at: std::time::SystemTime::now(),
+        seq: 0,
+        provider_session_id: None,
+        cwd: None,
+        transcript_path: None,
+        source: None,
+    }]));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one life of a subscription, read in order
+fn a_subscription_on_a_paired_host_tells_each_decision_once_until_the_pairing_goes() {
+    let remote = FakeRemoteStore::default();
+    let mut o = other(&remote, &FakeSecrets::default(), 0);
+    let name = o.app.core().identity().unwrap().server_name.clone();
+    o.app
+        .dispatch(AppAction::DispatchStatus(Some(orchard(&["d1"]))));
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = FakeSecrets::default();
+    let mut h = here(dir.path(), &secrets);
+    pair(&mut o, &mut h, &remote);
+    let (session, token) = agent(&mut o, &mut h);
+    let subscribe = || {
+        item(
+            &session,
+            &token,
+            ItemCall::Subscribe {
+                project: "orchard".into(),
+                host: Some(name.clone()),
+                decisions: None,
+            },
+        )
+    };
+    let first = text(&call(&mut Some(&mut o), &mut h, subscribe()));
+    assert!(first.contains("run the same command again"), "{first}");
+    let mut reply = first;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !reply.starts_with("subscribed to Orchard") {
+        assert!(Instant::now() < deadline, "never subscribed: {reply}");
+        std::thread::sleep(Duration::from_millis(50));
+        reply = text(&call(&mut Some(&mut o), &mut h, subscribe()));
+    }
+    assert!(reply.ends_with("1 pending now"), "{reply}");
+
+    // The one that waited already, with the file it is about.
+    let key = switchboard::core::tickets::file_key(Path::new("/there/plan.md"));
+    let lines = owed(&h);
+    assert_eq!(lines.len(), 1);
+    println!("the delivered line:\n{}\n", lines[0]);
+    assert!(
+        lines[0].contains(&format!(
+            "decision d1 (approve-plan) of ticket t1 on {name}"
+        )) && lines[0].contains(&format!("plan of stage plan (file key {key})")),
+        "{lines:?}"
+    );
+    shown(&mut h, &session);
+    assert_eq!(owed(&h), Vec::<String>::new());
+
+    // This Mac restarts and reads again: nothing is told twice.
+    drop(h);
+    let mut h = here(dir.path(), &secrets);
+    assert_eq!(h.app.core().host_follows()[0].projects, ["Orchard"]);
+    let list = |filter: Option<&str>| Body::SessionItems {
+        session: session.clone(),
+        token: token.clone(),
+        filter: filter.map(Into::into),
+    };
+    let second = orchard(&["d1", "d2"]);
+    o.app.dispatch(AppAction::DispatchStatus(Some(second)));
+    pump(&mut Some(&mut o), &mut h, "the second decision", |h| {
+        !owed(h).is_empty()
+    });
+    let lines = owed(&h);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("decision d2"), "{lines:?}");
+    let listed = text(&call(&mut Some(&mut o), &mut h, list(Some("waits"))));
+    println!("list --waits:\n{listed}\n");
+    assert!(
+        listed.ends_with(&format!(
+            "subscriptions:\nOrchard on {name} (owner): 2 pending\n  d1 on ticket t1: Approve the plan? (told)\n  d2 on ticket t1: Approve the plan? (not told yet)"
+        )),
+        "{listed}"
+    );
+    let due = text(&call(&mut Some(&mut o), &mut h, list(Some("due"))));
+    assert!(!due.contains("subscriptions"), "{due}");
+    shown(&mut h, &session);
+
+    // A wait on the same ticket meets the subscription on d3.
+    arm(&mut Some(&mut o), &mut h, &session, &token, &name);
+    pump(&mut Some(&mut o), &mut h, "the follow of both", |h| {
+        let watch = &h.app.core().host_follows()[0];
+        watch.tickets == ["t1"] && watch.projects == ["Orchard"]
+    });
+    assert_eq!(fired(&h, "D1"), None, "what was told fires no wait");
+    let third = orchard(&["d1", "d2", "d3"]);
+    o.app.dispatch(AppAction::DispatchStatus(Some(third)));
+    pump(&mut Some(&mut o), &mut h, "the third decision", |h| {
+        !owed(h).is_empty()
+    });
+    let lines = owed(&h);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    println!("the wait and the notice in one line:\n{}", lines[0]);
+    assert!(
+        lines[0].contains("Then: look at it [decision d3 (approve-plan)"),
+        "{lines:?}"
+    );
+    shown(&mut h, &session);
+
+    // The pairing removed: the subscription stays and says why it is
+    // quiet.
+    let host = h.app.core().paired_hosts().unwrap()[0].server_id;
+    h.app.dispatch(AppAction::RemoveHostPairing(host));
+    assert_eq!(h.app.core().host_follows(), vec![]);
+    let listed = text(&call(&mut Some(&mut o), &mut h, list(None)));
+    assert!(listed.contains("the pairing was removed"), "{listed}");
+    assert_eq!(owed(&h), Vec::<String>::new());
 }

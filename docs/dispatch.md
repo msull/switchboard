@@ -3657,6 +3657,16 @@ An answer such as `recheck` is refused with the decisions that take it.
 but its answer `released` ends a wait the stop may not have confirmed,
 so it is always the owner's.
 
+A standing agent can tell the owner of the rest: `switchboard-item
+subscribe <project>`, on the Mac this runner is on, or with `--host
+<name>` on one paired with it, hands the agent a line for each pending
+decision that `decides` does not list. So a gate named in `decides` is
+hidden from it, even when the supervisor leaves the answer to the owner;
+in such a project subscribe with `--decisions all`. The runner sends the
+list in its status, and one too old to send it refuses the default. The
+line approves nothing and the agent answers nothing: the owner decides by
+the routes they have. `docs/design.md`, "Decision subscriptions".
+
 `may` lists capabilities beyond decisions; today `runner` and
 `restart`. `runner` lets the supervisor run `dispatch runner
 stop|start|restart` and adds a seed section: after a merge that touches

@@ -5,6 +5,7 @@ pub mod carousel;
 pub mod changelog;
 mod control;
 mod controller;
+pub mod decision_subs;
 mod definitions;
 pub mod dialog;
 pub mod diff;

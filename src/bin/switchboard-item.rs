@@ -31,9 +31,10 @@ use switchboard_control::{
 /// stops a wrong path from sending a whole disk image.
 const DETAIL_FILE_MAX: u64 = 1024 * 1024;
 
-/// The pauses before each resend of an arm the app refused because it is
-/// still reading the ticket on a paired host: five tries, 5 s of waiting.
-/// A read slower than that ends in the app's own "run it again" refusal.
+/// The pauses before each resend of an arm or a subscription the app
+/// refused because it is still reading a paired host: five tries, 5 s of
+/// waiting. A read slower than that ends in the app's own "run it again"
+/// refusal.
 const READING_PAUSES: [Duration; 4] = [
     Duration::from_millis(500),
     Duration::from_millis(1000),
@@ -58,10 +59,13 @@ const USAGE: &str = "usage:
   switchboard-item list --search <text>
   switchboard-item show <key>
   switchboard-item export [--since <YYYY-MM-DD>] [--json]
+  switchboard-item subscribe <project> [--host <host>] [--decisions owner|all]
+  switchboard-item unsubscribe <project> [--host <host>]
 An option's <word> is one word, with no spaces or commas. Anything longer
 than one line goes in a file passed with --detail-file. Only --on-ticket
 fires: --on is a note. --host names a Mac paired in Settings > Paired
-hosts; an arm there may take a few seconds.";
+hosts; an arm or a subscription there may take a few seconds. subscribe
+tells this agent of every decision that waits in a Dispatch project.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]
@@ -423,6 +427,53 @@ fn wait(f: Flags) -> Result<ItemCall, String> {
     })
 }
 
+/// `subscribe` and `unsubscribe`: one project, `--host`, and for the
+/// first `--decisions`.
+fn subscription(verb: &str, rest: &[String]) -> Result<Parsed, String> {
+    let subscribe = verb == "subscribe";
+    let (mut words, mut host, mut decisions) = (Vec::new(), None, None);
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value after it"))
+        };
+        match arg.as_str() {
+            "--host" => host = Some(value("--host")?),
+            "--decisions" if subscribe => decisions = Some(value("--decisions")?),
+            flag if flag.starts_with("--") => {
+                return Err(if subscribe {
+                    "subscribe takes --host and --decisions".into()
+                } else {
+                    "unsubscribe takes --host".into()
+                });
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    // Words joined, so an unquoted name of several still reads as one.
+    let project = words.join(" ");
+    if project.trim().is_empty() {
+        return Err("no project".into());
+    }
+    if let Some(d) = decisions.as_deref()
+        && !matches!(d, "owner" | "all")
+    {
+        return Err("--decisions takes owner or all".into());
+    }
+    let call = if subscribe {
+        ItemCall::Subscribe {
+            project,
+            host,
+            decisions,
+        }
+    } else {
+        ItemCall::Unsubscribe { project, host }
+    };
+    Ok(Parsed::Call(call, None))
+}
+
 fn parse(args: &[String]) -> Result<Parsed, String> {
     let Some((verb, rest)) = args.split_first() else {
         return Err("no command".into());
@@ -432,6 +483,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     match verb.as_str() {
         "list" => return list(rest),
         "export" => return export(rest),
+        "subscribe" | "unsubscribe" => return subscription(verb, rest),
         "show" => {
             return match rest {
                 [key] if !key.starts_with("--") => {
@@ -598,6 +650,48 @@ mod tests {
         match parse(&args(words)) {
             Ok(Parsed::Call(call, _)) => call,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_subscription_takes_a_project_a_host_and_which_decisions() {
+        assert_eq!(
+            call(&[
+                "subscribe",
+                "Orchard",
+                "--host",
+                "studio",
+                "--decisions",
+                "all"
+            ]),
+            ItemCall::Subscribe {
+                project: "Orchard".into(),
+                host: Some("studio".into()),
+                decisions: Some("all".into()),
+            }
+        );
+        assert_eq!(
+            call(&["unsubscribe", "Orchard"]),
+            ItemCall::Unsubscribe {
+                project: "Orchard".into(),
+                host: None,
+            }
+        );
+        for (words, why) in [
+            (&["subscribe"][..], "no project"),
+            (
+                &["subscribe", "Orchard", "--decisions", "mine"],
+                "owner or all",
+            ),
+            (&["subscribe", "Orchard", "--host"], "--host needs a value"),
+            (&["subscribe", "Orchard", "--then", "x"], "subscribe takes"),
+            (
+                &["unsubscribe", "Orchard", "--decisions", "all"],
+                "unsubscribe takes --host",
+            ),
+        ] {
+            let e = parse(&args(words)).unwrap_err();
+            assert!(e.contains(why), "{words:?}: {e}");
         }
     }
 
