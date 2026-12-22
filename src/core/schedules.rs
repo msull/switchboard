@@ -1,6 +1,8 @@
 //! Scheduled messages use the host's local calendar. The shell supplies
 //! local time, including changes of offset. A skipped minute becomes due
 //! on the next poll and a repeated minute never fires twice.
+use std::time::SystemTime;
+
 use chrono::{Datelike, Days, NaiveDateTime, Weekday};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -115,7 +117,7 @@ pub enum Outcome {
 #[derive(Debug)]
 pub(super) struct Delivery {
     project: ProjectId,
-    id: RecordId,
+    pub(super) id: RecordId,
     key: Uuid,
     queued: bool,
 }
@@ -208,7 +210,9 @@ impl AppCore {
         out.touch(record.project);
     }
 
-    fn schedule_ready(&self, id: RecordId, now: Clock) -> bool {
+    /// Whether an unattended line may be typed to `id` now: a scheduled
+    /// message, or a Codex agent's due line.
+    pub(super) fn schedule_ready(&self, id: RecordId, now: SystemTime) -> bool {
         let Some(s) = self.session(id) else {
             return false;
         };
@@ -224,20 +228,26 @@ impl AppCore {
             || self
                 .typed
                 .iter()
-                .any(|(r, t, _)| *r == id && within_typed_hold(now.wall, *t))
+                .any(|(r, t, _)| *r == id && within_typed_hold(now, *t))
         {
             return false;
         }
         match s.kind {
-            SessionKind::Agent(AgentKind::ClaudeCode) => {
-                self.ready_for_prompt(id, now.wall).is_ok()
-            }
+            SessionKind::Agent(AgentKind::ClaudeCode) => self.ready_for_prompt(id, now).is_ok(),
             SessionKind::Agent(AgentKind::Codex) => self.card_state(id) == CardState::Idle,
             _ => false,
         }
     }
 
-    pub(super) fn check_schedules(&mut self, local: NaiveDateTime, now: Clock, out: &mut Out) {
+    /// Claim each idle agent's oldest due message; `skip` are the agents
+    /// a due item just fired for, whose line goes first.
+    pub(super) fn check_schedules(
+        &mut self,
+        local: NaiveDateTime,
+        skip: &[RecordId],
+        now: Clock,
+        out: &mut Out,
+    ) {
         if self.read_only {
             return;
         }
@@ -255,8 +265,9 @@ impl AppCore {
                         t.state == State::Active && t.due <= local && valid_message(&t.message)
                     })
                     .min_by_key(|t| t.due)?;
-                (!self.scheduled_writes.iter().any(|w| w.id == s.id)
-                    && self.schedule_ready(s.id, now))
+                (!skip.contains(&s.id)
+                    && !self.scheduled_writes.iter().any(|w| w.id == s.id)
+                    && self.schedule_ready(s.id, now.wall))
                 .then_some((s.project, s.id, task.key))
             })
             .collect();
@@ -309,7 +320,7 @@ impl AppCore {
                     .as_ref()
                     .and_then(|a| a.schedules.iter().find(|t| t.key == key))
                 && let Some(host) = self.running_host(id)
-                && self.schedule_ready(id, now)
+                && self.schedule_ready(id, now.wall)
             {
                 out.push(Effect::SendScheduled {
                     id,

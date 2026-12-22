@@ -1002,6 +1002,7 @@ impl SwitchboardApp {
                 })
             }
             Effect::SendScheduled { .. }
+            | Effect::SendDue { .. }
             | Effect::SendInput { .. }
             | Effect::SendMessage { .. }
             | Effect::SendAnswer { .. }
@@ -1161,6 +1162,17 @@ impl SwitchboardApp {
                     text,
                     agent,
                 },
+                guard: false,
+            },
+            Effect::SendDue {
+                id,
+                host,
+                agent,
+                text,
+            } => PaneWrite {
+                what: format!("send a due item to {}", host.0),
+                host,
+                kind: WriteKind::Due { id, text, agent },
                 guard: false,
             },
             Effect::SendMessage {
@@ -1471,6 +1483,10 @@ impl SwitchboardApp {
             }
             WriteKind::Scheduled { id, key, .. } => {
                 self.dispatch_inner(AppAction::ScheduleResult(id, key, ScheduleOutcome::Blocked));
+                return;
+            }
+            WriteKind::Due { id, text, .. } => {
+                self.dispatch(AppAction::OwedRefused { id, text });
                 return;
             }
             WriteKind::Line(text) => (text, false),
@@ -6753,7 +6769,7 @@ impl SwitchboardApp {
 
     /// The helper's plain `list`; `filter` is `open`, `due`, `waits`
     /// (the ticket waits), or every item. All but `due` end with the
-    /// subscriptions, which Codex, never typed into, reads there.
+    /// subscriptions, where Codex, typed no decision line, reads them.
     fn items_list(
         &self,
         session: &str,
@@ -7400,6 +7416,9 @@ fn mask_item(item: &mut wire::ItemView, mask: &dyn Fn(&mut String)) {
             mask(event);
         }
         mask(&mut wait.next);
+        if let Some(line) = &mut wait.due_fired {
+            mask(line);
+        }
         if let Some(ticket) = &mut wait.ticket {
             mask(&mut ticket.ticket);
             if let Some(host) = &mut ticket.host {

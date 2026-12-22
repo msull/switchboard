@@ -21,13 +21,19 @@ use switchboard_control as wire;
 use super::action::{AppAction, AppCore, Clock, Effect, HOST_RESTARTING, Out};
 use super::decision_subs::{decision_fire, tell};
 use super::model::{Activity, AgentKind, RecordId, SessionKind};
-use super::owed::owed_fire;
+use super::owed::{mark_owed, owed_due_line, owed_fire};
 use super::ticket_waits::unsent_line;
 use super::tickets::bytes;
 
 /// Schema of an items file. A reader takes older versions; the adapter
 /// refuses to write over a newer one.
-pub const ITEMS_SCHEMA_VERSION: u32 = 5;
+pub const ITEMS_SCHEMA_VERSION: u32 = 6;
+
+/// The first version whose due times fire. A file below it had its past
+/// due times found by the agent, so they are marked not to fire when it is
+/// loaded. Its own constant, or a later version would switch off due times
+/// set under this one.
+const DUE_FIRES_SCHEMA: u32 = 6;
 
 /// The data directory's folder that holds the items files.
 pub const ITEMS_DIR: &str = "standing-items";
@@ -118,6 +124,14 @@ pub struct WaitsOn {
     /// into the agent's session (`core::ticket_waits`).
     #[serde(default)]
     pub ticket: Option<TicketWait>,
+    /// The due time passed and fired, which ends the ticket wait too
+    /// (`core::ticket_waits`). Its line is owed while `sent` is none.
+    #[serde(default)]
+    pub due_fired: Option<Fired>,
+    /// The due time had already passed when a build that fires them first
+    /// read this file, so it never fires.
+    #[serde(default)]
+    pub due_off: bool,
 }
 
 /// The change of a ticket a wait ends on.
@@ -158,7 +172,8 @@ impl TicketWhat {
 }
 
 /// A wait on a Dispatch ticket. Armed while its item is open and
-/// waiting and `fired` is none; its line is owed while `fired.sent` is
+/// waiting, `fired` is none and no due time ended it
+/// ([`WaitsOn::due_fired`]); its line is owed while `fired.sent` is
 /// none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketWait {
@@ -179,13 +194,13 @@ pub struct TicketWait {
     pub fired: Option<Fired>,
 }
 
-/// A ticket wait that fired: the line for the agent, and when it was
-/// handed over, typed or shown at a tool call (`core::owed`).
+/// A ticket wait or a due time that fired: the line for the agent, and
+/// when it was handed over, typed or shown at a tool call (`core::owed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fired {
     pub at: SystemTime,
-    /// What fired it (`d3`, `parked`, `closed`); moves to `told` when
-    /// the wait is armed again on the same ticket.
+    /// What fired it (`d3`, `parked`, `closed`, `due`); a ticket's moves
+    /// to `told` when the wait is armed again on the same ticket.
     pub mark: String,
     pub line: String,
     #[serde(default)]
@@ -308,6 +323,31 @@ impl Item {
                 .as_ref()
                 .and_then(|w| w.due)
                 .is_some_and(|due| due <= now)
+    }
+
+    /// A waiting item whose due time has passed and has still to fire: not
+    /// one marked off, nor one whose ticket wait fired first.
+    pub(super) fn due_fires(&self, now: SystemTime) -> bool {
+        self.is_due(now)
+            && self.waits_on.as_ref().is_some_and(|w| {
+                !w.due_off
+                    && w.due_fired.is_none()
+                    && w.ticket.as_ref().is_none_or(|t| t.fired.is_none())
+            })
+    }
+
+    /// The due line this item's wait holds is about to go with the wait:
+    /// keep in the history whether the agent was told it.
+    fn note_due_line(&mut self, now: SystemTime) {
+        let Some(fired) = self.waits_on.as_ref().and_then(|w| w.due_fired.as_ref()) else {
+            return;
+        };
+        let told = fired.sent.map_or_else(
+            || "never told".to_owned(),
+            |t| format!("told {}", rfc3339(t)),
+        );
+        let text = format!("due line of {}: {told}", rfc3339(fired.at));
+        self.note(now, HistoryKind::Note, text);
     }
 
     /// An open item the agent amended after the owner last opened it on
@@ -469,6 +509,25 @@ impl ItemStore {
             .iter_mut()
             .find(|i| i.key == key)
             .ok_or_else(|| format!("no item {key}"))
+    }
+
+    /// Mark every due time already past at `now` not to fire, and the
+    /// store as of this version, when it is from before due times fired.
+    /// Whether it was: the caller saves it then, marks or none, or the
+    /// next load would judge again at a later time.
+    fn retire_past_due(&mut self, now: SystemTime) -> bool {
+        if self.schema_version >= DUE_FIRES_SCHEMA {
+            return false;
+        }
+        self.schema_version = ITEMS_SCHEMA_VERSION;
+        for item in &mut self.items {
+            if item.is_due(now)
+                && let Some(w) = &mut item.waits_on
+            {
+                w.due_off = true;
+            }
+        }
+        true
     }
 
     fn has_open_child(&self, key: &str) -> bool {
@@ -1026,6 +1085,7 @@ fn wait(
         return Err(format!("{} is closed", item.key));
     }
     item.carry_out(now);
+    item.note_due_line(now);
     item.state = ItemState::Waiting;
     let on: Vec<String> = [
         due.map(rfc3339),
@@ -1044,6 +1104,8 @@ fn wait(
         next: then.clone(),
         authorized: call.authorized,
         ticket: call.ticket,
+        due_fired: None,
+        due_off: false,
     });
     let mut text = format!("waiting on {on}, then {then}");
     if let Some(note) = call.note.filter(|n| !n.trim().is_empty()) {
@@ -1230,6 +1292,7 @@ fn close(
         return Err(format!("{} is already closed", item.key));
     }
     item.carry_out(now);
+    item.note_due_line(now);
     item.state = state;
     item.closed_at = Some(now);
     let word = state.word();
@@ -1338,6 +1401,10 @@ pub fn item_view(item: &Item, now: SystemTime) -> wire::ItemView {
                 fired_ms: t.fired.as_ref().map(|f| ms(f.at)),
                 sent_ms: t.fired.as_ref().and_then(|f| f.sent).map(ms),
             }),
+            due_fired: w.due_fired.as_ref().map(|f| f.line.clone()),
+            due_fired_ms: w.due_fired.as_ref().map(|f| ms(f.at)),
+            due_sent_ms: w.due_fired.as_ref().and_then(|f| f.sent).map(ms),
+            due_off: w.due_off,
         }),
         due: item.is_due(now),
         answer: item.answer.as_ref().map(|a| wire::ItemAnswerView {
@@ -1716,7 +1783,9 @@ fn list_line(i: &wire::ItemView) -> String {
                 let _ = write!(line, " on {}", one_line(host));
             }
             let _ = write!(line, " ({})", t.what);
-            if t.fired.is_some() {
+            if w.due_fired.is_some() {
+                line.push_str(ENDED_BY_DUE);
+            } else if t.fired.is_some() {
                 line.push_str(" FIRED");
             }
         }
@@ -1725,7 +1794,24 @@ fn list_line(i: &wire::ItemView) -> String {
     if i.due {
         line.push_str(" DUE");
     }
+    if let (true, Some(w)) = (i.state == ItemState::Waiting.word(), &i.waits_on) {
+        line.push_str(&due_standing(w));
+    }
     line
+}
+
+/// What a ticket wait says once its item's due time ended it.
+const ENDED_BY_DUE: &str = ", ended by its due time";
+
+/// Where a due time stands beyond being past: fired and told or not, or
+/// never to fire. Empty for one still ahead.
+fn due_standing(w: &wire::ItemWaitView) -> String {
+    match (w.due_fired_ms, w.due_sent_ms) {
+        (Some(fired), Some(sent)) => format!(", fired {}, told {}", at(fired), at(sent)),
+        (Some(fired), None) => format!(", fired {}, not told", at(fired)),
+        (None, _) if w.due_off => ", passed before due times fired; will not fire".to_owned(),
+        (None, _) => String::new(),
+    }
 }
 
 /// The owner's answer as `show` states it: the one recorded now, else
@@ -1874,9 +1960,17 @@ fn fields(item: &wire::ItemView) -> Vec<Field> {
         if let Some(due) = w.due_ms {
             push(
                 "due",
-                format!("{}{}", at(due), if item.due { " (DUE)" } else { "" }),
+                format!(
+                    "{}{}{}",
+                    at(due),
+                    if item.due { " (DUE)" } else { "" },
+                    due_standing(w)
+                ),
                 false,
             );
+        }
+        if let Some(line) = &w.due_fired {
+            push("due line", one_line(line), false);
         }
         if let Some(event) = &w.event {
             push("event", one_line(event), false);
@@ -1889,7 +1983,16 @@ fn fields(item: &wire::ItemView) -> Vec<Field> {
                 .unwrap_or_default();
             push(
                 "ticket",
-                format!("{}{on} ({})", one_line(&t.ticket), t.what),
+                format!(
+                    "{}{on} ({}){}",
+                    one_line(&t.ticket),
+                    t.what,
+                    if w.due_fired.is_some() {
+                        ENDED_BY_DUE
+                    } else {
+                        ""
+                    }
+                ),
                 false,
             );
             if let Some(fired) = &t.fired {
@@ -2077,7 +2180,7 @@ pub enum ItemsThen {
         message: Option<String>,
         op: Option<String>,
     },
-    /// Ticket waits of the agent `id` fired and are on disk: type what it
+    /// Waits of the agent `id` fired and are on disk: type what it
     /// is owed when it is between turns.
     TicketFired {
         id: RecordId,
@@ -2120,6 +2223,9 @@ pub struct BoardItem {
     /// A waiting item past its due time.
     pub due: bool,
     pub due_at: Option<SystemTime>,
+    /// Where the line of a due time that fired stands: waits to reach the
+    /// agent, or sent.
+    pub due_delivery: Option<&'static str>,
     pub event: Option<String>,
     /// What the agent does once the wait is over.
     pub then: Option<String>,
@@ -2224,7 +2330,17 @@ impl AppCore {
     pub(super) fn items_action(&mut self, action: AppAction, now: Clock, out: &mut Out) {
         match action {
             AppAction::ItemsLoaded { agent, result } => match result {
-                Ok(store) => self.install_items(&agent, store.unwrap_or_default()),
+                Ok(store) => {
+                    let mut store = store.unwrap_or_default();
+                    if store.retire_past_due(now.wall) && !self.read_only {
+                        out.push(Effect::SaveItems {
+                            agent: agent_key(&agent),
+                            store: store.clone(),
+                            then: ItemsThen::Nothing,
+                        });
+                    }
+                    self.install_items(&agent, store);
+                }
                 Err(e) => self.error(format!("{agent}: items not read: {e}")),
             },
             AppAction::ItemsSaved {
@@ -2335,6 +2451,12 @@ impl AppCore {
                     ItemsThen::TicketType { id, lines, .. } => {
                         // Nothing was typed, so the next turn's end may try again.
                         self.answer_typed.retain(|r| *r != id);
+                        // A Codex line's typed mark was set ahead of this save
+                        // (`deliver_codex_due`); left, it would hold the
+                        // agent's schedules for a line never typed.
+                        if self.is_codex(id) {
+                            self.typed.retain(|(r, ..)| *r != id);
+                        }
                         self.owed_save_failed(agent, &lines);
                         self.ticket_save_failed(agent, error);
                     }
@@ -2716,6 +2838,7 @@ impl AppCore {
                     .collect(),
                 due: item.is_due(now),
                 due_at: item.waits_on.as_ref().and_then(|w| w.due),
+                due_delivery: None,
                 event: item.waits_on.as_ref().and_then(|w| w.event.clone()),
                 then: item.waits_on.as_ref().map(|w| w.next.clone()),
                 answer: item.answer.as_ref().map(|a| a.words.clone()),
@@ -2731,7 +2854,7 @@ impl AppCore {
                 .then_some(OtherChoice { disabled: gate }),
                 changed: item.amended_since_seen(),
             };
-            let row = ticket_row(row, item, codex, runner_down, self);
+            let row = wait_row(row, item, codex, runner_down, self);
             match (item.state, row.answer.is_some() || row.fired.is_some()) {
                 (_, true) => board.answered.push(row),
                 (ItemState::Waiting, false) => board.waiting.push(row),
@@ -2854,6 +2977,12 @@ impl AppCore {
                 .map(|line| format!("; it replaces a fired line you were never told: {line}")),
             _ => None,
         };
+        // The decision notices carried by a due line the reply quotes as
+        // replaced: the reply hands them over, so they are marked sent.
+        let due_notices = match &call {
+            wire::ItemCall::Wait { key, .. } => owed_due_line(store, key).map(|l| l.also),
+            _ => None,
+        };
         // The reply below hands that line over.
         let quoted = match &call {
             wire::ItemCall::Wait { key, .. } => store
@@ -2872,6 +3001,7 @@ impl AppCore {
                 if let Some(told) = quoted {
                     tell(&mut next, told, now.wall);
                 }
+                mark_owed(&mut next, &due_notices.unwrap_or_default(), Some(now.wall));
                 out.push(Effect::SaveItems {
                     agent,
                     store: next,
@@ -2927,21 +3057,39 @@ impl AppCore {
     }
 }
 
-/// `row` with its item's ticket wait: armed, with the runner's
-/// standing, or fired, with where its line stands.
-fn ticket_row(
+/// Where a line still owed stands on the board.
+const LINE_OWED: &str = "waits to reach the agent";
+/// Where a line handed over stands on the board.
+const LINE_SENT: &str = "sent, not yet carried out";
+
+/// `row` with what its item's wait fired with: a due time, with where its
+/// line stands, or its ticket wait, armed, with the runner's standing, or
+/// fired. A due time that fired ended the ticket wait, which then shows
+/// nothing.
+fn wait_row(
     mut row: BoardItem,
     item: &Item,
     codex: bool,
     runner_down: bool,
     core: &AppCore,
 ) -> BoardItem {
-    let Some(t) = item.waits_on.as_ref().and_then(|w| w.ticket.as_ref()) else {
-        return row;
-    };
     if item.state != ItemState::Waiting {
         return row;
     }
+    let Some(wait) = &item.waits_on else {
+        return row;
+    };
+    if let Some(f) = &wait.due_fired {
+        row.due_delivery = Some(if f.sent.is_some() {
+            LINE_SENT
+        } else {
+            LINE_OWED
+        });
+        return row;
+    }
+    let Some(t) = &wait.ticket else {
+        return row;
+    };
     match &t.fired {
         None => match &t.host {
             None => {
@@ -2962,8 +3110,8 @@ fn ticket_row(
             row.fired = Some(f.line.clone());
             row.delivery = Some(match (codex, f.sent) {
                 (true, _) => "not delivered to Codex",
-                (false, None) => "waits to reach the agent",
-                (false, Some(_)) => "sent, not yet carried out",
+                (false, None) => LINE_OWED,
+                (false, Some(_)) => LINE_SENT,
             });
         }
     }

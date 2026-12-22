@@ -22601,7 +22601,7 @@ mod items {
             poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 4);
             let reply = arm(&mut core, id, "D1", None, 5);
             assert!(
-                reply.contains("nothing is typed into a Codex session"),
+                reply.contains("no ticket line is typed into a Codex session"),
                 "{reply}"
             );
             core.session_mut(id).unwrap().activity = Activity::Idle;
@@ -22622,6 +22622,532 @@ mod items {
         fn the_waits_list_says_when_there_are_none() {
             let (core, id) = core_with(agent(), true);
             assert_eq!(waits_list(&core, id), "no armed waits");
+        }
+
+        /// Due times that fire, alone and beside a ticket wait.
+        mod due {
+            use super::*;
+            use crate::core::items::Fired;
+            use crate::core::schedules::{Change, Outcome, Repeat, State};
+            use chrono::NaiveDateTime;
+
+            /// `Clock::at(10_000)`.
+            const DUE: &str = "2023-11-14T22:13:30Z";
+
+            fn wait_due(key: &str, ticket: Option<&str>) -> ItemCall {
+                ItemCall::Wait {
+                    key: key.into(),
+                    due: Some(DUE.into()),
+                    event: None,
+                    next: NEXT.into(),
+                    authorized: false,
+                    note: None,
+                    ticket: ticket.map(Into::into),
+                    host: None,
+                    what: None,
+                }
+            }
+
+            /// D1 due at 10 s, its agent mid-turn, and `t1` active.
+            fn waiting(kind: SessionKind, ticket_too: bool) -> (AppCore, RecordId) {
+                let (mut core, id) = core_with(kind, true);
+                call_ok(&mut core, id, "q", question("Renew?"), 3);
+                poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 4);
+                let on = ticket_too.then_some("t1");
+                call_ok(&mut core, id, "w", wait_due("D1", on), 5);
+                (core, id)
+            }
+
+            fn local() -> NaiveDateTime {
+                NaiveDateTime::parse_from_str("2026-03-06 09:00", "%Y-%m-%d %H:%M").unwrap()
+            }
+
+            /// The due check alone, as the core returns it.
+            fn checked(core: &mut AppCore, at: u64) -> Vec<Effect> {
+                core.dispatch(AppAction::CheckSchedules(local()), Clock::at(at))
+            }
+
+            fn check(core: &mut AppCore, at: u64) -> Vec<Effect> {
+                let effects = checked(core, at);
+                settle(core, effects, at)
+            }
+
+            fn fired(core: &AppCore, key: &str) -> Option<Fired> {
+                store(core)
+                    .item(key)
+                    .and_then(|i| i.waits_on.clone())
+                    .and_then(|w| w.due_fired)
+            }
+
+            fn due_text(key: &str, ended: &str) -> String {
+                format!(
+                    "{EVENT_PREFIX}: {key} is due ({DUE}).{ended} This approves nothing. This wait has fired and is no longer armed, so {key} needs two things in this turn. Then: 1) {NEXT}; 2) arm {key} again with wait, or close it with done if nothing is left to wait for."
+                )
+            }
+
+            fn idle(core: &mut AppCore, id: RecordId) {
+                core.session_mut(id).unwrap().activity = Activity::Idle;
+            }
+
+            fn load(core: &mut AppCore, store: ItemStore, at: u64) -> Vec<Effect> {
+                core.dispatch(
+                    AppAction::ItemsLoaded {
+                        agent: "ops".into(),
+                        result: Ok(Some(store)),
+                    },
+                    Clock::at(at),
+                )
+            }
+
+            fn list_of(core: &AppCore, id: RecordId, at: u64) -> String {
+                let (_, items) = core.agent_items(id, TOKEN, Clock::at(at).wall).unwrap();
+                list_text(&items, ListFilter::All, None)
+            }
+
+            fn show_of(core: &AppCore, at: u64) -> String {
+                show_text(&item_view(
+                    store(core).item("D1").unwrap(),
+                    Clock::at(at).wall,
+                ))
+            }
+
+            fn due_sent(effects: &[Effect]) -> Vec<String> {
+                effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        Effect::SendDue { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            fn workspace_saves(effects: &[Effect]) -> usize {
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Save(_)))
+                    .count()
+            }
+
+            /// A scheduled message for `id`, due at every check.
+            fn schedule(core: &mut AppCore, id: RecordId) {
+                let change = Change::Save {
+                    key: None,
+                    message: "Check the queue.".into(),
+                    due: local(),
+                    repeat: Repeat::Once,
+                };
+                core.dispatch(AppAction::Schedule(id, change), Clock::at(6));
+            }
+
+            fn schedule_state(core: &AppCore, id: RecordId) -> State {
+                standing_of(core, id).schedules[0].state
+            }
+
+            #[test]
+            fn a_due_time_fires_once_and_a_reload_does_not_fire_it_again() {
+                let (mut core, id) = waiting(agent(), false);
+                assert!(check(&mut core, 9_000).is_empty());
+                assert_eq!(fired(&core, "D1"), None);
+                assert_eq!(list_of(&core, id, 9_000).matches("DUE").count(), 0);
+                check(&mut core, 10_000);
+                let first = fired(&core, "D1").expect("fired");
+                assert_eq!(first.line, due_text("D1", ""));
+                assert_eq!((first.mark.as_str(), first.sent), ("due", None));
+                let item = store(&core).item("D1").cloned().unwrap();
+                let last = item.history.last().unwrap();
+                assert_eq!(last.kind, HistoryKind::Note);
+                assert_eq!(last.text, format!("due {DUE}; the wait fired"));
+                assert!(!has_save(&checked(&mut core, 11_000)));
+                assert_eq!(typed(&stop(&mut core, id, 12_000)), [first.line]);
+                assert!(!has_save(&checked(&mut core, 13_000)));
+
+                let text = serde_json::to_string(&store(&core)).unwrap();
+                let (mut core, id) = core_with(agent(), true);
+                assert!(!has_save(&checked(&mut core, 14_000)), "before the items");
+                load(&mut core, serde_json::from_str(&text).unwrap(), 15_000);
+                idle(&mut core, id);
+                assert!(!has_save(&checked(&mut core, 16_000)));
+                assert!(typed(&listed(&mut core, id, 17_000)).is_empty());
+            }
+
+            #[test]
+            fn a_due_time_past_at_the_upgrade_never_fires_and_one_ahead_does() {
+                let (mut core, id) = waiting(agent(), true);
+                call_ok(&mut core, id, "q2", question("Later?"), 6);
+                let later = ItemCall::Wait {
+                    key: "D2".into(),
+                    due: Some("2023-11-14T22:13:50Z".into()),
+                    event: None,
+                    next: NEXT.into(),
+                    authorized: false,
+                    note: None,
+                    ticket: None,
+                    host: None,
+                    what: None,
+                };
+                call_ok(&mut core, id, "w2", later, 7);
+                let mut old = store(&core);
+                old.schema_version = 5;
+
+                let (mut core, id) = core_with(agent(), true);
+                poll(&mut core, Some(vec![ticket("t1", "active", 0)]), 19_000);
+                let effects = load(&mut core, old.clone(), 20_000);
+                let [saved] = &effects
+                    .iter()
+                    .filter_map(|e| match e {
+                        Effect::SaveItems { store, then, .. } => {
+                            assert_eq!(*then, ItemsThen::Nothing);
+                            Some(store.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()[..]
+                else {
+                    panic!("one save: {effects:?}");
+                };
+                let off = |s: &ItemStore, key: &str| {
+                    s.item(key).unwrap().waits_on.as_ref().unwrap().due_off
+                };
+                assert!(off(saved, "D1") && !off(saved, "D2"));
+                assert!(saved.schema_version > 5);
+                assert_eq!(&store(&core), saved, "installed at once");
+                settle(&mut core, effects, 20_000);
+                check(&mut core, 21_000);
+                assert_eq!(fired(&core, "D1"), None);
+                assert!(
+                    list_of(&core, id, 21_000)
+                        .contains(" DUE, passed before due times fired; will not fire")
+                );
+                // The ticket wait beside it still fires.
+                assert!(waits_list(&core, id).contains("armed on ticket t1"));
+                poll(&mut core, Some(vec![ended("t1", "parked", "x")]), 22_000);
+                assert!(fired_line(&core, "D1").is_some());
+
+                // Read again once D2's time has passed: judged no more.
+                let (mut core, id) = core_with(agent(), true);
+                assert!(!has_save(&load(&mut core, saved.clone(), 40_000)));
+                assert_eq!(&store(&core), saved);
+                check(&mut core, 41_000);
+                assert!(fired(&core, "D1").is_none() && fired(&core, "D2").is_some());
+                // A new wait on the same time arms it.
+                call_ok(&mut core, id, "again", wait_due("D1", None), 42_000);
+                check(&mut core, 43_000);
+                assert!(fired(&core, "D1").is_some());
+
+                // Saved with nothing to mark too, and never when read-only.
+                let (mut core, _) = core_with(agent(), true);
+                assert!(has_save(&load(&mut core, old.clone(), 1_000)));
+                let (mut core, _) = core_with(agent(), true);
+                core.read_only = true;
+                assert!(!has_save(&load(&mut core, old, 20_000)));
+                assert!(off(&store(&core), "D1"));
+            }
+
+            #[test]
+            fn whichever_of_due_and_ticket_fires_first_ends_both() {
+                let (mut core, id) = waiting(agent(), true);
+                check(&mut core, 10_000);
+                assert_eq!(
+                    fired(&core, "D1").unwrap().line,
+                    due_text("D1", " The wait on ticket t1 ended with it.")
+                );
+                let gate = || Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+                poll(&mut core, gate(), 11_000);
+                assert_eq!(fired_line(&core, "D1"), None);
+                let list = waits_list(&core, id);
+                assert!(
+                    list.starts_with(
+                        "D1 Renew?: on ticket t1, ended by its due time (not told yet): "
+                    ),
+                    "{list}"
+                );
+                let list = list_of(&core, id, 11_000);
+                assert!(
+                    list.contains("on ticket t1 (decision), ended by its due time then"),
+                    "{list}"
+                );
+                assert!(!list.contains("FIRED"), "{list}");
+                let board = core.item_board("ops", Clock::at(11_000).wall, UNIX_EPOCH);
+                assert_eq!(board.waiting[0].ticket, None);
+                assert_eq!(
+                    board.waiting[0].due_delivery,
+                    Some("waits to reach the agent")
+                );
+                // The runner going silent says nothing: no wait is armed.
+                let before = core.notices().len();
+                poll(&mut core, None, 12_000);
+                poll(&mut core, None, 60_000);
+                assert_eq!(core.notices().len(), before);
+
+                let (mut core, _) = waiting(agent(), true);
+                poll(&mut core, gate(), 9_000);
+                assert!(fired_line(&core, "D1").is_some());
+                assert!(!has_save(&checked(&mut core, 11_000)));
+                assert_eq!(fired(&core, "D1"), None);
+            }
+
+            #[test]
+            fn a_due_line_is_offered_shown_and_marked_by_its_own_receipt_only() {
+                let (mut core, id) = waiting(agent(), false);
+                let effects = check(&mut core, 10_000);
+                let offer = offers(&effects).pop().flatten().expect("an offer");
+                assert!(offer.text.starts_with(&due_text("D1", "")));
+                assert!(offer.receipt.starts_with("due:D1:"));
+                let events = shown_at(id, "due:D1:5", 11_000);
+                let effects = core.dispatch(AppAction::Events(events), Clock::at(11_000));
+                settle(&mut core, effects, 11_000);
+                assert_eq!(fired(&core, "D1").unwrap().sent, None, "a stale one");
+                let events = shown_at(id, &offer.receipt, 12_000);
+                let effects = core.dispatch(AppAction::Events(events), Clock::at(12_000));
+                settle(&mut core, effects, 12_000);
+                assert!(fired(&core, "D1").unwrap().sent.is_some());
+                assert!(typed(&stop(&mut core, id, 13_000)).is_empty());
+                let board = core.item_board("ops", Clock::at(14_000).wall, UNIX_EPOCH);
+                assert_eq!(
+                    board.waiting[0].due_delivery,
+                    Some("sent, not yet carried out")
+                );
+            }
+
+            #[test]
+            fn a_failed_save_and_a_refused_write_owe_the_line_again() {
+                let (mut core, id) = waiting(agent(), false);
+                idle(&mut core, id);
+                let effects = checked(&mut core, 10_000);
+                finish(&mut core, &effects, Err("disk full".into()));
+                assert_eq!(fired(&core, "D1"), None);
+                let sent = typed(&check(&mut core, 11_000));
+                assert_eq!(sent, [due_text("D1", "")]);
+                assert!(fired(&core, "D1").unwrap().sent.is_some());
+                let effects = core.dispatch(
+                    AppAction::SendBlocked {
+                        id,
+                        text: sent[0].clone(),
+                        queued: true,
+                    },
+                    Clock::at(12_000),
+                );
+                settle(&mut core, effects, 12_000);
+                assert_eq!(fired(&core, "D1").unwrap().sent, None);
+            }
+
+            #[test]
+            fn a_stopped_agent_is_not_started_and_hears_it_once_after_the_brief() {
+                let (mut core, id) = waiting(agent(), false);
+                core.dispatch(AppAction::HostListed(vec![]), Clock::at(9_000));
+                let effects = check(&mut core, 10_000);
+                assert!(
+                    !effects.iter().any(|e| matches!(
+                        e,
+                        Effect::Spawn { .. } | Effect::SendAnswer { .. } | Effect::Save(_)
+                    )),
+                    "{effects:?}"
+                );
+                assert!(
+                    list_of(&core, id, 10_000)
+                        .ends_with(" DUE, fired 2023-11-14T22:13:30Z, not told")
+                );
+                let brief = |core: &mut AppCore, pending: bool| {
+                    let s = core.session_mut(id).unwrap();
+                    s.standing.as_mut().unwrap().brief_pending = pending;
+                };
+                idle(&mut core, id);
+                brief(&mut core, true);
+                assert!(typed(&listed(&mut core, id, 20_000)).is_empty());
+                brief(&mut core, false);
+                assert_eq!(typed(&listed(&mut core, id, 21_000)), [due_text("D1", "")]);
+                assert!(typed(&listed(&mut core, id, 22_000)).is_empty());
+                assert!(list_of(&core, id, 22_000).ends_with(", told 2023-11-14T22:13:41Z"));
+            }
+
+            #[test]
+            fn a_due_line_goes_before_a_scheduled_message_of_the_same_check() {
+                for kind in [agent(), codex()] {
+                    let (mut core, id) = waiting(kind, false);
+                    schedule(&mut core, id);
+                    idle(&mut core, id);
+                    let effects = check(&mut core, 10_000);
+                    let sent = [typed(&effects), due_sent(&effects)].concat();
+                    assert_eq!(sent, [due_text("D1", "")], "{kind:?}");
+                    assert_eq!(schedule_state(&core, id), State::Active);
+                    check(&mut core, 11_000);
+                    assert_eq!(schedule_state(&core, id), State::Active, "held by the line");
+
+                    // An items file that cannot be written holds nothing.
+                    let (mut core, id) = waiting(kind, false);
+                    schedule(&mut core, id);
+                    idle(&mut core, id);
+                    let effects = checked(&mut core, 10_000);
+                    assert_eq!(workspace_saves(&effects), 0);
+                    finish(&mut core, &effects, Err("disk full".into()));
+                    let effects = checked(&mut core, 11_000);
+                    assert_eq!(workspace_saves(&effects), 1, "{kind:?}");
+                    assert!(matches!(schedule_state(&core, id), State::Sending(_)));
+                }
+            }
+
+            #[test]
+            fn a_due_line_and_a_tickets_go_as_one() {
+                let (mut core, id) = waiting(agent(), false);
+                call_ok(&mut core, id, "q2", question("Again?"), 6);
+                arm(&mut core, id, "D2", None, 7);
+                check(&mut core, 10_000);
+                poll(&mut core, Some(vec![ended("t1", "parked", "x")]), 11_000);
+                let lines = typed(&stop(&mut core, id, 12_000));
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].contains("2 events, oldest first. [1/2] D1 is due"));
+                assert!(lines[0].contains("[2/2] D2 ticket t1 parked"));
+                assert!(fired(&core, "D1").unwrap().sent.is_some());
+                assert!(wait_of(&core, "D2").fired.unwrap().sent.is_some());
+            }
+
+            #[test]
+            fn closing_or_waiting_again_keeps_the_fire_in_the_history() {
+                let note = |core: &AppCore| {
+                    store(core)
+                        .item("D1")
+                        .unwrap()
+                        .history
+                        .iter()
+                        .find(|h| h.text.starts_with("due line of "))
+                        .map(|h| h.text.clone())
+                };
+                let (mut core, id) = waiting(agent(), false);
+                check(&mut core, 10_000);
+                assert!(show_of(&core, 10_000).contains(&format!(
+                    "\ndue: {DUE} (DUE), fired {DUE}, not told\ndue line: {}\n",
+                    due_text("D1", "")
+                )));
+                let done = ItemCall::Done {
+                    key: "D1".into(),
+                    note: Some("renewed".into()),
+                };
+                call_ok(&mut core, id, "done", done, 11_000);
+                assert!(typed(&stop(&mut core, id, 12_000)).is_empty());
+                assert_eq!(
+                    note(&core).as_deref(),
+                    Some("due line of 2023-11-14T22:13:30Z: never told")
+                );
+                assert!(show_of(&core, 12_000).contains("closed: done: renewed"));
+
+                let (mut core, id) = waiting(agent(), false);
+                check(&mut core, 10_000);
+                let reply = call_ok(&mut core, id, "again", wait_due("D1", None), 11_000);
+                assert!(
+                    reply.contains("a fired line you were never told: ")
+                        && reply.ends_with(&due_text("D1", "")),
+                    "{reply}"
+                );
+                assert_eq!(fired(&core, "D1"), None, "armed again");
+
+                let (mut core, id) = waiting(agent(), false);
+                check(&mut core, 10_000);
+                stop(&mut core, id, 12_000);
+                let reply = call_ok(&mut core, id, "again", wait_due("D1", None), 13_000);
+                assert_eq!(reply, "D1 waiting");
+                assert_eq!(
+                    note(&core).as_deref(),
+                    Some("due line of 2023-11-14T22:13:30Z: told 2023-11-14T22:13:32Z")
+                );
+            }
+
+            #[test]
+            fn a_wait_again_on_the_ticket_keeps_what_it_was_told() {
+                let (mut core, id) = waiting(agent(), true);
+                let gate = || Some(vec![asking("active", vec![pending("d1", "x", None)])]);
+                poll(&mut core, gate(), 6_000);
+                call_ok(&mut core, id, "w2", wait_due("D1", Some("t1")), 7_000);
+                assert_eq!(wait_of(&core, "D1").told, ["d1"]);
+                check(&mut core, 10_000);
+                call_ok(&mut core, id, "w3", wait_on("D1", "t1", None, None), 11_000);
+                assert_eq!(wait_of(&core, "D1").told, ["d1"]);
+                poll(&mut core, gate(), 12_000);
+                assert_eq!(fired_line(&core, "D1"), None);
+            }
+
+            #[test]
+            fn a_read_only_instance_fires_nothing() {
+                let (mut core, _) = waiting(agent(), false);
+                core.read_only = true;
+                assert!(check(&mut core, 10_000).is_empty());
+                assert_eq!(fired(&core, "D1"), None);
+            }
+
+            #[test]
+            fn codex_is_typed_the_due_line_only_and_a_refused_one_waits_out_the_hold() {
+                let (mut core, id) = waiting(codex(), false);
+                call_ok(&mut core, id, "q2", question("Again?"), 6);
+                arm(&mut core, id, "D2", None, 7);
+                poll(&mut core, Some(vec![ended("t1", "parked", "x")]), 8_000);
+                assert!(due_sent(&check(&mut core, 10_000)).is_empty(), "mid-turn");
+                idle(&mut core, id);
+                let effects = listed(&mut core, id, 11_000);
+                assert_eq!(due_sent(&effects), [due_text("D1", "")]);
+                assert!(
+                    typed(&effects).is_empty()
+                        && !effects.iter().any(|e| matches!(
+                            e,
+                            Effect::TakeBackOwed { .. } | Effect::OfferOwed { .. }
+                        )),
+                    "{effects:?}"
+                );
+                assert!(!core.answer_typed.contains(&id), "nothing would clear it");
+                assert!(fired(&core, "D1").unwrap().sent.is_some());
+                assert_eq!(wait_of(&core, "D2").fired.unwrap().sent, None);
+
+                let refused = |core: &mut AppCore, text: &str| {
+                    let action = AppAction::OwedRefused {
+                        id,
+                        text: text.into(),
+                    };
+                    let effects = core.dispatch(action, Clock::at(12_000));
+                    settle(core, effects, 12_000);
+                };
+                refused(&mut core, "another line");
+                assert!(fired(&core, "D1").unwrap().sent.is_some());
+                refused(&mut core, &due_text("D1", ""));
+                assert_eq!(fired(&core, "D1").unwrap().sent, None);
+                assert!(due_sent(&listed(&mut core, id, 30_000)).is_empty());
+                assert_eq!(due_sent(&listed(&mut core, id, 72_000)).len(), 1);
+            }
+
+            #[test]
+            fn a_codex_due_line_waits_for_a_schedule_in_flight() {
+                let (mut core, id) = waiting(codex(), false);
+                schedule(&mut core, id);
+                idle(&mut core, id);
+                assert_eq!(workspace_saves(&checked(&mut core, 9_000)), 1);
+                assert!(due_sent(&check(&mut core, 10_000)).is_empty());
+                assert!(fired(&core, "D1").is_some());
+                let project = core.session(id).unwrap().project;
+                let effects =
+                    core.dispatch(AppAction::SaveFinished(project, Ok(())), Clock::at(10_000));
+                assert!(
+                    effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::SendScheduled { .. }))
+                );
+                let key = standing_of(&core, id).schedules[0].key;
+                core.dispatch(
+                    AppAction::ScheduleResult(id, key, Outcome::Sent),
+                    Clock::at(11_000),
+                );
+                assert!(due_sent(&listed(&mut core, id, 12_000)).is_empty());
+                assert_eq!(due_sent(&listed(&mut core, id, 71_000)).len(), 1);
+            }
+
+            #[test]
+            fn a_codex_line_whose_save_failed_leaves_the_pane_free() {
+                let (mut core, id) = waiting(codex(), false);
+                check(&mut core, 10_000);
+                idle(&mut core, id);
+                let effects =
+                    core.dispatch(AppAction::HostListed(vec![running(id)]), Clock::at(11_000));
+                finish(&mut core, &effects, Err("disk full".into()));
+                assert_eq!(fired(&core, "D1").unwrap().sent, None);
+                schedule(&mut core, id);
+                assert_eq!(workspace_saves(&checked(&mut core, 12_000)), 1);
+            }
         }
 
         /// Decisions of a subscribed project, on this Mac.
@@ -23036,6 +23562,67 @@ mod items {
                 assert!(crate::core::owed::owed_lines(&s).is_empty());
                 assert!(crate::core::owed::mark_owed(&mut s, &refs, None));
                 assert_eq!(s, before);
+            }
+
+            #[test]
+            fn a_due_line_carries_the_notices_of_the_ticket_it_ended() {
+                let (mut core, id) = core_with(agent(), true);
+                call_ok(&mut core, id, "q", question("Merge?"), 3);
+                see(&mut core, vec![], 4);
+                call_ok(&mut core, id, "sub", subscribe(None, None), 5);
+                let call = ItemCall::Wait {
+                    key: "D1".into(),
+                    due: Some("2023-11-14T22:13:30Z".into()),
+                    event: None,
+                    next: NEXT.into(),
+                    authorized: false,
+                    note: None,
+                    ticket: Some("t1".into()),
+                    host: None,
+                    what: Some("done".into()),
+                };
+                call_ok(&mut core, id, "w", call.clone(), 6);
+                see(&mut core, vec![gate("d3", "approve", 10)], 9_000);
+                let effects = core.dispatch(
+                    AppAction::CheckSchedules(chrono::NaiveDateTime::default()),
+                    Clock::at(10_000),
+                );
+                settle(&mut core, effects, 10_000);
+                let lines = owed(&core);
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].contains("nothing is left to wait for. [decision d3 (approve)"));
+
+                let before = store(&core);
+                let owing = crate::core::owed::owed_lines(&before);
+                let (_, refs) = crate::core::owed::batch(&owing);
+                assert_eq!(refs.len(), 2);
+                let mut s = before.clone();
+                assert!(crate::core::owed::mark_owed(
+                    &mut s,
+                    &refs,
+                    Some(UNIX_EPOCH)
+                ));
+                assert!(crate::core::owed::owed_lines(&s).is_empty());
+                assert!(crate::core::owed::mark_owed(&mut s, &refs, None));
+                assert_eq!(s, before, "both owed again");
+
+                // A new wait quotes both, so both are told.
+                let reply = call_ok(&mut core, id, "again", call, 11_000);
+                assert!(reply.contains("never told") && reply.contains("[decision d3"));
+                assert!(notice(&core, "d3").unwrap().sent.is_some());
+                assert!(owed(&core).is_empty());
+
+                // One filed after the line went out is its own.
+                core.install_items("ops", before);
+                assert_eq!(typed(&stop(&mut core, id, 12_000)).len(), 1);
+                see(
+                    &mut core,
+                    vec![gate("d3", "approve", 10), gate("d4", "approve", 20)],
+                    13_000,
+                );
+                let lines = owed(&core);
+                assert_eq!(lines.len(), 1);
+                assert!(lines[0].starts_with(&format!("{EVENT_PREFIX}: decision d4")));
             }
 
             #[test]
@@ -23715,6 +24302,8 @@ mod items {
                         told: vec![],
                         fired: None,
                     }),
+                    due_fired: None,
+                    due_off: false,
                 });
                 core.dispatch(
                     AppAction::ItemsLoaded {
@@ -25952,6 +26541,8 @@ mod carousel {
                 next: "renew it".into(),
                 authorized: false,
                 ticket: None,
+                due_fired: None,
+                due_off: false,
             });
         });
         let answered = store_of(open_call("Which region?", false), |i| {

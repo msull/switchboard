@@ -275,6 +275,34 @@ mod tests {
     }
 
     #[test]
+    fn a_version_5_file_reads_unchanged_and_a_due_fire_round_trips() {
+        use crate::core::items::Fired;
+        let dir = tempfile::tempdir().unwrap();
+        let files = ItemFiles::new(dir.path());
+        let root = dir.path().join("standing-items");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("ops.json"),
+            r#"{"schema_version":5,"next":2,"items":[{"key":"D1","state":"waiting","title":"t","waits_on":{"due":{"secs_since_epoch":5,"nanos_since_epoch":0},"next":"renew"},"opened_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}]}"#,
+        )
+        .unwrap();
+        let mut read = files.load("ops").unwrap().unwrap();
+        assert_eq!(read.schema_version, 5, "the core judges the due times");
+        let wait = read.items[0].waits_on.as_mut().unwrap();
+        assert_eq!((&wait.due_fired, wait.due_off), (&None, false));
+        wait.due_fired = Some(Fired {
+            at: UNIX_EPOCH + Duration::from_secs(9),
+            mark: "due".into(),
+            line: "a line".into(),
+            sent: Some(UNIX_EPOCH + Duration::from_secs(10)),
+        });
+        wait.due_off = true;
+        files.save("ops", &read).unwrap();
+        read.schema_version = ITEMS_SCHEMA_VERSION;
+        assert_eq!(files.load("ops").unwrap(), Some(read));
+    }
+
+    #[test]
     fn an_unreadable_file_falls_back_to_its_backup() {
         let dir = tempfile::tempdir().unwrap();
         let files = ItemFiles::new(dir.path());

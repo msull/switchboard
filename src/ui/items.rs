@@ -764,6 +764,9 @@ fn item_row(cx: &mut DrawCtx<'_>, ui: &mut Ui, holder: PaneHolder, agent: &str, 
                 if row.due {
                     ui.label(RichText::new("due").color(p.accent_2_text).strong());
                 }
+                if let Some(delivery) = row.due_delivery {
+                    ui.label(theme::meta_text(ui, delivery).color(p.accent_text));
+                }
                 ui.label(theme::meta_text(ui, on.join(" or ")));
                 silent_chips(ui, row);
             });

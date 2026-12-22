@@ -38,6 +38,15 @@ final class ItemsTests: XCTestCase {
         XCTAssertEqual(ItemBoard.words(for: body.items[3]).map(\.word), [])
     }
 
+    func testADueTimeThatFiredEndsTheTicketWaitShown() throws {
+        let json = #"""
+        {"next":"report","due_ms":9000,"due_fired_ms":9001,"ticket":{"ticket":"t-12","what":"decision"}}
+        """#
+        let wait = try JSONDecoder().decode(ItemWaitView.self, from: Data(json.utf8))
+        XCTAssertNotNil(wait.ticket)
+        XCTAssertNil(wait.shownTicket)
+    }
+
     func testAReplyTheHostFittedSaysWhatItLeftOut() throws {
         let json = #"""
         {"agent":"relay","version":7,"closed_left_out":40,"items":[

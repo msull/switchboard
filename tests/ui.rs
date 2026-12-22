@@ -10170,6 +10170,8 @@ fn the_items_card_shows_a_ticket_wait_armed_and_fired_and_a_note_that_never_fire
                 told: vec![],
                 fired,
             }),
+            due_fired: None,
+            due_off: false,
         });
     };
     wait("D1", None);
@@ -10196,6 +10198,73 @@ fn the_items_card_shows_a_ticket_wait_armed_and_fired_and_a_note_that_never_fire
     harness.get_by_label("on CI is green (a note; does not fire)");
     harness.get_by_label(line);
     harness.get_by_label("waits to reach the agent");
+}
+
+/// A due item stays under Waiting and says whether its agent was told; a
+/// ticket wait its due time ended is no longer drawn as armed.
+#[test]
+fn a_due_row_says_whether_its_line_reached_the_agent() {
+    use switchboard::core::items::{Fired, ItemState, ItemStore, apply, apply_armed};
+    use switchboard::core::items::{TicketWait, TicketWhat};
+    use switchboard_control::ItemCall;
+    let (mut harness, _) = items_harness(true);
+    let now = SystemTime::now();
+    let mut store = ItemStore::default();
+    for (key, title) in [("D1", "Renew the domain"), ("D2", "Water the plants")] {
+        let open = ItemCall::Open {
+            parent: None,
+            title: title.into(),
+            body: String::new(),
+            options: vec![],
+            todo: true,
+            links: vec![],
+            detail: String::new(),
+        };
+        store = apply(&store, open, now).expect("a valid call").0;
+        let wait = ItemCall::Wait {
+            key: key.into(),
+            due: Some("2026-01-05T09:00:00Z".into()),
+            event: None,
+            next: "tell the owner".into(),
+            authorized: false,
+            note: None,
+            ticket: Some("8a0dd2c1".into()),
+            host: None,
+            what: None,
+        };
+        let armed = TicketWait {
+            ticket: "8a0dd2c1".into(),
+            host: None,
+            what: TicketWhat::Decision,
+            stage: 0,
+            told: vec![],
+            fired: None,
+        };
+        store = apply_armed(&store, wait, now, Some(armed)).unwrap().0;
+        let item = store.items.iter_mut().find(|i| i.key == key).unwrap();
+        assert_eq!(item.state, ItemState::Waiting);
+        item.waits_on.as_mut().unwrap().due_fired = Some(Fired {
+            at: now,
+            mark: "due".into(),
+            line: "a line".into(),
+            sent: (key == "D2").then_some(now),
+        });
+    }
+    harness.state_mut().dispatch(AppAction::ItemsLoaded {
+        agent: "ops".into(),
+        result: Ok(Some(store)),
+    });
+    harness.run_steps(2);
+    harness.get_by_label("WAITING 2");
+    assert_eq!(harness.query_all_by_label("due").count(), 2);
+    harness.get_by_label("waits to reach the agent");
+    harness.get_by_label("sent, not yet carried out");
+    assert!(
+        harness
+            .query_by_label_contains("on ticket 8a0dd2c1")
+            .is_none(),
+        "the wait ended"
+    );
 }
 
 /// A wait on a paired host names the host on the card, and says when
@@ -10249,6 +10318,8 @@ fn the_items_card_names_a_paired_host_and_says_when_it_or_its_runner_is_silent()
             told: vec![],
             fired: None,
         }),
+        due_fired: None,
+        due_off: false,
     });
     harness.state_mut().dispatch(AppAction::ItemsLoaded {
         agent: "ops".into(),

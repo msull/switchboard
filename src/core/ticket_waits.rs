@@ -6,6 +6,10 @@
 //! agent as one line, at its next tool call or between its turns
 //! (`owed`).
 //!
+//! An item's due time is judged here too, at each host list
+//! (`AppCore::fire_due`): of a due time and a ticket wait on one item,
+//! whichever fires first ends both.
+//!
 //! The status is state, not history: a stage passed or a gate opened and
 //! answered while the app was shut is not reported. A wait fires once
 //! and records what fired it, so the agent arms it again for the next
@@ -13,7 +17,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use switchboard_control as wire;
 
@@ -21,10 +25,10 @@ use super::action::{AppCore, Clock, Effect, Out};
 use super::decision_subs::{ProjectNow, noticed, reconcile};
 use super::items::{
     Fired, HistoryKind, Item, ItemState, ItemStore, ItemsThen, TicketWait, TicketWhat, cut,
-    one_line,
+    one_line, rfc3339,
 };
 use super::model::{AgentKind, RecordId, SessionKind};
-use super::owed::{owed_fire, with_notice};
+use super::owed::{owed_due_line, owed_fire, with_notice};
 use super::paired_hosts::Refusal;
 use crate::ports::dispatch::{DONE_REASON, TicketView};
 
@@ -189,19 +193,38 @@ pub fn event_line(key: &str, event: &str, what: TicketWhat, met: bool, next: &st
     format!("{EVENT_PREFIX}: {key} {event}. {SPENT} {key}. {then}")
 }
 
+/// The line for `key`, due at `due`; `ended` names the ticket whose wait
+/// ended with it. Like a ticket's line it is one line, says the wait is
+/// spent, and is not the owner's word. Arming again or closing is a step
+/// after `Then:`: said before it, an agent did the step and left the item
+/// open (`due_line_shown_live`).
+#[must_use]
+pub fn due_line(key: &str, due: SystemTime, ended: Option<&str>, next: &str) -> String {
+    let ended = ended
+        .map(|t| format!(" The wait on ticket {t} ended with it."))
+        .unwrap_or_default();
+    format!(
+        "{EVENT_PREFIX}: {key} is due ({}).{ended} This approves nothing. This wait has fired and is no longer armed, so {key} needs two things in this turn. Then: 1) {}; 2) arm {key} again with wait, or close it with done if nothing is left to wait for.",
+        rfc3339(due),
+        clean(next, usize::MAX)
+    )
+}
+
 /// Drops the end marks a ticket in `state` has left behind, so one
 /// brought back can park again.
 fn forget_left_ends(told: &mut Vec<String>, state: &str) {
     told.retain(|m| !matches!(m.as_str(), "parked" | "closed") || m == state);
 }
 
-/// An open, waiting item's ticket wait that has not fired.
-fn armed(item: &Item) -> Option<&TicketWait> {
+/// An open, waiting item's ticket wait that has not fired, nor ended
+/// with the item's due time.
+pub(super) fn armed(item: &Item) -> Option<&TicketWait> {
     if item.state != ItemState::Waiting {
         return None;
     }
     item.waits_on
-        .as_ref()?
+        .as_ref()
+        .filter(|w| w.due_fired.is_none())?
         .ticket
         .as_ref()
         .filter(|t| t.fired.is_none())
@@ -211,7 +234,9 @@ fn armed(item: &Item) -> Option<&TicketWait> {
 /// new wait on the item would drop without the agent having seen it.
 pub(super) fn unsent_line(store: &ItemStore, key: &str) -> Option<String> {
     let item = store.item(key)?;
-    owed_fire(item).map(|f| with_notice(store, item, f))
+    owed_fire(item)
+        .map(|f| with_notice(store, item, f))
+        .or_else(|| owed_due_line(store, key).map(|l| l.line))
 }
 
 /// Judge `store`'s armed waits on `host` against `views`, and its
@@ -294,7 +319,9 @@ fn armed_reply(wait: &TicketWait, on: Option<&str>, codex: bool) -> String {
         wait.what.word()
     );
     if codex {
-        text.push_str("; nothing is typed into a Codex session, so find it with list --waits");
+        text.push_str(
+            "; no ticket line is typed into a Codex session, so find it with list --waits",
+        );
     } else {
         text.push_str("; Switchboard hands this session one line then");
     }
@@ -490,6 +517,61 @@ impl AppCore {
         }
     }
 
+    /// Fire every due time that has passed by the wall clock, one save per
+    /// agent, whose landing hands the lines over as a ticket's. Called at
+    /// each host list, so one passed during sleep or while the app was shut
+    /// fires at the next. The records it fired for, whose scheduled
+    /// messages wait this check out: nothing is marked until the save
+    /// lands. One whose saves are failing is left out, or a file that
+    /// cannot be written would hold its schedules for good.
+    pub(super) fn fire_due(&self, now: Clock, out: &mut Out) -> Vec<RecordId> {
+        let mut fired = Vec::new();
+        if self.read_only {
+            return fired;
+        }
+        for (agent, store) in &self.items {
+            if !store.items.iter().any(|i| i.due_fires(now.wall)) {
+                continue;
+            }
+            let Some(id) = self.standing_record_named(agent) else {
+                continue;
+            };
+            let mut next = store.clone();
+            for item in next.items.iter_mut().filter(|i| i.due_fires(now.wall)) {
+                let Some(wait) = &mut item.waits_on else {
+                    continue;
+                };
+                let Some(due) = wait.due else {
+                    continue;
+                };
+                let ended = wait.ticket.as_ref().map(|t| {
+                    let on = t.host.as_deref().map(|h| self.wait_host_name(h));
+                    ticket_label(t, on.as_deref())
+                });
+                wait.due_fired = Some(Fired {
+                    at: now.wall,
+                    mark: "due".to_owned(),
+                    line: due_line(&item.key, due, ended.as_deref(), &wait.next),
+                    sent: None,
+                });
+                item.note(
+                    now.wall,
+                    HistoryKind::Note,
+                    format!("due {}; the wait fired", rfc3339(due)),
+                );
+            }
+            out.push(Effect::SaveItems {
+                agent: agent.clone(),
+                store: next,
+                then: ItemsThen::TicketFired { id },
+            });
+            if !self.ticket_saves_failing.contains(agent) {
+                fired.push(id);
+            }
+        }
+        fired
+    }
+
     /// End every armed wait on `host` with `event(ticket id)`: the
     /// pairing it ran over is gone, so it could never fire. It ends
     /// unmet, so the line hands over no next step.
@@ -578,6 +660,7 @@ impl AppCore {
     /// as busy until Claude Code reports the prompt. The hook reports it
     /// as injected, which the relayed and typed marks never see, so the
     /// line is noted in `injected_writes` for its echo to clear them.
+    /// Codex echoes nothing and was marked typed when the line was taken.
     pub(super) fn type_ticket_line(
         &mut self,
         id: RecordId,
@@ -585,12 +668,21 @@ impl AppCore {
         now: Clock,
         out: &mut Out,
     ) {
+        if self.is_codex(id) {
+            self.aim_at_pane(id, out, |host| Effect::SendDue {
+                id,
+                host,
+                agent: AgentKind::Codex,
+                text,
+            });
+            return;
+        }
         self.mark_injected_write(id, now.wall);
         self.aim_at_pane(id, out, |host| Effect::SendAnswer { host, text });
     }
 
     /// What `list --waits` says beside the items: whether `id` is a
-    /// Codex session, which is never typed into, and the hosts whose
+    /// Codex session, into which no ticket line is typed, and the hosts whose
     /// waits cannot fire now, by the name the views give them (`None` is
     /// this Mac), with what to say of each.
     #[must_use]
@@ -618,6 +710,20 @@ pub fn waits_text(
             let w = i.waits_on.as_ref()?;
             let t = w.ticket.as_ref()?;
             let mut line = format!("{} {}: ", i.key, one_line(&i.title));
+            if let Some(due) = &w.due_fired {
+                let how = if w.due_sent_ms.is_some() {
+                    "told"
+                } else {
+                    "not told yet"
+                };
+                let _ = write!(
+                    line,
+                    "on ticket {}, ended by its due time ({how}): {}",
+                    one_line(&t.ticket),
+                    one_line(due)
+                );
+                return Some(line);
+            }
             match &t.fired {
                 None => {
                     let on = t

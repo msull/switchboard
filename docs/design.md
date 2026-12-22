@@ -5881,7 +5881,8 @@ edit it except through the helper.
   but no rule. See "Helpers by bare name".
 - **The card.** `PinTarget::StandingItems(name)` (views schema 9) puts
   the agent's items on a working set: Needs you, Answered (not yet
-  carried out), Waiting (a passed due time marked `due`) and a count
+  carried out), Waiting (a passed due time marked `due`, with whether
+  the agent was told, see "Due items") and a count
   done today. A question's options are buttons, and a to-do has one,
   `done`. A tap chooses an option (a draft in `UiState`, never on the
   record; a second tap takes it back, a tap on another option changes
@@ -6333,8 +6334,8 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   exactly one. A line is *owed* while its `Fired.sent` is unset on an
   open, waiting item; `sent` means handed to the agent, by either route,
   and `mark_owed` is the one place it is set or cleared. Ticket waits are
-  the first `OwedKind` and a subscription's decisions the second ("Decision
-  subscriptions"); another kind of line owed to a standing agent
+  the first `OwedKind`, a subscription's decisions the second ("Decision
+  subscriptions") and due times the third ("Due items"); another kind of line owed to a standing agent
   adds a variant and its arms there.
   *Shown at the next tool call.* Claude Code puts a `PostToolUse` or
   `PostToolUseFailure` hook's `additionalContext` in the model's next
@@ -6400,8 +6401,9 @@ turns takes an owed line. The agent re-arms nothing after a restart.
   delivery. One line alone goes exactly as stored.
   *Trust.* What is in `owed/` enters the agent's context. The data
   directory is already trusted as the source of the lines that are typed.
-- **Codex** gets nothing typed: its wait fires on the card and in `list
-  --waits`, marked not delivered, and the base text tells it to look.
+- **Codex** gets no ticket line typed: its wait fires on the card and in
+  `list --waits`, marked not delivered, and the base text tells it to
+  look. Only due lines are typed there ("Due items").
 - **The card** shows an armed wait as `on ticket 8a0dd2c1 (decision)` in
   Waiting with a `runner not answering` chip while the last poll
   failed; on a paired host as `on ticket 8a0dd2c1 on studio (decision)`
@@ -6468,11 +6470,12 @@ Known gaps:
   to them.
 - A runner outage is a card chip and one app notice on this Mac; nothing
   is typed to the agent.
-- Codex gets nothing typed.
+- Codex gets no ticket line typed.
 - A running agent learns the new form at its next Restart, which
   rewrites the base text. The base text's silent paragraph names the
   ticket line as a wake: do its Then step and arm again or close first,
-  then reply `NO_UPDATE` alone, never when the event needs the owner.
+  then reply `NO_UPDATE` alone, never when the event needs the owner or
+  its `Then:` step is to tell or ask the owner.
 - `ticket_event_shown_live` ran once with haiku (2026-12-21): asked only
   for `sleep 1`, the agent was shown the line at its first tool call, ran
   the `Then:` step in that turn and told the owner in its reply.
@@ -8741,7 +8744,7 @@ standing agent in a Switchboard app: a device on the MCP port has no
   of the decision, and ran no `dispatch`.
 - **`list`**, `list --open` and `list --waits` end with the subscriptions,
   each pending decision and whether the agent was told, masked like the
-  items. Codex, never typed into, reads them there.
+  items. Codex, into which no decision line is typed, reads them there.
 
 Known gaps:
 
@@ -8758,6 +8761,91 @@ Known gaps:
 - A line can be lost where any typed line can (see "Ticket waits"): it is
   marked before it is typed.
 - A running agent learns the verbs at its next Restart.
+
+## Due items (2026-12-21)
+
+A waiting item's `--due` time fires: the agent is handed one line when it
+passes (#437). Before this a due time only sorted and marked the item.
+Recurring and owner-written messages stay with the schedules; this adds no
+schedule and lets no agent make one, and a due line needs no approval.
+
+- **When.** Once, at the first host list at or after the time, by the wall
+  clock (`AppAction::CheckSchedules`, then `fire_due`). No exact time is
+  promised: after sleep, App Nap or a shut app it goes at the next check.
+  Of a due time and a ticket wait on one item, whichever fires first ends
+  both. A ticket change the status poll has not judged yet does not hold a
+  due time back.
+- **The record.** `WaitsOn.due_fired` is the fire, a `Fired` with the mark
+  `due`, owed while `sent` is unset; nothing in memory decides whether a
+  time has fired. `wait` replaces the whole wait, so a new one arms again.
+  `wait`, `done` and `drop` keep the outcome as a `note` in the history,
+  `due line of <time>: told <time>` or `never told`. It is a `note` and not
+  a kind of its own because an older build could not read the file.
+- **The load step.** `ITEMS_SCHEMA_VERSION` 6. The first load of a file
+  below `DUE_FIRES_SCHEMA` marks every due time already past `due_off`,
+  which never fires, installs that and saves it at once, marks or none: a
+  load that did not save would judge again at a later time and swallow a
+  due time that passed while the app was shut. It is in the `ItemsLoaded`
+  arm, since items files have no migrate step and an agent made again
+  under an old name loads its file then. A ticket wait beside a marked
+  time stays armed. The version tested is its own constant, so a later
+  schema leaves due times set under this one alone.
+- **The line.** `Switchboard ticket event, not the owner: D5 is due
+  (2026-12-22T09:00:00Z). This approves nothing. This wait has fired and
+  is no longer armed, so D5 needs two things in this turn. Then: 1)
+  <next>; 2) arm D5 again with wait, or close it with done if nothing is
+  left to wait for.`, with `The wait on ticket 8a0dd2c1 ended with it.` after the
+  time when there was one. It has the ticket lines' prefix, so the hook and the transcript
+  read it as a wake. The base text's silent rule covers it, and forbids
+  `NO_UPDATE` too when its `Then:` step is to tell or ask the owner.
+- **Delivery** is the owed lines' (see "Ticket waits"): shown at the next
+  tool call or typed between turns, in a batch with whatever else is owed.
+  A stopped agent is not started; its line stays owed and goes in its next
+  session, after the brief. A due line also carries, in brackets, every
+  owed decision notice of the ticket its item waited on that no ticket
+  line has; `OwedLine.also` names them, so both are marked, unmarked and
+  receipted together.
+- **Before a scheduled message.** An agent a due time just fired for is
+  passed over by that check's schedules: nothing is marked until the items
+  save lands, and the workspace save of a claimed schedule runs before it.
+  After that the typed line's own mark holds the schedule. An agent whose
+  items saves are failing is not passed over, so a file that cannot be
+  written does not hold its schedules.
+- **Codex** is typed its due lines, and only those: ticket and decision
+  lines stay in its lists. It has no hooks, so there is no offer, and no
+  `Stop`, so `answer_typed` is not set; the gate is `schedule_ready`, with
+  no scheduled message in flight. `Effect::SendDue` reads the pane as a
+  scheduled message does, and a pane without a composer owes the line
+  again (`AppAction::OwedRefused`) after `TYPED_HOLD`. That such a line
+  submits in a live Codex pane has not been verified.
+- **What is shown.** `list` says `DUE, fired <time>, not told` or `told
+  <time>`, or `passed before due times fired; will not fire`; `show` has
+  the line too. A ticket wait the due time ended reads `ended by its due
+  time` there and in `list --waits`, not as armed or fired. On the
+  desktop board the row stays in Waiting with `waits to reach the agent`
+  or `sent, not yet carried out` beside `due`. The web page and the
+  headset leave the ended ticket wait out.
+
+Known gaps:
+
+- A line marked sent can be lost where any typed line can (see "Ticket
+  waits"); `list` then says told.
+- `due_line_shown_live` passed once with haiku (2026-12-21), after the
+  wording was changed: shown a line that said to arm again or close before
+  `Then:`, as a ticket's does, it did the step and left the item open, twice.
+  With both as numbered steps after `Then:` it did the step and closed the
+  item in that turn. Larger models and the typed route were not run, and
+  the ticket line's own wording was left as it is.
+- A due time can end a ticket wait just before the next status reply. A
+  `--for stage` wait armed again then starts from the new stage and does
+  not report that move.
+- The web page and the headset show a due item without saying whether the
+  agent was told, and the desktop board does not mark a due time that will
+  not fire.
+- What a line costs is not shown: no cost per turn or per standing session
+  is kept.
+- A running agent learns that due times fire at its next Restart; the line
+  says by itself what to do.
 
 ## Open questions
 

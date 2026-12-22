@@ -62,6 +62,13 @@ pub enum WriteKind {
         text: String,
         agent: crate::core::AgentKind,
     },
+    /// A Codex agent's due items as one line, then Enter; refused, like
+    /// `Scheduled`, unless the pane shows its composer.
+    Due {
+        id: RecordId,
+        text: String,
+        agent: crate::core::AgentKind,
+    },
     /// A queued delivery's line, then Enter: one refused at a dialog is
     /// put back to go later.
     Answer(String),
@@ -394,7 +401,7 @@ fn write_lane(host: &dyn ProcessHost, jobs: &Receiver<PaneWrite>, answers: &Answ
     for write in jobs {
         // A dialog can still appear between this read and the write.
         // Unattended sends wait if the screen could not be read.
-        if let WriteKind::Scheduled { agent, .. } = &write.kind {
+        if let WriteKind::Scheduled { agent, .. } | WriteKind::Due { agent, .. } = &write.kind {
             if !guarded(|| host.snapshot(&write.host, Some(DIALOG_LINES)))
                 .is_ok_and(|screen| scheduled_prompt(&screen, *agent))
             {
@@ -410,6 +417,7 @@ fn write_lane(host: &dyn ProcessHost, jobs: &Receiver<PaneWrite>, answers: &Answ
         }
         let result = guarded(|| match &write.kind {
             WriteKind::Scheduled { text, .. }
+            | WriteKind::Due { text, .. }
             | WriteKind::Line(text)
             | WriteKind::Answer(text)
             | WriteKind::Message { text, .. } => host.send_line(&write.host, text),
@@ -705,6 +713,39 @@ mod tests {
             );
         }
         assert_eq!(fake.state().written.len(), 1);
+    }
+
+    #[test]
+    fn a_due_line_is_blocked_without_a_composer() {
+        let fake = FakeHost::default();
+        let mut lane = work(&fake);
+        let due = PaneWrite {
+            kind: WriteKind::Due {
+                id: RecordId::new(),
+                text: "D1 is due".into(),
+                agent: crate::core::AgentKind::Codex,
+            },
+            ..line("a", "")
+        };
+        for (screen, allowed) in [
+            ("A previous reply", false),
+            ("Allow this command?\n› 1. Yes, proceed\n  2. No", false),
+            ("› Ask anything\n  model · cwd", true),
+        ] {
+            fake.state()
+                .snapshots
+                .insert(due.host.clone(), screen.to_owned());
+            lane.write(due.clone()).unwrap();
+            let done = lane.wait_done();
+            assert_eq!(
+                matches!(done, Some(Done::Wrote { result: Ok(()), .. })),
+                allowed,
+                "{done:?}"
+            );
+        }
+        let written = &fake.state().written;
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].1, "D1 is due");
     }
 
     fn guarded_line(pane: &str, text: &str) -> PaneWrite {

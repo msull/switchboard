@@ -185,7 +185,7 @@ struct ItemsPane: View {
 
     private func waitLine(_ item: ItemView, _ wait: ItemWaitView) -> some View {
         var parts: [String] = []
-        if let ticket = wait.ticket {
+        if let ticket = wait.shownTicket {
             parts.append(ticket.fired ?? "ticket \(ticket.ticket), on \(ticket.what)")
         }
         if let event = wait.event, !event.isEmpty { parts.append(event) }
