@@ -1,7 +1,7 @@
 //! `switchboard-mcp`: with no argument, the MCP server on stdio;
 //! `pair`, `hosts` and `forget` manage the paired hosts.
 
-use std::io::{BufReader, Write as _};
+use std::io::Write as _;
 
 use switchboard_mcp::{Server, config, lan, pair};
 
@@ -33,7 +33,7 @@ fn command(args: &[&str]) -> Result<(), String> {
     match args {
         [] => {
             let server = Server::new(dir, Box::new(std::io::stdout()));
-            server.run(BufReader::new(std::io::stdin()));
+            server.run(std::io::stdin().lock());
             Ok(())
         }
         ["hosts"] => print(&pair::hosts(&dir)?),

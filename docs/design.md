@@ -4848,17 +4848,19 @@ A `deny` job runs `cargo deny` with `deny.toml`, as two matrix entries:
 what the lockfile uses today; git sources are limited to promptbox.
 Advisories were red on the lockfile when the job was added; the three
 TLS crates with fixes (`rustls`, `rustls-webpki`, `webpki-roots`) were
-updated, and four unmaintained crates with no safe upgrade, all pulled
-in by the GUI stack (`ttf-parser`, `zbus_names`, `zvariant`,
-`zvariant_derive`), are ignored by id with a reason. Advisories are a
+updated. `unmaintained = "all"` is set so the gate covers transitive
+crates, since cargo-deny's default is direct dependencies only. Five
+unmaintained crates with no safe upgrade are ignored by id with a
+reason: `chrono`, which the app uses directly, and four transitive ones
+pulled in by the GUI stack (`ttf-parser`, `zbus_names`, `zvariant`,
+`zvariant_derive`). Advisories are a
 separate check because a new one turns it red with no code change; it
 gates pull requests for now (the checks are named `deny (advisories)`
 and `deny (bans licenses sources)`; those are the names branch
 protection must require, along with `check`, `msrv` and `macos`), and making it non-blocking is a one-line
-`continue-on-error` on that matrix entry. `cargo deny check` (0.20.2)
+`continue-on-error` on that matrix entry. `cargo deny check` (0.22.2)
 passes on this lockfile locally: advisories, bans, licenses and sources
-all ok, with warnings only for a yanked `clipboard-win` and duplicate
-versions.
+all ok, with warnings only for duplicate versions.
 
 The workflow reads the repository only (`permissions: contents: read`),
 runs one at a time per branch or pull request (a newer push to a pull
